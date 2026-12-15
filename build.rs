@@ -144,6 +144,7 @@ fn node(key: &str, value: &[u8], text: bool, children: &[Vec<u8>]) -> Vec<u8> {
 
 fn version_info() -> Vec<u8> {
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let filename = format!("ASIS-{version}-Windows-x64.exe");
     let parts: Vec<u32> = version.split(['.', '-']).filter_map(|part| part.parse().ok()).chain([0, 0, 0]).take(3).collect();
     let (high, low) = ((parts[0] << 16) | parts[1], parts[2] << 16);
     let fixed: Vec<u8> = [0xFEEF_04BD, 0x0001_0000, high, low, high, low, 0x3F, 0, 0x0004_0004, 1, 0, 0, 0].iter().flat_map(|value: &u32| value.to_le_bytes()).collect();
@@ -153,7 +154,7 @@ fn version_info() -> Vec<u8> {
         ("FileVersion", version.as_str()),
         ("InternalName", "asis-windows"),
         ("LegalCopyright", "Tune contributors and ASIS contributors · GPLv3"),
-        ("OriginalFilename", "ASIS-1.1.5-Windows-x64.exe"),
+        ("OriginalFilename", filename.as_str()),
         ("ProductName", "ASIS"),
         ("ProductVersion", version.as_str()),
     ];

@@ -4052,6 +4052,10 @@ pub fn start() {
 mod tests {
     use super::*;
 
+    // Эти два теста временно заменяют общие каталоги. Защищаем весь цикл
+    // от сохранения начального состояния до восстановления списков.
+    static CATALOG_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn reads_fields_and_files() {
         let list = json!({ "sources": [
@@ -4506,6 +4510,7 @@ mod tests {
 
     #[test]
     fn catalog_wave_track_ids_excludes_non_synthetic_ids() {
+        let _guard = CATALOG_FIXTURE.lock().unwrap();
         let prev_cat = CATALOG_RAW.read().unwrap().clone();
         let prev_fck = FCK_RAW.read().unwrap().clone();
         let prev_en = ENABLED.load(Ordering::Relaxed);
@@ -4554,6 +4559,7 @@ mod tests {
 
     #[test]
     fn canonical_audio_rev_and_duration_respect_catalog_override() {
+        let _guard = CATALOG_FIXTURE.lock().unwrap();
         let prev_cat = CATALOG_RAW.read().unwrap().clone();
         let prev_fck = FCK_RAW.read().unwrap().clone();
         let prev_en = ENABLED.load(Ordering::Relaxed);

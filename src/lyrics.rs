@@ -107,7 +107,7 @@ fn first_artist(track: &Track) -> String {
 
 /// Текст из LRCLIB: точное совпадение, а нет его — поиск.
 fn lrclib(track: &Track) -> Result<Option<Lyrics>, String> {
-    let headers = [("Lrclib-Client", "ASIS 1.1.5 (https://github.com/texnic-customs/ASIS)")];
+    let headers = [("Lrclib-Client", concat!("ASIS ", env!("CARGO_PKG_VERSION"), " (https://github.com/texnic-customs/ASIS)"))];
     let artist = first_artist(track);
     let mut query = format!("track_name={}&artist_name={}", enc(&track.title), enc(&artist));
     if !track.album_title.is_empty() {

@@ -4538,19 +4538,33 @@ impl App {
         });
     }
 
+    /// Считаем ключи очереди только в тех пачках, где действительно выбираем вставку.
+    fn wave_history_for_pick(&self, fresh: &[Track]) -> taste::WaveHistory {
+        let mut known = taste::WaveHistory::new(&self.wave_base);
+        for track in self.queue.iter().chain(fresh) {
+            known.include(track);
+        }
+        known
+    }
+
     /// Свой загруженный (UGC) трек для новой пачки волны: учитывает текущее настроение/бас волны и вкус.
-    fn own_wave_pick(&mut self, known: &HashSet<String>) -> Option<Track> {
+    fn own_wave_pick(&mut self, fresh: &[Track]) -> Option<Track> {
         if !self.own_in_wave || std::mem::take(&mut self.own_wave_last) || random_seed() % 100 >= OWN_WAVE_CHANCE {
             return None;
         }
         let ctx = self.wave_context();
-        if ctx.blocked_wave {
+        if ctx.blocked_wave || self.own_wave.is_empty() {
+            return None;
+        }
+        let known = self.wave_history_for_pick(fresh);
+        let pool: Vec<_> = self.own_wave.iter().filter(|track| {
+            !self.own_wave_used.contains(&track.id) && !self.disliked.contains(&track.id) && !known.contains(track)
+        }).collect();
+        if pool.is_empty() {
             return None;
         }
         if let Some(token) = self.token() {
-            let need_profile: Vec<String> = self
-                .own_wave
-                .iter()
+            let need_profile: Vec<String> = pool.iter()
                 .filter(|track| audio_profile::get(&track.id).is_none())
                 .map(|track| track.id.clone())
                 .collect();
@@ -4560,15 +4574,7 @@ impl App {
         let recent_names = self.recent_wave_artist_names();
         let liked = self.liked_wave_artists();
         let history_ids = self.known_history_ids();
-        let candidates: Vec<(&Track, f64)> = self
-            .own_wave
-            .iter()
-            .filter(|track| {
-                !self.own_wave_used.contains(&track.id)
-                    && !known.contains(&track.id)
-                    && !self.disliked.contains(&track.id)
-                    && !taste::played(&track.id)
-            })
+        let candidates: Vec<(&Track, f64)> = pool.into_iter()
             .filter_map(|track| {
                 let artists: Vec<String> = track.artist_list.iter().map(|(_, id)| id.clone()).filter(|id| !id.is_empty()).collect();
                 let artist_names: Vec<String> = track.artist_list.iter().map(|(name, _)| name.clone()).filter(|n| !n.is_empty()).collect();
@@ -4599,7 +4605,6 @@ impl App {
         let at = taste::pick_weighted(&scores, (random_seed() % 1_000_000) as f64 / 1_000_000.0)?;
         let track = candidates[at].0.clone();
         self.own_wave_used.insert(track.id.clone());
-        taste::mark_played(&track.id);
         self.own_wave_last = true;
         Some(Track { batch: None, ..track })
     }
@@ -4726,11 +4731,11 @@ impl App {
 
     /// Удалённый трек или трек из Tune Catalog для новой пачки волны: не чаще одного на 10–15 треков,
     /// по вкусу, настроению волны и без повторов неделю.
-    fn restored_pick(&mut self, known: &HashSet<String>, count: usize) -> Option<Track> {
+    fn restored_pick(&mut self, fresh: &[Track]) -> Option<Track> {
         if !self.restored_in_wave || (!uncensor::enabled() && !uncensor::catalog_enabled()) {
             return None;
         }
-        self.restored_gap = self.restored_gap.saturating_sub(count);
+        self.restored_gap = self.restored_gap.saturating_sub(fresh.len());
         if self.restored_gap > 0 {
             return None;
         }
@@ -4740,9 +4745,13 @@ impl App {
         }
         let mut pool: Vec<Track> = Vec::new();
         let mut seen = HashSet::new();
+        let known = self.wave_history_for_pick(fresh);
+        let eligible = |track: &Track| {
+            !self.disliked.contains(&track.id) && !known.contains(track) && uncensor::file(&track.id).is_some()
+        };
         if uncensor::enabled() {
             for track in &self.restored_wave {
-                if seen.insert(track.id.clone()) {
+                if seen.insert(track.id.clone()) && eligible(track) {
                     pool.push(track.clone());
                 }
             }
@@ -4750,7 +4759,7 @@ impl App {
         if uncensor::catalog_enabled() {
             for id in uncensor::catalog_wave_track_ids() {
                 if seen.insert(id.clone()) {
-                    if let Some(track) = api::catalog_track(&id) {
+                    if let Some(track) = api::catalog_track(&id).filter(eligible) {
                         pool.push(track);
                     }
                 }
@@ -4773,7 +4782,6 @@ impl App {
         let history_ids = self.known_history_ids();
         let candidates: Vec<(Track, f64)> = pool
             .into_iter()
-            .filter(|track| !known.contains(&track.id) && !self.disliked.contains(&track.id) && uncensor::file(&track.id).is_some() && !taste::played(&track.id))
             .filter_map(|track| {
                 let artists: Vec<String> = track.artist_list.iter().map(|(_, id)| id.clone()).filter(|id| !id.is_empty()).collect();
                 let artist_names: Vec<String> = track.artist_list.iter().map(|(name, _)| name.clone()).filter(|n| !n.is_empty()).collect();
@@ -4804,7 +4812,6 @@ impl App {
         let at = taste::pick_weighted(&scores, (random_seed() % 1_000_000) as f64 / 1_000_000.0)?;
         let track = candidates[at].0.clone();
         self.restored_gap = restored_gap();
-        taste::mark_played(&track.id);
         Some(Track { batch: None, ..track })
     }
 
@@ -4817,7 +4824,15 @@ impl App {
         let start = self.queue.len().saturating_sub(WAVE_HISTORY);
         let shown: Vec<String> = self.queue[start..].iter().map(Track::full_id).collect();
         let requested = session.clone();
-        Task::perform(background(move || api::wave_more(&session, &shown, &token)), move |result| Message::WaveMore(requested.clone(), result))
+        let seeds = self.wave_base.clone();
+        Task::perform(background(move || {
+            let tracks = api::wave_more(&session, &shown, &token)?;
+            taste::filter_wave_page(&seeds, tracks, |skipped| {
+                let mut queue = shown;
+                queue.extend(skipped);
+                api::wave_more(&session, &queue, &token)
+            })
+        }), move |result| Message::WaveMore(requested.clone(), result))
     }
 
     fn merge_playlist_likes(&mut self) {
@@ -5111,9 +5126,13 @@ impl App {
         let (base, name) = (seeds.clone(), title.clone());
         let offline = self.offline.then(|| self.download_ids.clone());
         Task::perform(background(move || {
-            artist_wave::load(base, name.as_deref(), asked, &token, |track| {
+            let (resolved, mut wave) = artist_wave::load(base, name.as_deref(), asked, &token, |track| {
                 Self::is_track_playable(track) && offline.as_ref().is_none_or(|ids| ids.contains(&track.id))
-            })
+            })?;
+            wave.tracks = taste::filter_wave_page(&resolved, wave.tracks, |skipped| {
+                api::wave_more(&wave.session, &skipped, &token)
+            })?;
+            Ok((resolved, wave))
         }), move |r| Message::WaveStarted(request, autoplay, seeds.clone(), title.clone(), r))
     }
 
@@ -7655,6 +7674,9 @@ impl App {
                         self.wave_title = title;
                         self.wave_base = resolved;
                         self.queue = wave.tracks;
+                        if self.wave_base == [api::MY_WAVE] {
+                            taste::mark_played(&self.wave_base, self.queue.iter().filter(|t| t.ugc));
+                        }
                         self.wave_queue = true;
                         self.unshuffled = None;
                         self.wave_fetching = false;
@@ -7692,14 +7714,14 @@ impl App {
                 self.wave_fetching = false;
                 match result {
                     Ok(tracks) if self.wave.is_some() => {
-                        let known: HashSet<String> = self.queue.iter().map(|t| t.id.clone()).collect();
-                        let mut fresh: Vec<Track> = tracks.into_iter().filter(|t| !known.contains(&t.id)).collect();
+                        let ids: HashSet<_> = self.queue.iter().map(|t| t.id.as_str()).collect();
+                        let mut fresh: Vec<Track> = tracks.into_iter().filter(|t| !ids.contains(t.id.as_str())).collect();
                         // Удалённый трек по вкусу, иначе иногда — свой.
-                        let count = fresh.len();
-                        if let Some(restored) = self.restored_pick(&known, count) {
-                            fresh.insert(0, restored);
-                        } else if let Some(own) = self.own_wave_pick(&known) {
-                            fresh.insert(0, own);
+                        let extra = self.restored_pick(&fresh).or_else(|| self.own_wave_pick(&fresh));
+                        let personal = self.wave_base == [api::MY_WAVE];
+                        taste::mark_played(&self.wave_base, extra.iter().chain(fresh.iter().filter(|t| personal && t.ugc)));
+                        if let Some(track) = extra {
+                            fresh.insert(0, track);
                         }
                         let task = self.fetch_wave_covers(&fresh);
                         self.queue.extend(fresh);

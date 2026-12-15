@@ -8,8 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
+use crate::api::{Track, MY_WAVE};
 use crate::audio_profile::{self, AudioProfile, Mood};
 
 const TASTE_MIN: f64 = -10.0;
@@ -406,16 +409,100 @@ pub fn load_similar(seeds: Vec<String>, token: String) {
     });
 }
 
-/// Удалённый трек уже был в волне на этой неделе.
-pub fn played(id: &str) -> bool {
-    with(|store| store.played.get(id).is_some_and(|at| now().saturating_sub(*at) < PLAYED_DAYS * DAY))
+/// У загрузки, восстановления и оригинала одной песни могут быть разные ID.
+/// В локальной истории храним хеш, без открытых названий. Ремиксы сохраняют свою метку.
+fn song_key(track: &Track) -> Option<String> {
+    let compact = |s: &str| norm_name(s).chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let artist = compact(&track.artists);
+    let title = compact(&track.title);
+    if artist.is_empty() || title.is_empty() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    hash.update(artist);
+    hash.update([0]);
+    hash.update(title);
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hash.finalize());
+    Some(format!("song:{encoded}"))
 }
 
-pub fn mark_played(id: &str) {
+/// Снимок на одну пачку. Старые записи 1.1.5 по ID по-прежнему действуют.
+pub struct WaveHistory {
+    personal: bool,
+    keys: HashSet<String>,
+}
+
+impl WaveHistory {
+    fn from_map(seeds: &[String], played: &HashMap<String, u64>, at: u64) -> Self {
+        let keys = played.iter()
+            .filter(|(_, since)| at.saturating_sub(**since) < PLAYED_DAYS * DAY)
+            .map(|(key, _)| key.clone()).collect();
+        Self { personal: seeds == [MY_WAVE], keys }
+    }
+
+    pub fn new(seeds: &[String]) -> Self {
+        with(|store| Self::from_map(seeds, &store.played, now()))
+    }
+
+    pub fn contains(&self, track: &Track) -> bool {
+        self.keys.contains(&track.id)
+            || (self.personal && song_key(track).is_some_and(|key| self.keys.contains(&key)))
+    }
+
+    pub fn include(&mut self, track: &Track) {
+        self.keys.insert(track.id.clone());
+        if self.personal {
+            self.keys.extend(song_key(track));
+        }
+    }
+
+    /// Яндекс может вернуть исходную песню после вставки её копии. Если отсеялась
+    /// вся пачка, однократно просим продолжение, передав уже встреченные ID.
+    fn filter_page(
+        mut self, mut tracks: Vec<Track>, retry: impl FnOnce(Vec<String>) -> Result<Vec<Track>, String>,
+    ) -> Result<Vec<Track>, String> {
+        if !self.personal || tracks.is_empty() {
+            return Ok(tracks);
+        }
+        if tracks.iter().all(|track| self.contains(track)) {
+            tracks = retry(tracks.iter().map(Track::full_id).collect())?;
+        }
+        tracks.retain(|track| {
+            if self.contains(track) {
+                return false;
+            }
+            if track.ugc {
+                self.include(track);
+            }
+            true
+        });
+        Ok(tracks)
+    }
+}
+
+pub fn filter_wave_page(
+    seeds: &[String], tracks: Vec<Track>, retry: impl FnOnce(Vec<String>) -> Result<Vec<Track>, String>,
+) -> Result<Vec<Track>, String> {
+    if seeds != [MY_WAVE] {
+        return Ok(tracks);
+    }
+    WaveHistory::new(seeds).filter_page(tracks, retry)
+}
+
+/// Только вставки ASIS и загрузки из выдачи «Моей волны». Обычные рекомендации
+/// Яндекса, открытые вручную треки и переходы по очереди не продлевают срок.
+pub fn mark_played<'a>(seeds: &[String], tracks: impl IntoIterator<Item = &'a Track>) {
+    let mut added = WaveHistory { personal: seeds == [MY_WAVE], keys: HashSet::new() };
+    for track in tracks {
+        added.include(track);
+    }
+    if added.keys.is_empty() {
+        return;
+    }
     with(|store| {
         let at = now();
         store.played.retain(|_, since| at.saturating_sub(*since) < PLAYED_DAYS * DAY);
-        store.played.insert(id.to_string(), at);
+        store.played.extend(added.keys.into_iter().map(|key| (key, at)));
         let value: serde_json::Map<String, Value> = store.played.iter().map(|(id, at)| (id.clone(), json!(at))).collect();
         write("wave-played.json", &Value::Object(value));
     });
@@ -772,6 +859,66 @@ pub fn pick_weighted(scores: &[f64], random: f64) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn song(id: &str, artist: &str, title: &str) -> Track {
+        Track { id: id.into(), artists: artist.into(), title: title.into(), ..Track::default() }
+    }
+
+    #[test]
+    fn personal_wave_blocks_aliases_and_old_ids_until_exactly_seven_days() {
+        let seeds = [MY_WAVE.to_owned()];
+        let original = song("ugc:1", "NEWLIGHTCHILD", "СЕЙЧАС");
+        let copy = song("9000000299", " New Light Child ", "Сейчас!");
+        let mut history = WaveHistory::from_map(&seeds, &HashMap::new(), 100);
+        history.include(&original);
+        let persisted: HashMap<_, _> = history.keys.into_iter().map(|key| (key, 100)).collect();
+        let expires = 100 + 7 * DAY;
+        let before = WaveHistory::from_map(&seeds, &persisted, expires - 1);
+        assert!(before.contains(&copy));
+        assert!(before.contains(&song("ugc:1", "Правка", "Новое название")));
+        assert!(!before.contains(&song("2", "NEWLIGHTCHILD", "СЕЙЧАС Remix")));
+        assert!(!before.contains(&song("3", "Другой", "СЕЙЧАС")));
+        assert!(!before.contains(&song("4", "NEWLIGHTCHILD", "Другая")));
+        let after = WaveHistory::from_map(&seeds, &persisted, expires);
+        assert!(!after.contains(&original) && !after.contains(&copy));
+        let legacy = WaveHistory::from_map(&seeds, &HashMap::from([(original.id.clone(), 100)]), 200);
+        assert!(legacy.contains(&original));
+    }
+
+    #[test]
+    fn known_queue_and_incoming_uploads_cover_aliases_but_not_empty_tags() {
+        let mut recent = WaveHistory::from_map(&[MY_WAVE.into()], &HashMap::new(), 1);
+        recent.include(&song("1", "Ёлка", "Лето"));
+        recent.include(&song("2", "", "Лето"));
+        assert!(recent.contains(&song("3", "елка", "Лето")));
+        assert!(!recent.contains(&song("4", "", "Лето")));
+        assert!(song_key(&song("5", "Artist", "...")).is_none());
+        let upload = Track { ugc: true, ..song("own", "Artist", "Track") };
+        let page = vec![song("6", "елка", "Лето"), upload.clone(), song("7", "artist", "Track")];
+        let fresh = recent.filter_page(page, |_| panic!("частичная выдача не требует запроса")).unwrap();
+        assert_eq!(fresh, vec![upload]);
+    }
+
+    #[test]
+    fn all_recent_page_requests_one_continuation_and_leaves_other_stations_alone() {
+        let upload = song("own", "Artist", "Track");
+        let alias = Track { album: Some("12".into()), ..song("9", "Artist", "Track") };
+        let other = song("10", "Artist", "Next");
+        let mut history = WaveHistory::from_map(&[MY_WAVE.into()], &HashMap::new(), 1);
+        history.include(&upload);
+        let next = history.filter_page(vec![alias.clone()], |skipped| {
+            assert_eq!(skipped, ["9:12"]);
+            Ok(vec![upload.clone(), other.clone()])
+        }).unwrap();
+        assert_eq!(next, vec![other]);
+        let station = ["artist:15".to_string()];
+        let mut history = WaveHistory::from_map(&station, &HashMap::new(), 1);
+        history.include(&upload);
+        assert!(!history.contains(&alias));
+        let page = vec![upload, alias];
+        let original = history.filter_page(page.clone(), |_| panic!("станция исполнителя")).unwrap();
+        assert_eq!(original, page);
+    }
 
     #[test]
     fn taste_and_similar_make_the_score() {
