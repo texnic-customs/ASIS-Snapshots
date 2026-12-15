@@ -51,19 +51,20 @@ internal suspend fun MusicStore.importLyrics(track: Track, uri: Uri, inPlayer: B
 }
 
 internal suspend fun MusicStore.offlineWave(): List<Track> {
+    val uid = profile.value?.uid ?: return emptyList()
     val available = withContext(Dispatchers.IO) {
         val personalTracks = if (preferences.getBoolean("personalWave",true)) personal.all() else emptyList()
         (files.downloaded() + personalTracks).distinctBy { it.id }.filter(::canPlay).shuffled()
     }
     // Offline queues can be much longer than a single recommendation batch.
-    val uid = profile.value?.uid ?: return emptyList()
     val prefs = wavePrefs()
     val result = withContext(Dispatchers.IO) {
         val learned = waveLearning(uid)
-        available.chunked(32).flatMap { block ->
+        val ranked = available.chunked(32).flatMap { block ->
             WaveTuning.rank(block,emptyList(),prefs,likes.value,dislikes.value,
                 skipped=learned.skipped, affinity=learned::score)
         }
+        limitOfflinePersonal(uid, ranked)
     }
     return result.takeIf { uid == profile.value?.uid }.orEmpty()
 }

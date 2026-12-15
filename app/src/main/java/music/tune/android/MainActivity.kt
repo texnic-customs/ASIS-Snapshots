@@ -394,11 +394,22 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
+    private var audioOwner: String? = null
+    private fun attachRecording(track: Track) {
+        audioOwner = userId ?: return
+        documentTrack = track
+        importAudio.launch(arrayOf("audio/*"))
+    }
+
     private val importAudio = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         val track = documentTrack
         documentTrack = null
+        val owner = audioOwner
+        audioOwner = null
         if (uri != null && track != null) action {
+            if (owner == null || owner != userId) throw MusicError("Выберите запись заново")
             store.files.replace(track, uri)
+            if (owner != userId) return@action
             store.files.selectVersion(track, "auto")
             route.replacement?.takeIf { it.id == track.id }?.let(::replacement)
             toast("Подмена сохранена. Запустите трек заново")
@@ -510,6 +521,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         exportExtension = savedInstanceState?.getString("exportExtension")
         exportOwner = savedInstanceState?.getString("exportOwner")
         documentTrack = savedInstanceState?.getString("document")?.let { optional { Track.parse(org.json.JSONObject(it)) } }
+        audioOwner = savedInstanceState?.getString("audioOwner")
         mediaPickerPlaylist = savedInstanceState?.getString("mediaPickerPlaylist")?.let { optional { Card.fromCache(org.json.JSONObject(it)) } }
         city = store.preferences.getString("city", null)
         cityName = store.preferences.getString("cityName", "").orEmpty()
@@ -692,6 +704,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         outState.putString("exportExtension", exportExtension)
         outState.putString("exportOwner", exportOwner)
         outState.putString("document", documentTrack?.stored()?.toString())
+        outState.putString("audioOwner", audioOwner)
         outState.putString("mediaPickerPlaylist", mediaPickerPlaylist?.cached()?.toString())
         outState.putBoolean("player", playerPanel != null || openPlayerOnConnect)
         outState.putBoolean("playerLyrics", playerPanel?.lyricsVisible == true || restoreLyrics)
@@ -1357,6 +1370,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 pressFeedback(.97f)
                 isFocusable = true
                 setOnClickListener {
+                    if (!trending && text.toString() == HOME_LABEL && homeReturn?.visibility != View.VISIBLE) {
+                        waveSettings()
+                        return@setOnClickListener
+                    }
                     if (trending) {
                         trending = false
                         showHome()
@@ -1376,12 +1393,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
             // A centered label and a fixed action follow its real width, even on a narrow cover screen.
             addView(object : FrameLayout(this@MainActivity) {
                 init {
-                    addView(heading, FrameLayout.LayoutParams(-1, -1))
+                    addView(heading, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
                     addView(back, FrameLayout.LayoutParams(ui.dp(36), ui.dp(36), Gravity.END or Gravity.CENTER_VERTICAL))
                 }
                 override fun onMeasure(w: Int, h: Int) {
                     val inset = if (back.visibility == VISIBLE) ui.dp(36) else 0
                     val lp = heading.layoutParams as FrameLayout.LayoutParams
+                    lp.width = if (heading.background != null) minOf(MeasureSpec.getSize(w), ui.dp(184)) else -1
                     lp.leftMargin = inset
                     lp.rightMargin = inset
                     super.onMeasure(w, h)
@@ -2058,12 +2076,20 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val station = QueueItems.context(item).homeStation(hasTrack = QueueItems.track(item) != null)
         val title = if (trending) "Тренды" else station.title
         val custom = !trending && station.canReturn
+        val shortcut = !trending && station.settingsShortcut
         toolbarTitle?.let {
             val label = stationHeading(title, custom && resources.configuration.screenWidthDp < 540)
             val lines = if (custom && title.length > 10) 2 else 1
             if (it.maxLines != lines) it.maxLines = lines
             if (it.text != label) it.text = label
-            if (it.tooltipText != title) it.tooltipText = title
+            val hint = if (shortcut) "Настроить Мою волну" else title
+            if (it.tooltipText != hint) it.tooltipText = hint
+            if ((it.background != null) != shortcut) {
+                it.background = if (shortcut) ui.waveTitleButton(5) else null
+                val pad = if (shortcut) ui.dp(9) else 0
+                it.setPadding(pad, 0, pad, 0)
+                it.requestLayout()
+            }
         }
         homeReturn?.visibility = if (custom) View.VISIBLE else View.GONE
     }
@@ -4920,6 +4946,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         val liked = track.id in store.likes.value
         val disliked = track.id in store.dislikes.value
+        fun otherEditions() {
+            item("Найти другую запись", Symbol.SEARCH) {
+                findRecording(track, { attachRecording(track) }) { replacement ->
+                    playTracks(listOf(replacement), 0, PlayContext("search", name = "Другие записи"))
+                }
+            }
+        }
+        val unavailable = !store.canPlay(track) || track.originalAvailable == false
+        if (!track.isPodcastEpisode && unavailable) otherEditions()
         if (anchor == null) item("Устройства Яндекс Музыки", Symbol.SPEAKER, run = ::openDevices)
         item(if (liked) "Убрать из «Мне нравится»" else "Нравится", if (liked) Symbol.HEART_SLASH else Symbol.HEART) { rate(track) }
         item(if (disliked) "Снять дизлайк" else "Не нравится", Symbol.THUMB_DOWN) { rate(track, true) }
@@ -5000,7 +5035,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 playerPanel?.refreshLyrics(track)
             }
         }
-        item("Подменить аудиофайл", Symbol.NOTE) { documentTrack = track; importAudio.launch(arrayOf("audio/*")) }
+        if (!track.isPodcastEpisode && !unavailable) otherEditions()
+        item("Подменить аудиофайл", Symbol.NOTE) { attachRecording(track) }
         if (PersonalSongs.personalId(track.id) && !store.personal.hasBundled(track.id)) item("Удалить личный трек", Symbol.TRASH, true) {
             confirm("Удалить трек из приложения?", "Удалить", "Файл, из которого вы добавили песню, останется на телефоне.") {
                 action {
@@ -5322,7 +5358,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     login.launch(Intent(this@MainActivity, LoginActivity::class.java).putExtra(LoginActivity.ADD_ACCOUNT, true))
                 }
             })
-            add(settingsGroupView("Медиатека", "Выберите одну песню или до 300 файлов за раз. Их можно найти через поиск. Чтобы заменить звук у конкретной песни, выберите «Подменить аудиофайл» в её меню.") {
+            add(settingsGroupView("Медиатека", "За раз можно добавить до 300 файлов. В онлайн-волне каждая личная песня появляется не чаще раза в неделю. Через поиск её можно включить в любой момент. Для замены звука выберите «Подменить аудиофайл» в меню песни.") {
                 line("Добавить с телефона",icon = Symbol.ADD,chevron = true) { importPersonal.launch(arrayOf("audio/*")) }
                 toggle("Добавленные песни в волне",prefs.getBoolean("personalWave",true)) {
                     prefs.edit().putBoolean("personalWave",it).apply()
@@ -5743,8 +5779,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     settingsGroupView("Аудио") {
                         line(if (hasAudio) "Заменить аудиофайл" else "Выбрать аудиофайл", if (hasAudio) "Файл выбран" else "",
                             Symbol.WAVE, chevron = true) {
-                            documentTrack = track
-                            importAudio.launch(arrayOf("audio/*"))
+                            attachRecording(track)
                         }
                     }
                 })
@@ -5996,7 +6031,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
-    private fun waveSettings(calibration: Boolean = false) {
+    internal fun waveSettings(calibration: Boolean = false) {
         showWaveStudio(calibration, home?.recent.orEmpty(), onSearch = {
             closePlayer()
             switchTab(Tab.SEARCH)
@@ -6099,7 +6134,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (request != playRequest) return
         val track = tracks.getOrNull(index) ?: return
         if (!store.canPlay(track)) {
-            toast("Трек недоступен")
+            if (track.isPodcastEpisode) toast("Выпуск недоступен")
+            else findRecording(track, { attachRecording(track) }) { replacement ->
+                if (request == playRequest && store.canPlay(replacement)) {
+                    val queue = tracks.toMutableList().apply { set(index, replacement) }
+                    playTracks(queue, index, source, shuffle)
+                } else toast("Выберите трек заново")
+            }
             return
         }
         val selected = tracks.withIndex().filter { store.canPlay(it.value) }

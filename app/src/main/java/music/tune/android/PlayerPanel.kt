@@ -177,15 +177,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         activity.adaptOpenPlayer()
     }
 
-    private val toolbar = ui.row().apply {
-        setPadding((margin - ui.dp(8)).coerceAtLeast(0), 0, (margin - ui.dp(8)).coerceAtLeast(0), 0)
-        addView(ui.icon(Symbol.DOWN, "Свернуть плеер") { activity.closePlayer(animate = true) })
-        addView(ui.column().apply {
-            gravity = Gravity.CENTER
-            addView(sourceKind)
-            addView(ui.space(2))
-            addView(source)
-        }, ui.weight())
+    private val toolbarActions = ui.row().apply {
         if (geometry.supportsSidePanel && !geometry.sidePanel) {
             addView(ui.row().apply {
                 gravity = Gravity.CENTER
@@ -198,7 +190,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                 addView(IconView(activity, Symbol.QUEUE, Color.WHITE).apply {
                     iconSize = 18
                 }, LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)))
-                addView(ui.line("Далее / Текст", 13, Color.WHITE, bold = true).apply {
+                if (geometry.widthDp >= 540 * resources.configuration.fontScale) addView(ui.line("Далее / Текст", 13, Color.WHITE, bold = true).apply {
                     importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = ui.dp(7) })
                 setOnClickListener { setSidePanelHidden(false) }
@@ -208,6 +200,35 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             activity.currentTrack()?.let(activity::shareTrack)
         }.apply { iconSize = 21 })
         addView(ui.icon(Symbol.MORE, "Ещё") { showTrackActions() })
+    }
+
+    private val heading = ui.column().apply {
+        gravity = Gravity.CENTER
+        addView(sourceKind)
+        addView(ui.space(2))
+        addView(source)
+        pressFeedback(.97f)
+        setOnClickListener { activity.waveSettings() }
+        isClickable = false
+    }
+
+    private val toolbar = object : FrameLayout(activity) {
+        private val down = ui.icon(Symbol.DOWN, "Свернуть плеер") { activity.closePlayer(animate = true) }
+        init {
+            val inset = (margin - ui.dp(8)).coerceAtLeast(0)
+            setPadding(inset, 0, inset, 0)
+            addView(down, LayoutParams(ui.dp(48), ui.dp(48), Gravity.START or Gravity.CENTER_VERTICAL))
+            addView(heading, LayoutParams(-2, -2, Gravity.CENTER))
+            addView(toolbarActions, LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
+        }
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            val room = PlayerGeometry.centeredTitleWidth(measuredWidth - paddingLeft - paddingRight,
+                down.measuredWidth, toolbarActions.measuredWidth)
+            val width = if (heading.isClickable) minOf(room, ui.dp(168)) else room
+            heading.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(measuredHeight, MeasureSpec.EXACTLY))
+        }
     }
 
     private val side = if (geometry.sidePanel) {
@@ -398,8 +419,17 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             "artist" -> "ИСПОЛНИТЕЛЬ"
             else -> "СЕЙЧАС ИГРАЕТ"
         }
-        source.text = context.name
-        source.visibility = if (context.name.isBlank()) View.GONE else View.VISIBLE
+        val shortcut = context.homeStation().settingsShortcut
+        source.text = if (shortcut) HOME_LABEL else context.name
+        source.visibility = if (source.text.isBlank()) View.GONE else View.VISIBLE
+        if (heading.isClickable != shortcut) {
+            heading.isClickable = shortcut
+            heading.isFocusable = shortcut
+            heading.tooltipText = if (shortcut) "Настроить Мою волну" else null
+            heading.background = if (shortcut) ui.waveTitleButton(3) else null
+            heading.setPadding(0, 0, 0, 0)
+            heading.requestLayout()
+        }
         title.bind(track)
         val album = track.album?.takeIf { it.id.isNotBlank() }
         title.isClickable = album != null

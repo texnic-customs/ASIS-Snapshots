@@ -60,6 +60,46 @@ class WaveTuningTest {
     @Test fun offPreservesOrder() {
         assertEquals(listOf(a,b,c),WaveTuning.rank(listOf(a,b,c),listOf(a),p.copy(enabled=false),likes=setOf("2")))
     }
+
+    @Test fun indexedSpacingMatchesThreeTrackScanIncludingAliasesGuestsAndUntouchedTail() {
+        val random = kotlin.random.Random(116)
+        fun track(id: Int) = Track(id.toString(), "Song $id", List(random.nextInt(4)) {
+            val n = random.nextInt(10)
+            Card(Kind.ARTIST, if (random.nextBoolean()) "id$n" else "", " Artist ${n % 7} ")
+        })
+        fun overlaps(a: Track, b: Track) = a.artists.any { left -> b.artists.any { right ->
+            (left.id.isNotBlank() && left.id == right.id) ||
+                left.title.trim().equals(right.title.trim(), ignoreCase = true)
+        } }
+        repeat(24) { pass ->
+            val batch = List(72) { track(it) }
+            val recent = List(pass % 5) { track(-it - 1) }
+            val expected = recent.toMutableList()
+            val pending = batch.take(48).withIndex().toMutableList()
+            while (pending.isNotEmpty()) {
+                val latest = expected.takeLast(3).asReversed()
+                val best = pending.maxBy { entry ->
+                    -entry.index * .42 - when (latest.indexOfFirst { overlaps(it, entry.value) }) {
+                        0 -> 12.0; 1 -> 6.0; 2 -> 3.0; else -> 0.0
+                    }
+                }
+                expected.add(best.value)
+                pending.remove(best)
+            }
+            val ranked = WaveTuning.rank(batch, recent, p)
+            assertEquals(expected.drop(recent.size) + batch.drop(48), ranked)
+            assertEquals(batch, WaveTuning.rank(batch, recent, p.copy(spacing = false)))
+        }
+    }
+
+    @Test fun equalScoresKeepServerOrderWithAndWithoutSpacing() {
+        for (spacing in listOf(false, true)) {
+            val tracks = listOf(a, b, c)
+            val result = WaveTuning.rank(tracks, emptyList(), p.copy(spacing = spacing),
+                affinity = { tracks.indexOf(it) * .42 })
+            assertEquals(tracks, result)
+        }
+    }
     @Test fun preferenceRoundTripAndSize() {
         val prefs=p.copy(examples=listOf(a,b,c),spacing=false,skipAi=false)
         assertEquals(listOf("1","2","3"),WavePreferences.read(prefs.encode()).examples.map { it.id })

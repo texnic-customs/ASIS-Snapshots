@@ -17,7 +17,9 @@ internal fun Card.stationSeeds(): List<String> = when {
     else -> seeds.filter(String::isNotBlank).ifEmpty { id.split(',').filter(String::isNotBlank) }
 }
 
-internal data class HomeStation(val title: String, val showsTrack: Boolean, val canReturn: Boolean)
+internal data class HomeStation(val title: String, val showsTrack: Boolean, val canReturn: Boolean) {
+    val settingsShortcut get() = showsTrack && !canReturn && title == HOME_LABEL
+}
 
 internal fun PlayContext.homeStation(
     hasTrack: Boolean = kind != "various" || !item.isNullOrBlank() || name.isNotBlank(),

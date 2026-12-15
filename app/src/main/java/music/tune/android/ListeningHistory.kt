@@ -222,6 +222,16 @@ internal class ListeningHistory(context: Context) : SQLiteOpenHelper(context, "l
         }
     }
 
+    // Include brief starts (even an immediate skip) recorded before this update.
+    // The in-memory index avoids running another history query on each radio refill.
+    fun startedBetween(uid: String, seconds: LongRange): Set<String> {
+        val account = digest(uid)
+        return synchronized(playLock) {
+            ensurePlayTimesLoadedLocked()
+            playTimes[account]?.filterValues { it in seconds }?.keys.orEmpty()
+        }
+    }
+
     fun flushPlayTimes() {
         val snapshot = synchronized(playLock) {
             ensurePlayTimesLoadedLocked()
@@ -234,6 +244,36 @@ internal class ListeningHistory(context: Context) : SQLiteOpenHelper(context, "l
         optional { writeFileAtomically(playFile, snapshot) }
     }
 
+    private fun latestListens(account: String, limit: Int): Map<String, Long> {
+        val db = readableDatabase
+        val latest = LinkedHashMap<String, Long>()
+        // Android fills a CursorWindow on first access, so bound the SQL result too.
+        // The account/time index yields each track's maximum timestamp first.
+        if (limit in 1..500) {
+            val depth = limit * 2
+            db.rawQuery(
+                "SELECT track_id, timestamp FROM listens WHERE account = ? ORDER BY timestamp DESC, track_id ASC LIMIT ?",
+                arrayOf(account, depth.toString()),
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    latest.putIfAbsent(cursor.getString(0), cursor.getLong(1) / 1000L)
+                    if (latest.size == limit) return latest
+                }
+                if (cursor.count < depth) return latest
+            }
+            // Heavy repeats can exhaust the sample. Retry the full query rather
+            // than silently dropping older distinct IDs or using stale rows.
+            latest.clear()
+        }
+        db.rawQuery(
+            "SELECT track_id, MAX(timestamp) FROM listens WHERE account = ? GROUP BY track_id ORDER BY MAX(timestamp) DESC, track_id ASC LIMIT ?",
+            arrayOf(account, limit.toString()),
+        ).use { cursor ->
+            while (cursor.moveToNext()) latest[cursor.getString(0)] = cursor.getLong(1) / 1000L
+        }
+        return latest
+    }
+
     fun recentTrackTimestamps(uid: String, limit: Int = 500): Map<String, Long> {
         val account = digest(uid)
         val out = LinkedHashMap<String, Long>()
@@ -242,18 +282,8 @@ internal class ListeningHistory(context: Context) : SQLiteOpenHelper(context, "l
             playTimes[account]?.forEach { (id, ts) -> out[id] = ts }
         }
         optional {
-            readableDatabase.rawQuery(
-                "SELECT track_id, MAX(timestamp) FROM listens WHERE account = ? GROUP BY track_id ORDER BY MAX(timestamp) DESC LIMIT ?",
-                arrayOf(account, limit.toString()),
-            ).use { cursor ->
-                while (cursor.moveToNext()) {
-                    val id = cursor.getString(0) ?: continue
-                    val ts = cursor.getLong(1) / 1000L
-                    if (ts > 0L) {
-                        val prev = out[id]
-                        if (prev == null || ts > prev) out[id] = ts
-                    }
-                }
+            latestListens(account, limit).forEach { (id, ts) ->
+                if (ts > (out[id] ?: 0L)) out[id] = ts
             }
         }
         return out

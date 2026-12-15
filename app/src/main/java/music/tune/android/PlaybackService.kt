@@ -742,8 +742,9 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         val network = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
         if (from.wave != null && !from.isArtistStation() && (store.offline || network?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true ||
                 detail?.cause is java.io.IOException && detail.status == 0)) {
-            val available = store.files.downloaded().shuffled()
             val uid = activeUser
+            val saved = store.files.downloaded().shuffled()
+            val available = if (uid != null && PersonalWave.accepts(from)) store.limitOfflinePersonal(uid, saved) else saved
             if (uid != null && available.isNotEmpty()) {
                 player.setMediaItems(available.map { QueueItems.make(it, from.copy(wave = null), uid) }, 0, 0)
                 player.prepare()

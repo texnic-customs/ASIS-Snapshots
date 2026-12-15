@@ -3,7 +3,65 @@ package music.tune.android
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.Base64
 import kotlin.random.Random
+
+/** Local, account-specific reservations survive queue replacement and process death.
+ * Store only the time and a fingerprint, never a file path or a full Track. */
+internal class PersonalRotation(raw: String = "{}", private val now: Long = System.currentTimeMillis() / 1000L) {
+    val window = (now - 7 * 86_400L + 1)..now
+    private val seen = (optional { JSONObject(raw) } ?: JSONObject()).apply {
+        val entries = keys()
+        while (entries.hasNext()) {
+            if (optLong(entries.next(), -1) !in window) entries.remove()
+        }
+    }
+    private fun identity(track: Track): String {
+        val (artist, title) = track.personalKey()
+        return if (artist.isBlank() || title.isBlank()) "id:${track.id}" else "$artist\n$title"
+    }
+
+    // Reuse a digest for the batch. Format only the keys that need persistence.
+    private val sha by lazy(LazyThreadSafetyMode.NONE) { MessageDigest.getInstance("SHA-256") }
+    private fun fingerprint(name: String) = Base64.getUrlEncoder().withoutPadding().encodeToString(sha.digest(name.toByteArray()))
+
+    fun eligible(tracks: List<Track>, blocked: Set<String>, queue: List<Track> = emptyList()): List<Track> {
+        val excluded = queue.mapTo(hashSetOf()) { it.id }
+        val names = queue.mapTo(hashSetOf(), ::identity)
+        tracks.filter { it.id in blocked }.mapTo(names, ::identity)
+        return tracks.filter { track ->
+            if (track.id in blocked || !excluded.add(track.id)) return@filter false
+            val name = identity(track)
+            names.add(name) && (seen.length() == 0 || !seen.has(fingerprint(name)))
+        }
+    }
+
+    // A shuffled offline library is not a reservation for every song on the device.
+    // Exclude recent personal starts, unless that would leave no playable music.
+    fun offline(ranked: List<Track>, enabled: Boolean, started: Set<String>): List<Track> {
+        val (local, other) = ranked.partition { PersonalSongs.personalId(it.id) }
+        if (!enabled || local.isEmpty()) return other
+        val allowed = eligible(local, started, other).mapTo(hashSetOf()) { it.id }
+        if (allowed.isEmpty() && other.isEmpty()) return listOf(local.first())
+        return ranked.filter { !PersonalSongs.personalId(it.id) || it.id in allowed }
+    }
+
+    fun reserve(track: Track) { seen.put(fingerprint(identity(track)), now) }
+    fun encode(): String = seen.toString()
+}
+
+private fun rotationKey(uid: String) = "personal-wave-week:" + digest(uid)
+
+internal fun MusicStore.personalRotation(uid: String) =
+    PersonalRotation(preferences.getString(rotationKey(uid), null) ?: "{}")
+
+internal fun MusicStore.limitOfflinePersonal(uid: String, ranked: List<Track>): List<Track> {
+    if (ranked.none { PersonalSongs.personalId(it.id) }) return ranked
+    val rotation = personalRotation(uid)
+    return rotation.offline(ranked, preferences.getBoolean("personalWave", true),
+        listening.startedBetween(uid, rotation.window))
+}
 
 /** Local additions use the already returned queue. Never add a local ID to rotor requests. */
 internal object PersonalWave {
@@ -16,39 +74,31 @@ internal object PersonalWave {
         recent: List<Track>,
         tracks: List<Track>,
         dislikes: Set<String>,
+        rotation: PersonalRotation = PersonalRotation(),
     ): List<Track> {
         if (!accepts(source) || incoming.isEmpty() || tracks.isEmpty()) return incoming
         val ids = tracks.mapTo(mutableSetOf()) { it.id }
         if (incoming.any { it.id in ids }) return incoming
-        val pool = tracks.distinctBy { it.id }.filter {
-            AlternateVersions.isSyntheticTrackId(it.id) && it.id !in dislikes && !it.unavailable
-        }
-        if (pool.isEmpty()) return incoming
-
-        // Reconstruct the spacing from the actual queue, even across app restarts.
-        // The player retains at least the previous 30 entries when trimming its history.
+        // Wait for the full initial interval even if the server sends tiny batches.
+        // The player retains at least 30 entries when trimming its history.
         val random = Random(source.wave.hashCode())
-        val first = random.nextInt(6, 12)
+        val first = random.nextInt(20, 31)
         val gap = random.nextInt(30, 45)
-        val selection = Random(source.wave.hashCode() xor incoming.first().id.hashCode())
         val last = recent.indexOfLast { it.id in ids }
-        var previous = recent.getOrNull(last)?.id
-        var offset = if (last < 0) {
-            val available = recent.size + incoming.size
-            if (available < 6) return incoming
-            minOf(first, available) - recent.size
-        } else gap - (recent.lastIndex - last)
-        offset = offset.coerceAtLeast(0)
+        var offset = (if (last < 0) first - recent.size else gap - (recent.lastIndex - last)).coerceAtLeast(0)
         if (offset > incoming.size) return incoming
 
+        val candidates = tracks.filter { AlternateVersions.isSyntheticTrackId(it.id) && !it.unavailable }
+        val pool = rotation.eligible(candidates, dislikes, recent + incoming)
+        if (pool.isEmpty()) return incoming
+        val selection = Random(source.wave.hashCode() xor incoming.first().id.hashCode())
         val result = ArrayList<Track>(incoming.size + 1)
         var start = 0
-        while (offset <= incoming.size) {
+        for (chosen in pool.shuffled(selection)) {
+            if (offset > incoming.size) break
             result.addAll(incoming.subList(start, offset))
-            val candidates = if (pool.size == 1) pool else pool.filterNot { it.id == previous }
-            val chosen = candidates.random(selection)
             result.add(chosen)
-            previous = chosen.id
+            rotation.reserve(chosen)
             start = offset
             offset += gap
         }
@@ -86,9 +136,20 @@ internal suspend fun MusicStore.withPersonalWave(
     if (uid != profile.value?.uid) throw MusicError("Аккаунт сменился")
     val ranked = tuneWave(incoming, recent, learning)
     if (!preferences.getBoolean("personalWave", true)) return ranked
-    val tracks = withContext(Dispatchers.IO) { optional { personal.waveTracks() }.orEmpty() }
-    if (uid != profile.value?.uid || !preferences.getBoolean("personalWave", true)) return ranked
-    return PersonalWave.mix(source, ranked, recent, tracks, dislikes.value + learning.skipped)
+    return withContext(Dispatchers.IO) {
+        val tracks = optional { personal.waveTracks() }.orEmpty()
+        if (tracks.isEmpty()) return@withContext ranked
+        // UI and service can start two waves concurrently. Reserve before handing off the queue.
+        synchronized(PersonalWave) {
+            if (uid != profile.value?.uid) throw MusicError("Аккаунт сменился")
+            if (!preferences.getBoolean("personalWave", true)) return@synchronized ranked
+            val rotation = personalRotation(uid)
+            val excluded = dislikes.value + learning.skipped + listening.startedBetween(uid, rotation.window)
+            val result = PersonalWave.mix(source, ranked, recent, tracks, excluded, rotation)
+            if (result !== ranked) preferences.edit().putString(rotationKey(uid), rotation.encode()).apply()
+            result
+        }
+    }
 }
 
 internal class WaveMix(private val store: MusicStore) {

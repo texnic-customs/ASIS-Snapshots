@@ -7,6 +7,10 @@ package music.tune.android
 internal data class PlayerGeometry(val widthDp: Int, val heightDp: Int, val panelHidden: Boolean = false) {
     companion object {
         const val SIDE_HIDDEN = "player.fold.sideHidden"
+
+        /** Use measured pixels inside the player pane, including any optional queue button. */
+        fun centeredTitleWidth(available: Int, left: Int, right: Int): Int =
+            (available - 2 * maxOf(left, right)).coerceAtLeast(0)
     }
 
     val supportsSidePanel = widthDp >= 616 && heightDp >= 500

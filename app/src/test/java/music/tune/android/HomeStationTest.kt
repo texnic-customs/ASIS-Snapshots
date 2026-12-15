@@ -4,6 +4,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HomeStationTest {
+    @Test fun onlyThePersonalWaveTitleIsASettingsShortcut() {
+        assertTrue(PlayContext("radio", HOME_SEED, HOME_LABEL).homeStation().settingsShortcut)
+        assertTrue(PlayContext("radio", HOME_SEED, name = "").homeStation().settingsShortcut)
+        assertFalse(PlayContext("radio", "artist:5", HOME_LABEL).homeStation().settingsShortcut)
+        assertFalse(PlayContext("playlist", "1:2", HOME_LABEL).homeStation().settingsShortcut)
+        assertFalse(PlayContext("radio", HOME_SEED, "Встряхнуть волну").homeStation().settingsShortcut)
+        assertFalse(PlayContext().homeStation(false).settingsShortcut)
+    }
+
     @Test fun noTrackAndMain() {
         assertEquals(HomeStation("Главная", false, false), PlayContext().homeStation())
         for (key in listOf(HOME_SEED, null))

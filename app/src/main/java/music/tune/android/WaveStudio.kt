@@ -3,8 +3,20 @@ package music.tune.android
 import android.graphics.Color
 import android.view.Gravity
 import android.view.View
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
+
+// Keep the full tap target while insetting the accent outline from the system bars.
+internal fun TuneUi.waveTitleButton(verticalInset: Int): android.graphics.drawable.Drawable {
+    val outline = shape(AppAccents.tint(0x13), 14).apply {
+        setStroke((context.resources.displayMetrics.density * .75f).toInt().coerceAtLeast(1), AppAccents.tint(0x50))
+    }
+    val ripple = android.graphics.drawable.RippleDrawable(
+        android.content.res.ColorStateList.valueOf(AppAccents.tint(0x25)), outline, null)
+    return android.graphics.drawable.InsetDrawable(ripple, dp(2), dp(verticalInset), dp(2), dp(verticalInset))
+}
 
 internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Track>, onSearch: () -> Unit, done: (Boolean) -> Unit) {
     val uid = store.profile.value?.uid ?: return
@@ -20,9 +32,14 @@ internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Trac
     var tab = if (calibration) 1 else 0
     var cleared = false
     val songs = (options.examples + listOfNotNull(currentTrack()) + recent)
-        .filterNot { it.unavailable || it.isPodcastEpisode }.distinctBy { it.id }.take(24)
+        .filterNot { it.isPodcastEpisode || !store.canPlay(it) }.distinctBy { it.id }.take(24)
     val shell = ui.column()
     val sheet = bottomSheet(shell,scrollContent = false)
+    val previewButtons = mutableMapOf<String, (Boolean, Boolean) -> Unit>()
+    val preview = WavePreview(this, uid) { id, busy ->
+        previewButtons.forEach { (key, show) -> show(key == id, key == id && busy) }
+    }
+    sheet.setOnDismissListener { preview.close() }
     val head = ui.row().apply {
         setPadding(ui.dp(18),0,ui.dp(6),0)
         addView(ui.line("Моя волна",23,bold=true),ui.weight())
@@ -49,6 +66,7 @@ internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Trac
         }.apply { background = ui.touch(); setPadding(ui.dp(9),0,ui.dp(9),0) })
         addView(ui.button("Включить",true) {
             save()
+            preview.stop(resume = false)
             sheet.dismiss()
             done(true)
         },LinearLayout.LayoutParams(0,ui.dp(48),1f).apply { marginStart = ui.dp(6) })
@@ -59,6 +77,8 @@ internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Trac
     }
     fun fill() {
         val previous = scroll.scrollY
+        previewButtons.clear()
+        if (tab != 1 || !options.enabled) preview.stop()
         tabs.removeAllViews()
         body.removeAllViews()
         listOf("Настроение","Калибровка").forEachIndexed { i, label ->
@@ -134,7 +154,7 @@ internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Trac
             if (options.enabled) {
                 body.addView(ui.text("Ваши ориентиры · " + options.examples.size + "/$WAVE_HINTS",19,bold=true)
                     .apply { setPadding(0,ui.dp(12),0,0) })
-                body.addView(caption("Выберите до $WAVE_HINTS треков. В новой выдаче выше окажутся близкие жанры и исполнители. Лайки в Яндексе не изменятся."))
+                body.addView(caption("Нажмите на обложку, чтобы послушать 15 секунд. Нажмите на название, чтобы выбрать ориентир. Лайки в Яндексе не изменятся."))
                 songs.forEach { song ->
                     val active = options.examples.any { it.id == song.id }
                     body.addView(ui.row().apply {
@@ -143,7 +163,26 @@ internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Trac
                         isSelected = active
                         isFocusable = true
                         pressFeedback(.98f)
-                        addView(ui.art(song.cover,180),LinearLayout.LayoutParams(ui.dp(42),ui.dp(42)))
+                        addView(FrameLayout(context).apply {
+                            addView(ui.art(song.cover, 180), FrameLayout.LayoutParams(-1, -1))
+                            val button = ui.icon(Symbol.PLAY, "Послушать фрагмент", Color.WHITE) { preview.toggle(song) }
+                            button.background = ui.touch(0x80000000.toInt(), 6)
+                            addView(button, FrameLayout.LayoutParams(-1, -1))
+                            val spinner = ProgressBar(context).apply {
+                                indeterminateTintList = android.content.res.ColorStateList.valueOf(ui.palette.accent)
+                            }
+                            addView(spinner, FrameLayout.LayoutParams(ui.dp(24), ui.dp(24), Gravity.CENTER))
+                            val show: (Boolean, Boolean) -> Unit = { playing, busy ->
+                                button.symbol = if (playing) Symbol.PAUSE else Symbol.PLAY
+                                button.tint = when { busy -> Color.TRANSPARENT; playing -> ui.palette.accent; else -> Color.WHITE }
+                                button.contentDescription = (if (playing) "Остановить фрагмент" else "Послушать 15 секунд") + ", " + song.title
+                                button.tooltipText = button.contentDescription
+                                button.invalidate()
+                                spinner.visibility = if (busy) View.VISIBLE else View.GONE
+                            }
+                            previewButtons[song.id] = show
+                            show(song.id == preview.id, song.id == preview.id && preview.preparing)
+                        }, LinearLayout.LayoutParams(ui.dp(48),ui.dp(48)))
                         addView(ui.column().apply {
                             addView(ui.line(song.title,15,bold=true))
                             addView(ui.space(3))

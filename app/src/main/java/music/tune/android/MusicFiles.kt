@@ -803,12 +803,12 @@ internal class MusicFiles(private val store: MusicStore) {
     }
 
     // Called by ExoPlayer on its loader thread, including when it preloads a new item.
-    fun resolve(uid: String, track: String, forceFile: Boolean): Uri {
+    fun resolve(uid: String, track: String, forceFile: Boolean, preview: Boolean = false): Uri {
         if (store.profile.value?.uid != uid) throw MusicError("Войдите через Яндекс", 401)
         val preference = effectiveVersion(uid, track)
         val offline = store.offline
         fun resolved(uri: Uri, recording: LyricsRecording): Uri {
-            rememberLyricsRecording(uid, track, recording)
+            if (!preview) rememberLyricsRecording(uid, track, recording)
             return uri
         }
         localAudio(uid, track, preference)?.let { return resolved(Uri.fromFile(it), LyricsRecording.fromFile(it)) }

@@ -45,7 +45,8 @@ internal suspend fun MusicStore.tuneWave(batch: List<Track>, recent: List<Track>
     val settings = wavePrefs()
     val diversity = preferences.getStringSet("waveSettings",emptySet()).orEmpty()
     val tuned = withContext(Dispatchers.IO) {
-        val played = if (settings.enabled && settings.spacing) {
+        if (!settings.enabled) return@withContext WaveTuning.rank(batch, recent, settings, dislikes = dislikes.value)
+        val played = if (settings.spacing) {
             val twoDays = System.currentTimeMillis()/1000L - 48*3600
             optional { listening.recentTrackTimestamps(uid,120).filterValues { it >= twoDays }.keys }.orEmpty()
         } else emptySet()
@@ -70,10 +71,13 @@ internal object WaveTuning {
             "POSSIBLY_GENERATED","AI_ASSISTED","FULLY_GENERATED","PARTIAL_AI","FULL_AI") }
     }
 
-    private fun artistKeys(track: Track) = track.artists.flatMap { artist ->
-        listOfNotNull(artist.id.takeIf(String::isNotBlank),artist.title.trim().lowercase(Locale.ROOT)
-            .takeIf(String::isNotBlank)?.let { "name:$it" })
-    }.toSet()
+    private fun artistKeys(track: Track) = buildSet {
+        for (artist in track.artists) {
+            if (artist.id.isNotBlank()) add(artist.id)
+            val name = artist.title.trim().lowercase(Locale.ROOT)
+            if (name.isNotBlank()) add("name:$name")
+        }
+    }
 
     fun rank(
         batch: List<Track>, recent: List<Track>, prefs: WavePreferences,
@@ -92,13 +96,13 @@ internal object WaveTuning {
         val focus = prefs.examples.flatMap(::artistKeys).toSet()
         val related = prefs.examples.flatMap { it.similarArtists }.toSet()
         val genres = prefs.examples.flatMap { it.genres }.toSet()
-        val seen = recent.takeLast(32).map { it.id }.toSet()
-        val fresh = choices.filterNot { it.id in seen }
+        val seen = if (prefs.spacing) recent.takeLast(32).mapTo(hashSetOf()) { it.id } else emptySet()
+        val fresh = if (seen.isEmpty()) choices else choices.filterNot { it.id in seen }
         // Keep the station alive if all candidates are repeats. Limit greedy passes to the first 48.
-        val pool = if (prefs.spacing && fresh.size >= 2) fresh else choices
-        val lastArtists = recent.takeLast(3).map(::artistKeys).toMutableList()
-        data class Pick(val track: Track, val artists: Set<String>, val base: Double)
-        val remaining = pool.take(48).mapIndexed { index,t ->
+        val pool = if (fresh.size >= 2) fresh else choices
+        val headSize = minOf(48, pool.size)
+        class Pick(val track: Track, val artists: Set<String>, val base: Double, var lastMatch: Int = -4)
+        val remaining = pool.subList(0, headSize).mapIndexedTo(ArrayList(headSize)) { index,t ->
             val artists = artistKeys(t)
             var score = -index * .42
             if (prefs.learn) score += affinity(t).coerceIn(-6.0, 6.0)
@@ -119,21 +123,34 @@ internal object WaveTuning {
             if (artists.any { it in avoid }) score -= 7.0
             if (t.genres.any { it in avoidGenres }) score -= 2.5
             Pick(t, artists, score)
-        }.toMutableList()
-        return buildList {
-            while (remaining.isNotEmpty()) {
-                val best = remaining.maxBy { pick ->
-                    val repeat = if (prefs.spacing) lastArtists.indexOfLast { a -> a.any { it in pick.artists } } else -1
-                    pick.base - if (repeat < 0) 0.0 else when (lastArtists.size - repeat) {
-                        1 -> 12.0; 2 -> 6.0; else -> 3.0
-                    }
+        }
+        return buildList(pool.size) {
+            if (!prefs.spacing) {
+                remaining.sortByDescending { it.base }
+                remaining.mapTo(this) { it.track }
+            } else {
+                // Update only candidates sharing a credit with the last pick. Keep the
+                // exact age of each match, including collaborations and local aliases.
+                val byArtist = hashMapOf<String, MutableList<Pick>>()
+                for (pick in remaining) for (key in pick.artists) byArtist.getOrPut(key) { mutableListOf() }.add(pick)
+                fun mark(keys: Set<String>, position: Int) {
+                    for (key in keys) byArtist[key]?.forEach { it.lastMatch = position }
                 }
-                add(best.track)
-                remaining.remove(best)
-                lastArtists.add(best.artists)
-                if (lastArtists.size > 3) lastArtists.removeAt(0)
+                val history = recent.takeLast(3)
+                history.forEachIndexed { index, track -> mark(artistKeys(track), index - history.size) }
+                while (remaining.isNotEmpty()) {
+                    val best = remaining.indices.maxBy { index ->
+                        val pick = remaining[index]
+                        pick.base - when (size - pick.lastMatch) {
+                            1 -> 12.0; 2 -> 6.0; 3 -> 3.0; else -> 0.0
+                        }
+                    }
+                    val chosen = remaining.removeAt(best)
+                    mark(chosen.artists, size)
+                    add(chosen.track)
+                }
             }
-            addAll(pool.drop(48))
+            if (pool.size > headSize) addAll(pool.subList(headSize, pool.size))
         }
     }
 }
