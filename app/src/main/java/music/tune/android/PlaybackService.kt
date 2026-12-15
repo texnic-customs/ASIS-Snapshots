@@ -1,0 +1,1046 @@
+package music.tune.android
+
+import android.app.PendingIntent
+import android.content.Intent
+import android.content.SharedPreferences
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.Bundle
+import android.os.SystemClock
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaConstants
+import androidx.media3.session.DefaultMediaNotificationProvider
+import androidx.media3.session.CommandButton
+import androidx.media3.session.MediaLibraryService
+import androidx.media3.session.LibraryResult
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.collect.ImmutableList
+import com.google.common.util.concurrent.SettableFuture
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+internal object QueueItems {
+    const val SLEEP = "tune.sleep"
+    const val EXTEND_WAVE = "tune.wave.next"
+    const val RELOAD_VERSION = "tune.track.reload"
+    const val LIKE = "tune.track.like"
+    const val DISLIKE = "tune.track.dislike"
+    private const val TRACK = "tune.track"
+    private const val CONTEXT = "tune.context"
+    private val trackCache = object : LinkedHashMap<String, Track>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Track>?) = size > 16
+    }
+    private val contextCache = object : LinkedHashMap<String, PlayContext>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PlayContext>?) = size > 16
+    }
+
+    fun make(track: Track, source: PlayContext, uid: String? = null): MediaItem {
+        val data = Bundle().apply {
+            putString(TRACK, track.stored().toString())
+            putString(CONTEXT, JSONObject().put("kind", source.kind).put("name", source.name)
+                .put("item", source.item).put("wave", source.wave).put("color", source.color).toString())
+        }
+        val builder = MediaItem.Builder().setMediaId(track.id).setMediaMetadata(MediaMetadata.Builder()
+            .setTitle(track.title).setArtist(track.artistText).setAlbumTitle(track.album?.title)
+            .setArtworkUri(mediaArtwork(track.cover, 600)).setIsPlayable(true).setIsBrowsable(false)
+            .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC).setExtras(data).build())
+        if (uid != null) builder.setUri(Uri.Builder().scheme("tune-audio").authority("track").appendPath(uid).appendPath(track.id).build())
+        return builder.build()
+    }
+
+    fun track(item: MediaItem?): Track? {
+        val raw = item?.mediaMetadata?.extras?.getString(TRACK) ?: return null
+        synchronized(trackCache) { trackCache[raw] }?.let { return it }
+        return optional { Track.parse(JSONObject(raw)) }?.also { parsed ->
+            synchronized(trackCache) { trackCache[raw] = parsed }
+        }
+    }
+
+    fun context(item: MediaItem?): PlayContext {
+        val raw = item?.mediaMetadata?.extras?.getString(CONTEXT) ?: return PlayContext()
+        synchronized(contextCache) { contextCache[raw] }?.let { return it }
+        return (optional {
+            val data = JSONObject(raw)
+            PlayContext(data.text("kind") ?: "various", data.text("item"), data.text("name").orEmpty(), data.text("wave"), data.text("color"))
+        } ?: PlayContext()).also { parsed ->
+            synchronized(contextCache) { contextCache[raw] = parsed }
+        }
+    }
+}
+
+@OptIn(UnstableApi::class)
+class PlaybackService : MediaLibraryService(), Player.Listener {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val store get() = (application as TuneApp).store
+    private val waveMix by lazy { WaveMix(store) }
+    private lateinit var player: ExoPlayer
+    private var session: MediaLibrarySession? = null
+    private var activeUser: String? = null
+    private class WaveExtension(val session: String, var playNext: Boolean, var manual: WaveProgress.Next?) {
+        lateinit var job: Job
+    }
+    private var extension: WaveExtension? = null
+    private var snapshot: Job? = null
+    private var sleep: Job? = null
+    private val sleepArmed get() = store.sleepTimer.value.let { it.afterTrack && it.stopAtMs == null }
+    private var listen: Listen? = null
+    private var startedAt: Long? = null
+    private var nextCommand: WaveProgress.Next? = null
+    @Volatile private var effects = PcmTuning()
+    private var levels: Job? = null
+    private var crossfade: Crossfade? = null
+    private var resumeWave: Job? = null
+    private val connectivity get() = getSystemService(ConnectivityManager::class.java)
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) scope.launch { restoreOnlineWave() }
+        }
+    }
+    @Volatile private var forceFile: String? = null
+    @Volatile private var activeTrackId: String? = null
+    private lateinit var musicHaptics: MusicHaptics
+
+    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        when {
+            key == "equalizer" || key == "eqEnabled" || key == "preamp" || key == "reverb" ||
+                key == "eightD" || key == "eightDMode" || key == "eightDPeriod" ||
+                key == "eightDSmoothness" || key == "eightDDepth" || key == "eightDSensitivity" ||
+                key == "haptics" || key == "hapticsMode" || key == "hapticsIntensity" || key == "hapticsSensitivity" ||
+                key?.startsWith("eqStep:") == true || key?.startsWith("eqBand:") == true -> {
+                val updated = SoundSettings.tuning(store.preferences)
+                effects = updated
+                musicHaptics.update(updated)
+            }
+            key == "normalize" -> volume(QueueItems.track(player.currentMediaItem))
+            key == "pitchWithSpeed" || key == "speed" -> speed()
+            key == "crossfade" -> crossfade?.settingsChanged()
+            key?.startsWith("tuning:") == true && !store.learningEnabled() -> listen?.progress?.invalidate()
+            key == "offline" && !store.offline -> restoreOnlineWave()
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        setMediaNotificationProvider(DefaultMediaNotificationProvider.Builder(this).build().apply {
+            setSmallIcon(R.drawable.media_status)
+        })
+        effects = SoundSettings.tuning(store.preferences)
+        musicHaptics = MusicHaptics(this).apply { update(effects) }
+        val http = DefaultHttpDataSource.Factory().setConnectTimeoutMs(12_000).setReadTimeoutMs(20_000)
+        val upstream = DefaultDataSource.Factory(this, http)
+        val resolving = ResolvingDataSource.Factory(upstream) { spec ->
+            val (uid, track) = spec.uri.pathSegments.takeIf { it.size == 2 }
+                ?: throw MusicError("Не удалось открыть трек")
+            spec.withUri(resolveAudio(uid, track))
+        }
+        player = ExoPlayer.Builder(this, soundRenderers(enableHaptics = true)).setMediaSourceFactory(DefaultMediaSourceFactory(resolving))
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
+            .setHandleAudioBecomingNoisy(true)
+            .setWakeMode(C.WAKE_MODE_NETWORK)
+            .build().also {
+                it.repeatMode = store.preferences.getInt("repeat", Player.REPEAT_MODE_OFF)
+                it.shuffleModeEnabled = store.preferences.getBoolean("shuffle", false)
+                it.addListener(this)
+            }
+        crossfade = Crossfade(player, scope, create = {
+            ExoPlayer.Builder(this, soundRenderers(enableHaptics = false)).setMediaSourceFactory(DefaultMediaSourceFactory(resolving))
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), false)
+                .build()
+        }, setting = { store.preferences.getInt("crossfade", -1) }, gain = ::baseVolume,
+            restoreGain = { volume(QueueItems.track(player.currentMediaItem)) },
+            warm = { item ->
+                val uid = activeUser
+                val track = QueueItems.track(item)
+                if (uid != null && track != null) resolveAudio(uid, track.id)
+            },
+            sleepAtEnd = {
+                SleepTimer.blockFade(store.sleepTimer.value, SystemClock.elapsedRealtime(),
+                    player.currentPosition, player.duration, player.playbackParameters.speed)
+            })
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
+            .setAction(MainActivity.OPEN_PLAYER).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        // Only controller Next commands count. Queue edits, remote sync,
+        // switching stations and automatic crossfades also cause Media3 seeks.
+        val controls = object : ForwardingPlayer(player) {
+            override fun seekToNextMediaItem() = forwardCommand(nextTap()) { this@PlaybackService.player.seekToNextMediaItem() }
+            override fun seekToNext() = forwardCommand(nextTap()) { this@PlaybackService.player.seekToNext() }
+        }
+        session = MediaLibrarySession.Builder(this, controls, Callback()).setSessionActivity(open)
+            .setSessionExtras(Bundle().apply {
+                putBoolean(MediaConstants.EXTRAS_KEY_SLOT_RESERVATION_SEEK_TO_NEXT, true)
+                putBoolean(MediaConstants.EXTRAS_KEY_SLOT_RESERVATION_SEEK_TO_PREV, true)
+            }).build()
+        store.preferences.registerOnSharedPreferenceChangeListener(settingsListener)
+        optional { connectivity.registerDefaultNetworkCallback(networkCallback) }
+        speed()
+        store.ynison.bind(player, store.profile.value?.uid)
+        scope.launch {
+            store.profile.collectLatest { user ->
+                if (activeUser == user?.uid) return@collectLatest
+                finishListen(false)
+                cancelWaveExtension()
+                resumeWave?.cancel()
+                clearSleep()
+                lastLibrarySearch = null
+                snapshot?.cancel()
+                activeUser = null
+                activeTrackId = null
+                player.stop()
+                player.clearMediaItems()
+                activeUser = user?.uid
+                user?.uid?.let { restore(it) }
+                user?.uid?.let { uid -> scope.launch(Dispatchers.IO) { store.waveLearning(uid) } }
+                session?.notifyChildrenChanged("tune:root", 4, null)
+                session?.notifyChildrenChanged("tune:home", 4, null)
+                store.ynison.bind(player, user?.uid)
+            }
+        }
+        scope.launch {
+            while (isActive) {
+                delay(5_000)
+                if (player.isPlaying) savePosition()
+            }
+        }
+        scope.launch { store.likes.collect {
+            updateMediaButtons()
+            session?.notifyChildrenChanged("tune:likes", it.size, null)
+        } }
+        scope.launch { store.dislikes.collect { updateMediaButtons() } }
+        scope.launch { store.ownPlaylists.collect { notifyPlaylists() } }
+        scope.launch { store.savedPlaylists.collect { notifyPlaylists() } }
+    }
+
+    private fun notifyPlaylists() {
+        session?.notifyChildrenChanged("tune:playlists", store.ownPlaylists.value.size + store.savedPlaylists.value.size, null)
+    }
+
+    private fun resolveAudio(uid: String, id: String): Uri {
+        if (!OpenAudio.temporary(id)) return store.files.resolve(uid, id, id == forceFile)
+        if (uid != store.profile.value?.uid) throw MusicError("Аккаунт изменился")
+        val file = OpenAudio.file(this, uid, id)
+        if (!file.isFile) throw MusicError("Откройте файл заново")
+        return Uri.fromFile(file)
+    }
+
+    private fun inApp(c: MediaSession.ControllerInfo) =
+        c.packageName == packageName && c.uid == android.os.Process.myUid()
+
+    private fun trusted(session: MediaSession, c: MediaSession.ControllerInfo): Boolean {
+        if (inApp(c) || c.isTrusted) return true
+        // Some phones don't grant Auto the controller permission. A package name alone isn't identity.
+        if (!session.isAutoCompanionController(c)) return false
+        return packageManager.getPackagesForUid(c.uid)?.contains(c.packageName) == true &&
+            packageManager.checkSignatures(c.packageName, "com.google.android.gms") ==
+                android.content.pm.PackageManager.SIGNATURE_MATCH
+    }
+
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
+
+    private inner class Callback : MediaLibrarySession.Callback {
+        override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
+            if (!trusted(session, controller)) return MediaSession.ConnectionResult.reject()
+            val base = super.onConnect(session, controller)
+            val commands = base.availablePlayerCommands.buildUpon()
+            val sessionCommands = base.availableSessionCommands.buildUpon()
+            if (inApp(controller)) {
+                sessionCommands.add(SessionCommand(QueueItems.SLEEP, Bundle.EMPTY))
+                    .add(SessionCommand(QueueItems.EXTEND_WAVE, Bundle.EMPTY))
+                    .add(SessionCommand(QueueItems.RELOAD_VERSION, Bundle.EMPTY))
+            } else {
+                commands.remove(Player.COMMAND_CHANGE_MEDIA_ITEMS)
+            }
+            sessionCommands.add(SessionCommand(QueueItems.LIKE, Bundle.EMPTY)).add(SessionCommand(QueueItems.DISLIKE, Bundle.EMPTY))
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailablePlayerCommands(commands.build()).setAvailableSessionCommands(sessionCommands.build()).build()
+        }
+
+        override fun onGetLibraryRoot(
+            session: MediaLibrarySession, browser: MediaSession.ControllerInfo, params: LibraryParams?
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            val requested = params?.extras?.getInt(MediaConstants.EXTRAS_KEY_ROOT_CHILDREN_LIMIT, 4) ?: 4
+            val root = if (requested in 1..3) "tune:compact" else "tune:root"
+            val response = LibraryParams.Builder().setExtras(Bundle().apply {
+                putBoolean("android.media.browse.SEARCH_SUPPORTED", true)
+                putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
+                putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM)
+            }).build()
+            return Futures.immediateFuture(LibraryResult.ofItem(libraryItem(root, getString(R.string.app_name), folder = true), response))
+        }
+
+        override fun onGetItem(
+            session: MediaLibrarySession, browser: MediaSession.ControllerInfo, mediaId: String
+        ): ListenableFuture<LibraryResult<MediaItem>> = mediaResult({ LibraryResult.ofError(SessionError.ERROR_IO) }) {
+            val uid = activeUser
+            val item = when (mediaId) {
+                "tune:root", "tune:compact" -> libraryItem(mediaId, getString(R.string.app_name), true)
+                "tune:wave" -> waveButton()
+                else -> rootTabs().firstOrNull { it.mediaId == mediaId }
+                    ?: playlistTabs().firstOrNull { it.mediaId == mediaId }
+                    ?: if (uid != null && '/' in mediaId) {
+                        val parent = mediaId.substringBeforeLast('/')
+                        libraryTracks(parent).first.firstOrNull { it.id == mediaId.substringAfterLast('/') }
+                            ?.let { carSong(parent, it) }
+                    } else null
+            }
+            if (item == null || uid != activeUser) LibraryResult.ofError(SessionError.ERROR_BAD_VALUE)
+            else LibraryResult.ofItem(item, null)
+        }
+
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession, controller: MediaSession.ControllerInfo
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            if (activeUser == null || player.mediaItemCount == 0) {
+                return Futures.immediateFailedFuture(UnsupportedOperationException("Нет сохранённой очереди"))
+            }
+            return Futures.immediateFuture(MediaSession.MediaItemsWithStartPosition(
+                List(player.mediaItemCount) { player.getMediaItemAt(it) },
+                player.currentMediaItemIndex, player.currentPosition))
+        }
+
+        override fun onGetChildren(
+            session: MediaLibrarySession, browser: MediaSession.ControllerInfo, parentId: String,
+            page: Int, pageSize: Int, params: LibraryParams?
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = mediaResult(
+            { LibraryResult.ofError(SessionError.ERROR_IO) }
+        ) {
+            val uid = activeUser
+            if (uid == null && parentId != "tune:root" && parentId != "tune:compact") {
+                return@mediaResult LibraryResult.ofError(SessionError.ERROR_SESSION_AUTHENTICATION_EXPIRED)
+            }
+            val items = when (parentId) {
+                // Android Auto expects up to four browsable (never playable) root tabs.
+                "tune:root" -> rootTabs()
+                "tune:compact" -> rootTabs().take(1)
+                "tune:home" -> listOf(waveButton()) + rootTabs().drop(1)
+                "tune:playlists" -> playlistTabs()
+                else -> {
+                    val (tracks, _) = libraryTracks(parentId)
+                    tracks.filter(store::canPlay).mediaPage(page, pageSize).map { carSong(parentId, it) }
+                }
+            }
+            if (uid != activeUser) return@mediaResult LibraryResult.ofError(SessionError.ERROR_SESSION_AUTHENTICATION_EXPIRED)
+            val folder = parentId in setOf("tune:root", "tune:compact", "tune:home", "tune:playlists")
+            LibraryResult.ofItemList(if (folder) items.mediaPage(page, pageSize) else items, params)
+        }
+
+        override fun onSetMediaItems(
+            session: MediaSession, controller: MediaSession.ControllerInfo, mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            val request = mediaItems.singleOrNull()
+            val id = request?.mediaId.orEmpty()
+            if (inApp(controller) && !id.startsWith("tune:") && request?.requestMetadata?.searchQuery == null)
+                return super.onSetMediaItems(session, controller, mediaItems, startIndex, startPositionMs)
+            return mediaResult<MediaSession.MediaItemsWithStartPosition>({
+                store.message("Не удалось найти доступные треки")
+                null
+            }) {
+                val uid = activeUser ?: throw MusicError("Войдите через Яндекс")
+                val query = request?.requestMetadata?.searchQuery
+                val (tracks, context) = when {
+                    id == "tune:wave" || query != null && mediaWaveRequest(query) -> startLibraryWave()
+                    query != null -> store.mediaSearch(query) to PlayContext("search", null, "Поиск")
+                    else -> libraryTracks(id.substringBeforeLast('/'))
+                }
+                val target = id.substringAfterLast('/', "")
+                val playable = tracks.filter { store.canPlay(it) }
+                if (activeUser != uid || playable.isEmpty()) throw MusicError("Нет доступных треков")
+                val position = if (target.isEmpty()) 0 else playable.indexOfFirst { it.id == target }
+                if (position < 0) throw MusicError("Трек больше недоступен")
+                MediaSession.MediaItemsWithStartPosition(playable.map { QueueItems.make(it, context, uid) }, position, 0)
+            }
+        }
+
+        override fun onSearch(
+            session: MediaLibrarySession, browser: MediaSession.ControllerInfo, query: String, params: LibraryParams?
+        ): ListenableFuture<LibraryResult<Void>> = mediaResult({ LibraryResult.ofError(SessionError.ERROR_IO) }) {
+            val result = searchLibrary(query)
+            session.notifySearchResultChanged(browser, query, result.size, params)
+            LibraryResult.ofVoid(params)
+        }
+
+        override fun onGetSearchResult(
+            session: MediaLibrarySession, browser: MediaSession.ControllerInfo, query: String, page: Int, pageSize: Int, params: LibraryParams?
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = mediaResult({ LibraryResult.ofError(SessionError.ERROR_IO) }) {
+            val items = searchLibrary(query)
+            LibraryResult.ofItemList(items.mediaPage(page, pageSize), params)
+        }
+
+        override fun onAddMediaItems(
+            mediaSession: MediaSession, controller: MediaSession.ControllerInfo, mediaItems: List<MediaItem>
+        ): ListenableFuture<List<MediaItem>> {
+            val uid = activeUser
+            val items = if (uid == null || !inApp(controller)) emptyList() else mediaItems.mapNotNull { item ->
+                QueueItems.track(item)?.let { QueueItems.make(it, QueueItems.context(item), uid) }
+            }
+            return Futures.immediateFuture(items)
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession, controller: MediaSession.ControllerInfo, command: SessionCommand, args: Bundle
+        ): ListenableFuture<SessionResult> {
+            val rating = command.customAction in setOf(QueueItems.LIKE, QueueItems.DISLIKE)
+            if (!inApp(controller) && !(rating && trusted(session, controller))) {
+                return Futures.immediateFuture(SessionResult(SessionError.ERROR_PERMISSION_DENIED))
+            }
+            when (command.customAction) {
+                QueueItems.LIKE, QueueItems.DISLIKE -> {
+                    val track = QueueItems.track(player.currentMediaItem)
+                        ?: return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
+                    if (OpenAudio.temporary(track.id)) return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
+                    return mediaResult({ SessionResult(SessionError.ERROR_IO) }) {
+                        val dislike = command.customAction == QueueItems.DISLIKE
+                        val add = store.rate(track, dislike)
+                        if (dislike && add && player.currentMediaItem?.mediaId == track.id &&
+                            QueueItems.context(player.currentMediaItem).wave != null) {
+                            if (player.hasNextMediaItem()) player.seekToNextMediaItem() else extendWave(play = true)
+                        }
+                        SessionResult(SessionResult.RESULT_SUCCESS)
+                    }
+                }
+                QueueItems.SLEEP -> {
+                    val minutes = args.getInt(SleepTimer.MINUTES, -1)
+                    if (minutes !in 0..SleepTimer.MAX_MINUTES) {
+                        return Futures.immediateFuture(SessionResult(SessionError.ERROR_BAD_VALUE))
+                    }
+                    setSleep(minutes, args.getBoolean(SleepTimer.FINISH_ITEM))
+                }
+                QueueItems.EXTEND_WAVE -> extendWave(play = true, manual = nextTap())
+                QueueItems.RELOAD_VERSION -> {
+                    if (player.currentMediaItem?.mediaId == args.getString("track")) {
+                        val position = player.currentPosition
+                        val mayPlay = player.playWhenReady
+                        crossfade?.settingsChanged()
+                        forceFile = null
+                        player.stop()
+                        player.seekTo(position)
+                        player.prepare()
+                        player.playWhenReady = mayPlay
+                    }
+                }
+                else -> return super.onCustomCommand(session, controller, command, args)
+            }
+            return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+    }
+
+    private fun rootTabs() = listOf(
+        libraryItem("tune:home", "Главная", true, icon = "media_home"),
+        libraryItem("tune:likes", "Мне нравится", true, icon = "media_liked"),
+        libraryItem("tune:playlists", "Плейлисты", true, icon = "media_lists"),
+        libraryItem("tune:files", "На устройстве", true, icon = "media_files")
+    )
+
+    private fun playlistTabs() = (store.ownPlaylists.value + store.savedPlaylists.value)
+        .distinctBy { it.key }.map { card ->
+            libraryItem("tune:playlist:${card.owner}:${card.id}", card.title, folder = true, cover = card.cover)
+        }
+
+    private fun waveButton() = libraryItem("tune:wave", "Моя волна", icon = "asis_mark")
+    private fun carSong(parent: String, track: Track) = libraryItem("$parent/${track.id}", track.title,
+        subtitle = track.artistText, cover = track.cover, explicit = track.explicit)
+
+    private fun libraryItem(id: String, title: String, folder: Boolean = false, subtitle: String? = null, cover: String? = null,
+                            icon: String? = null, explicit: Boolean = false) =
+        MediaItem.Builder().setMediaId(id).setMediaMetadata(MediaMetadata.Builder().setTitle(title).setArtist(subtitle)
+            .setIsBrowsable(folder).setIsPlayable(!folder)
+            .setMediaType(when {
+                folder -> MediaMetadata.MEDIA_TYPE_FOLDER_MIXED
+                id == "tune:wave" -> MediaMetadata.MEDIA_TYPE_RADIO_STATION
+                else -> MediaMetadata.MEDIA_TYPE_MUSIC
+            })
+            .setExtras(if (explicit) Bundle().apply {
+                putLong(MediaConstants.EXTRAS_KEY_IS_EXPLICIT, MediaConstants.EXTRAS_VALUE_ATTRIBUTE_PRESENT)
+            } else null)
+            // Auto accepts local artwork only. Don't expose remote URLs to a car's browser.
+            .setArtworkUri(icon?.let(::mediaIcon)
+                ?: cover?.takeIf { it.startsWith("tune-cover:") }?.let { mediaArtwork(it, 300) }
+                ?: mediaIcon("asis_mark")).build()).build()
+
+    private var lastLibrarySearch: Triple<String, String, List<Track>>? = null
+
+    private suspend fun searchLibrary(query: String): List<MediaItem> {
+        val uid = activeUser ?: return emptyList()
+        if (mediaWaveRequest(query)) return listOf(waveButton())
+        val tracks = lastLibrarySearch?.takeIf { it.first == uid && it.second == query }?.third
+            ?: store.mediaSearch(query).also {
+                if (uid == activeUser) lastLibrarySearch = Triple(uid, query, it)
+            }
+        if (uid != activeUser) return emptyList()
+        return tracks.map { carSong("tune:search", it) }
+    }
+
+    private fun <T> mediaResult(fallback: () -> T?, action: suspend () -> T): ListenableFuture<T> {
+        val result = SettableFuture.create<T>()
+        val job = scope.launch {
+            try { result.set(action()) }
+            catch (error: kotlinx.coroutines.CancellationException) { result.cancel(false); throw error }
+            catch (error: Exception) {
+                val value = fallback()
+                if (value != null) result.set(value) else result.setException(error)
+            }
+        }
+        result.addListener({ if (result.isCancelled) job.cancel() }, ContextCompat.getMainExecutor(this))
+        return result
+    }
+
+    private suspend fun libraryTracks(id: String): Pair<List<Track>, PlayContext> {
+        val uid = activeUser ?: throw MusicError("Войдите через Яндекс")
+        return when {
+            id == "tune:likes" -> store.likedTracks() to
+                PlayContext("playlist", "$uid:3", "Мне нравится")
+            id == "tune:downloads" -> withContext(Dispatchers.IO) { store.files.downloaded() } to PlayContext(name = "Скачанные треки")
+            id == "tune:files" -> withContext(Dispatchers.IO) {
+                (store.files.downloaded() + store.personal.all()).distinctBy { it.id }
+            } to PlayContext(name = "На устройстве")
+            id == "tune:search" -> lastLibrarySearch?.takeIf { it.first == uid }?.third.orEmpty() to PlayContext("search", null, "Поиск")
+            id.startsWith("tune:playlist:") -> {
+                val card = (store.ownPlaylists.value + store.savedPlaylists.value).firstOrNull { "tune:playlist:${it.owner}:${it.id}" == id }
+                    ?: throw MusicError("Плейлист недоступен")
+                val page = store.details(card)
+                page.tracks to PlayContext("playlist", "${card.owner}:${card.id}", page.card.title)
+            }
+            else -> emptyList<Track>() to PlayContext()
+        }
+    }
+
+    private suspend fun startLibraryWave(): Pair<List<Track>, PlayContext> {
+        val uid = activeUser ?: throw MusicError("Войдите через Яндекс")
+        val seeds = listOf("user:onyourwave")
+        val wave = if (store.offline) null else try {
+            val chosen = store.preferences.getStringSet("waveSettings", emptySet()).orEmpty()
+            store.online { startWave(seeds + chosen) }
+        } catch (error: MusicError) {
+            if (error.cause !is java.io.IOException) throw error
+            null
+        }
+        if (uid != activeUser) throw MusicError("Аккаунт сменился")
+        if (wave == null) {
+            return store.offlineWave() to PlayContext("radio", seeds.single(), "Моя волна")
+        }
+        scope.launch { optional { store.online { waveFeedback(wave.session, "radioStarted") } } }
+        val source = PlayContext("radio", seeds.single(), "Моя волна", wave.session)
+        val head = store.withPersonalWave(source, wave.tracks).filter(store::canPlay)
+        if (head.isNotEmpty() || uid != activeUser) return head to source
+        // One bounded retry if all initial songs were filtered. Never loop on an empty session.
+        val next = store.online { waveMore(wave.session, PersonalWave.remoteQueue(wave.tracks)) }
+        return store.withPersonalWave(source, next) to source
+    }
+
+    private fun setSleep(minutes: Int, finishItem: Boolean) {
+        val restoreFade = store.sleepTimer.value.afterTrack
+        clearSleep()
+        if (minutes > 0) {
+            val timer = SleepTimer.start(minutes, finishItem, SystemClock.elapsedRealtime())
+            store.setSleepState(timer)
+            sleep = scope.launch {
+                // A coroutine delay uses uptime. Recheck elapsed time after standby.
+                while (store.sleepTimer.value === timer) {
+                    val left = SleepTimer.remaining(timer, SystemClock.elapsedRealtime()) ?: return@launch
+                    if (left == 0L) {
+                        val playing = player.currentMediaItem != null && player.playWhenReady &&
+                            (player.isPlaying || player.playbackState == Player.STATE_BUFFERING)
+                        if (SleepTimer.action(timer, SystemClock.elapsedRealtime(), playing) == SleepTimer.Action.FINISH_ITEM) {
+                            sleep = null
+                            store.setSleepState(timer.copy(stopAtMs = null))
+                            // The renderer stops before advancing, even in repeat-one mode.
+                            player.pauseAtEndOfMediaItems = true
+                            crossfade?.settingsChanged()
+                        } else sleepNow()
+                        return@launch
+                    }
+                    delay(minOf(left, 30_000L))
+                }
+            }
+        }
+        if (restoreFade && crossfade?.mixing == false) crossfade?.settingsChanged()
+    }
+
+    private fun clearSleep() {
+        sleep?.cancel()
+        sleep = null
+        store.setSleepState(SleepState())
+        if (player.pauseAtEndOfMediaItems) player.pauseAtEndOfMediaItems = false
+    }
+
+    private fun sleepNow() {
+        player.pause()
+        clearSleep()
+        crossfade?.settingsChanged()
+        store.message("Таймер сна остановил музыку")
+    }
+
+    private fun sleepDue() = SleepTimer.remaining(store.sleepTimer.value, SystemClock.elapsedRealtime()) == 0L
+
+    override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+        if (!playWhenReady) {
+            extension?.playNext = false
+            extension?.manual = null
+        }
+        if (playWhenReady && sleepDue() ||
+            !playWhenReady && sleepArmed && reason == Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM) {
+            sleepNow()
+        }
+    }
+
+    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        cancelWaveExtension(unlessSession = QueueItems.context(mediaItem).wave)
+        // A seek during prefetch already satisfied a pending skip.
+        if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) extension?.playNext = false
+        activeTrackId = mediaItem?.mediaId
+        val automatic = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+            reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT ||
+            crossfade?.transitioning == true
+        val manual = nextCommand?.takeIf {
+            reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK && mediaItem != null &&
+                mediaItem.mediaId != listen?.track?.id && QueueItems.context(mediaItem) == listen?.source
+        }
+        finishListen(automatic, manual)
+        // Also handle repeat, a manual skip and a deadline concurrent with a transition.
+        if (sleepArmed || sleepDue()) sleepNow()
+        if (forceFile != mediaItem?.mediaId) forceFile = null
+        volume(QueueItems.track(mediaItem))
+        updateMediaButtons()
+        NowPlayingWidget.update(this, QueueItems.track(mediaItem), player.isPlaying)
+        persist()
+        if (mediaItem != null && player.mediaItemCount - player.currentMediaItemIndex <= 3) extendWave()
+        if (player.isPlaying) beginListen()
+    }
+
+    private fun updateMediaButtons() {
+        val track = QueueItems.track(player.currentMediaItem)
+        if (track == null || OpenAudio.temporary(track.id)) {
+            session?.setMediaButtonPreferences(emptyList())
+            return
+        }
+        val liked = track.id in store.likes.value
+        val disliked = track.id in store.dislikes.value
+        val like = CommandButton.Builder(if (liked) CommandButton.ICON_HEART_FILLED else CommandButton.ICON_HEART_UNFILLED)
+            .setDisplayName(if (liked) "Убрать из «Мне нравится»" else "Мне нравится")
+            .setSessionCommand(SessionCommand(QueueItems.LIKE, Bundle.EMPTY)).setSlots(CommandButton.SLOT_BACK_SECONDARY).build()
+        val dislike = CommandButton.Builder(if (disliked) CommandButton.ICON_THUMB_DOWN_FILLED else CommandButton.ICON_THUMB_DOWN_UNFILLED)
+            .setDisplayName(if (disliked) "Снять дизлайк" else "Не нравится")
+            .setSessionCommand(SessionCommand(QueueItems.DISLIKE, Bundle.EMPTY)).setSlots(CommandButton.SLOT_FORWARD_SECONDARY).build()
+        session?.setMediaButtonPreferences(listOf(like, dislike))
+    }
+    override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
+        listen?.position = old.positionMs
+        if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+            if (old.mediaItemIndex == new.mediaItemIndex) listen?.progress?.invalidate()
+            listen?.seek = true
+            listen?.position = new.positionMs
+            musicHaptics.flush()
+        }
+        savePosition()
+    }
+
+    override fun onIsPlayingChanged(isPlaying: Boolean) {
+        activeTrackId = player.currentMediaItem?.mediaId
+        musicHaptics.setPlaying(isPlaying)
+        NowPlayingWidget.update(this, QueueItems.track(player.currentMediaItem), isPlaying)
+        if (isPlaying) beginListen()
+        else {
+            countTime()
+            if (!player.playWhenReady) listen?.pause = true
+            savePosition()
+        }
+    }
+
+    override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
+        if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+            cancelWaveExtension(unlessSession = QueueItems.context(player.currentMediaItem).wave)
+            persist()
+        }
+    }
+
+    override fun onPlaybackStateChanged(playbackState: Int) {
+        if (playbackState == Player.STATE_IDLE) listen?.progress?.invalidate()
+        if (playbackState != Player.STATE_ENDED) return
+        finishListen(true)
+        if (sleepArmed || sleepDue()) {
+            sleepNow()
+        } else if (player.playWhenReady && QueueItems.context(player.currentMediaItem).wave != null) {
+            if (player.hasNextMediaItem()) {
+                player.seekToNextMediaItem()
+                player.play()
+            } else extendWave(play = true)
+        }
+    }
+
+    override fun onPlayerError(error: PlaybackException) {
+        listen?.progress?.invalidate()
+        if (sleepArmed || sleepDue()) {
+            sleepNow()
+            return
+        }
+        val track = QueueItems.track(player.currentMediaItem) ?: return
+        val detail = generateSequence(error as Throwable) { it.cause }.filterIsInstance<MusicError>().firstOrNull()
+        val from = QueueItems.context(player.currentMediaItem)
+        val network = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
+        if (from.wave != null && (store.offline || network?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true ||
+                detail?.cause is java.io.IOException && detail.status == 0)) {
+            val available = store.files.downloaded().shuffled()
+            val uid = activeUser
+            if (uid != null && available.isNotEmpty()) {
+                player.setMediaItems(available.map { QueueItems.make(it, from.copy(wave = null), uid) }, 0, 0)
+                player.prepare()
+                player.play()
+                store.message("Моя волна играет из скачанных треков")
+                return
+            }
+        }
+        if (detail == null && !store.offline && forceFile != track.id) {
+            forceFile = track.id
+            player.prepare()
+            return
+        }
+        store.message(detail?.message ?: "Не удалось воспроизвести «${track.title}»")
+    }
+
+    private fun restoreOnlineWave() {
+        if (store.offline || resumeWave?.isActive == true) return
+        val pending = player.currentMediaItem ?: return
+        val source = QueueItems.context(pending)
+        if (source.kind != "radio" || source.wave != null || !player.playWhenReady) return
+        val tokens = source.item.orEmpty().split(',').filter(String::isNotBlank)
+        val uid = activeUser ?: return
+        val settings = if (tokens == listOf("user:onyourwave")) store.preferences.getStringSet("waveSettings", emptySet()).orEmpty() else emptySet()
+        resumeWave = scope.launch {
+            val live = optional { store.online { startWave(tokens + settings) } } ?: return@launch
+            if (activeUser != uid || store.offline || QueueItems.context(player.currentMediaItem) != source || !player.playWhenReady) return@launch
+            val onlineSource = source.copy(wave = live.session)
+            val tracks = store.withPersonalWave(onlineSource, live.tracks.filterNot { it.id == player.currentMediaItem?.mediaId })
+            if (tracks.isEmpty() || activeUser != uid || store.offline ||
+                player.currentMediaItem != pending || !player.playWhenReady) return@launch
+            val current = player.currentMediaItemIndex
+            player.replaceMediaItems(current + 1, player.mediaItemCount,
+                tracks.map { QueueItems.make(it, onlineSource, uid) })
+            scope.launch { optional { store.online { waveFeedback(live.session, "radioStarted") } } }
+        }
+    }
+
+    override fun onRepeatModeChanged(repeatMode: Int) {
+        store.preferences.edit().putInt("repeat", repeatMode).apply()
+    }
+    override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+        store.preferences.edit().putBoolean("shuffle", shuffleModeEnabled).apply()
+    }
+    override fun onPlaybackParametersChanged(parameters: androidx.media3.common.PlaybackParameters) {
+        listen?.progress?.changeSpeed(SystemClock.elapsedRealtime(), parameters.speed)
+        store.preferences.edit().putFloat("speed", parameters.speed).apply()
+    }
+    private fun soundRenderers(enableHaptics: Boolean = true) = object : DefaultRenderersFactory(this) {
+        override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink {
+            var clockSink: AudioClockSink? = null
+            val processor = if (enableHaptics) {
+                SoundProcessor(
+                    inputTimestampUs = { clockSink?.lastInputPresentationUs ?: C.TIME_UNSET },
+                    onHapticBeat = musicHaptics::onBeat,
+                    onHapticTexture = musicHaptics::onTexture,
+                    onHapticsFlush = musicHaptics::flush,
+                    tuning = { effects },
+                )
+            } else {
+                SoundProcessor { effects }
+            }
+            val baseSink = DefaultAudioSink.Builder(context)
+                .setEnableFloatOutput(false)
+                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                .setAudioProcessors(arrayOf(
+                    AudioProfileProcessor(store.audioProfiles, store.scope) { activeTrackId },
+                    processor,
+                ))
+                .build()
+            if (!enableHaptics) return baseSink
+            return AudioClockSink(baseSink).also {
+                clockSink = it
+                musicHaptics.attachClock(it)
+            }
+        }
+    }
+
+    private fun speed() {
+        val speed = store.preferences.getFloat("speed", 1f).coerceIn(.5f, 2f)
+        val pitch = if (store.preferences.getBoolean("pitchWithSpeed", false)) speed else 1f
+        val parameters = androidx.media3.common.PlaybackParameters(speed, pitch)
+        if (player.playbackParameters != parameters) player.playbackParameters = parameters
+    }
+
+    private fun volume(track: Track?) {
+        levels?.cancel()
+        if (crossfade?.mixing == true) return
+        player.volume = baseVolume(track)
+        if (!store.preferences.getBoolean("normalize", true) || track == null || track.loudness != null || store.offline ||
+            store.versions.isSyntheticTrackId(track.id)) return
+        levels = scope.launch {
+            val updated = optional { store.online { tracks(listOf(track.id)) } }?.firstOrNull() ?: return@launch
+            if (player.currentMediaItem?.mediaId == track.id && crossfade?.mixing != true) player.volume = baseVolume(updated)
+        }
+    }
+
+    private fun baseVolume(track: Track?): Float {
+        return if (track != null && store.preferences.getBoolean("normalize", true)) SoundSettings.gain(track) else 1f
+    }
+
+    private fun cancelWaveExtension(unlessSession: String? = null) {
+        val request = extension ?: return
+        if (request.session == unlessSession) return
+        extension = null
+        request.job.cancel()
+    }
+
+    private fun nextTap() = listen?.progress?.next(SystemClock.elapsedRealtime())
+
+    private inline fun forwardCommand(tap: WaveProgress.Next?, action: () -> Unit) {
+        val previous = nextCommand
+        nextCommand = tap
+        try { action() } finally { nextCommand = previous }
+    }
+
+    private fun extendWave(play: Boolean = false, manual: WaveProgress.Next? = null) {
+        val context = QueueItems.context(player.currentMediaItem)
+        cancelWaveExtension(unlessSession = context.wave)
+        val wave = context.wave ?: return
+        extension?.let { request ->
+            if (play) {
+                request.playNext = true
+                request.manual = manual
+            }
+            return
+        }
+        val uid = activeUser ?: return
+        val queue = (0 until player.mediaItemCount).mapNotNull { QueueItems.track(player.getMediaItemAt(it)) }
+        val index = player.currentMediaItemIndex
+        val request = WaveExtension(wave, play, manual)
+        // Install the owner before running on Main.immediate. A cancelled A must never
+        // consume a later Next or clear its replacement, even after A -> B -> A.
+        request.job = scope.launch(start = CoroutineStart.LAZY) {
+            fun current() = isActive && extension === request && activeUser == uid &&
+                QueueItems.context(player.currentMediaItem).wave == wave
+            try {
+                val seen = queue.takeLast(50).mapTo(mutableSetOf()) { it.id }
+                var candidates = queue.takeLast(50)
+                var more = emptyList<Track>()
+                for (attempt in 1..2) {
+                    val incoming = store.online { waveMore(wave, PersonalWave.remoteQueue(candidates)) }
+                    if (!current()) return@launch
+                    val next = incoming.filter { seen.add(it.id) }
+                    more = waveMix.incorporate(uid, context, next, queue.takeLast(80)).filter(store::canPlay)
+                    if (more.isNotEmpty() || incoming.isEmpty()) break
+                    if (!current()) return@launch
+                    candidates = (candidates + incoming).takeLast(50)
+                }
+                if (!current()) return@launch
+                if (more.isNotEmpty()) {
+                    player.addMediaItems(more.map { QueueItems.make(it, context, uid) })
+                    if (!current()) return@launch
+                    if (index > 50 && player.currentMediaItemIndex > 50) player.removeMediaItems(0, player.currentMediaItemIndex - 30)
+                    if (!current()) return@launch
+                    if (request.playNext || player.playbackState == Player.STATE_ENDED && player.playWhenReady) {
+                        forwardCommand(request.manual) { player.seekToNextMediaItem() }
+                        if (current()) player.play()
+                    }
+                } else if (request.playNext) {
+                    player.pause()
+                    store.message("Волна пока не предложила новых треков")
+                }
+            } catch (error: java.io.IOException) {
+                if (current() && request.playNext) store.message(error.message ?: "Не удалось продолжить волну")
+            } finally {
+                if (extension === request) extension = null
+            }
+        }
+        extension = request
+        request.job.start()
+    }
+
+    private fun beginListen() {
+        val item = player.currentMediaItem ?: return
+        val track = QueueItems.track(item) ?: return
+        if (OpenAudio.temporary(track.id)) return
+        val progress = if (listen == null && !track.isPodcastEpisode && store.learningEnabled()) {
+            WaveProgress(track.duration, player.currentPosition)
+        } else listen?.progress
+        progress?.start(SystemClock.elapsedRealtime(), player.playbackParameters.speed, player.duration)
+        if (startedAt == null) startedAt = SystemClock.elapsedRealtime()
+        if (listen != null) return
+        val isRemote = !store.versions.isSyntheticTrackId(track.id)
+        val api = if (isRemote) optional { store.api() } else null
+        val current = Listen(track, QueueItems.context(item), api, activeUser, position = player.currentPosition, progress = progress)
+        listen = current
+        activeUser?.let { uid ->
+            val recorded = store.listening.recordStart(uid, track.id)
+            val isCatalog = store.catalogEnabled && store.versions.isCatalogTrack(track.id)
+            if (recorded || isCatalog || isRemote) {
+                store.scope.launch(Dispatchers.IO) {
+                    if (recorded) store.listening.flushPlayTimes()
+                    if (isRemote) optional { store.catalogLibrary.recordRemotePlayTime(uid, track.id) }
+                    if (isCatalog) optional { store.catalogLibrary.mutate(uid) { it.recordHistory(track.id) } }
+                }
+            }
+        }
+        report(current, first = true, finished = false)
+    }
+
+    private fun countTime() {
+        listen?.progress?.pause(SystemClock.elapsedRealtime())
+        startedAt?.let { start -> listen?.let { it.played += SystemClock.elapsedRealtime() - start } }
+        startedAt = null
+    }
+
+    private fun finishListen(finished: Boolean, manual: WaveProgress.Next? = null) {
+        countTime()
+        val last = listen ?: return
+        listen = null
+        if (finished) last.position = last.track.duration
+        last.uid?.let { uid ->
+            val progress = last.progress
+            progress?.result(finished, manual)?.let { signal ->
+                store.recordWaveSignal(uid, last.track, signal, progress.generation)
+            }
+            store.scope.launch { optional { store.listening.add(uid, last.track, last.played, last.source.kind == "radio") } }
+        }
+        report(last, first = false, finished = finished)
+    }
+
+    private fun report(listen: Listen, first: Boolean, finished: Boolean) {
+        if (store.versions.isSyntheticTrackId(listen.track.id)) return
+        val api = listen.api ?: return
+        val play = listen.report(first)
+        val feedback = if (first) "trackStarted" else if (finished) "trackFinished" else "skip"
+        val played = if (first) 0.0 else listen.played / 1000.0
+        store.scope.launch(Dispatchers.IO) {
+            if (!first) store.waveTaste.react(feedback, listen.track, played)
+            optional { api.report(play) }
+            listen.source.wave?.let { optional { api.waveFeedback(it, feedback, listen.track, played) } }
+        }
+    }
+
+    private fun savePosition() {
+        val uid = activeUser ?: return
+        if (player.mediaItemCount == 0 || OpenAudio.temporary(player.currentMediaItem?.mediaId.orEmpty())) return
+        val index = player.currentMediaItemIndex
+        val position = player.currentPosition
+        store.preferences.edit().putInt("queueIndex:$uid", index)
+            .putLong("queuePosition:$uid", position).apply()
+    }
+
+    private fun persist() {
+        val uid = activeUser ?: return
+        snapshot?.cancel()
+        val queue = List(player.mediaItemCount) { player.getMediaItemAt(it) }
+        val previews = queue.mapNotNull { it.mediaId.takeIf(OpenAudio::temporary) }.toSet()
+        if (previews.isNotEmpty()) {
+            scope.launch(Dispatchers.IO) { OpenAudio.trim(this@PlaybackService, uid, previews) }
+            if (previews.size == queue.size) return
+        }
+        val entries = queue.filterNot { it.mediaId in previews }.map { it.mediaMetadata.extras }
+        savePosition()
+        snapshot = scope.launch {
+            val serialized = withContext(Dispatchers.Default) {
+                JSONArray(entries.mapNotNull { data ->
+                    val track = data?.getString("tune.track") ?: return@mapNotNull null
+                    JSONObject().put("track", track).put("context", data.getString("tune.context"))
+                }).toString()
+            }
+            store.preferences.edit().putString("queue:$uid", serialized).apply()
+        }
+    }
+
+    private fun restore(uid: String) {
+        val raw = store.preferences.getString("queue:$uid", null) ?: return
+        val items = optional {
+            JSONArray(raw).objects().mapNotNull { entry ->
+                val track = Track.parse(JSONObject(entry.getString("track"))) ?: return@mapNotNull null
+                val source = JSONObject(entry.getString("context"))
+                QueueItems.make(track, PlayContext(source.text("kind") ?: "various", source.text("item"),
+                    source.text("name").orEmpty(), source.text("wave"), source.text("color")), uid)
+            }
+        }.orEmpty()
+        if (items.isEmpty()) return
+        val index = store.preferences.getInt("queueIndex:$uid", 0).coerceIn(items.indices)
+        val position = store.preferences.getLong("queuePosition:$uid", 0)
+        player.setMediaItems(items, index, position)
+        activeTrackId = items[index].mediaId
+        player.prepare()
+    }
+
+    override fun onDestroy() {
+        store.ynison.bind(null, null)
+        savePosition()
+        listen?.position = player.currentPosition
+        finishListen(false)
+        store.preferences.unregisterOnSharedPreferenceChangeListener(settingsListener)
+        optional { connectivity.unregisterNetworkCallback(networkCallback) }
+        store.setSleepState(SleepState())
+        crossfade?.release()
+        musicHaptics.release()
+        scope.cancel()
+        player.removeListener(this)
+        session?.release()
+        player.release()
+        super.onDestroy()
+    }
+}
+
+private class Listen(
+    val track: Track, val source: PlayContext, val api: MusicApi?, val uid: String?,
+    var position: Long, val progress: WaveProgress?,
+) {
+    private val id = UUID.randomUUID().toString()
+    private val start = MusicApi.now()
+    private val added = "${SystemClock.elapsedRealtime()}-${System.currentTimeMillis() / 1000}"
+    var played = 0L
+    var seek = false
+    var pause = false
+
+    fun report(first: Boolean): JSONObject = JSONObject().put("playId", id).put("from", MusicApi.FROM)
+        .put("trackId", track.id).put("albumId", track.album?.id?.takeUnless { AlternateVersions.isSyntheticAlbumId(it) })
+        .put("timestamp", MusicApi.now())
+        .put("startTimestamp", start).put("totalPlayedSeconds", if (first) 0.0 else played / 1000.0)
+        .put("endPositionSeconds", if (first) 0.0 else position.coerceAtLeast(0) / 1000.0)
+        .put("trackLengthSeconds", track.duration / 1000.0).put("context", source.kind)
+        .put("contextItem", PersonalWave.remoteContext(source.item) ?: JSONObject.NULL).put("addTracksToPlayerTime", added)
+        .put("seek", seek).put("pause", pause).put("fromCache", false).put("isRestored", false)
+        .put("audioAuto", "none").put("audioOutputType", "Speaker").put("isRepeated", false)
+        .put("isLivePlayableIndex", source.wave != null).put("radioSessionId", source.wave).put("batchId", track.batch)
+        .also { if (!first) it.put("maxPlayerStage", "play") }
+}

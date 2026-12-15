@@ -1,0 +1,119 @@
+#requires -Version 7.0
+<# Validate the public release page against the local project. No network or Git operations. #>
+[CmdletBinding(PositionalBinding = $false)]
+param([Parameter(Mandatory)][string]$Page)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$gradle = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../app/build.gradle.kts') -Raw
+$versions = [regex]::Matches($gradle, '(?m)^[ \t]*versionName[ \t]*=[ \t]*"(\d+\.\d+\.\d+)"')
+if ($versions.Count -ne 1) { throw 'Expected a single versionName X.Y.Z in app/build.gradle.kts.' }
+$version = $versions[0].Groups[1].Value
+$releaseUrl = 'https://github.com/texnic-customs/ASIS/releases'
+$documents = @('README.md', 'PRIVACY.md', 'CHANGELOG.md')
+$media = @('docs/banner.png', 'docs/home.png', 'docs/player.png', 'docs/feed.png',
+    'docs/fold.png', 'docs/artist.png', 'docs/guide.pdf', 'docs/sound.png', 'docs/timer.png',
+    'docs/search.png', 'docs/portrait.png', 'docs/queue.png', 'docs/artist-wide.png')
+$allowed = $documents + $media + 'docs/asis.svg'
+$utf8 = [Text.UTF8Encoding]::new($false, $true)
+
+function Test-AsisMedia([IO.FileInfo]$File) {
+    if ($File.Extension -ceq '.svg') {
+        if ([IO.File]::ReadAllText($File.FullName, $utf8) -cnotmatch '<svg[\s>]') {
+            throw "Invalid SVG in $($File.Name)"
+        }
+        return
+    }
+    $stream = $File.OpenRead()
+    try {
+        $head = [byte[]]::new(24)
+        if ($stream.Read($head, 0, $head.Length) -ne $head.Length) { throw "Truncated file $($File.Name)" }
+        $tail = [byte[]]::new([Math]::Min(1024L, $stream.Length))
+        $stream.Position = $stream.Length - $tail.Length
+        if ($stream.Read($tail, 0, $tail.Length) -ne $tail.Length) { throw "Unreadable file $($File.Name)" }
+        if ($File.Extension -ceq '.png') {
+            if ([BitConverter]::ToString($head, 0, 16) -cne '89-50-4E-47-0D-0A-1A-0A-00-00-00-0D-49-48-44-52' -or
+                [BitConverter]::ToUInt32($head, 16) -eq 0 -or [BitConverter]::ToUInt32($head, 20) -eq 0 -or
+                [BitConverter]::ToString($tail, $tail.Length - 12) -cne '00-00-00-00-49-45-4E-44-AE-42-60-82') {
+                throw "Invalid PNG header, dimensions or end marker in $($File.Name)"
+            }
+        } elseif ([Text.Encoding]::ASCII.GetString($head, 0, 5) -cne '%PDF-' -or
+            [Text.Encoding]::ASCII.GetString($tail) -cnotmatch '%%EOF\s*$') {
+            throw "Invalid PDF header or end marker in $($File.Name)"
+        }
+    } finally { $stream.Dispose() }
+}
+
+function Test-AsisDocument([string]$Name, [string]$Text) {
+    $visible = [regex]::Replace($Text, '(?s)<!--.*?-->', '')
+    # Do not let a link shown only as a code sample satisfy the README checks.
+    $visible = [regex]::Replace($visible, '(?ms)^[ \t]*(```|~~~)[^\r\n]*\r?\n.*?^[ \t]*\1[ \t]*\r?$', '')
+    if ($visible -cnotmatch ('(?<![\d.])' + [regex]::Escape($version) + '(?!\d|\.\d)')) {
+        throw "$Name does not mention ASIS $version."
+    }
+    $found = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $hasRelease = $false
+    # Markdown inline destinations, reference definitions, HTML links/images and GitHub autolinks.
+    $linkPattern = @'
+(?im)(?:\]\(\s*|^[ \t]{0,3}\[[^\]\r\n]+\]:[ \t]*)<?(?<url>[^\s)>]+)|<(?:img|a|source)\b[^>]*?\s(?:href|src)\s*=\s*["'](?<url>[^"']+)["']|(?<url>https?://[^\s<>"')]+)
+'@
+    foreach ($match in [regex]::Matches($visible, $linkPattern)) {
+        $url = $match.Groups['url'].Value.Trim()
+        if ($url -match '^https?://') {
+            $remote = $url.TrimEnd('.', ',', ';', '!')
+            if ($remote -cmatch ('^' + [regex]::Escape($releaseUrl) + '([/?#]|$)')) {
+                $hasRelease = $true
+                if ($Name -cne 'CHANGELOG.md' -and
+                    $remote -cmatch '/releases/(?:tag|download)/v(\d+\.\d+\.\d+)(?:[/?#]|$)' -and $Matches[1] -cne $version) {
+                    throw "Release tag in $Name differs from v$version."
+                }
+                if ($Name -cne 'CHANGELOG.md' -and $remote -cmatch '/ASIS-([^/?#]+)\.apk(?:[?#]|$)' -and $Matches[1] -cne $version) {
+                    throw "APK link in $Name differs from ASIS-$version.apk."
+                }
+            }
+            continue
+        }
+        if ($url.StartsWith('#') -or $url.StartsWith('mailto:')) { continue }
+        $target = [Uri]::UnescapeDataString(($url -split '[?#]', 2)[0]) -creplace '^\./', ''
+        if ($target -cnotin $allowed) { throw "Broken or unexpected link in $Name -> $url" }
+        [void]$found.Add($target)
+    }
+    if ($Name -ceq 'README.md') {
+        foreach ($target in ($media + 'PRIVACY.md' + 'CHANGELOG.md')) {
+            if (!$found.Contains($target)) { throw "Missing README link to $target" }
+        }
+        if (!$hasRelease) { throw "README must link to $releaseUrl" }
+    }
+}
+
+$root = Get-Item -LiteralPath $Page -Force
+if (!$root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    throw 'Page must be a regular directory.'
+}
+$files = [Collections.Generic.Dictionary[string, IO.FileInfo]]::new([StringComparer]::Ordinal)
+foreach ($prefix in @('', 'docs/')) {
+    $folder = if ($prefix) { Join-Path $root.FullName 'docs' } else { $root.FullName }
+    foreach ($item in Get-ChildItem -LiteralPath $folder -Force) {
+        $name = $prefix + $item.Name
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Links are forbidden in release pages ($name)." }
+        # A Git worktree can have a gitdir pointer in place of its metadata directory.
+        if ($name -ceq '.git' -and ($item.PSIsContainer -or ($item.Length -lt 4096 -and
+            [IO.File]::ReadAllText($item.FullName) -cmatch '^gitdir: [^\r\n]+\r?\n?\z'))) { continue }
+        if ($name -ceq 'docs' -and $item.PSIsContainer) { continue }
+        if ($item.PSIsContainer -or $name -cnotin $allowed -or $item.Length -eq 0) {
+            throw "Unexpected directory, unapproved or empty public file ($name)."
+        }
+        $files.Add($name, $item)
+    }
+}
+foreach ($name in ($documents + $media)) {
+    if (!$files.ContainsKey($name)) { throw "Missing public file $name" }
+}
+foreach ($name in $files.Keys) {
+    if ($name -cin $documents) {
+        Test-AsisDocument $name ([IO.File]::ReadAllText($files[$name].FullName, $utf8))
+    } else {
+        Test-AsisMedia $files[$name]
+    }
+}
+Write-Host "ASIS $version | $($files.Count) public files | local page checks passed."

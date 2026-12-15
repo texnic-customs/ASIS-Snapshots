@@ -1,0 +1,6 @@
+Tune for Android. GPL-3.0
+https://github.com/tune-music/tune-android/tree/8fd189237fc5ca2054a7b52f5c9867e7dbd4e16a
+Personal changes 2026-12-15. See README.md.
+https://github.com/S4YN3X/F_ckCensor/tree/2df0e27e0612f301c6c77c765753139219462099
+https://github.com/fcensor-data/FkCensorData/tree/cf3e3f14fd972fb5d01535b3b1a6d8f805614b98
+https://github.com/tune-music/tune-catalog-data

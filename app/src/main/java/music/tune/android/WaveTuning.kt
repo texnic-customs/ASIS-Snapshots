@@ -1,0 +1,156 @@
+package music.tune.android
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+
+internal const val WAVE_HINTS = 10
+
+/** This profile never leaves the device and never changes remote likes. */
+internal data class WavePreferences(
+    val examples: List<Track> = emptyList(),
+    val spacing: Boolean = true,
+    val skipAi: Boolean = true,
+    val enabled: Boolean = true,
+    val learn: Boolean = true,
+    val freshReleases: Boolean = false,
+) {
+    fun encode(): String = JSONObject().put("spacing",spacing).put("skipAi",skipAi).put("enabled",enabled)
+        .put("learn",learn).put("freshReleases",freshReleases)
+        .put("songs",JSONArray(examples.take(WAVE_HINTS).map(Track::stored))).toString()
+    companion object {
+        fun read(json: String): WavePreferences {
+            val data = JSONObject(json)
+            return WavePreferences(data.arr("songs").objects().mapNotNull { Track.parse(it) }
+                .distinctBy { it.id }.take(WAVE_HINTS),data.optBoolean("spacing",true),data.optBoolean("skipAi",true),
+                data.optBoolean("enabled",true),data.optBoolean("learn",true), data.optBoolean("freshReleases",false))
+        }
+    }
+}
+
+internal fun MusicStore.wavePrefs(): WavePreferences {
+    val uid = profile.value?.uid ?: return WavePreferences()
+    return optional { WavePreferences.read(preferences.getString("tuning:${digest(uid)}", "{}") ?: "{}") } ?: WavePreferences()
+}
+
+internal fun MusicStore.saveWavePrefs(settings: WavePreferences) {
+    val uid = profile.value?.uid ?: return
+    preferences.edit().putString("tuning:${digest(uid)}",settings.encode()).apply()
+}
+
+internal suspend fun MusicStore.tuneWave(batch: List<Track>, recent: List<Track>, learning: WaveLearning): List<Track> {
+    val uid = profile.value?.uid ?: return batch
+    val settings = wavePrefs()
+    val diversity = preferences.getStringSet("waveSettings",emptySet()).orEmpty()
+    val tuned = withContext(Dispatchers.IO) {
+        val played = if (settings.enabled && settings.spacing) {
+            val twoDays = System.currentTimeMillis()/1000L - 48*3600
+            optional { listening.recentTrackTimestamps(uid,120).filterValues { it >= twoDays }.keys }.orEmpty()
+        } else emptySet()
+        val (avoid,avoidGenres) = waveTaste.sessionRepelled()
+        val favorites = (waveTaste.likedArtists().take(32) + savedCards.value.filter { it.startsWith("ARTIST::") }
+            .map { it.removePrefix("ARTIST::") }).toSet()
+        WaveTuning.rank(batch,recent,settings,likes.value,dislikes.value,played,favorites,avoid,avoidGenres,
+            diversity.contains("settingDiversity:discover"),diversity.contains("settingDiversity:favorite"),learning.skipped,learning::score)
+    }
+    if (uid != profile.value?.uid) throw MusicError("Аккаунт сменился")
+    return tuned
+}
+
+internal object WaveTuning {
+    // Only explicit positive metadata counts. Never classify by name, lyrics or audio style.
+    fun isMarked(item: JSONObject): Boolean {
+        if (listOf("markedAi","isAiGenerated","isAIGenerated","aiGenerated","generatedByAi","isGeneratedByAi")
+                .any { item.optBoolean(it,false) }) return true
+        val types = listOf("aiContentType","aiContent","aiGenerationType").mapNotNull { item.text(it) } +
+            listOfNotNull(item.optJSONObject("aiContent")?.text("type"))
+        return types.any { it.uppercase(Locale.ROOT) in setOf("AI_GENERATED","GENERATED","PARTIALLY_GENERATED",
+            "POSSIBLY_GENERATED","AI_ASSISTED","FULLY_GENERATED","PARTIAL_AI","FULL_AI") }
+    }
+
+    private fun artistKeys(track: Track) = track.artists.flatMap { artist ->
+        listOfNotNull(artist.id.takeIf(String::isNotBlank),artist.title.trim().lowercase(Locale.ROOT)
+            .takeIf(String::isNotBlank)?.let { "name:$it" })
+    }.toSet()
+
+    fun rank(
+        batch: List<Track>, recent: List<Track>, prefs: WavePreferences,
+        likes: Set<String> = emptySet(), dislikes: Set<String> = emptySet(), played: Set<String> = emptySet(),
+        favorites: Set<String> = emptySet(), avoid: Set<String> = emptySet(), avoidGenres: Set<String> = emptySet(),
+        discover: Boolean = false, familiar: Boolean = false,
+        skipped: Set<String> = emptySet(), affinity: (Track) -> Double = { 0.0 },
+        year: Int = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR),
+    ): List<Track> {
+        val eligible = batch.filterNot {
+            it.unavailable || it.id in dislikes || (it.markedAi && prefs.skipAi) ||
+                (prefs.enabled && prefs.learn && it.id in skipped)
+        }
+        if (!prefs.enabled || eligible.size <= 1) return eligible
+        val choices = eligible.distinctBy { it.id }
+        val focus = prefs.examples.flatMap(::artistKeys).toSet()
+        val related = prefs.examples.flatMap { it.similarArtists }.toSet()
+        val genres = prefs.examples.flatMap { it.genres }.toSet()
+        val seen = recent.takeLast(32).map { it.id }.toSet()
+        val fresh = choices.filterNot { it.id in seen }
+        // Keep the station alive if all candidates are repeats. Limit greedy passes to the first 48.
+        val pool = if (prefs.spacing && fresh.size >= 2) fresh else choices
+        val lastArtists = recent.takeLast(3).map(::artistKeys).toMutableList()
+        data class Pick(val track: Track, val artists: Set<String>, val base: Double)
+        val remaining = pool.take(48).mapIndexed { index,t ->
+            val artists = artistKeys(t)
+            var score = -index * .42
+            if (prefs.learn) score += affinity(t).coerceIn(-6.0, 6.0)
+            if (prefs.freshReleases && t.year != null && t.year in 1900..year) {
+                score += when (year - t.year) {
+                    0, 1 -> 3.0
+                    2, 3 -> 1.5
+                    in 4..6 -> 0.0
+                    else -> -1.5
+                }
+            }
+            if (artists.any { it in focus }) score += 5.5
+            else if (artists.any { it in related } || t.similarArtists.any { it in focus }) score += 2.7
+            if (t.genres.any { it in genres }) score += 1.8
+            if (artists.any { it in favorites }) score += if (discover) .25 else 1.25
+            if (t.id in likes) score += when { discover -> -2.0; familiar -> 3.0; else -> 1.0 }
+            if (prefs.spacing && (t.id in played || t.id in seen)) score -= if (familiar) 3.0 else 8.0
+            if (artists.any { it in avoid }) score -= 7.0
+            if (t.genres.any { it in avoidGenres }) score -= 2.5
+            Pick(t, artists, score)
+        }.toMutableList()
+        return buildList {
+            while (remaining.isNotEmpty()) {
+                val best = remaining.maxBy { pick ->
+                    val repeat = if (prefs.spacing) lastArtists.indexOfLast { a -> a.any { it in pick.artists } } else -1
+                    pick.base - if (repeat < 0) 0.0 else when (lastArtists.size - repeat) {
+                        1 -> 12.0; 2 -> 6.0; else -> 3.0
+                    }
+                }
+                add(best.track)
+                remaining.remove(best)
+                lastArtists.add(best.artists)
+                if (lastArtists.size > 3) lastArtists.removeAt(0)
+            }
+            addAll(pool.drop(48))
+        }
+    }
+}
+
+internal fun albumShelves(personal: List<Shelf>, trends: List<Shelf>, releases: List<Card>): List<Shelf> {
+    fun group(title: String): Int = when {
+        title.contains("альбом",true) && title.contains("месяц",true) -> 1
+        title.contains("новые альбом",true) -> 2
+        else -> 0
+    }
+    val all = personal + trends
+    val month = all.firstOrNull { group(it.title) == 1 && it.cards.isNotEmpty() }
+    val fresh = (all.filter { group(it.title) == 2 }.flatMap { it.cards } + releases)
+        .filter { it.kind == Kind.ALBUM && !it.isPodcast && it.releaseType != "single" }.distinctBy { it.key }
+    return buildList {
+        if (fresh.isNotEmpty()) add(Shelf("Новые альбомы",fresh))
+        if (month != null) add(month)
+        addAll(personal.filterNot { (group(it.title)==1 && month!=null) || (group(it.title)==2 && fresh.isNotEmpty()) })
+    }
+}

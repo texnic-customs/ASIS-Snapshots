@@ -1,0 +1,85 @@
+package music.tune.android
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+internal data class AppUpdate(val version: String, val downloadUrl: String, val notes: String,
+                              val code: Int, val sha256: String, val size: Long)
+
+internal object AppUpdates {
+    private const val ENDPOINT = "https://api.github.com/repos/texnic-customs/ASIS/releases/latest"
+    private const val MAX_FEED_BYTES = 192L * 1024
+    private val marker = Regex("""(?m)^<!-- asis:([A-Za-z0-9._]+):([1-9][0-9]{0,8}) -->[ \t]*$""")
+    private val http by lazy {
+        OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+            .connectTimeout(6, TimeUnit.SECONDS).callTimeout(12, TimeUnit.SECONDS).build()
+    }
+    private data class Cached(val etag: String, val release: AppUpdate?)
+    @Volatile private var last: Cached? = null
+    val configured get() = BuildConfig.UPDATE_FEED_URL == ENDPOINT
+
+    suspend fun check(): AppUpdate? = withContext(Dispatchers.IO) {
+        if (!configured) throw invalidFeed()
+        val previous = last
+        val request = Request.Builder().url(ENDPOINT)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "ASIS-Android-Updater")
+            .apply { previous?.let { header("If-None-Match", it.etag) } }.build()
+        try {
+            http.newCall(request).execute().use { response ->
+                when (response.code) {
+                    304 -> if (previous != null) return@withContext previous.release else throw invalidFeed()
+                    403, 429 -> throw MusicError("GitHub ограничил запросы. Попробуйте позже.")
+                    404 -> throw MusicError("Публичных выпусков ASIS пока нет или репозиторий недоступен.")
+                    200 -> Unit
+                    else -> throw invalidFeed()
+                }
+                val source = response.body?.source() ?: throw invalidFeed()
+                if (source.request(MAX_FEED_BYTES + 1)) throw invalidFeed()
+                val value = parse(JSONObject(source.readUtf8()), BuildConfig.APPLICATION_ID, BuildConfig.VERSION_CODE)
+                last = response.header("ETag")?.takeIf { it.length in 1..160 }?.let { Cached(it, value) }
+                value
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: MusicError) { throw e }
+        catch (_: Exception) { throw MusicError("Не удалось проверить обновления ASIS. Проверьте сеть.") }
+    }
+
+    /** Only the exact APK published with a stable release is eligible. GitHub's
+     * digest is checked again after download, and Android verifies the signer. */
+    fun parse(feed: JSONObject, applicationId: String, installedVersionCode: Int): AppUpdate? {
+        if (feed.opt("draft") != false || feed.opt("prerelease") != false) return null
+        val tag = feed.opt("tag_name") as? String ?: throw invalidFeed()
+        if (!tag.matches(Regex("""v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}"""))) throw invalidFeed()
+        val version = tag.drop(1)
+        val body = (feed.opt("body") as? String)?.replace("\r\n","\n") ?: throw invalidFeed()
+        val info = marker.findAll(body).singleOrNull() ?: throw invalidFeed()
+        if (info.groupValues[1] != applicationId) throw invalidFeed()
+        val code = info.groupValues[2].toIntOrNull() ?: throw invalidFeed()
+        if (code <= installedVersionCode) return null
+        val assets = feed.optJSONArray("assets") ?: throw invalidFeed()
+        val apk = (0 until assets.length()).mapNotNull { assets.optJSONObject(it) }
+            .singleOrNull { it.optString("name") == "ASIS-$version.apk" } ?: throw invalidFeed()
+        if (apk.optString("state") != "uploaded") throw invalidFeed()
+        val size = when (val number = apk.opt("size")) {
+            is Int -> number.toLong()
+            is Long -> number
+            else -> throw invalidFeed()
+        }
+        val digest = apk.optString("digest")
+        if (!digest.startsWith("sha256:")) throw invalidFeed()
+        val notes = marker.replace(body, "").lineSequence()
+            .map { it.trim().trimStart('#','*',' ').replace("**","") }
+            .filter { it.isNotBlank() && !it.startsWith("ASIS ") && !it.contains("://") }
+            .take(6).joinToString("\n").take(640)
+        return AppUpdate(version, apk.optString("browser_download_url"), notes, code, digest.drop(7), size)
+            .takeIf(UpdateInstaller::allowed) ?: throw invalidFeed()
+    }
+
+    private fun invalidFeed() = MusicError("Не удалось подтвердить данные выпуска ASIS на GitHub.")
+}

@@ -1,0 +1,331 @@
+package music.tune.android
+
+import android.content.Context
+import android.net.Uri
+import android.media.MediaMetadataRetriever
+import android.provider.OpenableColumns
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import java.io.File
+import java.util.Locale
+import java.util.UUID
+
+/** Keep public track IDs for replacements so likes, recommendations and album links still work. */
+internal object PersonalSongs {
+    fun imported(id: String) = personalId(id) && !bundled(id)
+    fun privateAlbum(id: String) = id.toLongOrNull()?.let { it in 8_000_000_000L..8_999_999_999L } == true
+    fun privateArtist(id: String) = id.toLongOrNull()?.let { it in 800_000_000L..899_999_999L } == true
+    const val NOW = "810000000000001"
+    const val LONDON = "132069094"
+    const val CIRCUS = "118841478"
+    val now = Track(NOW, "СЕЙЧАС", listOf(Card(Kind.ARTIST, "10213190", "NEWLIGHTCHILD")),
+        cover = "tune-cover:personal-now", duration = 99210L, album = Card(Kind.ALBUM, "26642964", "IN MY DNA"), explicit = true,
+        originalAvailable = false, alternate = true, year = 2023)
+    val london = Track(LONDON, "4 am in London", listOf(Card(Kind.ARTIST, "4841426", "T-Fest")),
+        cover = "tune-cover:personal-london", duration = 180980L, album = Card(Kind.ALBUM, "41355581", "4 am in London"), explicit = true,
+        originalAvailable = true, alternate = true, year = 2024)
+    val circus = Track(CIRCUS, "na Circus", listOf(
+        Card(Kind.ARTIST, "12666124", "FRIENDLY THUG 52 NGG"),
+        Card(Kind.ARTIST, "3246342", "Скриптонит")),
+        cover = "music-avatars.music.yandex.net/get-music-content/17655650/fe410a6f.a.28026987-4/%%",
+        duration = 191_548L, album = Card(Kind.ALBUM, "28026987", "Cristoforo Colombo"),
+        explicit = true, originalAvailable = true, alternate = true, year = 2023)
+    private val recordings = listOf(now to "now.mp3", london to "london.mp3", circus to "circus.mp3")
+        .associateBy { it.first.id }
+    val tracks = recordings.values.map { it.first }
+    fun bundled(id: String) = id in recordings
+    fun track(id: String) = recordings[id]?.first
+    fun asset(id: String) = recordings[id]?.second
+    fun personalId(id: String) = id == NOW || id.length == 15 && (id.startsWith("82") || id.startsWith("83"))
+    private val separators = Regex("[^\\p{L}\\p{N}]")
+    private fun key(s: String) = s.lowercase(Locale.ROOT).replace('ё','е').replace(separators,"")
+    fun search(tracks: List<Track>, text: String): List<Track> {
+        val q = key(text)
+        if (q.isEmpty()) return emptyList()
+        val terms = text.split(Regex("\\s+")).map(::key).filter(String::isNotEmpty)
+        return tracks.filter {
+            val title = key(it.title)
+            val artist = key(it.artistText)
+            val album = key(it.album?.title.orEmpty())
+            val aliases = when (it.id) {
+                NOW -> listOf("newlightchild","неончайлд","ньюлайтчайлд","неолайтчайлд","neonchild","ньюлайтчилд")
+                LONDON -> listOf("4утравлондоне","четыреутравлондоне","тфест")
+                CIRCUS -> listOf("нациркус","насиркус","нацирк","френдлитаг","skryptonite","scriptonite")
+                else -> emptyList()
+            }
+            q == it.id || q == title || q == artist || (q.length >= 2 && ((artist+title).contains(q) || (title+artist).contains(q) ||
+                terms.all { part -> title.contains(part) || artist.contains(part) || album.contains(part) || aliases.any { a -> a.contains(part) } }))
+        }.sortedByDescending { key(it.title) == q }
+    }
+}
+
+internal class PersonalMusic(private val store: MusicStore) {
+    private val context: Context get() = store.context
+    private fun key(uid: String) = "private-tracks-v1:" + digest(uid)
+    private val updates = Mutex()
+    private val archive = PersonalArchive(
+        File(context.noBackupFilesDir, "personal"), File(context.cacheDir, "personal"),
+        context.assets.list("").orEmpty().toSet()
+    ) { name -> context.assets.open(name) }
+
+    fun hasBundled(id: String) = PersonalSongs.asset(id)?.let(archive::available) == true
+    private fun included() = PersonalSongs.tracks.filter { hasBundled(it.id) }
+    private data class Snapshot(val uid: String, val raw: String, val tracks: List<Track>) {
+        val byId by lazy { tracks.associateBy { it.id } }
+    }
+    @Volatile private var latest: Snapshot? = null
+    private fun read(uid: String): Snapshot {
+        val raw = store.preferences.getString(key(uid), "[]").orEmpty()
+        latest?.takeIf { it.uid == uid && it.raw == raw }?.let { return it }
+        val tracks = JSONArray(raw).objects().mapNotNull { Track.parse(it) }.filter { PersonalSongs.imported(it.id) }
+        return Snapshot(uid, raw, tracks).also { latest = it }
+    }
+    fun mine(): List<Track> = store.profile.value?.uid?.let { optional { read(it).tracks } }.orEmpty()
+    fun all() = included() + mine()
+    fun waveTracks() = included().filter { it.id == PersonalSongs.NOW } + mine()
+    fun search(text: String) = SearchAliases.personal(all(), text)
+
+    fun cards() = mine().asSequence().flatMap { it.artists + listOfNotNull(it.album) }
+        .filter { it.id.isNotBlank() }.distinctBy { it.key }
+    fun localCards(text: String): List<Card> {
+        val query = creditKey(text)
+        if (query.isBlank()) return emptyList()
+        return cards().filter { SearchAliases.matchesCard(it, text) || creditKey(it.title).contains(query) }
+            .sortedByDescending { creditKey(it.title) == query }.take(60).toList()
+    }
+    fun localPage(card: Card): MusicPage? {
+        val tracks = when {
+            card.kind == Kind.ALBUM && PersonalSongs.privateAlbum(card.id) -> mine().filter { it.album?.id == card.id }
+            card.kind == Kind.ARTIST && PersonalSongs.privateArtist(card.id) -> byArtist(card.id)
+            else -> return null
+        }
+        if (tracks.isEmpty()) throw MusicError("Записей на этом устройстве больше нет", 404)
+        val albums = tracks.mapNotNull { it.album }.distinctBy { it.id }
+        val shelves = if (card.kind == Kind.ARTIST && albums.isNotEmpty()) listOf(Shelf("Альбомы", albums)) else emptyList()
+        return MusicPage(card.copy(trackCount = tracks.size), tracks, shelves)
+    }
+    fun byId(id: String): Track? = when {
+        hasBundled(id) -> PersonalSongs.track(id)
+        PersonalSongs.personalId(id) -> store.profile.value?.uid?.let { optional { read(it).byId[id] } }
+        else -> null
+    }
+    fun byArtist(id: String, title: String? = null): List<Track> =
+        if (id.isEmpty()) emptyList() else all().filter { t -> t.artists.any {
+            it.id == id || (it.id.isEmpty() && !title.isNullOrBlank() && it.title.equals(title,ignoreCase=true))
+        } }
+    private class TooLarge : Exception()
+    private data class Preview(val track: Track, val bytes: Long)
+
+    private fun inspect(uri: Uri): Preview {
+        if (uri.scheme != "content") throw MusicError("Выберите аудиофайл на телефоне")
+        val resolver = context.contentResolver
+        val r = MediaMetadataRetriever()
+        try {
+            val bytes = resolver.openFileDescriptor(uri, "r")?.use { fd ->
+                val length = fd.statSize
+                if (!ImportLimits.validSize(length)) throw TooLarge()
+                r.setDataSource(fd.fileDescriptor)
+                length
+            } ?: throw MusicError("Не удалось открыть файл")
+            fun field(key: Int) = r.extractMetadata(key)
+            val ms = field(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            if (ms <= 0L || field(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) != "yes" ||
+                field(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes") throw MusicError("Нужен аудиофайл")
+            val title = field(MediaMetadataRetriever.METADATA_KEY_TITLE)
+            val artist = field(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+            val name = if (!title.isNullOrBlank() && !artist.isNullOrBlank()) null else optional {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                }
+            }
+            val tags = LocalAudioTags.parse(name, title, artist,
+                field(MediaMetadataRetriever.METADATA_KEY_ALBUM), field(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST),
+                ms, field(MediaMetadataRetriever.METADATA_KEY_YEAR))
+            val id = 820_000_000_000_000L + Math.floorMod(UUID.randomUUID().leastSignificantBits, 10_000_000_000_000L)
+            val track = Track(id.toString(), tags.title, listOf(Card(Kind.ARTIST, "", tags.artist)),
+                album = tags.album.takeIf(String::isNotBlank)?.let { Card(Kind.ALBUM, "", it, tags.albumArtist) },
+                duration = tags.duration, originalAvailable = false, alternate = true, year = tags.year)
+            return Preview(track, bytes)
+        } finally {
+            r.release()
+        }
+    }
+
+    fun preview(uri: Uri): Track = try {
+        inspect(uri).track
+    } catch (_: TooLarge) {
+        throw MusicError("Нужен непустой аудиофайл до 300 МБ")
+    }
+
+    // Use only credits already present on the device. Avoid one network lookup
+    // per file and avoid uploading private artist names, album tags or titles.
+    private fun knownArtists(existing: List<Track>): LocalArtistIndex {
+        val index = LocalArtistIndex()
+        context.assets.open("catalog.tsv").bufferedReader().useLines { rows ->
+            rows.forEach { row ->
+                val fields = row.split('\t')
+                if (fields.size >= 7) AlternateVersions.bundledEntry(fields).artists.forEach(index::note)
+            }
+        }
+        included().forEach(index::include)
+        store.files.downloaded().forEach(index::include)
+        existing.forEach(index::include)
+        return index
+    }
+
+    private fun checkUser(uid: String) {
+        if (store.profile.value?.uid != uid) throw MusicError("Аккаунт сменился")
+    }
+
+    suspend fun add(track: Track, uri: Uri) {
+        val uid = store.requireUser().uid
+        if (uri.scheme != "content") throw MusicError("Выберите аудиофайл на телефоне")
+        check(PersonalSongs.imported(track.id))
+        updates.withLock {
+            withContext(Dispatchers.IO) {
+                checkUser(uid)
+                val previous = read(uid).tracks
+                val enriched = knownArtists(previous).assign(track)
+                val size = context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
+                    ?: throw MusicError("Не удалось открыть аудиофайл")
+                if (!ImportLimits.canCopy(context.filesDir.usableSpace, size)) throw MusicError("Не хватает места для аудио")
+                withContext(NonCancellable) {
+                    checkUser(uid)
+                    store.files.replace(enriched, uri)
+                    persist(uid, listOf(enriched) + previous.filterNot { it.id == enriched.id })
+                }
+            }
+        }
+    }
+
+    /** Caller can update progress on its own dispatcher. Metadata probing and
+     * validated, atomic audio copies are sequential I/O with bounded memory. */
+    suspend fun importBatch(uris: List<Uri>, progress: ((Int, Int) -> Unit)? = null): PersonalImportReport {
+        val uid = store.requireUser().uid
+        val batch = uris.take(ImportLimits.batch)
+        val caller = currentCoroutineContext().minusKey(kotlinx.coroutines.Job)
+        return updates.withLock {
+            withContext(Dispatchers.IO) {
+                checkUser(uid)
+                val previous = read(uid).tracks
+                val credits = knownArtists(previous)
+                val keys = (previous + included()).mapTo(hashSetOf()) { it.personalKey() }
+                val ids = previous.mapTo(hashSetOf()) { it.id }
+                val imported = mutableListOf<Track>()
+                val seen = hashSetOf<Uri>()
+                var duplicates = 0
+                var failed = 0
+                var excess = uris.size - batch.size
+                var noSpace = 0
+                var saved = 0
+                fun checkpoint() {
+                    if (saved == imported.size) return
+                    persist(uid, imported + previous)
+                    saved = imported.size
+                }
+                try {
+                    for ((index, uri) in batch.withIndex()) {
+                        currentCoroutineContext().ensureActive()
+                        checkUser(uid)
+                        if (!seen.add(uri)) duplicates++ else try {
+                            val sample = inspect(uri)
+                            val track = credits.assign(sample.track)
+                            val key = track.personalKey()
+                            when {
+                                track.title.isBlank() -> failed++
+                                key in keys -> duplicates++
+                                track.id in ids -> failed++
+                                !ImportLimits.canCopy(context.filesDir.usableSpace, sample.bytes) -> noSpace++
+                                else -> {
+                                    currentCoroutineContext().ensureActive()
+                                    withContext(NonCancellable) {
+                                        checkUser(uid)
+                                        store.files.replace(track, uri)
+                                        imported += track
+                                        ids += track.id
+                                        keys += key
+                                    }
+                                }
+                            }
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (_: TooLarge) {
+                            excess++
+                        } catch (_: Exception) {
+                            checkUser(uid)
+                            failed++
+                        }
+                        if (imported.size - saved >= 16) checkpoint()
+                        if (progress != null) withContext(caller) { progress(index + 1, batch.size) }
+                    }
+                } finally {
+                    checkpoint()
+                }
+                PersonalImportReport(imported.size, duplicates, failed, excess, noSpace)
+            }
+        }
+    }
+
+    suspend fun remove(track: Track) {
+        val uid = store.requireUser().uid
+        if (!PersonalSongs.imported(track.id)) return
+        updates.withLock {
+            withContext(Dispatchers.IO + NonCancellable) {
+                checkUser(uid)
+                val keep = read(uid).tracks.filterNot { it.id == track.id }
+                store.files.removeReplacement(track)
+                persist(uid, keep)
+            }
+        }
+    }
+
+    private fun persist(uid: String, tracks: List<Track>) {
+        val raw = JSONArray(tracks.map(Track::stored)).toString()
+        store.preferences.edit().putString(key(uid), raw).apply()
+        latest = Snapshot(uid, raw, tracks)
+    }
+
+    fun bundledFile(id: String): File? = PersonalSongs.asset(id)?.let(archive::file)
+
+    /** Cache only the small embedded images. Never pass private filesystem paths
+     * to other apps, or send an audio file to an artwork service. */
+    @Volatile private var covers: Map<String, File> = emptyMap()
+    fun preservedCover(cover: String?): File? = cover?.let(covers::get)
+
+    suspend fun prepareForUpdate(): Boolean = withContext(Dispatchers.IO) {
+        val complete = archive.preserve()
+        covers = included().mapNotNull { track ->
+            val key = track.cover ?: return@mapNotNull null
+            val file = bundledFile(track.id) ?: return@mapNotNull null
+            val picture = optional { extractPicture(file) } ?: return@mapNotNull null
+            key to picture
+        }.toMap()
+        complete
+    }
+
+    private fun extractPicture(audio: File): File? {
+        val cover = File(audio.parentFile, audio.nameWithoutExtension + ".jpg")
+        if (cover.isFile && cover.length() > 0) return cover
+        val reader = MediaMetadataRetriever()
+        val image = try {
+            reader.setDataSource(audio.absolutePath)
+            reader.embeddedPicture?.takeIf { it.size in 1..256_000 } ?: return null
+        } finally {
+            reader.release()
+        }
+        val tmp = File.createTempFile("cover-", ".part", audio.parentFile)
+        return try {
+            tmp.writeBytes(image)
+            if (tmp.renameTo(cover)) cover else null
+        } finally {
+            tmp.delete()
+        }
+    }
+}

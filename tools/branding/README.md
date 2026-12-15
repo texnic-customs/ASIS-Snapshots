@@ -1,0 +1,1 @@
+В res/font уже находятся готовые шрифты. Для генерации установите fonttools. Сохраните рядом с fonts.py переменные версии [Unbounded](https://github.com/google/fonts/tree/main/ofl/unbounded) и [Onest](https://github.com/google/fonts/tree/main/ofl/onest) под именами Unbounded.ttf, Onest.ttf и их лицензии Unbounded-OFL.txt, Onest-OFL.txt. Запустите python tools/branding/fonts.py.

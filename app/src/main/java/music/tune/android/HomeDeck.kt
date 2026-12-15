@@ -1,0 +1,186 @@
+package music.tune.android
+
+import android.annotation.SuppressLint
+import android.graphics.Color
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+import android.view.animation.DecelerateInterpolator
+import android.widget.FrameLayout
+import kotlin.math.abs
+import kotlin.math.min
+
+/** The cover and both lines travel together. The persistent mini-player owns transport. */
+@SuppressLint("ViewConstructor")
+internal class HomeDeck(
+    private val activity: MainActivity,
+    private val spec: HomeGeometry,
+    launch: () -> Unit,
+    open: () -> Unit
+): FrameLayout(activity) {
+    private val ui = activity.ui
+    val signal = SignalArt(activity)
+    private val compact = spec.compact
+    private val head = spec.head
+    private val gap = spec.gap
+    private val artistHeight = spec.artistHeight
+    private val titleHeight = spec.titleHeight
+    private val space = spec.space
+    private val side = spec.side
+    private val at = spec.coverTop
+    private val face = ui.art(null,600,corner=7,tone={ tone -> signal.coverTone(tone) }).apply {
+        background = ui.shape(ui.palette.lifted, if(compact) 10 else 14)
+        clipToOutline = true
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
+        contentDescription = "Открыть плеер"
+        isFocusable = true
+        setOnClickListener { open() }
+        pressFeedback(.97f)
+    }
+    private val name = ui.text("",32,ui.palette.text,true).apply {
+        typeface = ui.display
+        letterSpacing = -.014f
+        gravity = Gravity.CENTER
+        setPadding(ui.dp(5),0,ui.dp(5),0)
+        setAutoSizeTextTypeUniformWithConfiguration(11,if(compact) 27 else 36,1,TypedValue.COMPLEX_UNIT_SP)
+        setOnClickListener { track?.let(activity::openTrackArtist) }
+        pressFeedback(.985f)
+    }
+    private val title = ui.line("",16,ui.palette.muted,true).apply {
+        gravity = Gravity.CENTER
+        setAutoSizeTextTypeUniformWithConfiguration(12,if(compact) 16 else 18,1,TypedValue.COMPLEX_UNIT_SP)
+        setOnClickListener { open() }
+        isFocusable = true
+    }
+    private val song = FrameLayout(context).apply {
+        visibility = GONE
+        fun place(v:View,y:Int,w:Int,h:Int) {
+            addView(v,LayoutParams(ui.dp(w),ui.dp(h),Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                topMargin=ui.dp(y)
+            })
+        }
+        val textStart = at+side+gap
+        place(face,at,side,side)
+        place(name,textStart,space,artistHeight)
+        place(title,textStart+artistHeight+2,space,titleHeight)
+    }
+    private val idle = FrameLayout(context).apply {
+        val button = ((spec.stage-head)*.43f).toInt().coerceIn(74,112)
+        val stack = ui.column().apply {
+            gravity = Gravity.CENTER
+            addView(ui.icon(Symbol.PLAY,"Включить Мою волну", Color.BLACK,launch).apply {
+                iconSize = button*44/100
+                background = ui.touch(ui.palette.accent,button)
+            },android.widget.LinearLayout.LayoutParams(ui.dp(button),ui.dp(button)))
+            addView(ui.text("Моя волна", if (compact) 20 else 24, ui.palette.text, true).apply {
+                typeface = ui.display
+                gravity = Gravity.CENTER
+                letterSpacing = -.018f
+                setPadding(0, ui.dp(if (compact) 9 else 13), 0, 0)
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+                setOnClickListener { launch() }
+            })
+        }
+        addView(stack, LayoutParams(-1, -2, Gravity.CENTER))
+    }
+    private var track:Track? = null
+    private var go = 0
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private var startX = 0f
+    private var startY = 0f
+    private var downTime = 0L
+    private var dragging = false
+    private var ignore = false
+
+    init {
+        addView(signal,LayoutParams(-1,-1))
+        addView(idle,LayoutParams(-1,-1).apply { topMargin=ui.dp(head-8) })
+        addView(song,LayoutParams(-1,-1))
+    }
+
+    fun bind(item:Track?) {
+        val changed = item?.id != track?.id
+        if (changed && dragging) { dragging=false; ignore=true }
+        track = item
+        idle.visibility = if(item==null) VISIBLE else GONE
+        song.visibility = if(item!=null) VISIBLE else GONE
+        if (item == null) {
+            if (changed) face.bind(null,600)
+            signal.coverTone(null)
+            return
+        }
+        val artists = item.artistText.ifBlank { item.album?.subtitle.orEmpty().ifBlank { "Исполнитель неизвестен" } }
+        if (name.text != artists) {
+            name.maxLines = if (artists.length>23 && ' ' in artists) 2 else 1
+            name.text = artists
+        }
+        name.isClickable = item.artists.any { it.id.isNotBlank() }
+        name.isFocusable = name.isClickable
+        title.text = item.title + if(item.explicit) "  Ⓔ" else ""
+        face.bind(item.cover,600)
+        if (changed) {
+            if (activity.playbackMotion.enabled && isShown) move(go * width * .19f)
+            settle()
+            go = 0
+        }
+    }
+
+    private fun move(delta:Float) {
+        face.translationX=delta
+        name.translationX=delta*.8f
+        title.translationX=delta*.8f
+    }
+
+    private fun settle() {
+        for (v in arrayOf(face,name,title)) {
+            v.animate().cancel()
+            if (!activity.playbackMotion.enabled || !isShown) v.translationX=0f
+            else v.animate().translationX(0f).setDuration(208).setInterpolator(DecelerateInterpolator()).start()
+        }
+    }
+    override fun onInterceptTouchEvent(e:MotionEvent): Boolean {
+        if (e.actionMasked==MotionEvent.ACTION_DOWN) {
+            startX=e.x
+            startY=e.y
+            downTime=e.eventTime
+            dragging=false
+            ignore=track==null || startY<ui.dp(head)
+        }
+        if (ignore) return false
+        if (e.pointerCount>1) { ignore=true; return false }
+        if (e.actionMasked==MotionEvent.ACTION_MOVE) {
+            val dx=abs(e.x-startX)
+            val dy=abs(e.y-startY)
+            if(dy>slop && dy>dx) { ignore=true; return false }
+            if(dx>slop && dx>dy*1.25f) {
+                dragging=true
+                parent.requestDisallowInterceptTouchEvent(true)
+                for(v in arrayOf(face,name,title)) v.animate().cancel()
+                return true
+            }
+        }
+        return dragging
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e:MotionEvent):Boolean {
+        if (!dragging) return super.onTouchEvent(e)
+        val delta=e.x-startX
+        when(e.actionMasked) {
+            MotionEvent.ACTION_MOVE -> if(activity.playbackMotion.enabled) move(delta*.61f)
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> {
+                dragging=false
+                parent.requestDisallowInterceptTouchEvent(false)
+                val velocity=delta*1000f/(e.eventTime-downTime).coerceAtLeast(1L)
+                go=if(e.actionMasked==MotionEvent.ACTION_UP)
+                    MiniSwipe.direction(delta,velocity,width.toFloat(),slop,resources.displayMetrics.density)
+                else 0
+                settle()
+                if(go>0) activity.next() else if(go<0) activity.previousTrack()
+            }
+        }
+        return true
+    }
+}

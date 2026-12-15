@@ -1,0 +1,42 @@
+package music.tune.android
+
+/**
+ * Use the current window, not the physical panel. The same Fold may host a
+ * portrait player, a landscape player, or just half of a split-screen window.
+ */
+internal data class PlayerGeometry(val widthDp: Int, val heightDp: Int, val panelHidden: Boolean = false) {
+    companion object {
+        const val SIDE_HIDDEN = "player.fold.sideHidden"
+    }
+
+    val supportsSidePanel = widthDp >= 616 && heightDp >= 500
+    val sidePanel = supportsSidePanel && !panelHidden
+    val tallPhone = !sidePanel && heightDp >= 730 && 100L * heightDp >= 192L * widthDp
+    val sideBySide = !sidePanel && widthDp >= 470 && widthDp * 10 >= heightDp * 11
+    val controlsWidth = when {
+        sidePanel -> widthDp / 2
+        sideBySide -> maxOf(286, widthDp / 2)
+        else -> widthDp
+    }
+    val inset = when {
+        controlsWidth < 305 -> 10
+        controlsWidth < 354 -> 14
+        controlsWidth < 400 -> 20
+        else -> 24
+    }
+    val short = heightDp < 636 || sideBySide
+    val compact = short || controlsWidth < 342
+    val playDiameter = when {
+        controlsWidth < 305 -> 54
+        tallPhone && widthDp >= 360 -> 74
+        compact -> 60
+        else -> 68
+    }
+    val typeSize = when {
+        tallPhone && widthDp >= 380 -> 26
+        compact -> 21
+        controlsWidth < 376 -> 23
+        else -> 25
+    }
+    val layoutMode get() = listOf(supportsSidePanel,sidePanel,sideBySide,tallPhone,short,compact,inset,playDiameter,typeSize)
+}

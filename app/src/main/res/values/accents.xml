@@ -1,0 +1,22 @@
+<resources>
+    <style name="AccentGold"><item name="android:colorAccent">#FFDB37</item></style>
+    <style name="PaperGold"><item name="android:colorAccent">#87741D</item></style>
+    <style name="AccentPink"><item name="android:colorAccent">#FF2885</item></style>
+    <style name="PaperPink"><item name="android:colorAccent">#DB2272</item></style>
+    <style name="AccentBerry"><item name="android:colorAccent">#FF5067</item></style>
+    <style name="PaperBerry"><item name="android:colorAccent">#CF4154</item></style>
+    <style name="AccentOrange"><item name="android:colorAccent">#FF983F</item></style>
+    <style name="PaperOrange"><item name="android:colorAccent">#A76429</item></style>
+    <style name="AccentLime"><item name="android:colorAccent">#C0F556</item></style>
+    <style name="PaperLime"><item name="android:colorAccent">#637E2C</item></style>
+    <style name="AccentMint"><item name="android:colorAccent">#48E99B</item></style>
+    <style name="PaperMint"><item name="android:colorAccent">#298357</item></style>
+    <style name="AccentIce"><item name="android:colorAccent">#53E1DA</item></style>
+    <style name="PaperIce"><item name="android:colorAccent">#2F7F7B</item></style>
+    <style name="AccentBlue"><item name="android:colorAccent">#68AFFF</item></style>
+    <style name="PaperBlue"><item name="android:colorAccent">#4878AF</item></style>
+    <style name="AccentIris"><item name="android:colorAccent">#BC96FF</item></style>
+    <style name="PaperIris"><item name="android:colorAccent">#8167AF</item></style>
+    <style name="AccentSilver"><item name="android:colorAccent">#F5F5F5</item></style>
+    <style name="PaperSilver"><item name="android:colorAccent">#737373</item></style>
+</resources>

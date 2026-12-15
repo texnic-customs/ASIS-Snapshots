@@ -1,0 +1,51 @@
+package music.tune.android
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class HomeGeometryTest {
+    @Test fun portraitKeepsAllMixesBelowCover() {
+        for ((w, h) in listOf(360 to 586, 412 to 891, 658 to 878, 440 to 585)) {
+            val view = HomeGeometry(w,h,true)
+            assertFalse(view.split)
+            assertEquals(0,view.rail)
+            assertTrue(view.stage <= h-140)
+        }
+    }
+
+    @Test fun sideMixesAreReservedForWideWindowsThatHaveRoom() {
+        for ((w,h) in listOf(585 to 441,878 to 658,960 to 720,1350 to 900)) {
+            val view = HomeGeometry(w,h,true)
+            assertTrue(view.split)
+            assertTrue(view.rail >= 200 && view.rail < w*.4)
+            assertTrue(view.stage <= h-72)
+            assertFalse(HomeGeometry(w,h,false).split)
+        }
+        assertFalse(HomeGeometry(660,310,true).split)
+    }
+
+    @Test fun foldKeepsSpacingAndFullMixesAboveControls() {
+        for ((w,h) in listOf(441 to 585, 585 to 441, 658 to 878, 878 to 658, 720 to 960, 960 to 720)) {
+            for (bottom in listOf(16, 24, 48, 62)) {
+                val g = HomeGeometry(w,h,true,30,bottom)
+                assertTrue(g.book)
+                assertTrue(g.coverTop >= 30 + 48 + 16)
+                assertTrue(g.coverTop + g.side + g.gap + g.artistHeight + 2 + g.titleHeight <= g.stage)
+                assertTrue(g.stage + (if (g.split) 0 else g.rowHeight) <= g.contentBottom)
+                if (g.split) {
+                    assertEquals(g.stage, g.railHeight + g.railTop)
+                    val available = g.railHeight - 42
+                    val rows = homeRailRows(available, 1f)
+                    assertTrue(available / rows >= 62)
+                }
+            }
+        }
+        assertFalse(isBookWindow(412, 891))
+        assertFalse(isBookWindow(360, 586))
+    }
+
+    @Test fun railFitsTypicalFoldSizes() {
+        assertEquals(2,homeRailRows(348, 2.1875f))
+        assertEquals(5,homeRailRows(680, 1.75f))
+    }
+}

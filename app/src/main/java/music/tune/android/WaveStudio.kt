@@ -1,0 +1,183 @@
+package music.tune.android
+
+import android.graphics.Color
+import android.view.Gravity
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.ScrollView
+
+internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Track>, onSearch: () -> Unit, done: (Boolean) -> Unit) {
+    val uid = store.profile.value?.uid ?: return
+    val choices = listOf(
+        "Характер" to listOf("Любимое" to "settingDiversity:favorite", "Открытия" to "settingDiversity:discover", "Хиты" to "settingDiversity:popular"),
+        "Настроение" to listOf("Бодрое" to "settingMoodEnergy:active", "Весёлое" to "settingMoodEnergy:fun",
+            "Спокойное" to "settingMoodEnergy:calm", "Грустное" to "settingMoodEnergy:sad"),
+        "Язык" to listOf("Русский" to "settingLanguage:russian", "Иностранный" to "settingLanguage:not-russian",
+            "Без слов" to "settingLanguage:without-words")
+    )
+    val selected = store.preferences.getStringSet("waveSettings",emptySet()).orEmpty().toMutableSet()
+    var options = store.wavePrefs()
+    var tab = if (calibration) 1 else 0
+    var cleared = false
+    val songs = (options.examples + listOfNotNull(currentTrack()) + recent)
+        .filterNot { it.unavailable || it.isPodcastEpisode }.distinctBy { it.id }.take(24)
+    val shell = ui.column()
+    val sheet = bottomSheet(shell,scrollContent = false)
+    val head = ui.row().apply {
+        setPadding(ui.dp(18),0,ui.dp(6),0)
+        addView(ui.line("Моя волна",23,bold=true),ui.weight())
+        addView(ui.icon(Symbol.CLOSE,"Закрыть") { sheet.dismiss() })
+    }
+    val tabs = ui.row().apply { setPadding(ui.dp(16),0,ui.dp(16),0) }
+    val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
+    val body = ui.column().apply { setPadding(ui.dp(16),0,ui.dp(16),ui.dp(12)) }
+    scroll.addView(body)
+    shell.addView(head,ui.full(52))
+    shell.addView(tabs,ui.full(44))
+    shell.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
+    fun save() {
+        if (store.profile.value?.uid != uid) return
+        store.saveWavePrefs(options)
+        store.preferences.edit().putStringSet("waveSettings",selected.toSet()).apply()
+    }
+    shell.addView(ui.row().apply {
+        setPadding(ui.dp(14),ui.dp(8),ui.dp(14),ui.dp(12))
+        addView(ui.button("Сохранить") {
+            save()
+            sheet.dismiss()
+            done(false)
+        }.apply { background = ui.touch(); setPadding(ui.dp(9),0,ui.dp(9),0) })
+        addView(ui.button("Включить",true) {
+            save()
+            sheet.dismiss()
+            done(true)
+        },LinearLayout.LayoutParams(0,ui.dp(48),1f).apply { marginStart = ui.dp(6) })
+    },ui.full())
+    fun caption(text: String) = ui.text(text,14,ui.palette.muted).apply {
+        setLineSpacing(ui.dp(3).toFloat(),1f)
+        setPadding(0,ui.dp(8),0,ui.dp(6))
+    }
+    fun fill() {
+        val previous = scroll.scrollY
+        tabs.removeAllViews()
+        body.removeAllViews()
+        listOf("Настроение","Калибровка").forEachIndexed { i, label ->
+            tabs.addView(ui.chip(label,i == tab) {
+                tab = i
+                fill()
+                scroll.post { scroll.scrollTo(0,0) }
+            }.apply { setPadding(ui.dp(5),0,ui.dp(5),0) },
+                LinearLayout.LayoutParams(0,ui.dp(39),1f).apply { if (i==1) marginStart=ui.dp(8) })
+        }
+        if (tab == 0) {
+            choices.forEach { (title,group) ->
+                body.addView(ui.text(title,17,bold=true).apply { setPadding(0,ui.dp(14),0,ui.dp(4)) })
+                val columns = if (resources.configuration.screenWidthDp >= 530) group.size else if (group.size==4 ||
+                    resources.configuration.screenWidthDp < 355 || resources.configuration.fontScale>1.13f) 2 else 3
+                group.chunked(columns).forEach { line ->
+                    body.addView(ui.row().apply {
+                        line.forEachIndexed { i,(label,seed) ->
+                            val active = seed in selected
+                            addView(ui.button(label,active) {
+                                if (!selected.remove(seed)) {
+                                    selected.removeAll(group.map { it.second }.toSet())
+                                    selected.add(seed)
+                                }
+                                fill()
+                            }.apply {
+                                textSize = 13f
+                                isSelected = active
+                                setPadding(ui.dp(2),ui.dp(9),ui.dp(2),ui.dp(9))
+                                background = ui.touch(if(active) ui.palette.accent else ui.palette.lifted,7)
+                            },LinearLayout.LayoutParams(0,-2,1f).apply { if (i>0) marginStart = ui.dp(5) })
+                        }
+                    },ui.full().apply { topMargin = ui.dp(5) })
+                }
+            }
+            body.addView(ui.button("Сбросить фильтры") { selected.clear(); fill() }.apply {
+                background = ui.touch()
+                setTextColor(ui.palette.muted)
+            },ui.full())
+        } else {
+            fun option(title: String, active: Boolean, change: ()->Unit) {
+                body.addView(ui.row().apply {
+                    background = ui.touch()
+                    isFocusable = true
+                    minimumHeight = ui.dp(47)
+                    setOnClickListener { change(); fill() }
+                    isSelected = active
+                    contentDescription = title + if (active) ", включено" else ", выключено"
+                    addView(ui.text(title,15,bold=true),ui.weight())
+                    addView(IconView(this@showWaveStudio,if(active) Symbol.CHECK_CIRCLE else Symbol.CIRCLE,
+                        if(active) ui.palette.accentText else ui.palette.muted),LinearLayout.LayoutParams(ui.dp(40),ui.dp(40)))
+                },ui.full())
+            }
+            option("Подбор на телефоне",options.enabled) { options=options.copy(enabled=!options.enabled) }
+            if (options.enabled) {
+                option("Учитывать, как я слушаю",options.learn) { options=options.copy(learn=!options.learn) }
+                if (options.learn) body.addView(caption("Дослушанные треки поднимают выше похожих артистов, их совместные песни и близкие жанры. После раннего пропуска трек не попадёт в новые подборки Моей волны 48 часов."))
+                option("Больше свежих релизов",options.freshReleases) { options=options.copy(freshReleases=!options.freshReleases) }
+                option("Меньше повторов",options.spacing) { options=options.copy(spacing=!options.spacing) }
+            }
+            if (!cleared) body.addView(ui.button("Сбросить обучение") {
+                tuneConfirm("Сбросить обучение?", "Сбросить", "Удалятся сигналы за последние 14 дней на этом устройстве. Ваши лайки и выбранные ориентиры сохранятся.", destructive=true) {
+                    if (store.profile.value?.uid == uid) {
+                        store.clearWaveLearning()
+                        cleared = true
+                        fill()
+                    }
+                }
+            }.apply { background=ui.touch() },ui.full())
+            else body.addView(caption("История обучения очищена"))
+            option("Пропускать ИИ-треки",options.skipAi) { options=options.copy(skipAi=!options.skipAi) }
+            if (options.skipAi) body.addView(caption("Фильтр работает только с известными метками. В настройках можно также включить «Меньше ИИ» для аккаунта."))
+            if (options.enabled) {
+                body.addView(ui.text("Ваши ориентиры · " + options.examples.size + "/$WAVE_HINTS",19,bold=true)
+                    .apply { setPadding(0,ui.dp(12),0,0) })
+                body.addView(caption("Выберите до $WAVE_HINTS треков. В новой выдаче выше окажутся близкие жанры и исполнители. Лайки в Яндексе не изменятся."))
+                songs.forEach { song ->
+                    val active = options.examples.any { it.id == song.id }
+                    body.addView(ui.row().apply {
+                        setPadding(ui.dp(4),ui.dp(6),0,ui.dp(6))
+                        background = ui.touch(if(active) AppAccents.tint(0x19) else Color.TRANSPARENT,6)
+                        isSelected = active
+                        isFocusable = true
+                        pressFeedback(.98f)
+                        addView(ui.art(song.cover,180),LinearLayout.LayoutParams(ui.dp(42),ui.dp(42)))
+                        addView(ui.column().apply {
+                            addView(ui.line(song.title,15,bold=true))
+                            addView(ui.space(3))
+                            addView(ui.line(song.artistText,13,ui.palette.muted))
+                        },ui.weight().apply { marginStart=ui.dp(10) })
+                        addView(IconView(this@showWaveStudio,if (active) Symbol.CHECK_CIRCLE else Symbol.ADD,
+                            if(active) ui.palette.accentText else ui.palette.muted),LinearLayout.LayoutParams(ui.dp(40),ui.dp(42)))
+                        setOnClickListener {
+                            if (!active && options.examples.size >= WAVE_HINTS) {
+                                android.widget.Toast.makeText(context,"Сначала уберите один ориентир",android.widget.Toast.LENGTH_SHORT).show()
+                            } else {
+                                options = options.copy(examples = if (active) options.examples.filterNot { it.id==song.id }
+                                    else options.examples + song)
+                                fill()
+                            }
+                        }
+                    },ui.full())
+                }
+                body.addView(ui.button("Выбрать через поиск") {
+                    save()
+                    sheet.dismiss()
+                    onSearch()
+                    android.widget.Toast.makeText(this,"В меню трека нажмите «В калибровку волны»",android.widget.Toast.LENGTH_LONG).show()
+                },ui.full().apply { topMargin=ui.dp(12) })
+                if(options.examples.isNotEmpty()) body.addView(ui.button("Очистить выбор") {
+                    options = options.copy(examples=emptyList())
+                    fill()
+                }.apply { background=ui.touch() },ui.full())
+            }
+        }
+        scroll.post { scroll.scrollTo(0,previous) }
+    }
+    fill()
+    sheet.show()
+    sheet.window?.setLayout(minOf(resources.displayMetrics.widthPixels,ui.dp(590)),
+        minOf(ui.dp(740),(resources.displayMetrics.heightPixels*.88f).toInt()))
+}

@@ -1,0 +1,44 @@
+package music.tune.android
+
+import kotlin.math.roundToInt
+
+internal fun isBookWindow(w: Int, h: Int) =
+    w >= 416 && h >= 390 && maxOf(w, h) * 10 <= minOf(w, h) * 15
+
+internal fun homeRailRows(heightPx: Int, density: Float): Int =
+    (heightPx / (74f * density)).roundToInt().coerceIn(1, (heightPx / (62f * density)).toInt().coerceIn(1, 9))
+
+internal data class HomeGeometry(
+    val width: Int, val height: Int, val mixes: Boolean,
+    val topInset: Int = 24, val bottomInset: Int = 24,
+) {
+    val book = isBookWindow(width, height)
+    val split = mixes && width >= 552 && height >= 394 && width * 10 >= height * 11
+    val rail = if (split) (width * .37f).toInt().coerceIn(212, 392) else 0
+    // Keep room for the mini-player even before playback, so the first tap doesn't move the list.
+    val contentBottom = height - bottomInset - (if (book) 56 else 64) - 66 - 9
+    val railTop = (topInset + 48).coerceAtLeast(60)
+    val rowHeight = 42 + 4 + when {
+        width >= 600 -> 101
+        width >= 365 -> 97
+        else -> 94
+    }
+    val stage = when {
+        split -> contentBottom.coerceIn(228, 840)
+        book -> (contentBottom - if (mixes) rowHeight else 40).coerceIn(228, 720)
+        height < 530 -> 264
+        width >= 520 -> (height - 324).coerceIn(296, 670)
+        height <= 660 -> (height - 314).coerceIn(264, 350)
+        else -> (height * .599f).toInt().coerceIn(362, 608)
+    }
+    val railHeight = if (split) (stage - railTop).coerceAtLeast(108) else 0
+    val compact = stage < 355
+    val head = if (book) railTop + (if (compact) 18 else 28) else if (compact) 79 else 86
+    val gap = if (compact) 8 else 12
+    val artistHeight = if (compact) 34 else 46
+    val titleHeight = if (compact) 21 else 26
+    val space = minOf(width - rail - 32, 548).coerceAtLeast(92)
+    private val maxCover = stage - head - gap * 2 - artistHeight - titleHeight - 2
+    val side = minOf(maxCover, (space * .73f).toInt(), if (book) 350 else 388).coerceAtLeast(60)
+    val coverTop = head + (maxCover - side).coerceAtLeast(0) / 2
+}
