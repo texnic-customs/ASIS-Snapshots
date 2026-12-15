@@ -422,11 +422,12 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         val shortcut = context.homeStation().settingsShortcut
         source.text = if (shortcut) HOME_LABEL else context.name
         source.visibility = if (source.text.isBlank()) View.GONE else View.VISIBLE
-        if (heading.isClickable != shortcut) {
+        val outlined = shortcut && store.waveTitleOutline
+        if (heading.isClickable != shortcut || (heading.background != null) != outlined) {
             heading.isClickable = shortcut
             heading.isFocusable = shortcut
             heading.tooltipText = if (shortcut) "Настроить Мою волну" else null
-            heading.background = if (shortcut) ui.waveTitleButton(3) else null
+            heading.background = if (outlined) ui.waveTitleButton(3) else null
             heading.setPadding(0, 0, 0, 0)
             heading.requestLayout()
         }

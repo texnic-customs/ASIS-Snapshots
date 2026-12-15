@@ -1379,7 +1379,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 pressFeedback(.97f)
                 isFocusable = true
                 setOnClickListener {
-                    if (!trending && text.toString() == HOME_LABEL && homeReturn?.visibility != View.VISIBLE) {
+                    if (isActivated) {
                         waveSettings()
                         return@setOnClickListener
                     }
@@ -1408,7 +1408,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 override fun onMeasure(w: Int, h: Int) {
                     val inset = if (back.visibility == VISIBLE) ui.dp(36) else 0
                     val lp = heading.layoutParams as FrameLayout.LayoutParams
-                    lp.width = if (heading.background != null) minOf(MeasureSpec.getSize(w), ui.dp(184)) else -1
+                    lp.width = if (heading.isActivated) minOf(MeasureSpec.getSize(w), ui.dp(184)) else -1
                     lp.leftMargin = inset
                     lp.rightMargin = inset
                     super.onMeasure(w, h)
@@ -2093,8 +2093,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
             if (it.text != label) it.text = label
             val hint = if (shortcut) "Настроить Мою волну" else title
             if (it.tooltipText != hint) it.tooltipText = hint
-            if ((it.background != null) != shortcut) {
-                it.background = if (shortcut) ui.waveTitleButton(5) else null
+            val outlined = shortcut && store.waveTitleOutline
+            if (it.isActivated != shortcut || (it.background != null) != outlined) {
+                it.isActivated = shortcut
+                it.background = if (outlined) ui.waveTitleButton(5) else null
                 val pad = if (shortcut) ui.dp(9) else 0
                 it.setPadding(pad, 0, pad, 0)
                 it.requestLayout()
@@ -5447,6 +5449,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         reopenSettings = true
                         recreate()
                     }
+                }
+                toggle("Окантовка «Моей волны»", store.waveTitleOutline,
+                    "Рамка и лёгкая заливка на главной и в плеере") {
+                    store.waveTitleOutline = it
+                    syncHomeTitle()
+                    playerPanel?.update()
                 }
                 settingsPicker("Шкала трека", prefs.getString("progressMotion", "comet") ?: "comet",
                     trackScaleOptions) {

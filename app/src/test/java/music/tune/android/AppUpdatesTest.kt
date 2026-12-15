@@ -24,6 +24,13 @@ class AppUpdatesTest {
         assertNull(AppUpdates.parse(feed().put("draft",true),pkg,113))
         assertEquals(AppUpdate("1.1.4",url,"Быстрый запуск",114,"a".repeat(64),14390866),AppUpdates.parse(feed(),pkg,113))
     }
+    @Test fun sameTagHotfixSelectsOnlyTheCurrentApkAndStopsAfterInstall() {
+        val hotfix = feed().put("body", "Мини-обновление\n<!-- asis:ru.texnic.music:115 -->")
+            .put("assets", JSONArray().put(asset.put("name", "ASIS-1.1.4-original.apk")).put(asset))
+        assertEquals(AppUpdate("1.1.4", url, "Мини-обновление", 115, "a".repeat(64), 14390866),
+            AppUpdates.parse(hotfix, pkg, 114))
+        assertNull(AppUpdates.parse(hotfix, pkg, 115))
+    }
     @Test fun rejectsForeignPackageOrBadVersion() {
         reject(feed().put("body","<!-- asis:other.apk:114 -->"))
         reject(feed().put("body","<!-- asis:ru.texnic.music:0114 -->"))

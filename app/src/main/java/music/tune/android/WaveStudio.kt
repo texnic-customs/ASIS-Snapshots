@@ -8,6 +8,10 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 
+internal var MusicStore.waveTitleOutline: Boolean
+    get() = preferences.getBoolean("waveTitleOutline", false)
+    set(enabled) { preferences.edit().putBoolean("waveTitleOutline", enabled).apply() }
+
 // Keep the full tap target while insetting the accent outline from the system bars.
 internal fun TuneUi.waveTitleButton(verticalInset: Int): android.graphics.drawable.Drawable {
     val outline = shape(AppAccents.tint(0x13), 14).apply {
