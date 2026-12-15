@@ -73,6 +73,7 @@ internal class HomeDeck(
             addView(ui.icon(Symbol.PLAY,"Включить Мою волну", Color.BLACK,launch).apply {
                 iconSize = button*44/100
                 background = ui.touch(ui.palette.accent,button)
+                decorateForWinter(activity.store.preferences)
             },android.widget.LinearLayout.LayoutParams(ui.dp(button),ui.dp(button)))
             addView(ui.text("Моя волна", if (compact) 20 else 24, ui.palette.text, true).apply {
                 typeface = ui.display
@@ -95,7 +96,11 @@ internal class HomeDeck(
     private var ignore = false
 
     init {
-        addView(signal,LayoutParams(-1,-1))
+        // The procedural canvas is opaque. Illustrated themes supply their own
+        // motion underneath this deck, without a second continuous draw loop.
+        if (AsisThemes.selected(activity.store.preferences) == AsisThemes.STANDARD) {
+            addView(signal,LayoutParams(-1,-1))
+        }
         addView(idle,LayoutParams(-1,-1).apply { topMargin=ui.dp(head-8) })
         addView(song,LayoutParams(-1,-1))
     }

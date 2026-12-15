@@ -48,6 +48,10 @@ class TuneApp : Application() {
         AppAccents.select(store.preferences.getInt("appAccent", 0))
         // Apply the owner's highest-quality preference once when upgrading the old app.
         val prefs = store.preferences
+        if (prefs.contains("widgetTitle") || prefs.contains("widgetArtist")) {
+            prefs.edit().remove("widgetTitle").remove("widgetArtist").apply()
+        }
+        NowPlayingWidget.refresh(this)
         if (prefs.getBoolean("pureAudio",false) && store.localRole() == null) store.disableHqAudio()
         if (!prefs.getBoolean("maxAudio110",false)) prefs.edit()
             .putString("streamQuality","lossless").putString("downloadQuality","lossless")
@@ -488,8 +492,9 @@ internal class MusicStore(val context: Context) {
         }
     }
 
-    suspend fun rate(track: Track, dislike: Boolean = false): Boolean = updates.withLock {
+    suspend fun rate(track: Track, dislike: Boolean = false, expectedUid: String? = null): Boolean = updates.withLock {
         val account = requireUser()
+        if (expectedUid != null && account.uid != expectedUid) throw MusicError("Аккаунт сменился. Повторите действие.")
         val reactionKind: (Boolean, Boolean) -> String = { isDislike, added ->
             if (isDislike) { if (added) "dislike" else "undislike" } else { if (added) "like" else "unlike" }
         }

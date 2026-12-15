@@ -1,0 +1,13 @@
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="180dp"
+    android:minHeight="48dp"
+    android:minResizeWidth="180dp"
+    android:minResizeHeight="48dp"
+    android:targetCellWidth="3"
+    android:targetCellHeight="1"
+    android:resizeMode="horizontal|vertical"
+    android:initialLayout="@layout/compact_playing_widget"
+    android:previewLayout="@layout/compact_playing_widget"
+    android:description="@string/widget_compact_description"
+    android:updatePeriodMillis="0"
+    android:widgetCategory="home_screen" />

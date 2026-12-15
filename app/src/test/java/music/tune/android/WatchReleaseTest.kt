@@ -52,6 +52,30 @@ class WatchReleaseTest {
         assertThrows(MusicError::class.java) { AppUpdates.parse(feed(asset(watch)),pkg,120) }
     }
 
+    @Test fun phoneHotfixKeepsTheExactPreviousWatchArchiveFor118Only() {
+        val json = feed(asset(watch), asset(phone)).put("body", "<!-- asis:$pkg:122 -->")
+        val update = AppUpdates.parse(json, pkg, 121)!!
+        assertEquals(122L, update.archiveCode)
+        assertEquals(base + phone, update.downloadUrl)
+        assertTrue(UpdateInstaller.acceptTarget(update, false, 121, version))
+        assertFalse(UpdateInstaller.acceptTarget(update, false, 122, version))
+        assertNull(AppUpdates.parse(json, pkg, 122))
+
+        val companion = AppUpdates.parse(json, pkg, 122, version)!!
+        assertEquals(122, companion.code)
+        assertEquals(121L, companion.archiveCode)
+        assertEquals(base + watch, companion.downloadUrl)
+        assertTrue(UpdateInstaller.acceptTarget(companion, true, 122, version))
+        assertFalse(UpdateInstaller.acceptTarget(companion, false, 121, version))
+        assertFalse(UpdateInstaller.acceptTarget(companion, true, 121, version))
+        assertFalse(UpdateInstaller.acceptTarget(companion, true, 122, "1.1.9"))
+        assertNull(AppUpdates.parse(json, pkg, 121, version))
+        assertNull(AppUpdates.parse(feed(asset(watch)), pkg, 122, version))
+        assertEquals(122L, companion.copy(version = "1.1.9").archiveCode)
+        assertEquals(123L, companion.copy(code = 123).archiveCode)
+        assertEquals(123L, companion.copy(version = "1.1.9", code = 123).archiveCode)
+    }
+
     @Test fun bezelSeekRejectsStaleTrackOrDamagedPosition() {
         val id = "a".repeat(64)
         val request = JSONObject().put("trackId",id)

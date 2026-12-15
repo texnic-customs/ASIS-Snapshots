@@ -487,8 +487,15 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                         ?: return Futures.immediateFuture(SessionResult(SessionError.ERROR_INVALID_STATE))
                     if (OpenAudio.temporary(track.id)) return Futures.immediateFuture(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
                     return mediaResult({ SessionResult(SessionError.ERROR_IO) }) {
+                        // A widget tap may arrive after an automatic transition or sign-out.
+                        if (args.containsKey("widgetTrack") &&
+                            (args.getString("widgetTrack") != track.id ||
+                                args.getString("widgetOwner") != store.profile.value?.uid ||
+                                player.currentMediaItem?.mediaId != track.id)) {
+                            return@mediaResult SessionResult(SessionError.ERROR_INVALID_STATE)
+                        }
                         val dislike = command.customAction == QueueItems.DISLIKE
-                        val add = store.rate(track, dislike)
+                        val add = store.rate(track, dislike, args.getString("widgetOwner"))
                         if (dislike && add && player.currentMediaItem?.mediaId == track.id &&
                             QueueItems.context(player.currentMediaItem).wave != null) {
                             if (player.hasNextMediaItem()) player.seekToNextMediaItem() else extendWave(play = true)
@@ -699,10 +706,15 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         if (forceFile != mediaItem?.mediaId) forceFile = null
         volume(QueueItems.track(mediaItem))
         updateMediaButtons()
-        NowPlayingWidget.update(this, QueueItems.track(mediaItem), player.isPlaying)
+        updateWidget()
         persist()
         if (mediaItem != null && player.mediaItemCount - player.currentMediaItemIndex <= 3) extendWave()
         if (player.isPlaying) beginListen()
+    }
+
+    private fun updateWidget(playing: Boolean = player.isPlaying) {
+        NowPlayingWidget.update(this, QueueItems.track(player.currentMediaItem), playing,
+            player.currentPosition, player.playbackParameters.speed)
     }
 
     private fun updateMediaButtons() {
@@ -730,6 +742,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             listen?.position = new.positionMs
             musicHaptics.flush()
         }
+        if (old.mediaItemIndex == new.mediaItemIndex) updateWidget()
         savePosition()
     }
 
@@ -737,7 +750,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         if (isPlaying) flacSkips = 0
         activeTrackId = player.currentMediaItem?.mediaId
         musicHaptics.setPlaying(isPlaying)
-        NowPlayingWidget.update(this, QueueItems.track(player.currentMediaItem), isPlaying)
+        updateWidget(isPlaying)
         if (isPlaying) beginListen()
         else {
             countTime()
@@ -871,6 +884,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
     override fun onPlaybackParametersChanged(parameters: androidx.media3.common.PlaybackParameters) {
         listen?.progress?.changeSpeed(SystemClock.elapsedRealtime(), parameters.speed)
+        updateWidget()
         if (pureAudio) speed() else store.preferences.edit().putFloat("speed", parameters.speed).apply()
     }
     private fun soundRenderers(enableHaptics: Boolean = true) = object : DefaultRenderersFactory(this) {
@@ -1184,6 +1198,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     override fun onDestroy() {
         store.ynison.bind(null, null)
         savePosition()
+        updateWidget(playing = false)
         listen?.position = player.currentPosition
         finishListen(false)
         store.preferences.unregisterOnSharedPreferenceChangeListener(settingsListener)

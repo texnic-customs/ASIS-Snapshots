@@ -146,7 +146,7 @@ private sealed interface Row {
 class MainActivity : ComponentActivity(), Player.Listener {
     internal val store get() = (application as TuneApp).store
     private val appearance: String get() = store.preferences.getString("appearance", "dark") ?: "dark"
-    private val lightMode: Boolean get() = when (appearance) {
+    private val lightMode: Boolean get() = AsisThemes.selected(store.preferences) == AsisThemes.STANDARD && when (appearance) {
         "light" -> true
         "dark" -> false
         else -> resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK == android.content.res.Configuration.UI_MODE_NIGHT_NO
@@ -280,6 +280,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var settingsStorage: Pair<Long, Long>? = null
     private var settingsStorageJob: Job? = null
     private lateinit var root: FrameLayout
+    private var scene: MusicBackdrop? = null
+    private val widgetStyleObserver = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == AsisThemes.KEY || key == AsisThemes.KEY_DIM || key == "appAccent" || key == "appearance")
+            NowPlayingWidget.refresh(this)
+    }
     private var stage: FrameLayout? = null
     private var bottomFade: View? = null
     private var bottomDock: LinearLayout? = null
@@ -579,6 +584,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             if (r-l != oldR-ol || b-t != ob-ot) root.post { adaptOpenPlayer() }
         }
         setContentView(root)
+        store.preferences.registerOnSharedPreferenceChangeListener(widgetStyleObserver)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when {
@@ -946,6 +952,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             (if (miniVisible) ui.dp(66) else 0) +
             (if (selVisible) ui.dp(66) else 0)
         val scrollBottom = bottom + dockH + ui.dp(10)
+        scene?.bottomSpace = bottom + dockH
         list?.let { it.setPadding(it.paddingLeft, it.paddingTop, it.paddingRight, scrollBottom) }
         settingsScroll?.let { it.setPadding(it.paddingLeft, it.paddingTop, it.paddingRight, scrollBottom) }
         bottomFade?.let { blur ->
@@ -959,6 +966,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun showLogin(connecting: Boolean = false) {
         root.removeAllViews()
+        scene = null
         stage = null
         bottomFade = null
         bottomDock = null
@@ -1163,6 +1171,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         root.setBackgroundColor(ui.palette.background)
         if (stage == null) {
             root.removeAllViews()
+            scene = MusicBackdrop(this, store.preferences).also {
+                root.addView(it, FrameLayout.LayoutParams(-1, -1))
+            }
             stage = FrameLayout(this).also { root.addView(it, FrameLayout.LayoutParams(-1, -1)) }
             val fadeColor = if (ui.palette.light) Color.WHITE else 0xff090909.toInt()
             bottomFade = View(this).apply {
@@ -1189,7 +1200,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
             stage!!.removeAllViews()
         }
         content = ui.column().apply {
-            setBackgroundColor(ui.palette.background)
             if (current.screen == Screen.HOME) {
                 clipChildren = false
                 clipToPadding = false
@@ -1214,7 +1224,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 clipToPadding = false
             }.also { content.addView(it, LinearLayout.LayoutParams(-1, 0, 1f)) }
             searchBackdropContainer = FrameLayout(this).apply {
-                setBackgroundColor(ui.palette.background)
+                setBackgroundColor(Color.TRANSPARENT)
             }.also {
                 searchStage.addView(it, FrameLayout.LayoutParams(-1, -1))
             }
@@ -1276,7 +1286,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 divider = null
                 selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
                 overScrollMode = View.OVER_SCROLL_NEVER
-                cacheColorHint = if (current.screen == Screen.HOME) Color.TRANSPARENT else ui.palette.background
+                cacheColorHint = Color.TRANSPARENT
                 val topPad = when {
                     current.screen == Screen.HOME -> 0
                     current.screen == Screen.SEARCH -> ui.dp(58)
@@ -5489,6 +5499,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 line("Статистика", icon = Symbol.STATS, chevron = true) { push(Screen.STATS) }
             })
             add(settingsGroupView("Оформление") {
+                add(AsisThemes.gallery(ui, prefs) {
+                    if (ui.palette.light != lightMode) {
+                        reopenSettings = true
+                        recreate()
+                    }
+                })
                 line("Цвет приложения", AppAccents.current.name, icon = Symbol.CIRCLE,
                     color = ui.palette.accentText, chevron = true) {
                     chooseAccent { color ->
@@ -5510,8 +5526,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     settings(loadAi = false, force = true)
                 }
                 add(TrackScalePreview(ui))
-                settingsPicker("Тема", appearance, appearanceOptions) {
+                settingsPicker("Стандартная тема", appearance, appearanceOptions) {
                     prefs.edit().putString("appearance", it).apply()
+                    AsisThemes.select(prefs, AsisThemes.STANDARD)
                     reopenSettings = true
                     recreate()
                 }
@@ -6413,6 +6430,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         closingPlayer = null
         waveHead?.pauseArt()
         if (::miniPager.isInitialized) miniPager.covered = true
+        scene?.covered = true
         playerPanel = PlayerPanel(this, restoreLyrics, measuredGeometry()).also {
             restoreLyrics = false
             content.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -6434,6 +6452,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         panel.dismiss()
         playerPanel = null
         if (::miniPager.isInitialized) miniPager.covered = false
+        scene?.covered = false
         content.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         bottomDock?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         if (animate) {
@@ -6454,6 +6473,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         closeVideo()
         controller?.pause()
         videoPanel = ClipPanel(this, card).also {
+            scene?.covered = true
             content.visibility = View.INVISIBLE
             stage?.visibility = View.INVISIBLE
             bottomDock?.visibility = View.INVISIBLE
@@ -6466,6 +6486,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     internal fun closeVideo() {
         val panel = videoPanel ?: return
+        scene?.covered = false
         panel.release()
         root.removeView(panel.view)
         videoPanel = null
@@ -6592,6 +6613,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     override fun onDestroy() {
+        store.preferences.unregisterOnSharedPreferenceChangeListener(widgetStyleObserver)
         if (explicitFlac && !isChangingConfigurations) store.files.cancelFlacExport()
         referencePlayer?.release()
         referencePlayer = null

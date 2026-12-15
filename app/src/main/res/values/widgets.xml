@@ -1,0 +1,94 @@
+<resources>
+    <string name="widget_compact_label">ASIS · Мини-плеер</string>
+    <string name="widget_classic_label">ASIS · Плеер</string>
+    <string name="widget_large_label">ASIS · Большой плеер</string>
+    <string name="widget_compact_description">Обложка, название и управление воспроизведением в одну строку.</string>
+    <string name="widget_classic_description">Плеер с быстрым доступом к Моей волне, поиску и любимым трекам.</string>
+    <string name="widget_large_description">Альбом, время трека, лайк и управление воспроизведением в теме ASIS.</string>
+    <string name="widget_previous">Предыдущий трек</string>
+    <string name="widget_like">Добавить в «Мне нравится»</string>
+    <string name="widget_unlike">Убрать из «Мне нравится»</string>
+    <string name="widget_time_zero" translatable="false">0:00</string>
+
+    <style name="AsisWidgetSurface">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">match_parent</item>
+        <item name="android:background">@drawable/widget_background</item>
+        <item name="android:clipToOutline">true</item>
+        <item name="android:layoutDirection">locale</item>
+    </style>
+
+    <style name="AsisWidgetWallpaper">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">match_parent</item>
+        <item name="android:importantForAccessibility">no</item>
+        <item name="android:scaleType">fitXY</item>
+    </style>
+
+    <style name="AsisWidgetCover">
+        <item name="android:src">@drawable/asis_mono</item>
+        <item name="android:background">@drawable/widget_cover_background</item>
+        <item name="android:clipToOutline">true</item>
+        <item name="android:scaleType">centerCrop</item>
+        <item name="android:importantForAccessibility">no</item>
+        <item name="android:layout_marginEnd">10dp</item>
+    </style>
+
+    <style name="AsisWidgetLine">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:ellipsize">end</item>
+        <item name="android:includeFontPadding">false</item>
+        <item name="android:textColor">#E6FFFFFF</item>
+        <item name="android:fontFamily">@font/text</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:shadowColor">#55000000</item>
+        <item name="android:shadowRadius">2</item>
+        <item name="android:shadowDy">1</item>
+    </style>
+
+    <style name="AsisWidgetLine.Title">
+        <item name="android:text">@string/app_name</item>
+        <item name="android:textColor">#FFFFFF</item>
+        <item name="android:textSize">16sp</item>
+        <item name="android:fontFamily">@font/display</item>
+        <item name="android:textStyle">bold</item>
+    </style>
+
+    <style name="AsisWidgetLine.Time">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:fontFamily">@font/strong</item>
+        <item name="android:fontFeatureSettings">tnum</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:autoSizeTextType">uniform</item>
+        <item name="android:autoSizeMinTextSize">9sp</item>
+        <item name="android:autoSizeMaxTextSize">13sp</item>
+        <item name="android:autoSizeStepGranularity">1sp</item>
+        <item name="android:gravity">center</item>
+        <item name="android:textDirection">ltr</item>
+    </style>
+
+    <style name="AsisWidgetAction">
+        <item name="android:layout_width">44dp</item>
+        <item name="android:layout_height">44dp</item>
+        <item name="android:padding">0dp</item>
+        <item name="android:scaleType">center</item>
+        <item name="android:background">@drawable/widget_press</item>
+    </style>
+
+    <style name="AsisWidgetAction.Play">
+        <item name="android:layout_width">48dp</item>
+        <item name="android:layout_height">48dp</item>
+        <item name="android:scaleType">fitCenter</item>
+        <item name="android:padding">3dp</item>
+        <item name="android:src">@drawable/widget_play</item>
+        <item name="android:contentDescription">@string/widget_play</item>
+    </style>
+
+    <style name="AsisWidgetAction.Next">
+        <item name="android:src">@drawable/widget_next</item>
+        <item name="android:contentDescription">@string/widget_next</item>
+    </style>
+</resources>

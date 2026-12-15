@@ -14,7 +14,7 @@ android {
         applicationId = "ru.texnic.music"
         minSdk = 26
         targetSdk = 35
-        versionCode = 121
+        versionCode = 122
         versionName = "1.1.8"
         for (field in listOf("ASIS_ADMIN_VERIFIER", "ASIS_HQ_VERIFIER")) {
             val verifier = providers.environmentVariable(field).orElse("").get()

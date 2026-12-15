@@ -6,7 +6,14 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.View
 import android.widget.RemoteViews
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
@@ -15,76 +22,337 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
+import coil.imageLoader
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+
+// Keep the original component and broadcast actions for widgets already on the launcher.
+class CompactPlayingWidget : NowPlayingWidget()
+class LargePlayingWidget : NowPlayingWidget()
 
 @OptIn(UnstableApi::class)
-class NowPlayingWidget : AppWidgetProvider() {
-    override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
-        val prefs = context.getSharedPreferences("tune", Context.MODE_PRIVATE)
-        show(context, manager, ids, prefs.getString("widgetTitle", null), prefs.getString("widgetArtist", null), false)
+open class NowPlayingWidget : AppWidgetProvider() {
+    override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) = redraw(context)
+
+    override fun onAppWidgetOptionsChanged(context: Context, manager: AppWidgetManager, id: Int, options: Bundle) =
+        redraw(context)
+
+    override fun onDisabled(context: Context) = redraw(context)
+
+    private fun redraw(context: Context) {
+        val pending = goAsync()
+        Widgets.refresh(context, rescan = true)?.invokeOnCompletion { pending?.finish() } ?: pending?.finish()
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
-        val next = intent.action == NEXT
-        if (!next && intent.action != TOGGLE) return
-        val state = goAsync()
-        val token = SessionToken(context, ComponentName(context, PlaybackService::class.java))
-        val future = MediaController.Builder(context, token).buildAsync()
-        future.addListener({
+        if (intent.action.orEmpty() !in ACTIONS) {
+            super.onReceive(context, intent)
+            return
+        }
+        val app = context.applicationContext as? TuneApp ?: return
+        val pending = goAsync()
+        app.store.scope.launch {
             try {
-                val player = future.get()
-                if (player.currentMediaItem == null) return@addListener
-                if (next) {
-                    if (player.hasNextMediaItem()) player.seekToNextMediaItem()
-                    else player.sendCustomCommand(SessionCommand(QueueItems.EXTEND_WAVE, Bundle.EMPTY), Bundle.EMPTY)
-                } else if (player.playWhenReady) player.pause()
-                else {
-                    if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
-                    if (player.playbackState == Player.STATE_IDLE) player.prepare()
-                    player.play()
+                withTimeoutOrNull(7_000L) {
+                    val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
+                    val future = MediaController.Builder(app, token).buildAsync()
+                    try {
+                        val player = future.await(app)
+                        val item = player.currentMediaItem ?: return@withTimeoutOrNull
+                        when (intent.action) {
+                            PREVIOUS -> if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem() else player.seekTo(0)
+                            NEXT -> if (player.hasNextMediaItem()) player.seekToNextMediaItem()
+                                else player.sendCustomCommand(SessionCommand(QueueItems.EXTEND_WAVE, Bundle.EMPTY), Bundle.EMPTY).await(app)
+                            LIKE -> {
+                                // A launcher can keep showing an old card for a moment after a skip.
+                                val uid = app.store.profile.value?.uid ?: return@withTimeoutOrNull
+                                if (intent.data != likeKey(uid, item.mediaId) || OpenAudio.temporary(item.mediaId)) return@withTimeoutOrNull
+                                val target = Bundle().apply {
+                                    putString("widgetTrack", item.mediaId)
+                                    putString("widgetOwner", uid)
+                                }
+                                player.sendCustomCommand(SessionCommand(QueueItems.LIKE, Bundle.EMPTY), target).await(app)
+                            }
+                            TOGGLE -> if (player.playWhenReady && player.playbackState != Player.STATE_ENDED) player.pause()
+                            else {
+                                if (player.playbackState == Player.STATE_ENDED) player.seekTo(0)
+                                if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                                player.play()
+                            }
+                            else -> Unit
+                        }
+                        Unit
+                    } finally {
+                        MediaController.releaseFuture(future)
+                    }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (_: Exception) {
-                // A session is only available after the account and player have been loaded.
+                // The account or session may have gone away since the launcher last rendered.
             } finally {
-                MediaController.releaseFuture(future)
-                state.finish()
+                pending?.finish()
             }
-        }, ContextCompat.getMainExecutor(context))
+        }
     }
 
-    companion object {
-        private const val TOGGLE = "music.tune.android.WIDGET_TOGGLE"
-        private const val NEXT = "music.tune.android.WIDGET_NEXT"
-
-        internal fun update(context: Context, track: Track?, playing: Boolean) {
-            if (!context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_APP_WIDGETS)) return
-            val manager = AppWidgetManager.getInstance(context) ?: return
-            val ids = manager.getAppWidgetIds(ComponentName(context, NowPlayingWidget::class.java))
-            if (ids.isEmpty()) return
-            context.getSharedPreferences("tune", Context.MODE_PRIVATE).edit()
-                .putString("widgetTitle", track?.title).putString("widgetArtist", track?.artistText).apply()
-            show(context, manager, ids, track?.title, track?.artistText, playing)
+    private suspend fun <T> ListenableFuture<T>.await(context: Context): T =
+        suspendCancellableCoroutine { continuation ->
+            addListener({
+                if (continuation.isActive) continuation.resumeWith(runCatching { get() })
+            }, ContextCompat.getMainExecutor(context))
         }
 
-        private fun show(context: Context, manager: AppWidgetManager, ids: IntArray, title: String?, artist: String?, playing: Boolean) {
-            fun launch(action: String, id: Int) = PendingIntent.getActivity(context, id,
-                Intent(context, MainActivity::class.java).setAction(action).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-            fun command(action: String, id: Int) = PendingIntent.getBroadcast(context, id,
-                Intent(context, NowPlayingWidget::class.java).setAction(action), PendingIntent.FLAG_IMMUTABLE)
-            val views = RemoteViews(context.packageName, R.layout.now_playing_widget)
-            views.setTextViewText(R.id.widget_title, title ?: "ASIS")
-            views.setTextViewText(R.id.widget_artist, artist.orEmpty())
-            views.setImageViewResource(R.id.widget_play, if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play)
-            views.setContentDescription(R.id.widget_play, context.getString(if (playing) R.string.widget_pause else R.string.widget_play))
-            views.setOnClickPendingIntent(R.id.widget_brand, launch(MainActivity.OPEN_PLAYER, 40))
-            views.setOnClickPendingIntent(R.id.widget_open, launch(MainActivity.OPEN_PLAYER, 40))
-            views.setOnClickPendingIntent(R.id.widget_wave, launch("music.tune.android.SHORTCUT_WAVE", 41))
+    companion object {
+        internal fun update(context: Context, track: Track?, playing: Boolean, position: Long = 0L, speed: Float = 1f) {
+            Widgets.changed(context, track, playing, position, speed)
+        }
+
+        internal fun refresh(context: Context) { Widgets.refresh(context) }
+    }
+}
+
+private const val TOGGLE = "music.tune.android.WIDGET_TOGGLE"
+private const val NEXT = "music.tune.android.WIDGET_NEXT"
+private const val PREVIOUS = "music.tune.android.WIDGET_PREVIOUS"
+private const val LIKE = "music.tune.android.WIDGET_LIKE"
+private const val WAVE = "music.tune.android.SHORTCUT_WAVE"
+private val ACTIONS = setOf(TOGGLE, NEXT, PREVIOUS, LIKE)
+private fun likeKey(uid: String, track: String) = Uri.parse("asis-widget://like/" + digest("$uid:$track"))
+
+internal data class WidgetState(
+    val owner: String?, val track: Track?, val playing: Boolean = false, val position: Long = 0L,
+    val speed: Float = 1f, val sampledAt: Long = SystemClock.elapsedRealtime(),
+) {
+    fun positionAt(now: Long): Long {
+        val progress = if (playing) ((now - sampledAt).coerceAtLeast(0L) * speed).toLong() else 0L
+        return (position + progress).coerceIn(0L, track?.duration?.takeIf { it > 0L } ?: Long.MAX_VALUE)
+    }
+}
+
+internal enum class WidgetSize(val provider: Class<out NowPlayingWidget>, val width: Int, val height: Int, val layout: Int) {
+    COMPACT(CompactPlayingWidget::class.java, 180, 48, R.layout.compact_playing_widget),
+    CLASSIC(NowPlayingWidget::class.java, 250, 110, R.layout.now_playing_widget),
+    LARGE(LargePlayingWidget::class.java, 250, 180, R.layout.large_playing_widget);
+
+    companion object {
+        fun fit(width: Int, height: Int) = when {
+            width >= 240 && height >= 164 -> LARGE
+            width >= 220 && height >= 96 -> CLASSIC
+            else -> COMPACT
+        }
+    }
+}
+
+/** Event driven. The launcher runs its own chronometer, no periodic alarm or playback polling. */
+private object Widgets {
+    private var current: WidgetState? = null
+    private var installed: Boolean? = null
+    private var refreshJob: Job? = null
+    private var accountChanges: Job? = null
+    private var coverKey: WatchArtwork? = null
+    private var cover: Bitmap? = null
+
+    fun changed(context: Context, track: Track?, playing: Boolean, position: Long, speed: Float) {
+        val store = (context.applicationContext as? TuneApp)?.store ?: return
+        val uid = store.profile.value?.uid
+        val display = when {
+            uid == null || track == null -> null
+            // Temporary files can have personal filenames. Do not copy their metadata to a launcher.
+            OpenAudio.temporary(track.id) -> Track(track.id, "Аудио с устройства", duration = track.duration)
+            else -> track
+        }
+        current = WidgetState(uid, display, playing, position, speed)
+        refresh(context)
+    }
+
+    fun refresh(context: Context, rescan: Boolean = false): Job? {
+        val app = context.applicationContext as? TuneApp ?: return null
+        if (!rescan && installed == false) return null
+        if (!app.packageManager.hasSystemFeature(PackageManager.FEATURE_APP_WIDGETS)) return null
+        val manager = AppWidgetManager.getInstance(app) ?: return null
+        val store = app.store
+        refreshJob?.cancel()
+        return store.scope.launch {
+            // Media3 often emits a transition, a seek and play state in the same frame.
+            delay(40)
+            try {
+                val targets = withContext(Dispatchers.IO) {
+                    WidgetSize.values().flatMap { size ->
+                        manager.getAppWidgetIds(ComponentName(app, size.provider)).map { id -> id to size }
+                    }
+                }
+                installed = targets.isNotEmpty()
+                if (targets.isEmpty()) {
+                    cover = null
+                    coverKey = null
+                    accountChanges?.cancel()
+                    accountChanges = null
+                    return@launch
+                }
+                if (accountChanges == null) accountChanges = store.scope.launch {
+                    combine(store.profile, store.likes) { profile, likes ->
+                        profile?.uid to likes
+                    }.drop(1).collect { (account, _) ->
+                        if (current?.owner != account) {
+                            current = null
+                            cover = null
+                            coverKey = null
+                        }
+                        refresh(app)
+                    }
+                }
+                val uid = store.profile.value?.uid
+                val state = current?.takeIf { it.owner == uid } ?: withContext(Dispatchers.IO) { restore(store, uid) }
+                if (store.profile.value?.uid != uid) return@launch
+                current = state
+                val artwork = watchLocalArtwork(state.track)
+                if (coverKey != artwork) {
+                    coverKey = artwork
+                    cover = null
+                }
+                val thumbnail = cover
+                val liked = state.track?.id?.let { it in store.likes.value } == true
+                val accent = WidgetArt.accent(app)
+                val layouts = withContext(Dispatchers.IO) {
+                    val rendered = mutableMapOf<Int, Int>()
+                    for ((id, preferred) in targets) {
+                        val options = manager.getAppWidgetOptions(id)
+                        val landscape = app.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                        val width = options.getInt(if (landscape) AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH
+                            else AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH).takeIf { it > 0 } ?: preferred.width
+                        val height = options.getInt(if (landscape) AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT
+                            else AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT).takeIf { it > 0 } ?: preferred.height
+                        val size = WidgetSize.fit(width, height)
+                        val views = render(app, size, state, liked, accent, thumbnail, width)
+                        WidgetArt.background(app, width, height)?.let { views.setImageViewBitmap(R.id.widget_background, it) }
+                        currentCoroutineContext().ensureActive()
+                        manager.updateAppWidget(id, views)
+                        rendered[id] = size.layout
+                    }
+                    rendered
+                }
+                // The first draw never waits for the network. Only a bounded thumbnail
+                // crosses the launcher boundary, never the original URI or the user's token.
+                if (artwork != null && thumbnail == null) {
+                    val image = withTimeoutOrNull(3_500L) {
+                        withContext(Dispatchers.IO) {
+                            val src = loadWatchCover(store, app.imageLoader, artwork, 160) ?: return@withContext null
+                            val edge = maxOf(src.width, src.height)
+                            if (edge <= 160) src else Bitmap.createScaledBitmap(src,
+                                (src.width * 160 / edge).coerceAtLeast(1), (src.height * 160 / edge).coerceAtLeast(1), true)
+                        }
+                    } ?: return@launch
+                    if (store.profile.value?.uid != uid || coverKey != artwork) return@launch
+                    cover = image
+                    withContext(Dispatchers.IO) {
+                        for ((id, layout) in layouts) {
+                            currentCoroutineContext().ensureActive()
+                            val patch = RemoteViews(app.packageName, layout)
+                            patch.setImageViewBitmap(R.id.widget_cover, image)
+                            manager.partiallyUpdateAppWidget(id, patch)
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // A removed widget or a restarting launcher must never interrupt playback.
+            }
+        }.also { refreshJob = it }
+    }
+
+    // Do not revive the player or copy metadata into new, account-independent preferences.
+    private fun restore(store: MusicStore, uid: String?): WidgetState {
+        if (uid == null) return WidgetState(null, null)
+        val prefs = store.preferences
+        val raw = prefs.getString("queue:$uid", null) ?: return WidgetState(uid, null)
+        val track = optional {
+            val queue = JSONArray(raw)
+            if (queue.length() == 0) return@optional null
+            val row = queue.optJSONObject(prefs.getInt("queueIndex:$uid", 0).coerceIn(0, queue.length() - 1))
+            row?.optString("track")?.let { Track.parse(JSONObject(it)) }
+        }
+        return WidgetState(uid, track?.takeUnless { OpenAudio.temporary(it.id) },
+            position = prefs.getLong("queuePosition:$uid", 0L))
+    }
+
+    private fun render(
+        context: Context, size: WidgetSize, state: WidgetState, liked: Boolean, accent: Int, image: Bitmap?, width: Int
+    ): RemoteViews {
+        fun launch(action: String, id: Int) = PendingIntent.getActivity(context, id,
+            Intent(context, MainActivity::class.java).setAction(action).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        fun command(action: String, id: Int, key: Uri? = null) = PendingIntent.getBroadcast(context, id,
+            Intent(context, NowPlayingWidget::class.java).setAction(action).setData(key), PendingIntent.FLAG_IMMUTABLE)
+
+        val track = state.track
+        val playing = track != null && state.playing
+        val views = RemoteViews(context.packageName, size.layout)
+        // Below these widths a thumbnail would leave only two or three letters.
+        val showCover = when (size) {
+            WidgetSize.COMPACT -> width >= 216
+            WidgetSize.CLASSIC -> width >= 248
+            WidgetSize.LARGE -> true
+        }
+        views.setViewVisibility(R.id.widget_cover, if (showCover) View.VISIBLE else View.GONE)
+        val open = launch(MainActivity.OPEN_PLAYER, 40)
+        val startWave = launch(WAVE, 41)
+        views.setTextViewText(R.id.widget_title, track?.title?.take(240) ?: "ASIS")
+        views.setTextViewText(R.id.widget_artist, track?.artistText?.take(240) ?: context.getString(R.string.shortcut_wave))
+        if (image == null) {
+            views.setImageViewResource(R.id.widget_cover, R.drawable.asis_mono)
+        } else views.setImageViewBitmap(R.id.widget_cover, image)
+        views.setImageViewResource(R.id.widget_play, if (playing) R.drawable.widget_pause else R.drawable.widget_play)
+        views.setInt(R.id.widget_play, "setColorFilter", accent)
+        views.setContentDescription(R.id.widget_play, context.getString(when {
+            track == null -> R.string.shortcut_wave
+            playing -> R.string.widget_pause
+            else -> R.string.widget_play
+        }))
+        views.setOnClickPendingIntent(R.id.widget_open, open)
+        views.setOnClickPendingIntent(R.id.widget_play, if (track == null) startWave else command(TOGGLE, 45))
+        views.setOnClickPendingIntent(R.id.widget_next, if (track == null) startWave else command(NEXT, 46))
+        if (size != WidgetSize.COMPACT) {
+            views.setInt(R.id.widget_brand, "setColorFilter", accent)
+            views.setTextColor(R.id.widget_wave, accent)
+            views.setOnClickPendingIntent(R.id.widget_brand, open)
+            views.setOnClickPendingIntent(R.id.widget_wave, startWave)
             views.setOnClickPendingIntent(R.id.widget_search, launch("music.tune.android.SHORTCUT_SEARCH", 42))
             views.setOnClickPendingIntent(R.id.widget_likes, launch("music.tune.android.SHORTCUT_LIKES", 43))
-            views.setOnClickPendingIntent(R.id.widget_play, if (title == null) launch("music.tune.android.SHORTCUT_WAVE", 45) else command(TOGGLE, 45))
-            views.setOnClickPendingIntent(R.id.widget_next, command(NEXT, 46))
-            manager.updateAppWidget(ids, views)
         }
+        if (size == WidgetSize.LARGE) {
+            val album = track?.album?.title?.take(240)
+            views.setViewVisibility(R.id.widget_album, if (album.isNullOrBlank()) View.GONE else View.VISIBLE)
+            views.setTextViewText(R.id.widget_album, album.orEmpty())
+            views.setOnClickPendingIntent(R.id.widget_previous, if (track == null) startWave else command(PREVIOUS, 47))
+            if (state.owner != null && track != null && !OpenAudio.temporary(track.id)) {
+                views.setViewVisibility(R.id.widget_like, View.VISIBLE)
+                views.setImageViewResource(R.id.widget_like, if (liked) R.drawable.widget_liked else R.drawable.widget_like)
+                views.setInt(R.id.widget_like, "setColorFilter", if (liked) accent else Color.WHITE)
+                views.setContentDescription(R.id.widget_like, context.getString(if (liked) R.string.widget_unlike else R.string.widget_like))
+                views.setOnClickPendingIntent(R.id.widget_like, command(LIKE, 48, likeKey(state.owner, track.id)))
+            } else views.setViewVisibility(R.id.widget_like, View.GONE)
+            val now = SystemClock.elapsedRealtime()
+            val position = state.positionAt(now)
+            val ticking = playing && state.speed == 1f
+            views.setChronometer(R.id.widget_elapsed, now - position, null, ticking)
+            if (!ticking) views.setTextViewText(R.id.widget_elapsed, timeLabel(position))
+            views.setTextViewText(R.id.widget_duration, timeLabel(track?.duration ?: 0L))
+        }
+        return views
     }
 }

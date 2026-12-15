@@ -143,7 +143,7 @@ internal object UpdateInstaller {
                 it.flags and android.content.pm.FeatureInfo.FLAG_REQUIRED != 0
         }
         if (candidate.packageName != context.packageName || candidate.versionName != update.version ||
-            candidate.code() != update.code.toLong() ||
+            candidate.code() != update.archiveCode ||
             !acceptTarget(update, watchOnly, installed.code(), installed.versionName)) invalidFile()
         val trusted = installed.signers()
         if (trusted.isEmpty() || trusted != candidate.signers()) {

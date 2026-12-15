@@ -107,6 +107,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     private val bufferRing = BufferRingView(activity)
     private val toggle = ui.icon(Symbol.PLAY, "Воспроизвести", Palette.background, activity::toggle).apply {
         background = ui.touch(Palette.accent, 40)
+        decorateForWinter(store.preferences)
         iconSize = if (geometry.compact) 30 else 34
         pressFeedback(.91f)
     }
@@ -337,6 +338,11 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     val view: FrameLayout = PlayerSurface().apply {
         background = backdrop
         isClickable = true
+        if (AsisThemes.selected(store.preferences) != AsisThemes.STANDARD) {
+            addView(MusicBackdrop(activity, store.preferences).apply {
+                bottomSpace = ui.dp(if (geometry.short) 80 else 128)
+            }, FrameLayout.LayoutParams(-1, -1))
+        }
         addView(container, FrameLayout.LayoutParams(-1, -1))
     }
 
@@ -345,6 +351,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     }
 
     private fun animateTone(target: Int) {
+        if (AsisThemes.selected(store.preferences) != AsisThemes.STANDARD) return
         if (topTone == target) return
         toneAnimator?.cancel()
         if (!ValueAnimator.areAnimatorsEnabled() || !view.isAttachedToWindow) {
