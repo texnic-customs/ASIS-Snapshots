@@ -9,10 +9,12 @@
 ASIS объединяет «Мою волну» Яндекс Музыки, личные аудиофайлы и альтернативные версии треков. Это неофициальный Android-клиент на основе Tune. Он работает самостоятельно, без изменения официального приложения, отдельного патчера или домашнего сервера.
 
 <p align="center">
-  <img src="docs/wave.png" width="43%" alt="Главная страница с обложкой, подборками и нижним плеером">
-  &nbsp;&nbsp;
-  <img src="docs/player.png" width="43%" alt="Полный плеер с анимированной шкалой">
+  <a href="https://github.com/texnic-customs/ASIS#screenshots"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/home.jpg" width="32%" alt="Моя волна на Samsung Galaxy S23 Ultra"></a>
+  <a href="https://github.com/texnic-customs/ASIS#screenshots"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/player.jpg" width="32%" alt="Полный плеер"></a>
+  <a href="https://github.com/texnic-customs/ASIS#screenshots"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/lyrics.jpg" width="32%" alt="Синхронный текст"></a>
 </p>
+
+<p align="center"><a href="https://github.com/texnic-customs/ASIS#screenshots">Все девять экранов на Samsung Galaxy S23 Ultra</a></p>
 
 **На этой странице** &nbsp; [Обновление](#update) · [Управление](#controls) · [Версии треков](#music) · [Fold и Android Auto](#devices) · [Сборка](#build) · [Лицензии](#license)
 
@@ -65,8 +67,6 @@ ASIS объединяет «Мою волну» Яндекс Музыки, ли�
 
 <a id="devices"></a>
 ## Fold и Android Auto
-
-<img src="docs/fold.png" width="100%" alt="Широкая компоновка ASIS на раскрытом Fold">
 
 На широком экране подборки можно прокручивать отдельно. В полном плеере крестик скрывает панель «Далее» и «Текст». Вернуть её можно кнопкой «Далее / Текст». Выбор сохраняется при повороте. Раскладка зависит от размеров окна, включая разделённый экран.
 
