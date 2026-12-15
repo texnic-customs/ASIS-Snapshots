@@ -264,10 +264,13 @@ internal class MusicStore(val context: Context) {
         client.block()
     }
 
-    suspend fun login(value: String) {
+    suspend fun login(value: String, keepCurrentAccount: Boolean = false) {
         val account = withContext(Dispatchers.IO) { MusicApi(value, versions).profile() }
         updates.withLock {
             val old = profile.value
+            if (keepCurrentAccount && old != null && old.uid != account.uid) {
+                throw MusicError("Сначала выйдите из прежнего аккаунта на часах", 409)
+            }
             val current = token
             withContext(Dispatchers.IO) {
                 if (old != null && current != null && old.uid != account.uid && vault.read(old.uid) == null) vault.write(current, old.uid)
@@ -314,8 +317,10 @@ internal class MusicStore(val context: Context) {
     }
 
     fun logout() {
-        lockLocalAccess()
+        disableHqAudio()
         val current = profile.value?.uid
+        val watchBinding = WatchBinding(context)
+        if (current == null || watchBinding.get()?.owner == digest(current)) watchBinding.forget()
         val remaining = accounts().filterNot { it.uid == current }
         token = null
         automaticDownloads?.cancel()
@@ -423,7 +428,7 @@ internal class MusicStore(val context: Context) {
         if (_profile.value?.uid != account.uid) {
             loadUserBaseState(account.uid)
         }
-        if (_profile.value?.uid != null && _profile.value?.uid != account.uid) lockLocalAccess()
+        if (_profile.value?.uid != null && _profile.value?.uid != account.uid) disableHqAudio()
         _profile.value = account
         applyCatalogLibraryOverlay(account.uid)
         files.switchUser(account.uid)
@@ -443,7 +448,9 @@ internal class MusicStore(val context: Context) {
             val liked = async { optional { online { libraryIds(account.uid) }.toSet() } }
             val disliked = async { optional { online { libraryIds(account.uid, dislike = true) }.toSet() } }
             val playlists = async { optional { online { playlists(account.uid, includeSaved = true) } } }
-            val cards = listOf(Kind.ALBUM, Kind.ARTIST, Kind.PLAYLIST).map { kind ->
+            val cardKinds = if (context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WATCH))
+                listOf(Kind.PLAYLIST) else listOf(Kind.ALBUM, Kind.ARTIST, Kind.PLAYLIST)
+            val cards = cardKinds.map { kind ->
                 async { kind to optional { online { likedCards(account.uid, kind) } } }
             }
             val likedIds = liked.await()

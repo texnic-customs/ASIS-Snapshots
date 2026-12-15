@@ -464,6 +464,26 @@ class MainActivity : ComponentActivity(), Player.Listener {
             importPlaylist(text)
         }
     }
+    internal val saveWatchPackage = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/vnd.android.package-archive")
+    ) { uri ->
+        if (uri != null) action {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                val apk = UpdateInstaller.watchExport(this@MainActivity)
+                if (!apk.isFile) throw MusicError("Скачайте APK часов ещё раз")
+                try {
+                    apk.inputStream().use { input ->
+                        val output = contentResolver.openOutputStream(uri, "wt")
+                            ?: throw MusicError("Выберите другую папку для APK")
+                        output.use { if (input.copyTo(it) != apk.length()) throw MusicError("Файл сохранён не полностью") }
+                    }
+                } catch (_: java.io.IOException) {
+                    throw MusicError("Не удалось сохранить APK часов. Проверьте свободное место.")
+                }
+            }
+            toast("APK сохранён. Выберите его в приложении для установки на часы")
+        }
+    }
     private val exportPlaylistDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("audio/x-mpegurl")) { uri ->
         val text = exportPlaylistText
         exportPlaylistText = null
@@ -5501,12 +5521,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 val stored = prefs.getInt("crossfade", -1)
                 settingsPicker("Плавный переход", stored.takeIf { value -> transitionOptions.any { it.first == value } } ?: -1,
                     transitionOptions) { prefs.edit().putInt("crossfade", it).apply(); settings(loadAi = false, force = true) }
-                toggle("Выравнивать громкость", prefs.getBoolean("normalize", true)) {
-                    prefs.edit().putBoolean("normalize", it).apply()
-                }
+                normalization(prefs)
             })
             add(settingsGroupView {
                 line("Устройства Яндекс Музыки", icon = Symbol.OUTPUT, chevron = true, click = ::openDevices)
+                line("Часы Galaxy Watch", icon = Symbol.CLOCK, chevron = true) { showWatchLink() }
             })
             add(settingsGroupView("Моя волна") {
                 toggle("Подборки на главной", prefs.getBoolean("waveWheel", true), "По настроению, жанрам и артистам") {
@@ -5589,7 +5608,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 if (AppUpdates.configured) line("Проверить обновления") { checkForUpdates(manual = true) }
                 line("Журнал ошибок", chevron = true) { push(Screen.ERROR_LOG) }
                 line("ASIS", BuildConfig.VERSION_NAME) {
-                    if (versionTaps.hit(android.os.SystemClock.elapsedRealtime())) {
+                    if (store.localRole() == null && versionTaps.hit(android.os.SystemClock.elapsedRealtime())) {
                         promptLocalAccess { settings(loadAi = false, force = true) }
                     }
                 }
@@ -5601,9 +5620,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     if (role == LocalRole.ADMIN) line("Администратор", icon = Symbol.GEAR, chevron = true) {
                         showAdminTools { settings(loadAi = false, force = true) }
                     }
+                    if (role == LocalRole.HQ) line("Ввести другой код", icon = Symbol.UNLOCK, chevron = true) {
+                        promptLocalAccess { settings(loadAi = false, force = true) }
+                    }
                     line("Заблокировать раздел", icon = Symbol.LOCK) {
-                        store.lockLocalAccess()
-                        settings(loadAi = false, force = true)
+                        confirm("Заблокировать раздел?", "Заблокировать") {
+                            store.lockLocalAccess()
+                            settings(loadAi = false, force = true)
+                        }
                     }
                 })
             }

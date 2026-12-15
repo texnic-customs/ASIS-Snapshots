@@ -57,7 +57,8 @@ class NowPlayingWidget : AppWidgetProvider() {
         private const val NEXT = "music.tune.android.WIDGET_NEXT"
 
         internal fun update(context: Context, track: Track?, playing: Boolean) {
-            val manager = AppWidgetManager.getInstance(context)
+            if (!context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_APP_WIDGETS)) return
+            val manager = AppWidgetManager.getInstance(context) ?: return
             val ids = manager.getAppWidgetIds(ComponentName(context, NowPlayingWidget::class.java))
             if (ids.isEmpty()) return
             context.getSharedPreferences("tune", Context.MODE_PRIVATE).edit()

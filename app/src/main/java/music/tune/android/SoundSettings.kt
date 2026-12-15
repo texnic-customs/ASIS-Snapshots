@@ -61,9 +61,16 @@ internal object SoundSettings {
         )
     }
 
-    fun gain(track: Track): Float {
-        val loudness = track.loudness ?: return 1f
-        val limit = track.peak?.let { -1 - it } ?: Double.POSITIVE_INFINITY
+    // R128 is opt-in. The default must not attenuate a recording or overwrite
+    // an explicit choice made in an earlier build.
+    fun normalizationEnabled(prefs: SharedPreferences) = prefs.getBoolean("normalize", false)
+
+    fun normalizeRecording(prefs: SharedPreferences, edition: AudioEdition?) =
+        edition == AudioEdition.ORIGINAL && normalizationEnabled(prefs) && !prefs.getBoolean("pureAudio", false)
+
+    fun gain(track: Track?): Float {
+        val loudness = track?.loudness?.takeIf(Double::isFinite) ?: return 1f
+        val limit = track.peak?.takeIf(Double::isFinite)?.let { -1 - it } ?: Double.POSITIVE_INFINITY
         val adjustment = minOf(-14 - loudness, limit).coerceIn(-12.0, 0.0)
         return 10.0.pow(adjustment / 20).toFloat()
     }

@@ -131,6 +131,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     private var nextCommand: WaveProgress.Next? = null
     @Volatile private var effects = PcmTuning()
     private var levels: Job? = null
+    private var normalizing = false
     private var crossfade: Crossfade? = null
     private var resumeWave: Job? = null
     private val connectivity get() = getSystemService(ConnectivityManager::class.java)
@@ -217,7 +218,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             ExoPlayer.Builder(this, soundRenderers(enableHaptics = false)).setMediaSourceFactory(mediaSources)
                 .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), false)
                 .build()
-        }, setting = { if (pureAudio) 0 else store.preferences.getInt("crossfade", -1) }, gain = ::baseVolume,
+        }, setting = { if (pureAudio) 0 else store.preferences.getInt("crossfade", -1) },
+            gain = { SoundSettings.gain(it.takeIf(::canNormalize)) },
             restoreGain = { volume(QueueItems.track(player.currentMediaItem)) },
             warm = { item ->
                 val uid = activeUser
@@ -228,7 +230,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 SleepTimer.blockFade(store.sleepTimer.value, SystemClock.elapsedRealtime(),
                     player.currentPosition, player.duration, player.playbackParameters.speed)
             })
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java)
+        val open = PendingIntent.getActivity(this, 0, Intent().setClassName(this, "music.tune.android.MainActivity")
             .setAction(MainActivity.OPEN_PLAYER).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         // Only controller Next commands count. Queue edits, remote sync,
@@ -753,7 +755,15 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     override fun onPlaybackStateChanged(playbackState: Int) {
+        if (playbackState == Player.STATE_READY && crossfade?.mixing != true) {
+            // The initial transition can precede source resolution. A source
+            // switch or fallback can also keep the exact same media ID.
+            val track = QueueItems.track(player.currentMediaItem)
+            if (normalizing != (track != null && canNormalize(track))) volume(track)
+        }
         if (playbackState == Player.STATE_IDLE) {
+            if (!player.playWhenReady && packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WATCH))
+                cancelWaveExtension()
             cancelAlbumRequest()
             listen?.progress?.invalidate()
         }
@@ -900,20 +910,28 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         if (player.playbackParameters != parameters) player.playbackParameters = parameters
     }
 
+    private fun canNormalize(track: Track): Boolean {
+        val uid = activeUser ?: return false
+        // The resolver records the chosen audio edition, including downloaded
+        // files. The catalog ID and its R128 values can belong to another mix.
+        val edition = store.files.playingLyricsRecording(uid, track.id)?.edition
+        return SoundSettings.normalizeRecording(store.preferences, edition)
+    }
+
     private fun volume(track: Track?) {
         levels?.cancel()
         if (crossfade?.mixing == true) return
-        player.volume = baseVolume(track)
-        if (pureAudio || !store.preferences.getBoolean("normalize", true) || track == null || track.loudness != null || store.offline ||
-            store.versions.isSyntheticTrackId(track.id)) return
+        val original = track?.takeIf(::canNormalize)
+        normalizing = original != null
+        player.volume = SoundSettings.gain(original)
+        if (original == null || original.loudness != null || store.offline || store.versions.isSyntheticTrackId(original.id)) return
         levels = scope.launch {
-            val updated = optional { store.online { tracks(listOf(track.id)) } }?.firstOrNull() ?: return@launch
-            if (player.currentMediaItem?.mediaId == track.id && crossfade?.mixing != true) player.volume = baseVolume(updated)
+            val updated = optional { store.online { tracks(listOf(original.id)) } }?.firstOrNull { it.id == original.id }
+                ?: return@launch
+            if (player.currentMediaItem?.mediaId == original.id && crossfade?.mixing != true && canNormalize(original)) {
+                player.volume = SoundSettings.gain(updated)
+            }
         }
-    }
-
-    private fun baseVolume(track: Track?): Float {
-        return if (!pureAudio && track != null && store.preferences.getBoolean("normalize", true)) SoundSettings.gain(track) else 1f
     }
 
     private fun cancelWaveExtension(unlessSession: String? = null) {
@@ -1159,7 +1177,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         val position = store.preferences.getLong("queuePosition:$uid", 0)
         player.setMediaItems(items, index, position)
         activeTrackId = items[index].mediaId
-        player.prepare()
+        // Opening the wrist remote must not stream the last local track over LTE.
+        if (!packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WATCH)) player.prepare()
     }
 
     override fun onDestroy() {

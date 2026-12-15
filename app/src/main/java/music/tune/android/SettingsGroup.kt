@@ -53,7 +53,10 @@ internal class SettingsGroup(private val ui: TuneUi, title: String, footer: Stri
     })
 
     fun toggle(title: String, checked: Boolean, subtitle: String = "", enabled: Boolean = true, change: (Boolean) -> Unit) =
-        add(lineView().apply {
+        add(toggleRow(title,checked,subtitle,enabled,change))
+
+    private fun toggleRow(title: String, checked: Boolean, subtitle: String, enabled: Boolean, change: (Boolean) -> Unit) =
+        lineView().apply {
             val toggle = Switch(ui.context).apply {
                 isChecked = checked
                 isEnabled = enabled
@@ -73,7 +76,36 @@ internal class SettingsGroup(private val ui: TuneUi, title: String, footer: Stri
             }, ui.weight())
             addView(toggle)
             if (enabled) setOnClickListener { toggle.toggle() }
+        }
+
+    // The playback settings and studio sheet can both remain attached.
+    fun normalization(prefs: android.content.SharedPreferences) {
+        val container = ui.column()
+        fun sync() {
+            val pure = prefs.getBoolean("pureAudio",false)
+            container.removeAllViews()
+            container.addView(toggleRow("Выравнивать громкость",
+                !pure && SoundSettings.normalizationEnabled(prefs),
+                if (pure) "В режиме Pure Audio сохраняется исходный уровень. Выключите Pure Audio, чтобы изменить настройку."
+                else "Снижает уровень громких записей. Для исходной громкости оставьте выключенным.",
+                !pure) { value ->
+                if (!prefs.getBoolean("pureAudio",false)) prefs.edit().putBoolean("normalize",value).apply()
+            },ui.full())
+        }
+        container.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+            val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+                if (key == null || key == "normalize" || key == "pureAudio") sync()
+            }
+            override fun onViewAttachedToWindow(v: View) {
+                prefs.registerOnSharedPreferenceChangeListener(listener)
+                sync()
+            }
+            override fun onViewDetachedFromWindow(v: View) {
+                prefs.unregisterOnSharedPreferenceChangeListener(listener)
+            }
         })
+        add(container)
+    }
 
     fun lineView() = ui.row().apply {
         minimumHeight = ui.dp(46)

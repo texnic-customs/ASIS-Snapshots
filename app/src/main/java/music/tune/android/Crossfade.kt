@@ -24,6 +24,10 @@ import kotlin.math.sin
 
 internal data class FadeWindow(val start: Long, val end: Long, val incomingStart: Long, val incomingEnd: Long)
 
+// Unequal intro and outro lengths can put both tracks near full scale at
+// once. Preserve their ratio and never amplify a quiet part of a transition.
+internal fun crossfadeScale(outgoing: Float, incoming: Float) = 1f / maxOf(1f, outgoing + incoming)
+
 private fun Double.toMillis(): Long = (this * 1000.0).roundToLong()
 
 internal fun fadeWindow(current: Track, next: Track, duration: Long, setting: Int, mix: Boolean): FadeWindow? {
@@ -159,7 +163,6 @@ internal class Crossfade(
                 if (!stillOn(from, to, nextIndex) || sleepAtEnd() ||
                     outgoing.playbackState != Player.STATE_READY || main.currentPosition >= window.end - 300) return@launch
                 val outGain = main.volume
-                val inGain = gain(next)
                 outgoing.volume = 0f
                 outgoing.play()
                 val readyDeadline = SystemClock.elapsedRealtime() + 600L
@@ -209,30 +212,33 @@ internal class Crossfade(
                 var outDone = false
                 var inDone = false
                 var inStartedAt: Long? = null
+                var inGain = 1f
                 while (isActive && main.currentMediaItem == to && main.playWhenReady) {
                     if (main.playerError != null) break
                     val elapsed = ((SystemClock.elapsedRealtime() - fadeStart) * main.playbackParameters.speed).toLong().coerceAtLeast(0L)
                     val outPos = if (outgoing.currentPosition >= outBase) outgoing.currentPosition - outBase else elapsed
                     val outPart = if (outDone || outgoing.playbackState == Player.STATE_ENDED || outgoing.playerError != null) 1f
                     else (maxOf(outPos, elapsed).toFloat() / fadeSpan).coerceIn(0f, 1f)
-                    if (!outDone) {
-                        if (outPart >= 1f) {
-                            outDone = true
-                            outgoing.volume = 0f
-                            outgoing.pause()
-                        } else {
-                            outgoing.volume = outGain * easeOut(outPart)
-                        }
+                    if (!outDone && outPart >= 1f) {
+                        outDone = true
+                        outgoing.volume = 0f
+                        outgoing.pause()
                     }
-                    if (main.isPlaying || main.currentPosition > window.incomingStart + 25L) {
-                        if (inStartedAt == null) inStartedAt = SystemClock.elapsedRealtime()
+                    if (inStartedAt == null && (main.isPlaying || main.currentPosition > window.incomingStart + 25L)) {
+                        // Wait for the incoming source before choosing its R128 gain.
+                        inGain = gain(next)
+                        inStartedAt = SystemClock.elapsedRealtime()
                     }
                     val inPos = inStartedAt?.let { started ->
                         val inElapsed = ((SystemClock.elapsedRealtime() - started) * main.playbackParameters.speed).toLong().coerceAtLeast(0L)
                         maxOf((main.currentPosition - window.incomingStart).coerceAtLeast(0L), inElapsed)
                     } ?: 0L
                     val inPart = if (inDone) 1f else (inPos.toFloat() / inSpan).coerceIn(0f, 1f)
-                    main.volume = inGain * easeIn(inPart)
+                    val outVolume = if (outDone) 0f else outGain * easeOut(outPart)
+                    val inVolume = inGain * easeIn(inPart)
+                    val scale = crossfadeScale(outVolume, inVolume)
+                    if (!outDone) outgoing.volume = outVolume * scale
+                    main.volume = inVolume * scale
                     if (inPart >= 1f) inDone = true
                     if (outDone && inDone) break
                     if (elapsed > maxOf(fadeSpan, inSpan) + 3_000L) break

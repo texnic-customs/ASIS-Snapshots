@@ -339,6 +339,9 @@ private class SqStudio(private val host: MainActivity, private val references: B
             heading("Чистое воспроизведение")
             note("Только FLAC в основном плеере. Без эффектов, нормализации и переходов. Скорость 1×. Обработка в плеере идёт в PCM 16 бит. Формат выхода зависит от Android и подключения.")
             group(pureButton)
+            val levels = SettingsGroup(ui, "", "").apply { normalization(prefs) }.view
+            levels.setPadding(0,ui.dp(10),0,0)
+            content.addView(levels,ui.full())
         }
         heading("Задержка каналов")
         note("Коррекция стереопары действует, пока открыта студия. Отдельные динамики регулируются на процессоре автомобиля.")

@@ -35,6 +35,7 @@ internal object UpdateInstaller {
     private const val RELEASES = "https://github.com/texnic-customs/ASIS/releases/download"
     private const val MAX_BYTES = 128L * 1024 * 1024
     private const val DIRECTORY = "asis-updates"
+    private const val WATCH_DIRECTORY = "asis-watch-export"
     private val versionPattern = Regex("[0-9]{1,6}[.][0-9]{1,6}[.][0-9]{1,6}")
     private val hashPattern = Regex("[0-9a-fA-F]{64}")
     private val mutex = Mutex()
@@ -48,8 +49,9 @@ internal object UpdateInstaller {
     }
 
     internal fun allowed(update: AppUpdate): Boolean = with(update) {
+        val prefix = if (watch) "ASIS-Watch" else "ASIS"
         versionPattern.matches(version) && code > 0 && size in 1..MAX_BYTES &&
-            hashPattern.matches(sha256) && downloadUrl == "$RELEASES/v$version/ASIS-$version.apk"
+            hashPattern.matches(sha256) && downloadUrl == "$RELEASES/v$version/$prefix-$version.apk"
     }
 
     internal fun allowedRedirect(address: String): Boolean {
@@ -131,23 +133,45 @@ internal object UpdateInstaller {
         val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
             else PackageManager.GET_SIGNATURES
         val installed = pm.getPackageInfo(context.packageName, flags)
-        val candidate = pm.getPackageArchiveInfo(apk.absolutePath, flags) ?: invalidFile()
+        val candidate = pm.getPackageArchiveInfo(apk.absolutePath, flags or PackageManager.GET_CONFIGURATIONS)
+            ?: invalidFile()
         fun PackageInfo.code() = if (Build.VERSION.SDK_INT >= 28) longVersionCode else versionCode.toLong()
         fun PackageInfo.signers() = (if (Build.VERSION.SDK_INT >= 28) signingInfo?.apkContentsSigners
             else signatures)?.toSet().orEmpty()
+        val watchOnly = candidate.reqFeatures.orEmpty().any {
+            it.name == PackageManager.FEATURE_WATCH &&
+                it.flags and android.content.pm.FeatureInfo.FLAG_REQUIRED != 0
+        }
         if (candidate.packageName != context.packageName || candidate.versionName != update.version ||
-            candidate.code() != update.code.toLong() || candidate.code() <= installed.code()) invalidFile()
+            candidate.code() != update.code.toLong() ||
+            !acceptTarget(update, watchOnly, installed.code(), installed.versionName)) invalidFile()
         val trusted = installed.signers()
         if (trusted.isEmpty() || trusted != candidate.signers()) {
             throw MusicError("У обновления другая подпись. Установка отменена.")
         }
     }
 
-    suspend fun download(context: Context, update: AppUpdate, progress: (Int) -> Unit = {}): File = withContext(Dispatchers.IO) {
+    internal fun acceptTarget(update: AppUpdate, watchOnly: Boolean, code: Long, version: String?): Boolean =
+        allowed(update) && update.watch == watchOnly &&
+            if (watchOnly) update.code.toLong() == code && update.version == version else update.code > code
+
+    suspend fun download(context: Context, update: AppUpdate, progress: (Int) -> Unit = {}): File =
+        verifiedFile(context, update, false, progress)
+
+    suspend fun watchApk(context: Context, progress: (Int) -> Unit): File =
+        verifiedFile(context, AppUpdates.companionApk(), true, progress)
+
+    // Kept separate from both FileProvider and ACTION_VIEW. Never offer the
+    // watch package to the installer on the phone, even with a valid signature.
+    fun watchExport(context: Context) = File(File(context.cacheDir, WATCH_DIRECTORY),
+        "ASIS-Watch-${BuildConfig.VERSION_NAME}.apk")
+
+    private suspend fun verifiedFile(context: Context, update: AppUpdate, watch: Boolean,
+                                     progress: (Int) -> Unit): File = withContext(Dispatchers.IO) {
         mutex.withLock {
-            if (!allowed(update) || update.code <= BuildConfig.VERSION_CODE) invalidFile()
+            if (!acceptTarget(update,watch,BuildConfig.VERSION_CODE.toLong(),BuildConfig.VERSION_NAME)) invalidFile()
             try {
-                val folder = File(context.cacheDir, DIRECTORY)
+                val folder = File(context.cacheDir, if (watch) WATCH_DIRECTORY else DIRECTORY)
                 if (!folder.isDirectory && !folder.mkdirs()) throw IOException()
                 // Same filesystem, but outside FileProvider's read scope until verified.
                 val part = File.createTempFile("asis-release-", ".apk", context.cacheDir)
@@ -156,7 +180,8 @@ internal object UpdateInstaller {
                     currentCoroutineContext().ensureActive()
                     verifyArchive(context, part, update)
                     currentCoroutineContext().ensureActive()
-                    val target = File(folder, "ASIS-${update.code}-${update.sha256.lowercase()}.apk")
+                    val target = if (watch) watchExport(context)
+                        else File(folder, "ASIS-${update.code}-${update.sha256.lowercase()}.apk")
                     if (!part.renameTo(target)) throw IOException()
                     folder.listFiles()?.filter { it != target && it.isFile && it.extension == "apk" }
                         ?.forEach { it.delete() }

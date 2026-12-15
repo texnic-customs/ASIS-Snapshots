@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "Tune Android"
-include(":app")
+include(":app", ":watch")

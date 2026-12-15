@@ -1,0 +1,57 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "music.tune.android"
+    compileSdk = 35
+    buildToolsVersion = "35.0.0"
+
+    defaultConfig {
+        // Wear Data Layer checks the application ID and signing certificate of both APKs.
+        applicationId = "ru.texnic.music"
+        minSdk = 30
+        targetSdk = 35
+        versionCode = 121
+        versionName = "1.1.8"
+        buildConfigField("String", "ASIS_ADMIN_VERIFIER", "\"\"")
+        buildConfigField("String", "ASIS_HQ_VERIFIER", "\"\"")
+        buildConfigField("String", "UPDATE_FEED_URL", "\"\"")
+    }
+    sourceSets["main"].apply {
+        java.srcDir("../app/src/main/java")
+        res.srcDir("../app/src/main/res")
+        assets.srcDir("../app/src/main/assets")
+    }
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "watch.pro")
+        }
+    }
+    buildFeatures { buildConfig = true }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+kotlin { jvmToolchain(21); compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
+
+dependencies {
+    implementation("com.google.android.gms:play-services-wearable:20.0.1")
+    // The transitively requested Fragment 1.0 predates Activity Result callbacks.
+    constraints { implementation("androidx.fragment:fragment:1.8.6") }
+    implementation("androidx.activity:activity-ktx:1.10.0")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.media3:media3-exoplayer:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
+    implementation("androidx.media3:media3-exoplayer-dash:1.5.1")
+    implementation("androidx.media3:media3-session:1.5.1")
+    implementation("androidx.media3:media3-ui:1.5.1")
+    implementation("io.coil-kt:coil:2.7.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+}

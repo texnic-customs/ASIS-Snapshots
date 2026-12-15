@@ -1,0 +1,77 @@
+package music.tune.android
+
+import org.json.JSONObject
+import org.json.JSONArray
+import org.junit.Assert.*
+import org.junit.Test
+
+class WatchReleaseTest {
+    private val pkg = "ru.texnic.music"
+    private val version = "1.1.8"
+    private val phone = "ASIS-$version.apk"
+    private val watch = "ASIS-Watch-$version.apk"
+    private val base = "https://github.com/texnic-customs/ASIS/releases/download/v$version/"
+
+    private fun asset(name:String) = JSONObject().put("state","uploaded").put("name",name)
+        .put("browser_download_url",base+name).put("size",3434112)
+        .put("digest","sha256:"+"a".repeat(64))
+    private fun feed(vararg files:JSONObject) = JSONObject().put("tag_name","v$version")
+        .put("draft",false).put("prerelease",false).put("body","<!-- asis:$pkg:121 -->\r\nОбновление")
+        .put("assets",JSONArray().apply { files.forEach { put(it) } })
+
+    @Test fun watchFirstInTheListNeverBecomesPhoneUpdate() {
+        val json = feed(asset(watch),asset(phone))
+        for (code in listOf(119,120)) {
+            val update = AppUpdates.parse(json,pkg,code)!!
+            assertFalse(update.watch)
+            assertEquals(base+phone,update.downloadUrl)
+            assertTrue(UpdateInstaller.acceptTarget(update,false,code.toLong(),version))
+            assertFalse(UpdateInstaller.acceptTarget(update,true,code.toLong(),version))
+        }
+        assertNull(AppUpdates.parse(json,pkg,121))
+        val companion = AppUpdates.parse(json,pkg,121,version)!!
+        assertTrue(companion.watch)
+        assertEquals(base+watch,companion.downloadUrl)
+        assertTrue(UpdateInstaller.acceptTarget(companion,true,121,version))
+        assertFalse(UpdateInstaller.acceptTarget(companion,false,121,version))
+        assertFalse(UpdateInstaller.acceptTarget(companion,true,120,version))
+        assertFalse(UpdateInstaller.acceptTarget(companion,true,121,"1.1.7"))
+        assertFalse(UpdateInstaller.allowed(companion.copy(watch=false)))
+    }
+
+    @Test fun phoneOnlyAndAmbiguousReleasesAreRejectedForWatch() {
+        for (release in listOf(feed(asset(phone)),feed(asset(watch),asset(watch)),
+            feed(asset(watch).put("browser_download_url",base+phone)),
+            feed(asset(watch).put("state","new")),feed(asset(watch).put("digest","sha256:abc")))) {
+            assertThrows(MusicError::class.java) { AppUpdates.parse(release,pkg,121,version) }
+        }
+        val release = feed(asset(watch))
+        assertNull(AppUpdates.parse(release,pkg,120,version))
+        assertNull(AppUpdates.parse(release,pkg,121,"1.1.7"))
+        assertNull(AppUpdates.parse(release.put("draft",true),pkg,121,version))
+        assertThrows(MusicError::class.java) { AppUpdates.parse(feed(asset(watch)),pkg,120) }
+    }
+
+    @Test fun bezelSeekRejectsStaleTrackOrDamagedPosition() {
+        val id = "a".repeat(64)
+        val request = JSONObject().put("trackId",id)
+        assertTrue(WatchWire.action("seek"))
+        assertEquals(12000L,WatchWire.seekTarget(request.put("position",12000),id,90000))
+        assertEquals(90000L,WatchWire.seekTarget(request.put("position",Long.MAX_VALUE),id,90000))
+        assertNull(WatchWire.seekTarget(request,"b".repeat(64),90000))
+        assertNull(WatchWire.seekTarget(request,id,-1))
+        assertNull(WatchWire.seekTarget(request.put("position",-1),id,90000))
+        assertNull(WatchWire.seekTarget(request.put("position","12000"),id,90000))
+    }
+
+    @Test fun volumeAndSongKeyAreOptionalForPreviousWatchBuilds() {
+        val raw=WatchWire.reply(WatchWire.id(),"state").put("title","track").put("artist","artist")
+            .put("duration",1000).put("position",120).put("liked",false).put("playing",true)
+        assertEquals("",WatchWire.state(raw).trackId)
+        assertNull(WatchWire.state(raw).volumePercent)
+        raw.put("trackId","1".repeat(64)).put("volumePercent",78)
+        assertEquals("1".repeat(64),WatchWire.state(raw).trackId)
+        assertEquals(78,WatchWire.state(raw).volumePercent)
+        assertNull(WatchWire.state(raw.put("volumePercent",101)).volumePercent)
+    }
+}

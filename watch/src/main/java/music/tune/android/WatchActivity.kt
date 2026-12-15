@@ -1,0 +1,752 @@
+package music.tune.android
+
+import android.Manifest
+import android.animation.ValueAnimator
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
+import android.os.Bundle
+import android.os.SystemClock
+import android.provider.Settings
+import android.text.InputFilter
+import android.text.InputType
+import android.view.Gravity
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+class WatchActivity : ComponentActivity() {
+    private val store get() = (application as TuneApp).store
+    private val ui by lazy { TuneUi(this) }
+    private val link by lazy { WatchLink(this) }
+    private lateinit var root: FrameLayout
+    private lateinit var face: WatchFace
+    private lateinit var engine: WatchEngine
+    private var page: View? = null
+    private var pageJob: Job? = null
+    private var back: (() -> Unit)? = null
+    private var pairing = false
+    private var pairInterrupted = false
+    private var phone = false
+    private var remoteJob: Job? = null
+    private var phoneArtwork: WatchArtwork? = null
+    private var lastPhone: WatchPhoneState? = null
+        set(value) {
+            // Do not copy the encoded preview on every progress tick or bezel detent.
+            if (field?.cover != value?.cover) phoneArtwork = watchRemoteArtwork(value?.cover)
+            field = value
+        }
+    private var lastPhoneAt = 0L
+    private var pollAt = 0L
+    private var remoteHint = ""
+    private var sending = false
+    private var lastStep = 0L
+    private var skin = WatchSkin.COMET
+    private var scrub: WatchScrub? = null
+    private var scrubJob: Job? = null
+    private var feedback: Toast? = null
+    private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        WindowCompat.setDecorFitsSystemWindows(window,false)
+        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        setContentView(root)
+        skin = WatchSkin.read(store.preferences.getString("watch.skin",null))
+        face = WatchFace(this, ::control)
+        engine = WatchEngine(this, ::render, ::message)
+        phone = savedInstanceState?.getBoolean("remote") == true && link.paired()
+        onBackPressedDispatcher.addCallback(this) {
+            val previous = back
+            if (previous == null) finish() else previous()
+        }
+        player()
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                launch { store.messages.collect { if (!phone) message(it) } }
+                while (isActive) {
+                    if (page == null || page is WatchVolumePage) {
+                        if (phone && SystemClock.elapsedRealtime() >= pollAt) remote("state")
+                        render()
+                    }
+                    delay(1000)
+                }
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (page is WatchVolumePage) player()
+        if (pairInterrupted) {
+            pairInterrupted = false
+            intro(if (engine.state.signedIn) "Вы вошли. Подключите пульт" else "Запрос отменён. Подключитесь снова.")
+        }
+        pollAt = 0L
+    }
+
+    override fun onPause() {
+        cancelScrub()
+        remoteJob?.cancel()
+        pollAt = 0L
+        super.onPause()
+    }
+
+    override fun onStop() {
+        if (pairing) {
+            pairInterrupted = true
+            pageJob?.cancel()
+            clearPairing()
+        }
+        remoteJob?.cancel()
+        feedback?.cancel()
+        super.onStop()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // The ASIS media notification refers to the watch session.
+        if (intent.action == MainActivity.OPEN_PLAYER) {
+            setPhone(false)
+            player()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("remote", phone)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun message(text: String) {
+        if (isFinishing || isDestroyed || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        feedback?.cancel()
+        feedback = Toast.makeText(this,text.take(140),Toast.LENGTH_SHORT).also { it.show() }
+    }
+
+    private fun clearPairing() {
+        if (!pairing) return
+        pairing = false
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or WindowManager.LayoutParams.FLAG_SECURE)
+    }
+
+    private fun show(content: View, goBack: (() -> Unit)?) {
+        cancelScrub()
+        pageJob?.cancel()
+        pageJob = null
+        clearPairing()
+        currentFocus?.takeIf { it is EditText }?.let {
+            getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken,0)
+        }
+        page = content.takeUnless { it is WatchFace }
+        back = goBack
+        root.removeAllViews()
+        root.addView(content,FrameLayout.LayoutParams(-1,-1))
+        if (content !is WatchFace) {
+            content.requestFocus()
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                content.alpha = .55f
+                content.animate().alpha(1f).setDuration(125).start()
+            }
+        }
+    }
+
+    private fun screen(title: String, previous: () -> Unit = ::player, body: WatchPage.() -> Unit): WatchPage {
+        val next = WatchPage(ui,title).apply(body)
+        show(next,previous)
+        return next
+    }
+
+    private fun player() {
+        show(face,null)
+        pollAt = 0L
+        render()
+    }
+
+    private fun render() {
+        (page as? WatchVolumePage)?.let {
+            it.update(if (phone) lastPhone?.volumePercent else volumeLevel())
+            return
+        }
+        if (page != null || !::engine.isInitialized || isDestroyed) return
+        val s = engine.state
+        val item = s.track
+        val id = if (phone) lastPhone?.trackId else item?.id
+        if (scrub?.matches(phone,id) == false) cancelScrub()
+        val preview = scrub?.positionMs
+        val state = if (phone) {
+            val p = lastPhone
+            WatchFace.State(p?.title.orEmpty(),p?.artist.orEmpty(),phoneArtwork,
+                p?.playing == true, p?.liked == true, preview ?: phonePosition(p),
+                p?.duration ?: 0L,phone=true,busy=sending,hint=remoteHint,skin=skin,scrubbing=preview!=null)
+        } else WatchFace.State(item?.title.orEmpty(),item?.artistText.orEmpty(),watchLocalArtwork(item),
+            s.playing,s.liked,preview ?: s.positionMs,s.durationMs,busy=s.busy || s.buffering,
+            skin=skin,scrubbing=preview!=null,
+            hint=if (!s.signedIn) "Войти с телефона" else s.source.ifBlank { "ASIS на часах" })
+        face.render(state)
+    }
+
+    private fun phonePosition(p: WatchPhoneState?): Long {
+        if (p == null) return 0L
+        val elapsed = if (p.playing) (SystemClock.elapsedRealtime() - lastPhoneAt).coerceIn(0,8000) else 0
+        return WatchEnginePolicy.position(p.position + elapsed, p.duration)
+    }
+
+    private fun setPhone(value: Boolean) {
+        cancelScrub()
+        remoteJob?.cancel()
+        remoteJob = null
+        sending = false
+        lastPhone = null
+        remoteHint = if (value) "Ищу телефон…" else ""
+        phone = value
+        if (value) engine.pause()
+    }
+
+    private fun remote(action: String, seek: WatchScrub? = null) {
+        if (!phone || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        if (action == "state" && scrub != null) return
+        if (!link.paired()) {
+            setPhone(false)
+            intro("Для пульта подтвердите связь")
+            return
+        }
+        if (remoteJob?.isActive == true) {
+            if (action == "state" || sending) return
+            remoteJob?.cancel()
+        }
+        val interactive = action != "state"
+        val task = lifecycleScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            sending = interactive && !action.startsWith("volume") && seek == null
+            render()
+            try {
+                val result = link.command(action,seek?.positionMs,seek?.trackId)
+                if (!isActive || !phone) return@launch
+                lastPhoneAt = SystemClock.elapsedRealtime()
+                lastPhone = result
+                remoteHint = "Пульт телефона"
+                pollAt = lastPhoneAt + if (interactive || result.previewPending) 1200L else if (result.playing) 6000L else 10000L
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!isActive || !phone) return@launch
+                lastPhone = null
+                remoteHint = "Нет связи с телефоном"
+                pollAt = SystemClock.elapsedRealtime() + 12000
+                if (!link.paired()) {
+                    phone = false
+                    intro("Доступ к пульту отключён")
+                } else if (interactive) message((e as? MusicError)?.message ?: "Проверьте Bluetooth")
+            } finally {
+                if (remoteJob === coroutineContext[Job]) {
+                    if (seek != null && scrub === seek) scrub = null
+                    sending = false
+                    render()
+                }
+            }
+        }
+        remoteJob = task
+        task.start()
+    }
+
+    private fun control(key: WatchFace.Action) {
+        cancelScrub()
+        when (key) {
+            WatchFace.Action.MENU -> return menu()
+            WatchFace.Action.MODE -> return modes()
+            WatchFace.Action.VOLUME -> return volumePanel()
+            else -> Unit
+        }
+        if (!engine.state.signedIn) return intro()
+        if (phone) {
+            val command = when (key) {
+                WatchFace.Action.TOGGLE -> "toggle"
+                WatchFace.Action.WAVE -> "wave"
+                WatchFace.Action.PREVIOUS -> "previous"
+                WatchFace.Action.NEXT -> "next"
+                WatchFace.Action.LIKE -> "like"
+                else -> return
+            }
+            return remote(command)
+        }
+        when (key) {
+            WatchFace.Action.WAVE -> engine.wave()
+            WatchFace.Action.TOGGLE -> engine.toggle()
+            WatchFace.Action.PREVIOUS -> engine.previous()
+            WatchFace.Action.NEXT -> engine.next()
+            WatchFace.Action.LIKE -> engine.rate()
+            WatchFace.Action.SEARCH -> search()
+            WatchFace.Action.LIKES -> likes()
+            else -> Unit
+        }
+    }
+
+    private fun menu() {
+        val local = engine.state
+        screen("ASIS") {
+            if (!local.signedIn) row("Подключить",Symbol.LINK,active=true) { intro() }
+            if (local.signedIn) row("Моя волна",Symbol.WAVE,active=true) {
+                player()
+                control(WatchFace.Action.WAVE)
+            }
+            if (local.signedIn) row("Громкость",Symbol.SPEAKER,if (phone) "Телефон" else "Часы") {
+                volumePanel()
+            }
+            if (local.signedIn && !phone) {
+                row("Мне нравится",Symbol.HEART_FILLED) { likes() }
+                row("Поиск",Symbol.SEARCH) { search() }
+                row("Плейлисты",Symbol.LIBRARY) { playlists() }
+                if (local.track != null) {
+                    row("Текст",Symbol.LYRICS) { lyrics() }
+                    row("Перемотка",Symbol.CLOCK) { seek() }
+                    row(if (local.disliked) "Убрать дизлайк" else "Не нравится", Symbol.THUMB_DOWN) {
+                        engine.rate(dislike=true)
+                        player()
+                    }
+                }
+            }
+            row("Где играет",Symbol.OUTPUT,if(phone) "Телефон" else "Часы") { modes() }
+            row("Настройки",Symbol.GEAR) { options() }
+            row("К плееру",Symbol.BACK) { player() }
+        }
+    }
+
+    private fun modes() {
+        screen("Где играет") {
+            row("Часы", if (!phone) Symbol.CHECK_CIRCLE else Symbol.CIRCLE, network(),active=!phone) {
+                setPhone(false)
+                player()
+            }
+            row("Телефон", if (phone) Symbol.CHECK_CIRCLE else Symbol.CIRCLE, "Режим пульта",active=phone) {
+                if (!link.paired()) intro() else {
+                    setPhone(true)
+                    player()
+                    remote("state")
+                }
+            }
+            note("Пульт работает рядом с телефоном.")
+            row("Наушники",Symbol.SPEAKER) { headphones() }
+            note("У телефона и часов свои очереди треков.")
+            row("К плееру",Symbol.BACK) { player() }
+        }
+    }
+    private fun network(): String {
+        val manager = getSystemService(ConnectivityManager::class.java)
+        val caps = manager?.getNetworkCapabilities(manager.activeNetwork) ?: return "Нет сети"
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Мобильная сеть"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) -> "Через телефон"
+            else -> "Интернет часов"
+        }
+    }
+
+    private fun headphones() {
+        runCatching { startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
+            .onFailure { message("Откройте Bluetooth в настройках часов") }
+    }
+
+    private fun options() {
+        val s = engine.state
+        screen("Настройки",::menu) {
+            row("Оформление",Symbol.GRID,skin.title+" · "+AppAccents.current.name) { appearance() }
+            row("Качество",Symbol.NOTE,if (s.economy) "Экономия" else "Обычное") {
+                screen("Звук",::options) {
+                    row("Экономия",Symbol.NOTE,"Меньше трафика",active=s.economy) { engine.economy(true); options() }
+                    row("Обычное",Symbol.SPEAKER,"Больше деталей",active=!s.economy) { engine.economy(false); options() }
+                    note("Для следующих треков на часах. Пульт не меняет качество телефона.")
+                }
+            }
+            row("Наушники",Symbol.OUTPUT,"Bluetooth") { headphones() }
+            row(if (link.paired()) "Перепривязать" else "Подключить",Symbol.LINK,"Телефон") { intro() }
+            if (s.signedIn) {
+                row("Обновить",Symbol.LIBRARY,"Коллекцию") {
+                    load("Коллекция",::options,{ engine.refreshAccount() }) {
+                        options()
+                        message("Коллекция обновлена")
+                    }
+                }
+                row("Выйти",Symbol.PERSON_MINUS,"Только на часах") {
+                    screen("Выйти?",::options) {
+                        note("Музыка на часах остановится. На телефоне вход сохранится.")
+                        row("Выйти",Symbol.PERSON_MINUS,active=true) {
+                            setPhone(false)
+                            engine.stop()
+                            link.forget()
+                            store.logout()
+                            player()
+                        }
+                        row("Отмена",Symbol.BACK) { options() }
+                    }
+                }
+            }
+            note(network())
+            note("ASIS "+BuildConfig.VERSION_NAME,12)
+        }
+    }
+
+    private fun appearance() {
+        screen("Оформление",::options) {
+            row("Цвет",Symbol.CIRCLE,AppAccents.current.name) { colors() }
+            for (style in WatchSkin.entries) {
+                val (symbol,detail) = when (style) {
+                    WatchSkin.COMET -> Symbol.WAVE to "Сияние и волна"
+                    WatchSkin.PULSE -> Symbol.STATS to "Диск и деления"
+                    WatchSkin.CONTOUR -> Symbol.MOON to "Тонкая линия"
+                }
+                row(style.title,if (skin == style) Symbol.CHECK else symbol,detail,active=skin == style) {
+                    skin = style
+                    store.preferences.edit().putString("watch.skin",style.name).apply()
+                    player()
+                }
+            }
+            row("К плееру",Symbol.BACK) { player() }
+        }
+    }
+
+    private fun colors() {
+        screen("Цвет",::appearance) {
+            val choices = AppAccents.choices
+            val cell = span/4
+            // Keep the first and last rows inside the narrower chords of the circular screen.
+            val groups = if (choices.size == 10) listOf(choices.take(3), choices.subList(3,7), choices.takeLast(3))
+                else choices.chunked(4)
+            for (group in groups) {
+                val strip = ui.row().apply { gravity = Gravity.CENTER }
+                for (option in group) {
+                    val selected = AppAccents.current == option
+                    val dot = IconView(this@WatchActivity,Symbol.CHECK,if (selected) Color.BLACK else Color.TRANSPARENT).apply {
+                        background = ui.touch(option.color,500)
+                        isSelected = selected
+                        isFocusable = true
+                        contentDescription = option.name
+                        setOnClickListener {
+                            AppAccents.select(option.color)
+                            store.preferences.edit().putInt("appAccent",option.color).apply()
+                            appearance()
+                        }
+                    }
+                    val margin = ui.dp(2)
+                    strip.addView(dot,LinearLayout.LayoutParams(cell-2*margin,cell-2*margin).apply {
+                        marginStart=margin
+                        marginEnd=margin
+                    })
+                }
+                insert(strip)
+            }
+            row("Назад",Symbol.BACK) { appearance() }
+        }
+    }
+
+    private fun intro(reason: String = "") {
+        screen("Подключение") {
+            note(reason.ifBlank { "На телефоне откройте ASIS → Настройки → Часы Galaxy Watch." },13,Color.WHITE)
+            row("Связать",Symbol.LINK,active=true) { pair() }
+            if (engine.state.signedIn) row("К плееру",Symbol.PLAY) { player() }
+            if (reason.isNotBlank()) note("На телефоне откройте ASIS → Настройки → Часы Galaxy Watch.")
+            note("Сверьте код. После входа часы смогут играть по Wi-Fi или LTE без телефона.")
+            row("Назад",Symbol.BACK) { player() }
+        }
+    }
+
+    private fun pair() {
+        if (pairing) return
+        val panel = screen("Вход", { intro() }) {}
+        val pin = panel.note("Ищу телефон…",16,Color.WHITE)
+        val caption = panel.note("Держите телефон рядом")
+        panel.row("Отмена",Symbol.CLOSE) { intro() }
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or WindowManager.LayoutParams.FLAG_SECURE)
+        pairing = true
+        pageJob = lifecycleScope.launch {
+            try {
+                link.pair { code ->
+                    if (page === panel) {
+                        pin.textSize = 25f
+                        pin.typeface = ui.display
+                        pin.text = code.chunked(3).joinToString(" ")
+                        caption.text = "Сверьте код на телефоне"
+                    }
+                }
+                if (!isActive || page !== panel) return@launch
+                setPhone(false)
+                player()
+                message("Часы подключены")
+                if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (page === panel) intro((e as? MusicError)?.message ?: "Не удалось связать устройства")
+            } finally {
+                if (page === panel) clearPairing()
+            }
+        }
+    }
+
+    private fun <T> load(title: String, previous: () -> Unit, fetch: suspend () -> T, done: (T) -> Unit) {
+        val panel = screen(title,previous) {
+            note("Загрузка…")
+            row("Отмена",Symbol.BACK) { previous() }
+        }
+        pageJob = lifecycleScope.launch {
+            try {
+                val data = fetch()
+                if (isActive && page === panel) done(data)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (page === panel) screen(title,previous) {
+                    note(WatchEnginePolicy.error(e))
+                    row("Повторить",Symbol.HISTORY,active=true) { load(title,previous,fetch,done) }
+                    row("Назад",Symbol.BACK) { previous() }
+                }
+            }
+        }
+    }
+
+    private fun likes() {
+        load("Мне нравится",::menu,engine::liked) { songs("Мне нравится",it,::menu) }
+    }
+
+    private fun playlists() {
+        load("Плейлисты",::menu,engine::playlists) { data ->
+            fun list() {
+                screen("Плейлисты",::menu) {
+                    if (data.isEmpty()) note("Здесь появятся ваши плейлисты")
+                    for (card in data) {
+                        row(card.title,Symbol.LIBRARY,card.subtitle) {
+                            load(card.title,::list,{ engine.playlist(card) }) { songs(card.title,it,::list) }
+                        }
+                    }
+                    row("Назад",Symbol.BACK) { menu() }
+                }
+            }
+            list()
+        }
+    }
+
+    private fun songs(title: String, data: List<Track>, previous: () -> Unit) {
+        screen(title,previous) {
+            if (data.isEmpty()) note("Нет доступных треков")
+            data.forEachIndexed { index, track ->
+                row(track.title,if (track.id in store.likes.value) Symbol.HEART_FILLED else Symbol.PLAY,track.artistText) {
+                    player()
+                    engine.play(data,index,title)
+                }
+            }
+            row("Назад",Symbol.BACK) { previous() }
+        }
+    }
+
+    private fun search(query: String = "") {
+        screen("Поиск",::menu) {
+            val input = EditText(this@WatchActivity).apply {
+                hint = "Песня, артист"
+                contentDescription = "Поиск музыки"
+                setSingleLine()
+                imeOptions = EditorInfo.IME_ACTION_SEARCH
+                inputType = InputType.TYPE_CLASS_TEXT
+                isSaveEnabled = false
+                filters = arrayOf(InputFilter.LengthFilter(120))
+                setText(query)
+                setSelection(query.length)
+                typeface = ui.regular
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                setHintTextColor(Palette.muted)
+                background = ui.shape(0xff211e24.toInt(),24)
+                gravity = Gravity.CENTER
+                setPadding(ui.dp(9),0,ui.dp(9),0)
+                minHeight = ui.dp(44)
+            }
+            fun find() {
+                val term = input.text.toString().trim()
+                if (term.isBlank()) {
+                    input.requestFocus()
+                    getSystemService(InputMethodManager::class.java).showSoftInput(input,0)
+                    return
+                }
+                load("Поиск",{ search(term) },{ engine.search(term) }) { result ->
+                    songs("Поиск",result) { search(term) }
+                }
+            }
+            input.setOnEditorActionListener { _, id, event ->
+                if (id == EditorInfo.IME_ACTION_SEARCH || event?.let {
+                        it.keyCode == KeyEvent.KEYCODE_ENTER && it.action == KeyEvent.ACTION_DOWN
+                    } == true) { find(); true } else false
+            }
+            insert(input)
+            row("Найти",Symbol.SEARCH,active=true) { find() }
+            row("Назад",Symbol.BACK) { menu() }
+        }
+    }
+
+    private fun seek() {
+        val id = engine.state.track?.id ?: return player()
+        screen("Перемотка",::menu) {
+            val value = note(timeLabel(engine.state.positionMs),17,Color.WHITE)
+            fun skip(delta: Long) {
+                val s = engine.state
+                if (s.track?.id != id) return player()
+                val target = WatchEnginePolicy.position(s.positionMs+delta,s.durationMs)
+                engine.seekTo(target)
+                value.text = timeLabel(target)
+            }
+            row("Вперёд на 15 с",Symbol.NEXT) { skip(15000) }
+            row("Назад на 15 с",Symbol.PREVIOUS) { skip(-15000) }
+            row("К плееру",Symbol.BACK) { player() }
+        }
+    }
+
+    private fun lyrics() {
+        val id = engine.state.track?.id ?: return player()
+        load("Текст",::menu,engine::lyrics) { data ->
+            val lines = data.lines.filter { it.text.isNotBlank() }.take(500)
+            val labels = mutableListOf<TextView>()
+            val list = screen("Текст",::menu) {
+                if (lines.isEmpty()) note("Для этой песни нет текста")
+                for (line in lines) {
+                    val text = note(line.text,15,Color.WHITE)
+                    text.typeface = ui.strong
+                    text.setPadding(0,ui.dp(6),0,ui.dp(6))
+                    line.position?.let { time ->
+                        text.setOnClickListener {
+                            if (engine.state.track?.id == id) engine.seekTo(time)
+                        }
+                    }
+                    labels.add(text)
+                }
+                row("К плееру",Symbol.BACK) { player() }
+            }
+            if (lines.none { it.position != null }) return@load
+            var manualUntil = 0L
+            list.setOnTouchListener { _,_ -> manualUntil = SystemClock.elapsedRealtime()+5000; false }
+            pageJob = lifecycleScope.launch {
+                repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                    var active = -1
+                    delay(100)
+                    while (isActive && page === list) {
+                        val s = engine.state
+                        if (s.track?.id != id) { player(); break }
+                        val i = lines.indexOfLast { (it.position ?: Long.MAX_VALUE) <= s.positionMs }
+                        if (i != active) {
+                            labels.getOrNull(active)?.setTextColor(Color.WHITE)
+                            labels.getOrNull(i)?.let {
+                                it.setTextColor(Palette.accent)
+                                if (SystemClock.elapsedRealtime() > manualUntil) list.smoothScrollTo(0,
+                                    (it.top+it.bottom-list.height)/2)
+                            }
+                            active = i
+                        }
+                        delay(450L)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun volumePanel() {
+        show(WatchVolumePage(ui,phone,::adjustVolume,::player),::player)
+        render()
+        if (phone) remote("state")
+    }
+
+    private fun volumeLevel(): Int? {
+        val audio = getSystemService(AudioManager::class.java) ?: return null
+        val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        if (max <= 0) return null
+        return (audio.getStreamVolume(AudioManager.STREAM_MUSIC)*100f / max).roundToInt()
+    }
+
+    private fun adjustVolume(up: Boolean) {
+        if (page !is WatchVolumePage) return
+        if (phone) remote(if (up) "volumeUp" else "volumeDown")
+        else {
+            val audio = getSystemService(AudioManager::class.java) ?: return
+            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                if (up) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,0)
+            render()
+        }
+    }
+
+    private fun cancelScrub() {
+        scrubJob?.cancel()
+        scrubJob = null
+        scrub = null
+    }
+
+    private fun turnBezel(delta: Float) {
+        if (sending || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        val next = if (phone) {
+            val p = lastPhone ?: return
+            WatchScrub.turn(scrub,true,p.trackId,phonePosition(p),p.duration,delta)
+        } else {
+            val local = engine.state
+            WatchScrub.turn(scrub,false,local.track?.id,local.positionMs,local.durationMs,delta)
+        } ?: return
+        scrubJob?.cancel()
+        scrub = next
+        render()
+        // Only the last position is sent. No stream reload or phone request per detent.
+        scrubJob = lifecycleScope.launch {
+            delay(if (phone) 240L else 165L)
+            if (scrub !== next) return@launch
+            val id = if (phone) lastPhone?.trackId else engine.state.track?.id
+            if (page == null && next.matches(phone,id)) {
+                if (phone) {
+                    remote("seek",next)
+                    return@launch
+                }
+                engine.seekTo(next.positionMs)
+            }
+            scrub = null
+            render()
+        }
+    }
+
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (event.action == MotionEvent.ACTION_SCROLL && event.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)) {
+            val delta = -event.getAxisValue(MotionEvent.AXIS_SCROLL)
+            if (!delta.isFinite() || abs(delta) < .001f) return true
+            when (val panel = page) {
+                is WatchPage -> panel.smoothScrollBy(0,(delta.coerceIn(-3f,3f) * ui.dp(40)).roundToInt())
+                is WatchVolumePage -> {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastStep >= if (phone) 220 else 80) {
+                        lastStep = now
+                        adjustVolume(delta > 0)
+                    }
+                }
+                null -> turnBezel(delta)
+            }
+            return true
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
+}

@@ -2,13 +2,15 @@
   <a href="docs/asis.svg"><img src="docs/asis.png" width="116" alt="Знак ASIS"></a>
   <h1>ASIS</h1>
   <p><strong>Своя версия музыки. Одна очередь для любимых треков и личных записей.</strong></p>
-  <p>1.1.7 &nbsp;·&nbsp; Сборка 119 &nbsp;·&nbsp; 15.12.2026 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Kotlin &nbsp;·&nbsp; Media3</p>
+  <p>1.1.8 &nbsp;·&nbsp; Сборка 121 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Galaxy Watch &nbsp;·&nbsp; Media3</p>
   <p><a href="https://github.com/texnic-customs/ASIS">Канал обновлений</a> &nbsp;·&nbsp; <a href="https://github.com/texnic-customs/ASIS/blob/main/docs/guide.pdf">Руководство</a> &nbsp;·&nbsp; <a href="PRIVACY.md">Приватность</a> &nbsp;·&nbsp; <a href="LICENSE">GPLv3</a></p>
 </div>
 
+В версии 1.1.8 есть два APK. Модуль `app` предназначен для телефона, модуль `watch` для часов. [Установка, вход и проверка Galaxy Watch](watch/README.md).
+
 ASIS объединяет «Мою волну» Яндекс Музыки, личные аудиофайлы и альтернативные версии треков. Это неофициальный Android-клиент на основе Tune. Он работает самостоятельно, без изменения официального приложения, отдельного патчера или домашнего сервера.
 
-[Исходники 1.1.7](https://github.com/texnic-customs/ASIS-Snapshots/tree/v1.1.7) соответствуют [выпуску для Android](https://github.com/texnic-customs/ASIS/releases/tag/v1.1.7). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
+[Исходники 1.1.8](https://github.com/texnic-customs/ASIS-Snapshots/tree/v1.1.8) соответствуют [выпуску для Android и часов](https://github.com/texnic-customs/ASIS/releases/tag/v1.1.8). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
 
 <p align="center">
   <a href="https://github.com/texnic-customs/ASIS#screenshots"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/home.jpg" width="32%" alt="Моя волна на Samsung Galaxy S23 Ultra"></a>

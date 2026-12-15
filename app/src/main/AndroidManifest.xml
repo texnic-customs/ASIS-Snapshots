@@ -112,6 +112,12 @@
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/now_playing_widget" />
         </receiver>
         <service android:name=".DownloadService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <service android:name=".WatchLinkPhoneService" android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data android:scheme="wear" android:host="*" android:path="/asis/watch/v1/request" />
+            </intent-filter>
+        </service>
         <receiver android:name="androidx.media3.session.MediaButtonReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MEDIA_BUTTON" />

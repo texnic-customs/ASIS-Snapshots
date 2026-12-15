@@ -14,8 +14,8 @@ android {
         applicationId = "ru.texnic.music"
         minSdk = 26
         targetSdk = 35
-        versionCode = 119
-        versionName = "1.1.7"
+        versionCode = 121
+        versionName = "1.1.8"
         for (field in listOf("ASIS_ADMIN_VERIFIER", "ASIS_HQ_VERIFIER")) {
             val verifier = providers.environmentVariable(field).orElse("").get()
             require(verifier.isEmpty() || verifier.matches(Regex("[a-f0-9]{32}:[a-f0-9]{64}")))
@@ -41,6 +41,9 @@ android {
 kotlin { jvmToolchain(21); compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
 
 dependencies {
+    implementation("com.google.android.gms:play-services-wearable:20.0.1")
+    // The transitively requested Fragment 1.0 predates Activity Result callbacks.
+    constraints { implementation("androidx.fragment:fragment:1.8.6") }
     implementation("androidx.activity:activity-ktx:1.10.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.media3:media3-exoplayer:1.5.1")

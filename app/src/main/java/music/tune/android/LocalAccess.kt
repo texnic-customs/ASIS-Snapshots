@@ -18,15 +18,50 @@ private fun LocalRole.binding() = when (this) {
     LocalRole.HQ -> BuildConfig.ASIS_HQ_VERIFIER
 }.substringBefore(':')
 
-internal fun MusicStore.localRole(): LocalRole? {
-    val uid = profile.value?.uid ?: return null
-    if (preferences.getString("studio.owner",null) != uid) return null
-    val role = LocalRole.entries.find { it.name == preferences.getString("studio.role",null) } ?: return null
-    return role.takeIf { it.binding().isNotBlank() && preferences.getString("studio.binding",null) == it.binding() }
+internal class LocalGrants(private val prefs: android.content.SharedPreferences,
+                           private val binding: (LocalRole) -> String = { it.binding() }) {
+    private fun key(uid: String, role: LocalRole) = "studio.grant.${digest(uid)}.${role.name}"
+
+    // Import the single saved role of 1.1.7 for its owner only. Never save a PIN.
+    private fun migrate() {
+        val owner = prefs.getString("studio.owner",null) ?: return
+        val role = LocalRole.entries.find { it.name == prefs.getString("studio.role",null) }
+        val edit = prefs.edit()
+        if (owner.isNotBlank() && role != null && binding(role).isNotBlank() &&
+            binding(role) == prefs.getString("studio.binding",null)) {
+            edit.putString(key(owner,role),binding(role))
+        }
+        edit.remove("studio.owner").remove("studio.role").remove("studio.binding").apply()
+    }
+
+    fun active(uid: String?): LocalRole? {
+        if (uid.isNullOrBlank()) return null
+        migrate()
+        return LocalRole.entries.firstOrNull { role ->
+            val value = binding(role)
+            value.isNotBlank() && prefs.getString(key(uid,role),null) == value
+        }
+    }
+
+    fun grant(uid: String, role: LocalRole) {
+        require(uid.isNotBlank() && binding(role).isNotBlank())
+        migrate()
+        prefs.edit().putString(key(uid,role),binding(role))
+            .remove("studio.failures").remove("studio.wait").apply()
+    }
+
+    fun lock(uid: String) {
+        migrate()
+        val edit = prefs.edit()
+        LocalRole.entries.forEach { edit.remove(key(uid,it)) }
+        edit.apply()
+    }
 }
 
+internal fun MusicStore.localRole() = LocalGrants(preferences).active(profile.value?.uid)
+
 internal fun MusicStore.lockLocalAccess() {
-    preferences.edit().remove("studio.owner").remove("studio.role").remove("studio.binding").apply()
+    profile.value?.uid?.let { LocalGrants(preferences).lock(it) }
     disableHqAudio()
 }
 
@@ -92,8 +127,7 @@ internal fun MainActivity.promptLocalAccess(refresh: () -> Unit) {
                 input.isEnabled=true
                 input.requestFocus()
             } else if (dialog.isShowing) {
-                prefs.edit().putString("studio.owner",uid).putString("studio.role",role.name)
-                    .putString("studio.binding",role.binding()).remove("studio.failures").remove("studio.wait").apply()
+                LocalGrants(prefs).grant(uid,role)
                 dialog.dismiss()
                 refresh()
                 if (role == LocalRole.ADMIN) showAdminTools(refresh) else showHqAudio()

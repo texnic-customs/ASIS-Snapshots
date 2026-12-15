@@ -1186,8 +1186,10 @@ internal class MusicFiles(private val store: MusicStore) {
     private fun trim(directory: File, current: File) {
         val files = directory.listFiles { file -> file.extension in EXTENSIONS }.orEmpty()
         var total = files.sumOf(File::length)
+        val watch = context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_WATCH)
+        val limit = (if (watch) 64L else 400L) * 1024 * 1024
         for (file in files.sortedBy(File::lastModified)) {
-            if (total <= 400L * 1024 * 1024) break
+            if (total <= limit) break
             if (file == current) continue
             val bytes = file.length()
             if (file.delete()) total -= bytes
