@@ -56,6 +56,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import androidx.lifecycle.withResumed
 import kotlinx.coroutines.launch
@@ -83,6 +84,8 @@ private class Route(val screen: Screen, var card: Card? = null, val shelf: Shelf
     var order = TrackOrder.ORIGINAL
     var downloadedOnly = false
     var filterVisible = false
+    var beforeFilter: TrackListPosition? = null
+    var returnToArtist = false
     var chipId: String? = null
 }
 private data class TrackListPosition(val index: Int, val offset: Int, val trackId: String?)
@@ -213,6 +216,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private val trackChipsCache = mutableMapOf<String, List<TrackFilter>>()
     private var filterField: EditText? = null
     private var filterBar: View? = null
+    private var filterLauncher: View? = null
     private var selecting = false
     private val selectedTracks = linkedSetOf<String>()
     private var selectionBar: LinearLayout? = null
@@ -384,7 +388,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val track = documentTrack
         documentTrack = null
         if (uri != null && track != null) action {
-            store.importLyrics(track,uri)
+            store.importLyrics(track, uri, inPlayer = currentTrack()?.id == track.id)
             playerPanel?.refreshLyrics(track)
             toast("Текст сохранён на телефоне")
         }
@@ -534,7 +538,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     playerPanel != null -> closePlayer(animate = true)
                     reordering -> setReordering(false)
                     selecting -> endSelection()
-                    filterBar != null -> hideTrackFilter()
+                    filterBar != null -> closeTrackSearch()
                     stack.isNotEmpty() -> { stack.removeLast(); render() }
                     tab != Tab.HOME -> switchTab(Tab.HOME)
                     else -> { isEnabled = false; onBackPressedDispatcher.onBackPressed(); isEnabled = true }
@@ -542,6 +546,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
         })
         if (savedInstanceState == null) accept(intent)
+        else pendingLink = savedInstanceState.getString("pendingMusicLink")?.let(Uri::parse)
         connectPlayer()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -584,10 +589,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         updatePlaying()
                     }
                 }
-                launch { store.ownPlaylists.collect {
+                launch { combine(store.ownPlaylists, store.savedPlaylists) { _, _ -> Unit }.collect {
                     if (route.screen == Screen.LIBRARY && userId != null) library()
                 } }
-                launch { store.savedPlaylists.collect { if (route.screen == Screen.LIBRARY && userId != null) library() } }
                 launch { store.waveExtras.cards.collect { updateWordCard() } }
                 launch { store.waveExtras.wheel.collect { waveHead?.bindWheel() } }
                 launch { store.ynison.state.collect {
@@ -626,7 +630,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 launch {
                     while (isActive) {
                         updateProgress()
-                        delay(150)
+                        delay(if (playerPanel?.followingWords == true) 45L else 150L)
                     }
                 }
             }
@@ -693,6 +697,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         outState.putBoolean("playerLyrics", playerPanel?.lyricsVisible == true || restoreLyrics)
         outState.putBoolean("trending", trending)
         outState.putString("savedRoute", persistRoute())
+        outState.putString("pendingMusicLink", pendingLink?.toString()?.takeIf { it.length <= 2048 })
     }
 
     // Restore the active page and its anchor on fold/unfold without serialising full queues.
@@ -704,6 +709,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         return org.json.JSONObject().put("screen",r.screen.name).put("card",r.card?.cached())
             .put("first",pos?.index).put("offset",pos?.offset).put("track",pos?.trackId)
             .put("filter",r.filter.take(200)).put("order",r.order.name)
+            .put("filterVisible",r.filterVisible)
+            .put("beforeFilter", r.beforeFilter?.let {
+                org.json.JSONObject().put("first", it.index).put("offset", it.offset).put("track", it.trackId)
+            })
             .put("downloads",r.downloadedOnly).put("chip",r.chipId).toString().takeIf { it.length <= 24000 }
     }
 
@@ -715,6 +724,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val target = if (screen == route.screen) route else Route(screen,card).also { stack.addLast(it) }
             if (data.has("first")) target.position = TrackListPosition(data.optInt("first"),data.optInt("offset"),data.text("track"))
             target.filter = data.optString("filter")
+            target.filterVisible = data.optBoolean("filterVisible", target.filter.isNotBlank())
+            target.beforeFilter = data.optJSONObject("beforeFilter")?.let {
+                TrackListPosition(it.optInt("first"), it.optInt("offset"), it.text("track"))
+            }
             target.order = TrackOrder.valueOf(data.getString("order"))
             target.downloadedOnly = data.optBoolean("downloads")
             target.chipId = data.text("chip")
@@ -923,7 +936,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun applyPendingLink() {
         val uri = pendingLink ?: return
-        if (store.profile.value == null) return
+        if (store.profile.value == null || userId == null) return
         pendingLink = null
         openLink(uri)
     }
@@ -967,11 +980,20 @@ class MainActivity : ComponentActivity(), Player.Listener {
             else -> null
         }
         if (trackId?.matches(ID) == true) {
+            val release = id?.takeIf { type == "album" && it.matches(ID) }
             action {
-                val tracks = store.online { tracks(listOf(trackId)) }
-                val track = tracks.firstOrNull()
+                val track = store.online {
+                    val found = tracks(listOf(trackId)).firstOrNull()
+                    if (release == null || found?.album?.id == release) found
+                    else {
+                        // A track can have more than one release. Keep the edition in the link.
+                        val page = try { album(Card(Kind.ALBUM, release, "Альбом")) }
+                        catch (e: MusicError) { if (e.status == 404) null else throw e }
+                        page?.tracks?.firstOrNull { it.id == trackId }?.copy(album = page.card) ?: found
+                    }
+                }
                 if (track == null) toast("Трек не найден") else {
-                    playTracks(tracks, 0, PlayContext(name = track.title))
+                    playTracks(listOf(track), 0, PlayContext(name = track.title))
                     openTrackAlbum(track)
                 }
             }
@@ -1055,6 +1077,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         selectedTrackChip = current.chipId
         filterField = null
         filterBar = null
+        filterLauncher = null
         selecting = false
         selectedTracks.clear()
         if (stage == null) selectionBar = null
@@ -1371,7 +1394,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     val x = ((width + span) * .5f).toInt() + ui.dp(4)
                     back.offsetLeftAndRight(x.coerceAtMost(width - back.width) - back.left)
                 }
-            }, LinearLayout.LayoutParams(0,ui.dp(52),1f))
+            }, LinearLayout.LayoutParams(0,ui.dp(HOME_HEADING_DP),1f))
             syncHomeTitle()
             action(Symbol.SETTINGS, "Настроить Мою волну") { waveSettings() }.apply {
                 tint = ui.palette.accentText
@@ -1443,14 +1466,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     updateCardLike(like, liked)
                     addView(like)
                 }
-                if (current.card?.kind != Kind.ARTIST) {
-                    addView(ui.glassCircleIcon(Symbol.SEARCH, "Поиск в списке", sizeDp = 40, iconDp = 18) {
-                        if (reordering) setReordering(false)
-                        showTrackFilter()
-                    }.apply {
-                        layoutParams = LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)).apply { marginEnd = ui.dp(6) }
-                    })
-                }
+                if (current.card?.kind != Kind.ARTIST) addView(trackSearchButton())
                 addView(menuButton { anchor -> details?.let { pageMenu(it, anchor) } ?: toast("Дождитесь загрузки") }
                     .apply {
                         layoutParams = LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)).apply { marginEnd = ui.dp(10) }
@@ -1467,9 +1483,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
             }
             Screen.LIKES, Screen.DISLIKES, Screen.DOWNLOADS, Screen.HISTORY, Screen.ARTIST_TRACKS, Screen.ARTIST_COLLECTION, Screen.ARTIST_WAVE -> {
-                addView(ui.glassCircleIcon(Symbol.SEARCH, "Поиск в списке", sizeDp = 40, iconDp = 18, click = ::showTrackFilter).apply {
-                    layoutParams = LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)).apply { marginEnd = ui.dp(6) }
-                })
+                addView(trackSearchButton())
                 addView(menuButton { anchor -> trackListMenu(anchor = anchor) }.apply {
                     layoutParams = LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)).apply { marginEnd = ui.dp(10) }
                 })
@@ -2183,7 +2197,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     if (i == 1) feed.setSelection(0)
                     else {
                         // Row zero is the hero. Keep the tabs just below the fixed app header.
-                        val top = homeHeader?.height?.takeIf { it > 0 } ?: (systemInsets.top + ui.dp(52))
+                        val top = homeHeader?.height?.takeIf { it > 0 } ?: (systemInsets.top + ui.dp(HOME_HEADING_DP))
                         feed.setSelectionFromTop(feed.headerViewsCount + 1, top + ui.dp(3))
                     }
                 }
@@ -2399,25 +2413,24 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 isHomeReturn(item.title) || (card?.kind == Kind.WAVE && isHomeReturn(card.title)) -> returnToWave()
                 card == null -> waveSettings()
                 card.kind == Kind.ALBUM -> openCard(card)
-                current.kind == "radio" && current.item == card.stationSeeds().joinToString(",") &&
-                    current.homeStation().title == card.title -> {
+                card.matchesStation(current) -> {
                     cancelWaveRequest()
                     toggle()
                 }
-                else -> startWave(card.stationSeeds(), card.title, item.color ?: card.color)
+                else -> startWave(card.stationSeeds(), card.title, item.color ?: card.color, card.lookupArtist)
             }
         }
 
         fun bindWheel() {
             val player = controller
             val ctx = QueueItems.context(player?.currentMediaItem)
-            val key = ctx.item.takeIf { ctx.kind == "radio" }
             val showing = store.preferences.getBoolean("waveWheel", true)
             val items = if (showing) store.waveExtras.wheel.value.ifEmpty {
                 val stations = home?.personal.orEmpty().flatMap { it.cards }.filter { it.kind == Kind.WAVE && it.id != MY_WAVE }
                 listOf(WheelItem("SETTING", "", "Настроить волну", null)) +
                     stations.distinctBy { it.id }.map { WheelItem("WAVE", it.id, it.title, it, it.color) }
             }.take(20) else emptyList()
+            val key = items.firstOrNull { it.card?.matchesStation(ctx) == true }?.card?.id
             if (side != null) {
                 side.bind(items,key)
                 return
@@ -2478,22 +2491,19 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun library() {
         val byName = store.preferences.getBoolean("playlistsByName", false)
         val sort = if (byName) compareBy<Card, String>(ruCollator) { it.title } else null
-        fun playlistCards(items: List<Card>, own: Boolean) = (if (sort != null) items.sortedWith(sort) else items).map { card ->
-            val sub = if (own) {
+        val items = when (libraryPlaylistFilter) {
+            1 -> store.ownPlaylists.value
+            2 -> store.savedPlaylists.value
+            else -> store.ownPlaylists.value + store.savedPlaylists.value
+        }
+        val displayed = (if (sort != null) items.sortedWith(sort) else items).map { card ->
+            val sub = if (card.owner == userId) {
                 if (card.trackCount > 0) trackCount(card.trackCount) else card.subtitle
             } else {
-                if (card.trackCount > 0) "Добавлен · ${trackCount(card.trackCount)}" else "Добавлен в коллекцию"
+                val author = card.subtitle.takeUnless { it.isBlank() || it == "Плейлист" } ?: "В коллекции"
+                if (card.trackCount > 0) "$author · ${trackCount(card.trackCount)}" else author
             }
-            card.copy(subtitle = sub)
-        }
-        val ownList = playlistCards(store.ownPlaylists.value, own = true)
-        val savedList = playlistCards(store.savedPlaylists.value, own = false)
-        val hasBoth = ownList.isNotEmpty() && savedList.isNotEmpty()
-        if (!hasBoth) libraryPlaylistFilter = 0
-        val displayed = when {
-            !hasBoth || libraryPlaylistFilter == 0 -> ownList + savedList
-            libraryPlaylistFilter == 1 -> ownList
-            else -> savedList
+            if (card.subtitle == sub) card else card.copy(subtitle = sub)
         }
         val count = store.likes.value.size
         val downloaded = store.files.downloaded().size
@@ -2654,16 +2664,21 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     }, LinearLayout.LayoutParams(ui.dp(36), ui.dp(36)))
                 }
             })
-            if (hasBoth) add(Row.Layout {
-                val options = listOf("Все", "Мои", "Добавленные")
+            add(Row.Layout {
+                val options = listOf("Все", "Мои", "Понравившиеся")
                 horizontal(options.mapIndexed { idx, title ->
                     ui.chip(title, libraryPlaylistFilter == idx) {
+                        if (idx == libraryPlaylistFilter) return@chip
                         libraryPlaylistFilter = idx
                         library()
                     }
                 })
             })
-            if (displayed.isEmpty()) add(note("Создайте плейлист или добавьте чужой в коллекцию."))
+            if (displayed.isEmpty()) add(note(when (libraryPlaylistFilter) {
+                1 -> "Здесь появятся созданные вами плейлисты."
+                2 -> "Нажмите на сердце в чужом плейлисте, чтобы сохранить его здесь."
+                else -> "Создайте плейлист или добавьте чужой в коллекцию."
+            }))
             else addAll(displayed.map(::entry))
         }, keepScroll = true)
     }
@@ -2858,10 +2873,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
         } else originalPage
         val context = PlayContext(page.card.kind.name.lowercase(Locale.ROOT),
             if (page.card.kind == Kind.PLAYLIST) "${page.card.owner}:${page.card.id}" else page.card.id, page.card.title)
+        if (page.card.kind != Kind.ARTIST) {
+            val own = page.card.takeIf { it.kind == Kind.PLAYLIST && it.owner == userId }
+            trackSearchRows(page.tracks, context, own)?.let { return it }
+        }
         val displayed = if (page.card.kind == Kind.ARTIST) page.tracks else visibleTracks(page.tracks)
         return buildList {
             add(Row.Layout(cache = true) { pageHeader(page, context) })
-            if (page.card.kind != Kind.ARTIST && !reordering) {
+            if (page.card.kind != Kind.ARTIST && !reordering && page.tracks.size > 1) {
                 add(trackControlsRow(page.tracks, showDownloadedToggle = true))
             }
             if (page.card.kind != Kind.ARTIST && !reordering && hasActiveTrackFilter()) {
@@ -2874,7 +2893,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             if (displayed.isNotEmpty()) {
                 val owned = page.card.takeIf { it.kind == Kind.PLAYLIST && it.owner == userId }
                 if (page.card.kind == Kind.ARTIST) {
-                    add(section("Популярные треки", "Все") { push(Screen.ARTIST_TRACKS, page.card) })
+                    add(popularTracksHeader(page.card, page.tracks.size))
                     if (trackChips.isNotEmpty()) add(trackChipsRow())
                     val chipIds = activeChipTracks()
                     if (chipIds != null) {
@@ -3159,7 +3178,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val offset = -(list.getChildAt(0)?.top ?: 0)
         val blend = if (list.firstVisiblePosition > 0) 1f else (offset.toFloat() / ui.dp(132)).coerceIn(0f, 1f)
         val background = ui.palette.background
-        val color = androidx.core.graphics.ColorUtils.blendARGB(detailTone ?: background, background, blend)
+        val color = if (filterBar != null) background
+            else androidx.core.graphics.ColorUtils.blendARGB(detailTone ?: background, background, blend)
         if (detailChrome == color) return
         detailChrome = color
         bar.setBackgroundColor(color)
@@ -3186,6 +3206,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
         }
         val downloadContext = PlayContext(name = Screen.DOWNLOADS.label)
+        trackSearchRows(saved, downloadContext)?.let { results ->
+            rows(results, keepScroll = true)
+            return
+        }
         rows(buildList {
             add(Row.Layout { listHeader(saved, downloadContext, Symbol.DOWNLOAD, diskBytes = downloadsDiskBytes) })
             add(trackControlsRow(saved, showDownloadedToggle = false))
@@ -3252,7 +3276,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
-    private fun listRows(data: TrackList): List<Row> = buildList {
+    private fun listRows(data: TrackList): List<Row> = trackSearchRows(data.tracks, data.context) ?: buildList {
         add(Row.Layout { listHeader(data.tracks, data.context, data.art, data.card, diskBytes = data.diskBytes) })
         if (!reordering) {
             add(trackControlsRow(data.tracks, showDownloadedToggle = route.screen != Screen.DOWNLOADS))
@@ -3475,15 +3499,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun visibleTracks(tracks: List<Track>): List<Track> {
-        val query = trackFilter.trim()
+        val query = TrackListQuery(trackFilter)
         val chipTracks = activeChipTracks()
-        if (query.isEmpty() && !onlyDownloaded && chipTracks == null && trackOrder == TrackOrder.ORIGINAL) {
+        if (query.empty && !onlyDownloaded && chipTracks == null && trackOrder == TrackOrder.ORIGINAL) {
             return tracks
         }
-        val filtered = if (query.isEmpty() && !onlyDownloaded && chipTracks == null) tracks else tracks.filter { track ->
+        val filtered = if (query.empty && !onlyDownloaded && chipTracks == null) tracks else tracks.filter { track ->
             (!onlyDownloaded || store.files.has(track)) &&
                 (chipTracks == null || track.id in chipTracks) &&
-                (query.isEmpty() || track.title.contains(query, ignoreCase = true) || track.artistText.contains(query, ignoreCase = true))
+                (query.empty || query.matches(track.title, track.artistText))
         }
         return when (trackOrder) {
             TrackOrder.ORIGINAL -> filtered
@@ -3502,48 +3526,166 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
-    private fun showTrackFilter(focus: Boolean = true) {
-        if (filterBar != null) return
-        val field = EditText(this).apply {
-            setSingleLine()
-            hint = "Поиск в списке"
-            setText(trackFilter)
-            setTextColor(ui.palette.text)
-            setHintTextColor(ui.palette.muted)
-            setPadding(ui.dp(13), 0, ui.dp(8), 0)
-            imeOptions = EditorInfo.IME_ACTION_SEARCH
-            background = ui.glassSurface(21, panel = true)
-            doAfterTextChanged {
-                trackFilter = it.toString()
-                updateTrackFilter()
+    private fun popularTracksHeader(artist: Card, count: Int) = Row.Layout {
+        ui.row().apply {
+            setPadding(ui.dp(16), ui.dp(14), ui.dp(8), ui.dp(5))
+            addView(ui.text("Популярные треки", 21, bold = true), ui.weight())
+            if (TrackListQuery.useful(count)) {
+                addView(ui.icon(Symbol.SEARCH, "Найти трек исполнителя") {
+                    // Open the full artist list, not just the five preview rows.
+                    push(Screen.ARTIST_TRACKS, artist)
+                    route.returnToArtist = true
+                    showTrackFilter()
+                }.apply { iconSize = 18 })
             }
-            setOnEditorActionListener { _, _, _ -> hideKeyboard(); true }
-        }
-        val bar = ui.row().apply {
-            setPadding(ui.dp(16), 0, ui.dp(10), ui.dp(6))
-            addView(field, LinearLayout.LayoutParams(0, ui.dp(42), 1f))
-            addView(ui.button("Отмена", click = ::hideTrackFilter).apply {
-                minHeight = ui.dp(42)
-                setPadding(ui.dp(14), 0, ui.dp(14), 0)
-                background = ui.glassTouch(20)
-            }, LinearLayout.LayoutParams(-2, ui.dp(42)).apply { marginStart = ui.dp(8) })
-        }
-        filterBar = bar
-        filterField = field
-        content.addView(bar, 1, ui.full(52))
-        if (focus) {
-            field.requestFocus()
-            field.post { getSystemService(InputMethodManager::class.java).showSoftInput(field, InputMethodManager.SHOW_IMPLICIT) }
+            addView(ui.line("Все", 14, ui.palette.accentText, bold = true).apply {
+                setPadding(ui.dp(8), 0, ui.dp(8), 0)
+                minimumWidth = ui.dp(48)
+                minimumHeight = ui.dp(48)
+                gravity = Gravity.CENTER
+                background = ui.touch()
+                isFocusable = true
+                setOnClickListener { push(Screen.ARTIST_TRACKS, artist) }
+            })
         }
     }
 
-    private fun hideTrackFilter() {
+    private fun trackSearchButton() =
+        ui.glassCircleIcon(Symbol.SEARCH, "Найти трек", sizeDp = 40, iconDp = 18) {
+            showTrackFilter()
+        }.apply {
+            visibility = View.GONE // Wait for the actual list, including cached pages.
+            layoutParams = LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)).apply { marginEnd = ui.dp(6) }
+            filterLauncher = this
+        }
+
+    private fun trackSearchRows(all: List<Track>, context: PlayContext, owned: Card? = null): List<Row>? {
+        val useful = TrackListQuery.useful(all.size) && !reordering
+        filterLauncher?.visibility = if (useful) View.VISIBLE else View.GONE
+        if (filterBar == null) return null
+        if (!useful) {
+            hideTrackFilter(refresh = false)
+            return null
+        }
+        val matches = visibleTracks(all)
+        val scope = route.card?.title?.takeIf { it.isNotBlank() } ?: route.screen.label
+        return buildList {
+            add(Row.Layout {
+                ui.row().apply {
+                    setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(12))
+                    addView(ui.line(scope, 16, bold = true), ui.weight())
+                    addView(ui.line("${matches.size} из ${all.size}", 13, ui.palette.accentText, bold = true).apply {
+                        setPadding(ui.dp(10), 0, 0, 0)
+                        fontFeatureSettings = "tnum"
+                    })
+                }
+            })
+            if (onlyDownloaded || selectedTrackChip != null) {
+                add(trackControlsRow(all, showDownloadedToggle = route.screen != Screen.DOWNLOADS))
+            }
+            if (matches.isEmpty()) add(Row.Layout {
+                ui.pagePlaceholder(Symbol.SEARCH, "Ничего не найдено", "Попробуйте другое название или имя исполнителя.")
+            })
+            else addAll(trackRows(matches, context, owned))
+        }
+    }
+
+    private fun showTrackFilter(focus: Boolean = true) {
+        if (filterBar != null || reordering) return
+        val toolbar = filterLauncher?.parent as? View ?: return
+        val page = route
+        if (focus) page.beforeFilter = listPosition()
+        val field = EditText(this).apply {
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            hint = when {
+                page.card?.isPodcast == true -> "Название выпуска"
+                resources.configuration.screenWidthDp < 350 || resources.configuration.fontScale > 1.2f -> "Найти трек"
+                else -> "Трек или исполнитель"
+            }
+            typeface = ui.regular
+            textSize = 16f
+            setTextColor(ui.palette.text)
+            setHintTextColor(ui.palette.muted)
+            setPadding(0, 0, 0, 0)
+            background = null
+            setText(trackFilter)
+            setSelection(length())
+            setOnEditorActionListener { _, id, event ->
+                if (id == EditorInfo.IME_ACTION_SEARCH ||
+                    (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)) {
+                    hideKeyboard()
+                    true
+                } else false
+            }
+        }
+        fun edit() {
+            field.requestFocus()
+            field.post {
+                if (filterField === field && field.isAttachedToWindow && field.hasFocus()) {
+                    getSystemService(InputMethodManager::class.java).showSoftInput(field, InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
+        }
+        val clear = ui.icon(Symbol.CLOSE, "Очистить запрос", ui.palette.muted) {
+            field.text.clear()
+            edit()
+        }.apply {
+            iconSize = 16
+            visibility = if (trackFilter.isEmpty()) View.GONE else View.VISIBLE
+        }
+        field.doAfterTextChanged { value ->
+            if (filterField !== field || route !== page) return@doAfterTextChanged
+            trackFilter = value.toString()
+            clear.visibility = if (trackFilter.isEmpty()) View.GONE else View.VISIBLE
+            // Typing narrows the list. Never leave the first match above the viewport.
+            restorePosition = TrackListPosition(0, 0, null)
+            updateTrackFilter()
+        }
+        val bar = ui.row().apply {
+            setPadding(ui.dp(4), 0, ui.dp(14), 0)
+            addView(ui.icon(Symbol.BACK, "Закрыть поиск") { closeTrackSearch() }.apply { iconSize = 19 })
+            addView(ui.row().apply {
+                background = ui.shape(ui.palette.panel, 12)
+                addView(IconView(this@MainActivity, Symbol.SEARCH, ui.palette.muted).apply { iconSize = 17 },
+                    LinearLayout.LayoutParams(ui.dp(40), -1))
+                addView(field, LinearLayout.LayoutParams(0, -1, 1f))
+                addView(clear, LinearLayout.LayoutParams(ui.dp(44), -1))
+            }, LinearLayout.LayoutParams(0, ui.dp(46), 1f))
+        }
+        toolbar.visibility = View.GONE
+        filterField = field
+        filterBar = bar
+        content.addView(bar, 0, ui.full(56))
+        updateDetailChrome()
+        if (focus) {
+            restorePosition = TrackListPosition(0, 0, null)
+            updateTrackFilter()
+            if (filterField === field) edit()
+        }
+    }
+
+    private fun closeTrackSearch() {
+        if (route.returnToArtist && stack.size > 1) {
+            hideKeyboard()
+            stack.removeLast()
+            render()
+        } else hideTrackFilter()
+    }
+
+    private fun hideTrackFilter(refresh: Boolean = true) {
         hideKeyboard()
         filterBar?.let(content::removeView)
+        (filterLauncher?.parent as? View)?.visibility = View.VISIBLE
         filterBar = null
         filterField = null
         trackFilter = ""
-        updateTrackFilter()
+        restorePosition = route.beforeFilter ?: TrackListPosition(0, 0, null)
+        route.beforeFilter = null
+        route.returnToArtist = false
+        updateDetailChrome()
+        if (refresh) updateTrackFilter()
     }
 
     private fun trackListMenu(page: MusicPage? = null, anchor: View) {
@@ -4036,13 +4178,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
             addView(label)
             setOnClickListener {
                 val now = QueueItems.context(controller?.currentMediaItem)
-                if (now.kind == "radio" && now.item == station.id) toggle() else openCard(station)
+                if (station.matchesStation(now)) { cancelWaveRequest(); toggle() } else openCard(station)
             }
         }
         var lastActive: Boolean? = null
         chip.observePlayback {
             val now = QueueItems.context(controller?.currentMediaItem)
-            val active = currentTrack() != null && now.kind == "radio" && now.item == station.id
+            val active = currentTrack() != null && station.matchesStation(now)
             if (lastActive != active) {
                 lastActive = active
                 chip.background = ui.touch(if (active) ui.palette.accent else ui.palette.lifted, 20)
@@ -4082,13 +4224,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         addView(label, LinearLayout.LayoutParams(0, ui.dp(40), 1f))
                         setOnClickListener {
                             val now = QueueItems.context(controller?.currentMediaItem)
-                            if (now.kind == "radio" && now.item == card.id) toggle() else openCard(card)
+                            if (card.matchesStation(now)) { cancelWaveRequest(); toggle() } else openCard(card)
                         }
                     }
                     var lastActive: Boolean? = null
                     tile.observePlayback {
                         val now = QueueItems.context(controller?.currentMediaItem)
-                        val active = currentTrack() != null && now.kind == "radio" && now.item == card.id
+                        val active = currentTrack() != null && card.matchesStation(now)
                         if (lastActive != active) {
                             lastActive = active
                             tile.background = ui.touch(if (active) ui.palette.accent else ui.palette.panel, 14)
@@ -4466,7 +4608,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun openCard(card: Card) {
         when (card.kind) {
-            Kind.WAVE -> if (isHomeReturn(card.title)) returnToWave() else startWave(card.stationSeeds(), card.title, card.color)
+            Kind.WAVE -> if (isHomeReturn(card.title)) returnToWave()
+                else startWave(card.stationSeeds(), card.title, card.color, card.lookupArtist)
             Kind.CLIP -> card.link?.let(::browser) ?: showVideo(card)
             Kind.CONCERT -> card.url?.let(::browser)
             else -> if (card.id.isNotBlank()) push(Screen.DETAILS, card)
@@ -4475,9 +4618,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     internal fun openTrackAlbum(track: Track) { track.album?.let(::openCard) }
     internal fun openTrackArtist(track: Track) {
-        val artists = track.artists.filter { it.id.isNotBlank() }
+        val artists = PlayerCredits.from(track.artists).destinations
         if (artists.size == 1) openCard(artists.single())
-        else if (artists.size > 1) choose("Исполнители", artists.map { it.title }) { openCard(artists[it]) }
+        else if (artists.size > 1) artistPicker(artists, playerPanel != null, ::openCard)
     }
 
     internal fun input(title: String, value: String, hint: String, confirm: (String) -> Unit) {
@@ -4649,7 +4792,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val card = page.card
         val options = mutableListOf<MenuAction>()
         fun item(title: String, icon: Symbol, destructive: Boolean = false, run: () -> Unit) {
-            options += MenuAction(title, icon, destructive, run)
+            options += MenuAction(title, icon, destructive, run = run)
         }
         if (card.kind != Kind.ARTIST) item("Сортировка и фильтры", Symbol.SORT) { trackListMenu(page, anchor) }
         if (card.kind == Kind.ALBUM && !card.isPodcast) item("Волна по альбому", Symbol.WAVE) {
@@ -4773,7 +4916,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     internal fun trackMenu(track: Track, playlist: Card? = null, anchor: View? = null) {
         val options = mutableListOf<MenuAction>()
         fun item(title: String, icon: Symbol, destructive: Boolean = false, run: () -> Unit) {
-            options += MenuAction(title, icon, destructive, run)
+            options += MenuAction(title, icon, destructive, run = run)
         }
         val liked = track.id in store.likes.value
         val disliked = track.id in store.dislikes.value
@@ -4783,6 +4926,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (currentTrack()?.id == track.id && (userId?.let { store.allowsPluginAudio(it, track.id) && store.versions.hasAudio(track.id) } == true ||
                 store.files.hasReplacement(track) || store.personal.hasBundled(track.id))) {
             item("Версия трека", Symbol.WAVE) { chooseVersion(track) }
+        }
+        if (!track.isPodcastEpisode) item("Сообщить об ошибке", Symbol.BALLOON) {
+            reportTrack(track, playerPanel != null)
         }
         item("Добавить в плейлист", Symbol.PLAYLIST_ADD) { pickPlaylist(listOf(track)) }
         if (track.uploaded) item("Редактировать трек", Symbol.EDIT) { editUploadedTrack(track) }
@@ -4807,7 +4953,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         if (track.album != null) item("Перейти к альбому", Symbol.LIBRARY) { openTrackAlbum(track) }
         track.artists.filter { it.id.isNotBlank() }.take(3).forEach { artist ->
-            item(artist.title, Symbol.MIC_MUSIC) { openCard(artist) }
+            options += MenuAction(artist.title, Symbol.MIC_MUSIC, artist = artist) { openCard(artist) }
         }
         if (QueueItems.context(controller?.currentMediaItem).kind == "radio") track.artists.firstOrNull { it.id.isNotBlank() }?.let { artist ->
             item("Не рекомендовать исполнителя", Symbol.PERSON_MINUS) {
@@ -4842,8 +4988,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 closePlayer()
                 startWave(listOf("track:" + track.id), "Волна по треку «" + track.title + "»")
             }
-            if (!store.versions.isSyntheticTrackId(track.id)) item("Поделиться", Symbol.SHARE) { share(track.url) }
         }
+        item("Поделиться", Symbol.SHARE) { shareTrack(track) }
         item("Добавить текст из LRC или TXT", Symbol.LYRICS) { chooseLyrics(track) }
         geniusSearchUrl(track)?.takeUnless { store.offline }?.let { url ->
             item("Найти текст на Genius", Symbol.LYRICS) { browser(url) }
@@ -5090,6 +5236,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
         exportAudio.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType(when (ext) { "mp3" -> "audio/mpeg"; "m4a" -> "audio/mp4"; else -> "audio/$ext" })
             .putExtra(Intent.EXTRA_TITLE, "$title.$ext"))
+    }
+
+    internal fun shareTrack(track: Track) {
+        val link = track.publicLink()
+        if (link != null) return share(link)
+        val caption = track.shareCaption()
+        if (caption.isBlank()) return toast("У трека нет публичной ссылки или названия")
+        tuneConfirm("Отправить название?", "Отправить",
+            "У записи нет публичной ссылки. Получатель увидит только этот текст.\n\n$caption") { share(caption) }
     }
 
     internal fun share(url: String) {
@@ -5366,15 +5521,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun changes() {
         rows(listOf(
             heading("ASIS ${BuildConfig.VERSION_NAME}"),
-            note("На главной видно, что играет, в том числе после запуска из поиска. Крестик рядом с источником возвращает к Моей волне."),
-            heading("На раскрытом экране"),
-            note("Обложка стала чуть меньше. Подборки занимают свободное место под ней или справа в зависимости от ориентации."),
-            heading("Звук"),
-            note("В панели звука первым открывается эквалайзер. Рядом можно настроить качество прослушивания и загрузок. Системную кнопку трансляции убрали."),
-            heading("Шкала трека"),
-            note("В разделе «Оформление» теперь шесть вариантов с предпросмотром. Выберите анимацию или спокойную линию без движения."),
-            heading("Таймер сна"),
-            note("Выберите минуты на круге. С галочкой «До конца трека или выпуска» плеер после отсчёта доиграет текущую запись и остановится.")
+            note("При первом запуске выбран розовый «Неон». Если вы уже настроили цвет, он сохранится."),
+            heading("Коллекция и поиск"),
+            note("В «Понравившихся» видны чужие плейлисты, которые вы отметили сердцем. Свои собраны отдельно. Искать треки можно в списках артиста и в альбомах."),
+            heading("Плеер и волна"),
+            note("У участников записи появились фото. На Fold обновили отступы. Подборка по артисту проверяет первый трек. После конца альбома без повтора запускается волна по нему."),
+            heading("Тексты"),
+            note("Для текста без таймкодов включите «По ритму». Подсветка приблизительная. Время можно подстроить вручную."),
+            heading("Поделиться и сообщить"),
+            note("Отправьте ссылку на песню из плеера. В меню трека можно подготовить сообщение о цензуре или ошибке в тексте. Проверьте его перед публикацией на GitHub.")
         ))
     }
 
@@ -5879,10 +6034,32 @@ class MainActivity : ComponentActivity(), Player.Listener {
         waveJob = null
     }
 
-    private fun startWave(seeds: List<String>, name: String, color: String? = null) {
+    private fun startWave(seeds: List<String>, name: String, color: String? = null, lookupArtist: Boolean = false) {
         cancelWaveRequest()
         val request = playRequest
-        waveJob = action {
+        val account = userId ?: return
+        val artist = lookupArtist || ArtistStation.artistId(seeds) != null
+        fun current() = request == playRequest && userId == account && store.profile.value?.uid == account
+        waveJob = action(onError = { message ->
+            if (current() && !isFinishing && !isDestroyed) {
+                if (artist) confirm("Не удалось включить «$name»", "Повторить", message) {
+                    if (current()) startWave(seeds, name, color, lookupArtist)
+                } else toast(message)
+            }
+        }) {
+            if (artist) {
+                if (store.offline) throw MusicError("Для этой подборки нужен интернет")
+                val skipAi = store.wavePrefs().skipAi
+                val ready = ArtistStation.load(seeds, name, ::current,
+                    search = { query -> store.online { search(query, "artist", 0).cards } },
+                    start = { selected -> store.online { startWave(selected) } },
+                    tracks = { id -> store.online { artistTracks(id) } },
+                    allowed = { it.id !in store.dislikes.value && !(skipAi && it.markedAi) && store.canPlay(it) },
+                ) ?: return@action
+                val source = PlayContext("radio", ready.item, name, ready.wave.session, color)
+                commitPlayback(ready.wave.tracks, 0, source, false, request)
+                return@action
+            }
             val settings = if (seeds == listOf(MY_WAVE)) store.preferences.getStringSet("waveSettings", emptySet()).orEmpty() else emptySet()
             val wave = if (store.offline) null else try {
                 store.online { startWave(seeds + settings) }
@@ -6003,7 +6180,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         controller?.let { player ->
             root.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
             if (player.hasNextMediaItem()) player.seekToNextMediaItem()
-            else if (QueueItems.context(player.currentMediaItem).wave != null) {
+            else if (QueueItems.context(player.currentMediaItem).let { it.wave != null || it.kind == "album" }) {
                 player.sendCustomCommand(androidx.media3.session.SessionCommand(QueueItems.EXTEND_WAVE, Bundle.EMPTY), Bundle.EMPTY)
             }
         }

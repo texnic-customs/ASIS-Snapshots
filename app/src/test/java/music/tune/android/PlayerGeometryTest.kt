@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlayerGeometryTest {
+    @Test fun liftOnlyForUnfoldedLandscapeWithPanelClosed() {
+        assertTrue(PlayerGeometry(864, 648, true).liftArtwork)
+        assertFalse(PlayerGeometry(864, 648, false).liftArtwork)
+        assertFalse(PlayerGeometry(648, 864, true).liftArtwork)
+        assertFalse(PlayerGeometry(824, 380, true).liftArtwork)
+    }
+
     @Test fun foldedPortraitKeepsOneReachableColumn() {
         for (width in listOf(300, 320, 360, 384, 412, 480)) {
             val layout = PlayerGeometry(width, width * 16 / 10)

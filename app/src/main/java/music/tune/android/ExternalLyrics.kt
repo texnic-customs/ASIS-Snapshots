@@ -116,12 +116,14 @@ internal class ExternalLyrics(private val store: MusicStore) {
     }
 
     private fun netEase(track: Track, query: LyricsQuery, allowed: () -> Boolean): List<LyricsLine> {
-        val candidates = searchNetEase(query.words, 1, allowed).filter { lyricsMatch(track, it) }.take(3)
+        val candidates = searchNetEase(query.words, 1, allowed)
+            .filter { lyricsMatch(track, it) && lyricsTimingsMatch(track.duration, it.seconds) }
+            .sortedBy { abs(track.duration - it.seconds * 1000L) }.take(3)
         for (hit in candidates) {
             val id = hit.id?.takeIf { it.all(Char::isDigit) } ?: continue
             val result = get(NETEASE, "/api/song/lyric?id=$id&lv=1", true, allowed) as? JSONObject ?: continue
             val lines = externalLines(result.obj("lrc").text("lyric"))
-            if (lines.count { it.position != null && it.text.isNotBlank() } >= 4) return lines
+            if (lines.any { it.position != null && it.text.isNotBlank() }) return lines
         }
         return emptyList()
     }
@@ -168,7 +170,7 @@ internal fun selectLyrics(sources: List<() -> LyricsText>, always: Boolean): Lyr
         val lines = result.lines.filterNot { it.text.contains("текст доступен по подписке", ignoreCase = true) }
         if (lines.none { it.text.isNotBlank() }) continue
         val text = result.copy(lines = lines, authors = result.authors.ifEmpty { previous.authors })
-        if (lines.any { it.position != null && it.text.isNotBlank() } && (index > 0 || !always)) return text
+        if (text.timing != LyricsTiming.PLAIN && (index > 0 || !always)) return text
         if (previous.lines.isEmpty()) previous = text
     }
     return previous
@@ -190,11 +192,19 @@ internal fun matchLrclib(track: Track, results: JSONArray): List<LyricsLine> {
     var plain = emptyList<LyricsLine>()
     for (match in matches) {
         val timed = externalLines(match.text("syncedLyrics"))
-        if (timed.any { it.position != null && it.text.isNotBlank() }) return timed
-        if (plain.isEmpty()) plain = externalLines(match.text("plainLyrics")).filter { it.text.isNotBlank() }
+        val stamped = timed.any { it.position != null && it.text.isNotBlank() }
+        if (stamped && lyricsTimingsMatch(track.duration, match.optInt("duration"))) return timed
+        if (plain.isEmpty()) {
+            val unverified = externalLines(match.text("plainLyrics")).ifEmpty { if (stamped) timed else emptyList() }
+            plain = LyricsText(unverified).withoutTiming().lines
+        }
     }
     return plain
 }
+
+// A loose duration match is useful for search, but not safe for synchronization.
+internal fun lyricsTimingsMatch(durationMs: Long, seconds: Int): Boolean =
+    durationMs > 0 && seconds > 0 && !lyricsDurationChanged(durationMs, seconds * 1000L)
 
 internal fun lyricsMirror(input: String): String? {
     val clean = input.trim().trimEnd('/').takeIf(String::isNotEmpty) ?: return null

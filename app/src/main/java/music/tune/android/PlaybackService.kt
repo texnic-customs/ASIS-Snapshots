@@ -117,6 +117,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         lateinit var job: Job
     }
     private var extension: WaveExtension? = null
+    private var albumRequest: Job? = null
     private var snapshot: Job? = null
     private var sleep: Job? = null
     private val sleepArmed get() = store.sleepTimer.value.let { it.afterTrack && it.stopAtMs == null }
@@ -201,8 +202,17 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         // Only controller Next commands count. Queue edits, remote sync,
         // switching stations and automatic crossfades also cause Media3 seeks.
         val controls = object : ForwardingPlayer(player) {
-            override fun seekToNextMediaItem() = forwardCommand(nextTap()) { this@PlaybackService.player.seekToNextMediaItem() }
-            override fun seekToNext() = forwardCommand(nextTap()) { this@PlaybackService.player.seekToNext() }
+            override fun getAvailableCommands(): Player.Commands {
+                val commands = super.getAvailableCommands()
+                if (albumSeed(manual = true) == null) return commands
+                return commands.buildUpon().add(Player.COMMAND_SEEK_TO_NEXT)
+                    .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM).build()
+            }
+            override fun isCommandAvailable(command: Int): Boolean = super.isCommandAvailable(command) ||
+                (command == Player.COMMAND_SEEK_TO_NEXT || command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM) &&
+                albumSeed(manual = true) != null
+            override fun seekToNextMediaItem() = skipForward(mediaItem = true)
+            override fun seekToNext() = skipForward(mediaItem = false)
         }
         session = MediaLibrarySession.Builder(this, controls, Callback()).setSessionActivity(open)
             .setSessionExtras(Bundle().apply {
@@ -218,6 +228,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 if (activeUser == user?.uid) return@collectLatest
                 finishListen(false)
                 cancelWaveExtension()
+                cancelAlbumRequest()
                 resumeWave?.cancel()
                 clearSleep()
                 lastLibrarySearch = null
@@ -443,7 +454,10 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                     }
                     setSleep(minutes, args.getBoolean(SleepTimer.FINISH_ITEM))
                 }
-                QueueItems.EXTEND_WAVE -> extendWave(play = true, manual = nextTap())
+                QueueItems.EXTEND_WAVE -> {
+                    if (QueueItems.context(player.currentMediaItem).kind == "album") continueAlbum(manual = true)
+                    else extendWave(play = true, manual = nextTap())
+                }
                 QueueItems.RELOAD_VERSION -> {
                     if (player.currentMediaItem?.mediaId == args.getString("track")) {
                         val position = player.currentPosition
@@ -602,6 +616,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     private fun sleepNow() {
+        cancelAlbumRequest()
         player.pause()
         clearSleep()
         crossfade?.settingsChanged()
@@ -612,6 +627,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
 
     override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
         if (!playWhenReady) {
+            cancelAlbumRequest()
             extension?.playNext = false
             extension?.manual = null
         }
@@ -622,6 +638,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        cancelAlbumRequest()
         cancelWaveExtension(unlessSession = QueueItems.context(mediaItem).wave)
         // A seek during prefetch already satisfied a pending skip.
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) extension?.playNext = false
@@ -664,6 +681,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
         listen?.position = old.positionMs
         if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+            cancelAlbumRequest()
             if (old.mediaItemIndex == new.mediaItemIndex) listen?.progress?.invalidate()
             listen?.seek = true
             listen?.position = new.positionMs
@@ -686,13 +704,17 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
 
     override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
         if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
+            cancelAlbumRequest()
             cancelWaveExtension(unlessSession = QueueItems.context(player.currentMediaItem).wave)
             persist()
         }
     }
 
     override fun onPlaybackStateChanged(playbackState: Int) {
-        if (playbackState == Player.STATE_IDLE) listen?.progress?.invalidate()
+        if (playbackState == Player.STATE_IDLE) {
+            cancelAlbumRequest()
+            listen?.progress?.invalidate()
+        }
         if (playbackState != Player.STATE_ENDED) return
         finishListen(true)
         if (sleepArmed || sleepDue()) {
@@ -702,10 +724,13 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 player.seekToNextMediaItem()
                 player.play()
             } else extendWave(play = true)
+        } else if (player.playWhenReady) {
+            continueAlbum(manual = false)
         }
     }
 
     override fun onPlayerError(error: PlaybackException) {
+        cancelAlbumRequest()
         listen?.progress?.invalidate()
         if (sleepArmed || sleepDue()) {
             sleepNow()
@@ -715,7 +740,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         val detail = generateSequence(error as Throwable) { it.cause }.filterIsInstance<MusicError>().firstOrNull()
         val from = QueueItems.context(player.currentMediaItem)
         val network = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
-        if (from.wave != null && (store.offline || network?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true ||
+        if (from.wave != null && !from.isArtistStation() && (store.offline || network?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true ||
                 detail?.cause is java.io.IOException && detail.status == 0)) {
             val available = store.files.downloaded().shuffled()
             val uid = activeUser
@@ -758,9 +783,11 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     override fun onRepeatModeChanged(repeatMode: Int) {
+        cancelAlbumRequest()
         store.preferences.edit().putInt("repeat", repeatMode).apply()
     }
     override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+        cancelAlbumRequest()
         store.preferences.edit().putBoolean("shuffle", shuffleModeEnabled).apply()
     }
     override fun onPlaybackParametersChanged(parameters: androidx.media3.common.PlaybackParameters) {
@@ -828,6 +855,68 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     private fun nextTap() = listen?.progress?.next(SystemClock.elapsedRealtime())
+
+    private fun skipForward(mediaItem: Boolean) {
+        if (!player.hasNextMediaItem() && continueAlbum(manual = true)) return
+        forwardCommand(nextTap()) {
+            if (mediaItem) player.seekToNextMediaItem() else player.seekToNext()
+        }
+    }
+
+    private fun albumSeed(manual: Boolean): String? {
+        val item = player.currentMediaItem ?: return null
+        val source = QueueItems.context(item)
+        if (source.kind != "album") return null
+        return AlbumContinuation.seed(source, player.hasNextMediaItem(), player.repeatMode, manual,
+            store.offline, sleepArmed || sleepDue(), QueueItems.track(item)?.isPodcastEpisode != false)
+    }
+
+    private fun cancelAlbumRequest() {
+        val job = albumRequest ?: return
+        albumRequest = null
+        job.cancel()
+    }
+
+    private fun continueAlbum(manual: Boolean): Boolean {
+        val seed = albumSeed(manual) ?: return false
+        if (albumRequest != null) return true
+        val uid = activeUser ?: return false
+        val last = player.currentMediaItem ?: return false
+        val source = QueueItems.context(last)
+        lateinit var job: Job
+        job = scope.launch(start = CoroutineStart.LAZY) {
+            fun current() = isActive && albumRequest === job && activeUser == uid && store.profile.value?.uid == uid &&
+                player.currentMediaItem == last && albumSeed(manual) == seed &&
+                (manual || player.playWhenReady && player.playbackState == Player.STATE_ENDED)
+            try {
+                val ready = AlbumContinuation.prepare(seed, source.name, last.mediaId, ::current,
+                    start = { selected -> store.online { startWave(listOf(selected)) } },
+                    more = { wave -> store.online { waveMore(wave.session, PersonalWave.remoteQueue(wave.tracks)) } },
+                    allowed = { it.id !in store.dislikes.value && store.canPlay(it) },
+                ) ?: return@launch
+                val items = ready.tracks.map { QueueItems.make(it, ready.source, uid) }
+                if (!current()) return@launch
+                // Commit only after a playable batch arrived. Transition callbacks can
+                // now run without cancelling this job or another controller's queue.
+                albumRequest = null
+                if (player.repeatMode == Player.REPEAT_MODE_ONE) player.repeatMode = Player.REPEAT_MODE_OFF
+                player.shuffleModeEnabled = false
+                player.setMediaItems(items, 0, 0)
+                player.prepare()
+                player.play()
+                ready.source.wave?.let { id ->
+                    scope.launch { optional { store.online { waveFeedback(id, "radioStarted") } } }
+                }
+            } catch (error: java.io.IOException) {
+                if (current()) store.message(error.message ?: "Не удалось запустить волну по альбому")
+            } finally {
+                if (albumRequest === job) albumRequest = null
+            }
+        }
+        albumRequest = job
+        job.start()
+        return true
+    }
 
     private inline fun forwardCommand(tap: WaveProgress.Next?, action: () -> Unit) {
         val previous = nextCommand

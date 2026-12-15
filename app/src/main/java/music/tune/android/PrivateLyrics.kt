@@ -16,11 +16,10 @@ internal fun MusicStore.removeOwnLyrics(track: Track) {
     profile.value?.uid?.let { ownFile(track,it).delete() }
 }
 
-internal fun MusicStore.ownLyrics(track: Track): LyricsText? {
-    val uid = profile.value?.uid ?: return null
+internal fun MusicStore.ownLyrics(track: Track, uid: String, recording: LyricsRecording): LyricsText? {
     val file = ownFile(track,uid)
     if (!file.baseFile.isFile) return null
-    return optional { LyricsText.fromCache(file.readFully().toString(Charsets.UTF_8),null,true) }
+    return optional { LyricsText.fromCache(file.readFully().toString(Charsets.UTF_8), null, true, recording.key) }
 }
 
 internal fun privateLyrics(text: String): LyricsText {
@@ -31,8 +30,9 @@ internal fun privateLyrics(text: String): LyricsText {
     return LyricsText(lines,source=LyricsSource.LOCAL)
 }
 
-internal suspend fun MusicStore.importLyrics(track: Track,uri: Uri) = withContext(Dispatchers.IO) {
+internal suspend fun MusicStore.importLyrics(track: Track, uri: Uri, inPlayer: Boolean) = withContext(Dispatchers.IO) {
     val uid = requireUser().uid
+    val recording = files.lyricsRecording(uid, track.id, inPlayer)
     if (uri.scheme != "content") throw MusicError("Выберите файл на телефоне")
     val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
         val content = StringBuilder()
@@ -47,7 +47,7 @@ internal suspend fun MusicStore.importLyrics(track: Track,uri: Uri) = withContex
     } ?: throw MusicError("Не удалось прочитать текст")
     val parsed = privateLyrics(text)
     if (profile.value?.uid != uid) throw MusicError("Аккаунт сменился")
-    ownFile(track,uid).writeText(parsed.toCache("local"))
+    ownFile(track,uid).writeText(parsed.toCache("local", recording.key))
 }
 
 internal suspend fun MusicStore.offlineWave(): List<Track> {

@@ -9,7 +9,9 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.os.SystemClock
+import android.text.Spannable
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -32,6 +34,8 @@ import androidx.core.animation.doOnEnd
 import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.Insets
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.abs
@@ -66,7 +70,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     private var topTone = Palette.lifted
     private var toneAnimator: ValueAnimator? = null
     private val backdrop = SmoothGradientDrawable(Palette.lifted, 0xff0d0d0d.toInt())
-    private val art = CoverTrackPager(ui, geometry.inset) { tone ->
+    private val art = CoverTrackPager(ui, geometry.inset, geometry.liftArtwork) { tone ->
         animateTone(ColorUtils.blendARGB(tone, 0xff0e0e0f.toInt(), .25f))
     }
     private val lyricBody = ui.column()
@@ -148,7 +152,17 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     private var lyrics: List<LyricsLine> = emptyList()
     private var lyricRows: List<TextView> = emptyList()
     private var timedLyrics = false
+    private var wordLyrics = false
+    val followingWords get() = showingLyrics && wordLyrics && player?.isPlaying == true
+    private var lyricBinding: LyricsRecording? = null
+    private var lyricMediaLength = 0L
+    private var rhythm: RhythmLyrics? = null
+    private var rhythmShift = 0L
+    private var rhythmBpm = 0
+    private var rhythmLabel: TextView? = null
     private var activeLine = -1
+    private var activeWord = -1
+    private var wordInk = ForegroundColorSpan(Palette.accent)
     private var lastAnchor = -1
     private var recenterLyrics = false
     private var queueAdapter: BaseAdapter? = null
@@ -190,6 +204,9 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                 setOnClickListener { setSidePanelHidden(false) }
             }, LinearLayout.LayoutParams(-2, ui.dp(44)).apply { gravity = Gravity.CENTER_VERTICAL })
         }
+        addView(ui.icon(Symbol.SHARE, "Отправить трек") {
+            activity.currentTrack()?.let(activity::shareTrack)
+        }.apply { iconSize = 21 })
         addView(ui.icon(Symbol.MORE, "Ещё") { showTrackActions() })
     }
 
@@ -567,13 +584,50 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             }
         }
         if (store.sleepTimer.value.stopAtMs != null) updateStatusIcons()
-        if (!showingLyrics || !timedLyrics) return
-        val now = player.currentPosition + 250
-        val index = lyrics.indexOfLast { it.position?.let { position -> position <= now } == true }
+        if (!showingLyrics) return
+        val id = currentId ?: return
+        val uid = store.profile.value?.uid ?: return
+        val binding = store.files.playingLyricsRecording(uid, id)
+        val actualLength = player.duration
+        if ((binding != null && lyricBinding != binding) ||
+            (actualLength > 0 && (lyricMediaLength == 0L || lyricsDurationChanged(actualLength, lyricMediaLength)))) {
+            activity.currentTrack()?.takeIf { it.id == id }?.let(::loadLyrics)
+            return
+        }
+        if (!timedLyrics) return
+        val now = player.currentPosition - rhythmShift
+        rhythm?.let { plan ->
+            if (rhythmBpm == 0 && player.isPlaying) {
+                val bpm = BeatClock.bpm()
+                val ago = BeatClock.lastBeatAgoMs()
+                if (bpm in 65..180 && ago != null) {
+                    // Lock one grid per song so small BPM variations cannot make words jump.
+                    rhythmBpm = bpm
+                    lyrics = plan.timeline(bpm, player.currentPosition - (ago * player.playbackParameters.speed).toLong())
+                    updateRhythmLabel()
+                }
+            }
+        }
+        val index = lyrics.lineAt(now)
         if (index != activeLine) {
-            lyricRows.getOrNull(activeLine)?.let { highlight(it, false) }
+            lyricRows.getOrNull(activeLine)?.let {
+                (it.text as? Spannable)?.removeSpan(wordInk)
+                highlight(it, false)
+            }
             activeLine = index
-            lyricRows.getOrNull(index)?.let { highlight(it, true) }
+            activeWord = -1
+            lyricRows.getOrNull(index)?.let { highlight(it, true, lyrics[index].words.isNotEmpty()) }
+        }
+        if (index >= 0 && lyrics[index].words.isNotEmpty()) {
+            val word = lyrics[index].wordAt(now)
+            if (word != activeWord) {
+                activeWord = word
+                val content = lyricRows[index].text as? Spannable
+                content?.removeSpan(wordInk)
+                lyrics[index].words.getOrNull(word)?.let {
+                    content?.setSpan(wordInk, it.start, it.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
         }
         val anchor = index.coerceAtLeast(0)
         if ((anchor != lastAnchor || recenterLyrics) && !lyricScroll.isManuallyScrolling && lyricScroll.height > 0) {
@@ -581,7 +635,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             if (row.height == 0) return
             val maxScroll = (lyricBody.height - lyricScroll.height).coerceAtLeast(0)
             val y = (row.top - (lyricScroll.height - row.height) / 2).coerceIn(0, maxScroll)
-            if (lastAnchor < 0 || !ValueAnimator.areAnimatorsEnabled()) {
+            if (lastAnchor < 0 || abs(anchor - lastAnchor) > 1 || !ValueAnimator.areAnimatorsEnabled()) {
                 scrollAnimator?.cancel()
                 scrollTargetY = y
                 lyricScroll.scrollTo(0, y)
@@ -606,10 +660,10 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         }
     }
 
-    private fun highlight(row: TextView, active: Boolean) {
+    private fun highlight(row: TextView, active: Boolean, hasWords: Boolean = false) {
         val alpha = if (active) 1f else .57f
         val scale = if (active) 1f else .97f
-        row.setTextColor(if (active) Palette.accent else Color.WHITE)
+        row.setTextColor(if (active && !hasWords) Palette.accent else Color.WHITE)
         if (row.width > 0) {
             row.pivotX = 0f
             row.pivotY = row.height / 2f
@@ -687,6 +741,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     }
 
     private fun clearLyrics() {
+        stopRhythm()
         lyricJob?.cancel()
         scrollAnimator?.cancel()
         scrollAnimator = null
@@ -694,7 +749,12 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         lyrics = emptyList()
         lyricRows = emptyList()
         timedLyrics = false
+        wordLyrics = false
+        lyricBinding = null
+        lyricMediaLength = 0L
         activeLine = -1
+        activeWord = -1
+        wordInk = ForegroundColorSpan(Palette.accent)
         lastAnchor = -1
         recenterLyrics = false
         lyricBody.animate().cancel()
@@ -714,26 +774,56 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
 
     private fun loadLyrics(track: Track) {
         clearLyrics()
+        val uid = store.profile.value?.uid ?: return
+        lyricBinding = store.files.playingLyricsRecording(uid, track.id)
+        lyricMediaLength = player?.duration?.takeIf { it > 0 } ?: 0L
         lyricStatus.addView(ProgressBar(activity).apply {
             contentDescription = "Загружается текст песни"
             indeterminateTintList = ColorStateList.valueOf(Palette.accent)
         }, FrameLayout.LayoutParams(ui.dp(27), ui.dp(27), Gravity.CENTER))
         lyricJob = activity.action(onError = { emptyLyrics(track, failed = true) }) {
-            val text = store.lyrics(track, inPlayer = true)
-            if (!showingLyrics || activity.currentTrack()?.id != track.id) return@action
+            val text = store.lyrics(track, inPlayer = true, playerMs = lyricMediaLength)
+            if (!showingLyrics || activity.currentTrack()?.id != track.id || uid != store.profile.value?.uid) return@action
+            if (store.files.playingLyricsRecording(uid, track.id) != lyricBinding) {
+                refreshLyrics(track)
+                return@action
+            }
             val lines = text.lines
             if (lines.isEmpty()) {
                 emptyLyrics(track)
                 return@action
             }
+            val recordingMs = lyricMediaLength.takeIf { it > 0 } ?: track.duration
+            val plan = if (text.timing == LyricsTiming.PLAIN) withContext(Dispatchers.Default) {
+                RhythmLyrics.create(lines, recordingMs)
+            } else null
             lyricStatus.removeAllViews()
-            timedLyrics = lines.any { it.position != null }
+            timedLyrics = text.timing != LyricsTiming.PLAIN
+            wordLyrics = text.timing == LyricsTiming.WORDS
             lyrics = lines
-            if (!timedLyrics && text.source != LyricsSource.LOCAL && store.externalLyrics.canOffer(track)) {
-                lyricBody.addView(automaticLyrics(track, sync = true), ui.full().apply { bottomMargin = ui.dp(22) })
+            if (!timedLyrics) {
+                val prompt = ui.column().apply { gravity = Gravity.CENTER }
+                prompt.addView(ui.text("Текст без синхронизации", 15, subdued, bold = true).apply {
+                    gravity = Gravity.CENTER
+                }, ui.full().apply { bottomMargin = ui.dp(10) })
+                if (plan != null) {
+                    prompt.addView(ui.button("По ритму", primary = true) {
+                        if (showingLyrics && activity.currentTrack()?.id == track.id) startRhythm(track.id, plan, prompt)
+                    })
+                    prompt.addView(ui.text("Примерная подсветка на телефоне", 13, subdued).apply {
+                        gravity = Gravity.CENTER
+                    }, ui.full().apply { topMargin = ui.dp(6) })
+                }
+                if (store.externalLyrics.canOffer(track)) {
+                    prompt.addView(automaticLyrics(track, sync = true), ui.full().apply { topMargin = ui.dp(18) })
+                }
+                lyricBody.addView(prompt, ui.full().apply { bottomMargin = ui.dp(20) })
             }
             lyricRows = lines.map { line ->
                 ui.text(line.text.ifEmpty { "♪" }, geometry.typeSize, Color.WHITE, bold = true).apply {
+                    if (line.words.isNotEmpty() || (plan != null && line.text.isNotEmpty())) {
+                        setText(line.text, TextView.BufferType.SPANNABLE)
+                    }
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
                     alpha = if (timedLyrics) .57f else 1f
                     pivotX = 0f
@@ -743,11 +833,12 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                     letterSpacing = -.015f
                     setLineSpacing(ui.dp(2).toFloat(), 1f)
                     setPadding(ui.dp(4), ui.dp(6), ui.dp(4), ui.dp(6))
-                    line.position?.let { time ->
+                    line.position?.takeIf { timedLyrics }?.let { time ->
                         background = null
                         setOnClickListener {
                             lyricScroll.resetManualScroll()
                             player?.seekTo(time)
+                            progress()
                         }
                     }
                     lyricBody.addView(this, ui.full().apply { bottomMargin = ui.dp(if (geometry.short) 4 else 10) })
@@ -772,7 +863,107 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                 lyricBody.alpha = 0f
                 lyricBody.animate().alpha(1f).setDuration(220).start()
             }
+            progress()
             lyricScroll.post { progress() }
+        }
+    }
+
+    private fun startRhythm(id: String, plan: RhythmLyrics, prompt: View) {
+        if (timedLyrics || !showingLyrics) return
+        rhythm = plan
+        BeatClock.setEnabled(id)
+        lyrics = plan.timeline()
+        timedLyrics = true
+        wordLyrics = true
+        prompt.visibility = View.GONE
+        lyricScroll.resetManualScroll()
+        lyricRows.forEachIndexed { index, row ->
+            row.alpha = .57f
+            row.setOnClickListener {
+                val at = lyrics.getOrNull(index)?.position ?: return@setOnClickListener
+                lyricScroll.resetManualScroll()
+                player?.seekTo((at + rhythmShift).coerceIn(0L, plan.duration))
+                progress()
+            }
+        }
+        fun adjust(symbol: String, label: String, step: Long) = ui.button(symbol) {
+            val limit = minOf(60_000L, plan.duration / 2)
+            rhythmShift = (rhythmShift + step).coerceIn(-limit, limit)
+            updateRhythmLabel()
+            lyricScroll.resetManualScroll()
+            recenterLyrics = true
+            progress()
+        }.apply {
+            contentDescription = label
+            tooltipText = label
+            setPadding(0, 0, 0, 0)
+            textSize = 21f
+            background = ui.touch()
+        }
+        val controls = ui.row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            val label = ui.text("Примерно", 13, Palette.accent, bold = true)
+            rhythmLabel = label
+            addView(label, ui.weight())
+            addView(adjust("−", "Показать текст на полсекунды раньше", -500L), ui.dp(46), ui.dp(48))
+            addView(adjust("+", "Показать текст на полсекунды позже", 500L), ui.dp(46), ui.dp(48))
+            addView(ui.icon(Symbol.CLOSE, "Отключить примерную подсветку") {
+                stopRhythm()
+                prompt.visibility = View.VISIBLE
+                padLyrics()
+                lyricScroll.scrollTo(0, 0)
+            })
+        }
+        updateRhythmLabel()
+        lyricStatus.addView(controls, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        controls.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+            if (rhythm != null) rhythmInset(bottom - top)
+        }
+        rhythmInset(ui.dp(48))
+        padLyrics()
+        lyricScroll.post { progress() }
+    }
+
+    private fun rhythmInset(height: Int) {
+        val params = lyricScroll.layoutParams as FrameLayout.LayoutParams
+        if (params.topMargin != height) {
+            params.topMargin = height
+            lyricScroll.layoutParams = params
+        }
+    }
+
+    private fun updateRhythmLabel() {
+        val shift = String.format(Locale.forLanguageTag("ru"), "%+.1f с", rhythmShift / 1000.0)
+        val bpm = if (rhythmBpm > 0) " · $rhythmBpm BPM" else ""
+        rhythmLabel?.text = "Примерно\n$shift$bpm"
+    }
+
+    private fun stopRhythm() {
+        val plan = rhythm ?: return
+        BeatClock.setEnabled(null)
+        rhythm = null
+        rhythmBpm = 0
+        rhythmShift = 0L
+        rhythmLabel = null
+        scrollAnimator?.cancel()
+        lyricStatus.removeAllViews()
+        rhythmInset(0)
+        lyrics = plan.plain
+        timedLyrics = false
+        wordLyrics = false
+        activeWord = -1
+        activeLine = -1
+        lastAnchor = -1
+        lyricScroll.resetManualScroll()
+        lyricRows.forEach { row ->
+            row.animate().cancel()
+            (row.text as? Spannable)?.removeSpan(wordInk)
+            row.setTextColor(Color.WHITE)
+            row.alpha = 1f
+            row.scaleX = 1f
+            row.scaleY = 1f
+            row.setOnClickListener(null)
+            row.isClickable = false
         }
     }
 
@@ -790,7 +981,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             setPadding(ui.dp(10), 0, ui.dp(10), ui.dp(10))
         }, ui.full())
         val label = if (sync) "Автопоиск синхронизации" else "Найти автоматически"
-        addView(ui.button(label, primary = true) {
+        addView(ui.button(label, primary = !sync) {
             if (showingLyrics && activity.currentTrack()?.id == track.id) {
                 store.externalLyrics.enableAutomatic(track)
                 refreshLyrics(track)
@@ -1271,6 +1462,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     }
 
     fun dismiss() {
+        stopRhythm()
         bufferRing.buffering = false
         lyricJob?.cancel()
         lyricMotion?.let { motion -> lyricMotion = null; motion.cancel() }

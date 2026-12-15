@@ -11,8 +11,8 @@ import androidx.core.graphics.ColorUtils
 internal object AppAccents {
     data class Option(val name: String, val color: Int, val paper: Int, val style: Int, val lightStyle: Int)
     val choices = listOf(
-        Option("Жёлтый", 0xffFFDB37.toInt(), 0xff87741D.toInt(), R.style.AccentGold, R.style.PaperGold),
         Option("Неон", 0xffFF2885.toInt(), 0xffDB2272.toInt(), R.style.AccentPink, R.style.PaperPink),
+        Option("Жёлтый", 0xffFFDB37.toInt(), 0xff87741D.toInt(), R.style.AccentGold, R.style.PaperGold),
         Option("Малина", 0xffFF5067.toInt(), 0xffCF4154.toInt(), R.style.AccentBerry, R.style.PaperBerry),
         Option("Апельсин", 0xffFF983F.toInt(), 0xffA76429.toInt(), R.style.AccentOrange, R.style.PaperOrange),
         Option("Лайм", 0xffC0F556.toInt(), 0xff637E2C.toInt(), R.style.AccentLime, R.style.PaperLime),

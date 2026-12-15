@@ -23,7 +23,7 @@ internal data class HomeGeometry(
         width >= 365 -> 97
         else -> 94
     }
-    val stage = when {
+    private val preferredStage = when {
         split -> contentBottom.coerceIn(228, 840)
         book -> (contentBottom - if (mixes) rowHeight else 40).coerceIn(228, 720)
         height < 530 -> 264
@@ -31,9 +31,14 @@ internal data class HomeGeometry(
         height <= 660 -> (height - 314).coerceIn(264, 350)
         else -> (height * .599f).toInt().coerceIn(362, 608)
     }
+    val stage = if (mixes && !book && !split && height >= 530)
+        minOf(preferredStage, (contentBottom - rowHeight).coerceAtLeast(264)) else preferredStage
     val railHeight = if (split) (stage - railTop).coerceAtLeast(108) else 0
     val compact = stage < 355
-    val head = if (book) railTop + (if (compact) 18 else 28) else if (compact) 79 else 86
+    // Both one- and two-line station headings occupy the full 52 dp toolbar.
+    // Budget the gap before measuring the square, including the cutout on a cover screen.
+    val head = maxOf(topInset + HOME_HEADING_DP + 14,
+        if (book) railTop + (if (compact) 18 else 28) else if (compact) 79 else 86)
     val gap = if (compact) 8 else 12
     val artistHeight = if (compact) 34 else 46
     val titleHeight = if (compact) 21 else 26
@@ -42,3 +47,5 @@ internal data class HomeGeometry(
     val side = minOf(maxCover, (space * .73f).toInt(), if (book) 350 else 388).coerceAtLeast(60)
     val coverTop = head + (maxCover - side).coerceAtLeast(0) / 2
 }
+
+internal const val HOME_HEADING_DP = 52

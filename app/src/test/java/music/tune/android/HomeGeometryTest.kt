@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HomeGeometryTest {
+    @Test fun foldedHeaderClearsArtworkWithTallSystemBar() {
+        for (width in listOf(338, 360, 384, 412, 432)) {
+            for (inset in listOf(24, 32, 44)) {
+                val g = HomeGeometry(width, width * 16 / 10, true, inset, 18)
+                assertTrue(g.coverTop >= inset + HOME_HEADING_DP + 14)
+                assertTrue(g.coverTop + g.side + g.gap + g.artistHeight + 2 + g.titleHeight <= g.stage)
+                if (width >= 360) assertTrue(g.stage + g.rowHeight <= g.contentBottom)
+            }
+        }
+    }
+
     @Test fun portraitKeepsAllMixesBelowCover() {
         for ((w, h) in listOf(360 to 586, 412 to 891, 658 to 878, 440 to 585)) {
             val view = HomeGeometry(w,h,true)

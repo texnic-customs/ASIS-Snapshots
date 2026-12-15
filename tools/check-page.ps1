@@ -11,10 +11,13 @@ if ($versions.Count -ne 1) { throw 'Expected a single versionName X.Y.Z in app/b
 $version = $versions[0].Groups[1].Value
 $releaseUrl = 'https://github.com/texnic-customs/ASIS/releases'
 $documents = @('README.md', 'PRIVACY.md', 'CHANGELOG.md')
-$media = @('docs/banner.png', 'docs/home.png', 'docs/player.png', 'docs/feed.png',
-    'docs/fold.png', 'docs/artist.png', 'docs/guide.pdf', 'docs/sound.png', 'docs/timer.png',
-    'docs/search.png', 'docs/portrait.png', 'docs/queue.png', 'docs/artist-wide.png')
-$allowed = $documents + $media + 'docs/asis.svg'
+$media = @('docs/banner.png', 'docs/guide.pdf',
+    'docs/home.jpg', 'docs/player.jpg', 'docs/lyrics.jpg',
+    'docs/feed.jpg', 'docs/trends.jpg', 'docs/calibration.jpg',
+    'docs/collection.jpg', 'docs/likes.jpg', 'docs/artist.jpg',
+    'docs/windows-home.jpg', 'docs/windows-player.jpg', 'docs/windows-report.jpg')
+$templates = @{'.github/ISSUE_TEMPLATE/censorship.md'='цензура'; '.github/ISSUE_TEMPLATE/lyrics.md'='текст'}
+$allowed = $documents + $media + 'docs/asis.svg' + @($templates.Keys)
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
 
 function Test-AsisMedia([IO.FileInfo]$File) {
@@ -36,6 +39,11 @@ function Test-AsisMedia([IO.FileInfo]$File) {
                 [BitConverter]::ToUInt32($head, 16) -eq 0 -or [BitConverter]::ToUInt32($head, 20) -eq 0 -or
                 [BitConverter]::ToString($tail, $tail.Length - 12) -cne '00-00-00-00-49-45-4E-44-AE-42-60-82') {
                 throw "Invalid PNG header, dimensions or end marker in $($File.Name)"
+            }
+        } elseif ($File.Extension -ceq '.jpg') {
+            if ([BitConverter]::ToString($head, 0, 3) -cne 'FF-D8-FF' -or
+                [BitConverter]::ToString($tail, $tail.Length - 2) -cne 'FF-D9') {
+                throw "Invalid JPEG header or end marker in $($File.Name)"
             }
         } elseif ([Text.Encoding]::ASCII.GetString($head, 0, 5) -cne '%PDF-' -or
             [Text.Encoding]::ASCII.GetString($tail) -cnotmatch '%%EOF\s*$') {
@@ -91,26 +99,31 @@ if (!$root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::Repars
     throw 'Page must be a regular directory.'
 }
 $files = [Collections.Generic.Dictionary[string, IO.FileInfo]]::new([StringComparer]::Ordinal)
-foreach ($prefix in @('', 'docs/')) {
-    $folder = if ($prefix) { Join-Path $root.FullName 'docs' } else { $root.FullName }
+foreach ($prefix in @('', 'docs/', '.github/', '.github/ISSUE_TEMPLATE/')) {
+    $folder = if ($prefix) { Join-Path $root.FullName $prefix } else { $root.FullName }
     foreach ($item in Get-ChildItem -LiteralPath $folder -Force) {
         $name = $prefix + $item.Name
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Links are forbidden in release pages ($name)." }
         # A Git worktree can have a gitdir pointer in place of its metadata directory.
         if ($name -ceq '.git' -and ($item.PSIsContainer -or ($item.Length -lt 4096 -and
             [IO.File]::ReadAllText($item.FullName) -cmatch '^gitdir: [^\r\n]+\r?\n?\z'))) { continue }
-        if ($name -ceq 'docs' -and $item.PSIsContainer) { continue }
+        if ($name -cin @('docs', '.github', '.github/ISSUE_TEMPLATE') -and $item.PSIsContainer) { continue }
         if ($item.PSIsContainer -or $name -cnotin $allowed -or $item.Length -eq 0) {
             throw "Unexpected directory, unapproved or empty public file ($name)."
         }
         $files.Add($name, $item)
     }
 }
-foreach ($name in ($documents + $media)) {
+foreach ($name in ($documents + $media + @($templates.Keys))) {
     if (!$files.ContainsKey($name)) { throw "Missing public file $name" }
 }
 foreach ($name in $files.Keys) {
-    if ($name -cin $documents) {
+    if ($name -cin $templates.Keys) {
+        $text = [IO.File]::ReadAllText($files[$name].FullName, $utf8)
+        if (!$text.Contains('labels: "' + $templates[$name] + '"') -or $text -cnotmatch '(?m)^name: .+') {
+            throw 'Invalid ASIS issue template.'
+        }
+    } elseif ($name -cin $documents) {
         Test-AsisDocument $name ([IO.File]::ReadAllText($files[$name].FullName, $utf8))
     } else {
         Test-AsisMedia $files[$name]

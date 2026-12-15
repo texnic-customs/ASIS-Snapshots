@@ -8,6 +8,7 @@ import android.view.View
 import android.view.Window
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.widget.FrameLayout
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -225,4 +226,164 @@ private fun TuneUi.dialogButtons(vararg buttons: View) = column().apply {
             addView(button, LinearLayout.LayoutParams(0, -2, 1f))
         }
     }, full())
+}
+
+
+internal fun MainActivity.artistPicker(artists: List<Card>, dark: Boolean, select: (Card) -> Unit) {
+    val style = if (dark) TuneUi(this) else ui
+    val dialog = tuneDialog(style)
+    val sheet = style.dialogBody("Исполнители")
+    val rows = style.column()
+    val missing = mutableMapOf<String, CoverView>()
+    for (artist in artists) {
+        val photo = style.art(artist.cover, 160, circle = true, backdrop = false)
+        if (artist.cover.isNullOrBlank()) missing[artist.id] = photo
+        val row = style.row().apply {
+            isFocusable = true
+            gravity = Gravity.CENTER_VERTICAL
+            background = style.touch()
+            setPadding(style.dp(18), style.dp(8), style.dp(16), style.dp(8))
+            addView(FrameLayout(context).apply {
+                background = style.shape(AppAccents.tint(0x24), 24)
+                clipToOutline = true
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                addView(style.line(artistMonogram(artist.title), 15, style.palette.accentText, true).apply {
+                    gravity = Gravity.CENTER
+                }, FrameLayout.LayoutParams(-1, -1))
+                addView(photo, FrameLayout.LayoutParams(-1, -1))
+            }, LinearLayout.LayoutParams(style.dp(46), style.dp(46)))
+            addView(style.text(artist.title, 16, bold = true).apply {
+                typeface = style.display
+                setPadding(style.dp(14), 0, style.dp(8), 0)
+            }, style.weight())
+            addView(IconView(context, Symbol.CHEVRON_RIGHT, style.palette.muted).apply { iconSize = 15 },
+                LinearLayout.LayoutParams(style.dp(20), style.dp(20)))
+            setOnClickListener { dialog.dismiss(); select(artist) }
+        }
+        rows.addView(row, style.full())
+    }
+    sheet.addView(ScrollView(this).apply {
+        isVerticalScrollBarEnabled = false
+        addView(rows)
+    }, LinearLayout.LayoutParams(-1, -2, 1f))
+    sheet.addView(style.dialogButtons(style.dialogButton("Закрыть") { dialog.dismiss() }), style.full())
+    dialog.setContentView(sheet)
+    dialog.showSized(style)
+    if (missing.isEmpty()) return
+    val job = action(onError = {}) {
+        val cached = store.cachedArtistCovers(missing.keys.toList())
+        for ((id, uri) in cached) missing.remove(id)?.bind(uri, 160)
+        if (!store.offline) for (ids in missing.keys.chunked(4)) {
+            val photos = store.loadMissingArtistCovers(ids)
+            for ((id, uri) in photos) missing[id]?.bind(uri, 160)
+        }
+    }
+    dialog.setOnDismissListener { job.cancel() }
+}
+
+internal fun MainActivity.reportTrack(track: Track, dark: Boolean) {
+    val style = if (dark) TuneUi(this) else ui
+    val dialog = tuneDialog(style)
+    val current = if (currentTrack()?.id == track.id) controller?.currentPosition ?: 0L else 0L
+    val sheet = style.dialogBody("Сообщить об ошибке")
+    val form = style.column().apply { setPadding(style.dp(18), 0, style.dp(18), style.dp(12)) }
+    val time = style.dialogField(reportTimestamp(current), "м:с").apply {
+        contentDescription = "Момент, минуты и секунды"
+        inputType = android.text.InputType.TYPE_CLASS_DATETIME or android.text.InputType.TYPE_DATETIME_VARIATION_TIME
+        filters = arrayOf(android.text.InputFilter.LengthFilter(7))
+    }
+    val note = style.dialogField("", "Подробности, если нужны", multiline = true).apply {
+        contentDescription = "Комментарий, необязательно"
+        filters = arrayOf(android.text.InputFilter.LengthFilter(180))
+        minLines = 2
+        maxLines = 4
+    }
+    val reasons = TrackReport.problems
+    var reason = reasons.first()
+    form.addView(style.text(track.shareCaption(), 16, bold = true), style.full())
+    form.addView(style.space(12))
+    form.addView(style.text("Момент в треке, мин:сек", 13, style.palette.muted))
+    form.addView(style.space(5))
+    form.addView(time, style.full())
+    form.addView(style.space(10))
+    form.addView(style.text("Тип ошибки", 13, style.palette.muted))
+    form.addView(style.button("$reason  ▾") {}.apply {
+        setOnClickListener {
+            val label = this
+            tuneChoices("Что случилось?", reasons, reasons.indexOf(reason), dark) {
+                reason = reasons[it]
+                label.text = "$reason  ▾"
+            }
+        }
+    }, style.full())
+    form.addView(style.space(10))
+    form.addView(note, style.full())
+    form.addView(style.space(10))
+    form.addView(style.text("Заявка будет публичной. Не указывайте личные данные. На следующем экране можно проверить текст.", 13, style.palette.muted))
+    sheet.addView(ScrollView(this).apply { addView(form) }, LinearLayout.LayoutParams(-1, -2, 1f))
+    val next = style.dialogButton("Далее", accent = true) {
+        val position = timestampMs(time.text.toString())
+        if (position == null || (track.duration > 0 && position > track.duration)) {
+            time.error = if (track.duration > 0) "Укажите время от 00:00 до " + reportTimestamp(track.duration)
+                else "Укажите время в формате 00:43"
+            time.requestFocus()
+        } else {
+            time.error = null
+            val draft = TrackReport(track, position, reason, note.text.toString())
+            previewReport(draft, style) { dialog.dismiss() }
+        }
+    }
+    sheet.addView(style.dialogButtons(style.dialogButton("Отмена") { dialog.dismiss() }, next), style.full())
+    dialog.setContentView(sheet)
+    @Suppress("DEPRECATION")
+    dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+    dialog.showSized(style)
+}
+
+private fun MainActivity.previewReport(draft: TrackReport, style: TuneUi, finish: () -> Unit) {
+    val dialog = tuneDialog(style)
+    val sheet = style.dialogBody("Проверить заявку")
+    val form = style.column().apply { setPadding(style.dp(18), 0, style.dp(18), style.dp(10)) }
+    form.addView(style.text(draft.title, 15, bold = true))
+    form.addView(style.space(10))
+    form.addView(style.text(draft.body.replace("    ", ""), 14, style.palette.muted))
+    form.addView(style.space(14))
+    val notice = if (draft.key != null) "ASIS проверит по ID трека и альбома, есть ли открытая заявка. " else ""
+    form.addView(style.text(notice + "В браузере GitHub получит этот текст. Нужен вход в GitHub. Только вы решаете, публиковать ли заявку под своим именем.", 13, style.palette.muted))
+    val status = style.text("", 14, style.palette.accentText).apply { visibility = View.GONE }
+    form.addView(status)
+    sheet.addView(ScrollView(this).apply { addView(form) }, LinearLayout.LayoutParams(-1, -2, 1f))
+    var request: kotlinx.coroutines.Job? = null
+    fun open(url: String) {
+        dialog.dismiss()
+        finish()
+        browser(url)
+    }
+    val go = style.dialogButton("На GitHub", accent = true) {}
+    go.setOnClickListener {
+        if (draft.key == null) return@setOnClickListener open(draft.newIssueUrl())
+        go.text = "Проверка…"
+        go.isEnabled = false
+        request = action(onError = {
+            status.visibility = View.VISIBLE
+            status.text = "\nНе удалось проверить повторы. Можно открыть черновик вручную."
+            go.isEnabled = true
+            go.text = "Черновик"
+            go.setOnClickListener { open(draft.newIssueUrl()) }
+        }) {
+            val existing = findOpenReport(draft)
+            if (existing == null) open(draft.newIssueUrl())
+            else {
+                status.visibility = View.VISIBLE
+                status.text = "\nТакая заявка уже есть. Добавьте момент " + reportTimestamp(draft.timeMs) + " в комментарии."
+                go.text = "К заявке"
+                go.isEnabled = true
+                go.setOnClickListener { open(existing) }
+            }
+        }
+    }
+    sheet.addView(style.dialogButtons(style.dialogButton("Назад") { dialog.dismiss() }, go), style.full())
+    dialog.setOnDismissListener { request?.cancel() }
+    dialog.setContentView(sheet)
+    dialog.showSized(style)
 }

@@ -329,7 +329,7 @@ internal class MusicApi(
     }
 
     fun playlistsWithSync(uid: String): Pair<List<Card>, List<RemoteSyncShard>> {
-        val raw = get("users/${segment(uid)}/playlists/list").objectList()
+        val raw = get("users/${segment(uid)}/playlists/list").playlistItems()
         val syncShards = mutableListOf<RemoteSyncShard>()
         val cards = mutableListOf<Card>()
         for (item in raw) {
@@ -338,7 +338,7 @@ internal class MusicApi(
             val description = obj.text("description")
             val kind = obj.text("kind") ?: obj.text("id")
             if (TuneSync.isSyncPlaylist(title, description)) {
-                if (kind != null && title != null) {
+                if (kind != null && title != null && item.playlistIdentity(uid)?.first == uid) {
                     val cover = obj.optJSONObject("cover")
                     val hasCustomCover = cover != null && (
                         cover.optBoolean("custom", false) ||
@@ -354,7 +354,7 @@ internal class MusicApi(
                 }
                 continue
             }
-            Card.playlist(obj, uid)?.let(cards::add)
+            Card.playlist(item, uid)?.let(cards::add)
         }
         val libUid = activeUid ?: uid
         val visible = cards.map { card ->
@@ -364,19 +364,17 @@ internal class MusicApi(
         return visible to syncShards
     }
 
-    fun playlists(uid: String, liked: Boolean = false): List<Card> {
+    fun playlists(uid: String, liked: Boolean = false, includeSaved: Boolean = false): List<Card> {
         if (liked) {
-            val remote = get("users/${segment(uid)}/likes/playlists").objectList().mapNotNull { item ->
-                val obj = item.optJSONObject("playlist") ?: item
-                if (TuneSync.isSyncPlaylist(obj.text("title"), obj.text("description"))) return@mapNotNull null
-                Card.playlist(obj, null)
+            val remote = likedPlaylistCards(uid, get("users/${segment(uid)}/likes/playlists").playlistItems()) { ids ->
+                get("playlists/list", "playlist-ids" to ids.joinToString(",")).playlistItems()
             }
             val local = if (catalogEnabled()) catalogLibrary?.likedPlaylists(uid).orEmpty().mapNotNull(::catalogPlaylistCard) else emptyList()
             return (local + remote).distinctBy { it.key }
         }
         val (visible, syncShards) = playlistsWithSync(uid)
         onSyncShards?.invoke(uid, syncShards)
-        return visible
+        return if (includeSaved) visible else visible.filter { it.owner == uid }
     }
 
     fun likedCards(uid: String, kind: Kind): List<Card> = when (kind) {
@@ -1178,10 +1176,12 @@ internal class MusicApi(
             val data = row.obj("data")
             val card = when (type) {
                 "WAVE" -> Card.wave(data)
+                "ARTIST" -> Card.wave(data, artistCard = true)
                 "ALBUM" -> album(data.obj("album"))
                 "SETTING" -> null
                 else -> return@mapNotNull null
             }
+            if (type != "SETTING" && card == null) return@mapNotNull null
             val label = card?.title ?: data.text("title") ?: return@mapNotNull null
             val color = data.obj("agent").obj("cover").text("color") ?: data.obj("album").obj("cover").text("color")
             WheelItem(type, itemId, label, card, color)

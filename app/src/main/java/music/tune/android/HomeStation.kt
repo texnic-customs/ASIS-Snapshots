@@ -11,8 +11,11 @@ internal fun isHomeReturn(label: String): Boolean {
         normalized.equals("Вернуться к Моей волне", true)
 }
 
-internal fun Card.stationSeeds(): List<String> =
-    seeds.filter(String::isNotBlank).ifEmpty { id.split(',').filter(String::isNotBlank) }
+internal fun Card.stationSeeds(): List<String> = when {
+    lookupArtist -> emptyList()
+    kind == Kind.ARTIST -> listOf("artist:" + id)
+    else -> seeds.filter(String::isNotBlank).ifEmpty { id.split(',').filter(String::isNotBlank) }
+}
 
 internal data class HomeStation(val title: String, val showsTrack: Boolean, val canReturn: Boolean)
 

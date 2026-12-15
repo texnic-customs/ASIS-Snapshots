@@ -101,7 +101,7 @@ internal class WaveMix(private val store: MusicStore) {
     }
 
     private suspend fun withExtras(uid: String, source: PlayContext, incoming: List<Track>, recent: List<Track>): List<Track> {
-        if (source.kind != "radio" || source.wave == null || incoming.isEmpty()) return incoming
+        if (source.kind != "radio" || source.wave == null || source.isArtistStation() || incoming.isEmpty()) return incoming
         val preferences = store.preferences
         val restored = preferences.getBoolean("restoredInWave", true) &&
             (store.alternateEnabled || store.catalogEnabled) &&

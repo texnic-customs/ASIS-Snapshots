@@ -150,6 +150,7 @@ internal data class Card(
     val clipPlayerId: String? = null,
     val color: String? = null,
     val trackCount: Int = 0,
+    val lookupArtist: Boolean = false,
 ) {
     val key get() = "${kind.name}:${owner.orEmpty()}:$id"
     val isPodcast get() = kind == Kind.ALBUM && releaseType == "podcast"
@@ -167,6 +168,7 @@ internal data class Card(
     fun cached() = stored().put("kind", kind.name).put("owner", owner)
         .put("seeds", JSONArray(seeds)).put("link", link).put("eventDate", eventDate)
         .put("clipPlayerId", clipPlayerId).put("color", color).put("trackCount", trackCount)
+        .put("lookupArtist", lookupArtist)
 
     companion object {
         fun fromCache(data: JSONObject): Card? {
@@ -175,7 +177,8 @@ internal data class Card(
             val title = data.text("title") ?: return null
             return Card(kind, id, title, data.text("subtitle").orEmpty(), data.text("coverUri"),
                 data.text("owner"), data.arr("seeds").items().mapNotNull(Any?::asId), data.text("link"), data.text("type"),
-                data.text("eventDate"), data.text("clipPlayerId"), data.text("color"), data.optInt("trackCount", 0))
+                data.text("eventDate"), data.text("clipPlayerId"), data.text("color"), data.optInt("trackCount", 0),
+                data.optBoolean("lookupArtist", false))
         }
 
         fun album(value: JSONObject, requireTitle: Boolean = true): Card? {
@@ -195,9 +198,12 @@ internal data class Card(
         }
 
         fun playlist(value: JSONObject, fallbackOwner: String? = null): Card? {
-            val id = value.text("kind") ?: value.text("id") ?: return null
+            val (owner, id) = value.playlistIdentity(fallbackOwner) ?: return null
+            return playlistDetails(value.optJSONObject("playlist") ?: value, owner, id)
+        }
+
+        private fun playlistDetails(value: JSONObject, owner: String, id: String): Card? {
             val title = value.text("title") ?: return null
-            val owner = value.obj("owner").text("uid") ?: value.text("uid") ?: fallbackOwner ?: return null
             val cover = value.obj("cover")
             val count = value.optInt("trackCount", -1).takeIf { it >= 0 }
                 ?: value.optJSONArray("tracks")?.length() ?: 0
@@ -206,11 +212,13 @@ internal data class Card(
                 owner, trackCount = count)
         }
 
-        fun wave(value: JSONObject): Card? {
+        fun wave(value: JSONObject, artistCard: Boolean = false): Card? {
             val wave = value.obj("wave")
-            val seeds = (value.optJSONArray("seeds") ?: wave.arr("seeds")).items().mapNotNull(Any?::asId)
-            val title = value.text("title") ?: wave.text("name") ?: return null
-            if (seeds.isEmpty()) return null
+            val title = value.text("title") ?: wave.text("name") ?: value.obj("artist").text("name")
+                ?: value.obj("agent").text("name") ?: value.text("name")?.takeIf { artistCard } ?: return null
+            val selection = ArtistStation.selection(value, title, artistCard)
+            val seeds = selection.seeds
+            if (seeds.isEmpty() && !selection.lookup) return null
             val color = value.obj("colors").text("average")
                 ?: value.obj("agent").obj("cover").text("color")
                 ?: wave.obj("colors").text("average")
@@ -220,7 +228,8 @@ internal data class Card(
                 ?: value.obj("agent").obj("cover").text("uri")
                 ?: value.text("imageUrl")
                 ?: value.text("backgroundImageUrl")
-            return Card(Kind.WAVE, seeds.joinToString(","), title, "", cover, seeds = seeds, color = color)
+            val key = if (selection.lookup) "artist-lookup:" + title else seeds.joinToString(",")
+            return Card(Kind.WAVE, key, title, "", cover, seeds = seeds, color = color, lookupArtist = selection.lookup)
         }
     }
 }
@@ -288,7 +297,7 @@ internal data class WaveRoom(val id: String, val name: String, val status: Strin
         }
     }
 }
-internal data class LyricsLine(val position: Long?, val text: String)
+internal data class LyricsLine(val position: Long?, val text: String, val words: List<LyricsWord> = emptyList())
 
 internal enum class LyricsSource(val label: String?) {
     LOCAL("Личный файл"), EMBEDDED("Из аудиофайла"), YANDEX(null), LRCLIB("LRCLIB"), NETEASE("NetEase")
@@ -299,24 +308,52 @@ internal data class LyricsText(
     val authors: List<String> = emptyList(),
     val source: LyricsSource? = null
 ) {
-    fun toCache(settings: String): String {
-        val rows = JSONArray(lines.map { JSONObject().put("text", it.text).put("position", it.position) })
-        return JSONObject().put("lines", rows).put("settings", settings)
+    val timing: LyricsTiming get() = when {
+        lines.any { it.words.isNotEmpty() } -> LyricsTiming.WORDS
+        lines.any { it.position != null && it.text.isNotBlank() } -> LyricsTiming.LINES
+        else -> LyricsTiming.PLAIN
+    }
+
+    fun withoutTiming(): LyricsText = copy(lines = lines.filter { it.text.isNotBlank() }.map { LyricsLine(null, it.text) })
+
+    fun toCache(settings: String, recording: String? = null, durationMs: Long = 0): String {
+        val rows = JSONArray(lines.map { line ->
+            JSONObject().put("text", line.text).put("position", line.position).apply {
+                if (line.words.isNotEmpty()) put("words", JSONArray(line.words.map {
+                    JSONArray().put(it.position).put(it.start).put(it.end).put(it.until ?: -1L)
+                }))
+            }
+        })
+        return JSONObject().put("lines", rows).put("settings", settings).put("recording", recording)
+            .put("durationMs", durationMs)
             .put("authors", JSONArray(authors)).put("source", source?.name).toString()
     }
 
     companion object {
-        fun fromCache(raw: String, settings: String?, anySource: Boolean): LyricsText? {
+        fun fromCache(raw: String, settings: String?, anySource: Boolean,
+                      recording: String? = null, durationMs: Long = 0): LyricsText? {
             val value = org.json.JSONTokener(raw).nextValue()
             val metadata = value as? JSONObject
             if (metadata != null && !anySource && metadata.text("settings") != settings) return null
             val rows = (value as? JSONArray) ?: metadata?.optJSONArray("lines") ?: return null
-            val lines = rows.objects().map {
-                LyricsLine(it.optLong("position", -1).takeIf { position -> position >= 0 }, it.optString("text"))
-            }
+            val lines = rows.objects().map { row ->
+                val position = row.optLong("position", -1).takeIf { it >= 0 }
+                val text = row.optString("text")
+                val words = row.arr("words").items().filterIsInstance<JSONArray>().mapNotNull {
+                    val word = LyricsWord(it.optLong(0, -1), it.optInt(1, -1), it.optInt(2, -1),
+                        it.optLong(3, -1).takeIf { end -> end >= 0 })
+                    word.takeIf { position != null && it.position >= position && it.start in 0 until it.end &&
+                        it.end <= text.length && (it.until == null || it.until > it.position) }
+                }
+                LyricsLine(position, text, words)
+            }.sortedBy { it.position ?: Long.MAX_VALUE }
             val authors = metadata?.arr("authors")?.items()?.filterIsInstance<String>().orEmpty()
             val source = LyricsSource.entries.firstOrNull { it.name == metadata?.text("source") }
-            return LyricsText(lines, authors, source)
+            val result = LyricsText(lines, authors, source)
+            // Offline mode can relax source preferences, never the identity of the recording.
+            if (recording != null && recording != metadata?.text("recording")) return result.withoutTiming()
+            val savedDuration = metadata?.optLong("durationMs") ?: 0L
+            return if (lyricsDurationChanged(savedDuration, durationMs)) result.withoutTiming() else result
         }
     }
 }
@@ -373,25 +410,4 @@ internal fun coverUrl(cover: String?, size: Int): String? {
 internal fun timeLabel(ms: Long): String {
     val seconds = ms.coerceAtLeast(0) / 1000
     return String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
-}
-
-internal fun parseLyrics(text: String): List<LyricsLine> {
-    val stamps = Regex("""\[(\d+):([0-5]?\d(?:[.,]\d+)?)\]""")
-    val offset = Regex("""(?im)^\[offset:([+-]?\d+)\]""").find(text)?.groupValues?.get(1)?.toLongOrNull() ?: 0
-    val lines = text.lineSequence().map(String::trim).filter(String::isNotEmpty).flatMap { line ->
-        val matches = stamps.findAll(line).toList()
-        when {
-            matches.isNotEmpty() -> {
-                val words = line.substring(matches.last().range.last + 1).trim()
-                matches.asSequence().map { match ->
-                    val minutes = match.groupValues[1].toLongOrNull() ?: 0
-                    val seconds = match.groupValues[2].replace(',', '.').toDouble()
-                    LyricsLine((minutes * 60_000 + (seconds * 1000).toLong() + offset).coerceAtLeast(0), words)
-                }
-            }
-            line.startsWith("[") && line.endsWith("]") && ':' in line -> emptySequence()
-            else -> sequenceOf(LyricsLine(null, line))
-        }
-    }.toList()
-    return if (lines.all { it.position == null }) lines else lines.sortedBy { it.position ?: Long.MAX_VALUE }
 }

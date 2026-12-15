@@ -10,7 +10,8 @@ import android.widget.FrameLayout
 import kotlin.math.abs
 
 @SuppressLint("ViewConstructor")
-internal class CoverTrackPager(private val ui: TuneUi, insetDp: Int, private val onTone: (Int) -> Unit) : FrameLayout(ui.context) {
+internal class CoverTrackPager(private val ui: TuneUi, insetDp: Int, private val liftArtwork: Boolean,
+    private val onTone: (Int) -> Unit) : FrameLayout(ui.context) {
     private val inset = ui.dp(insetDp)
     private inner class Page {
         var track: Track? = null
@@ -59,7 +60,11 @@ internal class CoverTrackPager(private val ui: TuneUi, insetDp: Int, private val
         coverSize = minOf(w - inset * 2, h - ui.dp(24), ui.dp(536)).coerceAtLeast(0)
         setMeasuredDimension(w, h)
         val exact = MeasureSpec.makeMeasureSpec(coverSize, MeasureSpec.EXACTLY)
-        pages.forEach { it.cover.measure(exact, exact) }
+        val lift = if (liftArtwork) minOf(ui.dp(16), ((h - coverSize) / 2 - ui.dp(10)).coerceAtLeast(0)) else 0
+        pages.forEach {
+            it.cover.measure(exact, exact)
+            it.cover.translationY = -lift.toFloat()
+        }
     }
 
     private fun step(): Float = maxOf(width, coverSize + ui.dp(40)).toFloat().coerceAtLeast(1f)

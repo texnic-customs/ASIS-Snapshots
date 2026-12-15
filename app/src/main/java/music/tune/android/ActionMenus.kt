@@ -12,7 +12,8 @@ import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.ScrollView
 
-internal data class MenuAction(val title: String, val icon: Symbol, val destructive: Boolean = false, val run: () -> Unit)
+internal data class MenuAction(val title: String, val icon: Symbol, val destructive: Boolean = false,
+    val artist: Card? = null, val run: () -> Unit)
 
 private fun TuneUi.actionRow(action: MenuAction, sheet: Boolean, click: () -> Unit) = row().apply {
     minimumHeight = dp(if (sheet) 49 else 45)
@@ -21,10 +22,33 @@ private fun TuneUi.actionRow(action: MenuAction, sheet: Boolean, click: () -> Un
     val color = if (action.destructive) {
         if (palette.light) 0xffba2828.toInt() else 0xffff6a65.toInt()
     } else palette.text
-    val glyph = IconView(context, action.icon, color).apply { iconSize = if (sheet) 21 else 19 }
-    if (sheet) addView(glyph, LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(13) })
+    val glyph: View = action.artist?.let { card ->
+        FrameLayout(context).apply {
+            background = shape(AppAccents.tint(0x24), 22)
+            clipToOutline = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            addView(line(artistMonogram(card.title), 12, palette.accentText, true).apply {
+                gravity = Gravity.CENTER
+            }, FrameLayout.LayoutParams(-1, -1))
+            val image = art(card.cover, 100, circle = true, backdrop = false)
+            addView(image, FrameLayout.LayoutParams(-1, -1))
+            val activity = context as? MainActivity
+            if (card.cover.isNullOrBlank() && activity != null) {
+                image.post {
+                    if (image.isAttachedToWindow) activity.action(onError = {}) {
+                        val ids = listOf(card.id)
+                        val url = activity.store.cachedArtistCovers(ids)[card.id]
+                            ?: activity.store.loadMissingArtistCovers(ids)[card.id]
+                        if (image.isAttachedToWindow && url != null) image.bind(url, 100)
+                    }
+                }
+            }
+        }
+    } ?: IconView(context, action.icon, color).apply { iconSize = if (sheet) 21 else 19 }
+    val side = dp(if (action.artist != null) 32 else 24)
+    if (sheet) addView(glyph, LinearLayout.LayoutParams(side, side).apply { marginEnd = dp(13) })
     addView(text(action.title, if (sheet) 17 else 15, color), weight())
-    if (!sheet) addView(glyph, LinearLayout.LayoutParams(dp(23), dp(23)).apply { marginStart = dp(12) })
+    if (!sheet) addView(glyph, LinearLayout.LayoutParams(side, side).apply { marginStart = dp(12) })
     setOnClickListener { click() }
     isFocusable = true
 }

@@ -119,6 +119,7 @@ internal class SoundProcessor(
         if (inputAudioFormat.encoding == C.ENCODING_PCM_16BIT) inputAudioFormat else AudioFormat.NOT_SET
 
     override fun onFlush() {
+        if (inputTimestampUs != null) BeatClock.flush()
         val size = inputAudioFormat.channelCount.coerceAtLeast(0)
         frame = FloatArray(size)
         streamMediaUs = C.TIME_UNSET
@@ -141,6 +142,9 @@ internal class SoundProcessor(
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         if (!inputBuffer.hasRemaining()) return
+        if (inputTimestampUs != null) {
+            BeatClock.sample(inputBuffer, inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
+        }
         val output = replaceOutputBuffer(inputBuffer.remaining())
         val options = tuning()
         val dsp = renderer

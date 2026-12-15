@@ -12,7 +12,7 @@
     <string name="widget_next">Следующий трек</string>
     <style name="TuneTheme" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:fontFamily">sans</item>
-        <item name="android:colorAccent">#FFDB37</item>
+        <item name="android:colorAccent">#FF2885</item>
         <item name="android:windowBackground">#000000</item>
         <item name="android:colorBackground">#000000</item>
         <item name="android:statusBarColor">@android:color/transparent</item>

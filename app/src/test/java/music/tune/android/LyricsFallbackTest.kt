@@ -9,6 +9,20 @@ import java.net.URLDecoder
 import java.util.concurrent.CancellationException
 
 class LyricsFallbackTest {
+    @Test fun naCircusPicksTimedEditionForFullLengthDuet() {
+        val main = "FRIENDLY THUG 52 NGG"
+        val track = Track("118841478", "na Circus", listOf(
+            Card(Kind.ARTIST, "1", main), Card(Kind.ARTIST, "2", "Скриптонит")
+        ), duration = 191548L)
+        fun hit(seconds: Int) = result(seconds, "Тест $seconds")
+            .put("trackName", track.title).put("artistName", main)
+        val hits = JSONArray()
+            .put(hit(100))
+            .put(hit(192).put("syncedLyrics", "").put("plainLyrics", "Тест"))
+            .put(hit(191))
+        assertEquals(listOf(LyricsLine(1500, "Тест 191")), matchLrclib(track, hits))
+    }
+
     private val timed = LyricsText(listOf(LyricsLine(700, "Строка")), source = LyricsSource.LRCLIB)
     private val plain = LyricsText(listOf(LyricsLine(null, "Слова")), listOf("Автор"), LyricsSource.YANDEX)
 

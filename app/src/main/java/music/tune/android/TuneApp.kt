@@ -439,7 +439,7 @@ internal class MusicStore(val context: Context) {
         coroutineScope {
             val liked = async { optional { online { libraryIds(account.uid) }.toSet() } }
             val disliked = async { optional { online { libraryIds(account.uid, dislike = true) }.toSet() } }
-            val playlists = async { optional { online { playlists(account.uid) } } }
+            val playlists = async { optional { online { playlists(account.uid, includeSaved = true) } } }
             val cards = listOf(Kind.ALBUM, Kind.ARTIST, Kind.PLAYLIST).map { kind ->
                 async { kind to optional { online { likedCards(account.uid, kind) } } }
             }
@@ -459,16 +459,17 @@ internal class MusicStore(val context: Context) {
                 else existing.filterNot { it.startsWith(kind.name + ":") }.toSet() +
                     entries.map { it.key }.filterNot(::isSyntheticCardKey)
             }
-            own?.let { serverOwned ->
+            val likedLists = cardSets.firstOrNull { it.first == Kind.PLAYLIST }?.second
+            val collection = PlaylistCollection.split(account.uid, own ?: baseOwnPlaylists, likedLists ?: baseSavedPlaylists)
+            if (own != null) {
                 val lib = catalogLibrary.snapshot(account.uid)
-                baseOwnPlaylists = serverOwned.map { card ->
+                baseOwnPlaylists = collection.mine.map { card ->
                     val extra = if (catalogEnabled) lib.playlistTracks["${card.owner}:${card.id}"]?.size ?: 0 else 0
                     if (extra > 0) card.copy(trackCount = (card.trackCount - extra).coerceAtLeast(0)) else card
                 }
             }
-            cardSets.firstOrNull { it.first == Kind.PLAYLIST }?.second?.let {
-                baseSavedPlaylists = it.filterNot { card -> card.owner == account.uid || card.owner == AlternateVersions.CATALOG_OWNER }
-            }
+            baseSavedPlaylists = collection.liked
+            baseSavedCards = baseSavedCards + collection.liked.map { it.key }
             applyCatalogLibraryOverlay(account.uid)
             savePlaylists(account.uid)
             saveRatings(account.uid)
@@ -670,8 +671,9 @@ internal class MusicStore(val context: Context) {
         online { setCardLiked(account.uid, card, add) }
         if (token == credential) {
             baseSavedCards = if (add) baseSavedCards + card.key else baseSavedCards - card.key
-            if (card.kind == Kind.PLAYLIST) {
-                baseSavedPlaylists = if (add) listOf(card) + baseSavedPlaylists else baseSavedPlaylists.filterNot { it.key == card.key }
+            if (card.kind == Kind.PLAYLIST && card.owner != account.uid) {
+                val rest = baseSavedPlaylists.filterNot { it.key == card.key }
+                baseSavedPlaylists = if (add) listOf(card) + rest else rest
                 savePlaylists(account.uid)
             }
             applyCatalogLibraryOverlay(account.uid)
@@ -759,10 +761,10 @@ internal class MusicStore(val context: Context) {
         fun read(key: String): List<Card> = optional {
             JSONArray(preferences.getString("$key:$uid", "[]")).objects().mapNotNull(Card::fromCache)
         }.orEmpty()
-        baseOwnPlaylists = read("ownPlaylists").filterNot { TuneSync.isSyncPlaylist(it.title, null) }
-        baseSavedPlaylists = read("savedPlaylists").filterNot {
-            it.owner == AlternateVersions.CATALOG_OWNER || TuneSync.isSyncPlaylist(it.title, null)
-        }
+        val collection = PlaylistCollection.split(uid, read("ownPlaylists"), read("savedPlaylists"))
+        baseOwnPlaylists = collection.mine
+        baseSavedPlaylists = collection.liked
+        baseSavedCards = baseSavedCards + collection.liked.map { it.key }
         scope.launch(Dispatchers.IO) {
             val existing = listening.recentTrackTimestamps(uid).filterKeys { !versions.isSyntheticTrackId(it) }
             if (existing.isNotEmpty()) optional { catalogLibrary.seedRemotePlayTimes(uid, existing) }
@@ -1066,13 +1068,16 @@ internal class MusicStore(val context: Context) {
         fun clean(text: String) = text.lowercase(java.util.Locale.ROOT).replace('ё', 'е').replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
         val phrase = clean(query)
         if (phrase.isBlank()) return@withContext emptyList()
-        val uid = profile.value?.uid
+        val uid = profile.value?.uid ?: return@withContext emptyList()
+        val available = context.cacheDir.listFiles { file -> file.name.startsWith("lyrics-") && file.name.endsWith(".json") }
+            .orEmpty().groupBy { it.name.substringBeforeLast('-') }
         (queue + files.downloaded()).distinctBy { it.id }.filter { track ->
-            val pinned = uid?.let { files.savedLyrics(it, track.id) }
-            val entry = pinned?.let { readLyrics(it, anySource = true) }
-                ?: readLyrics(lyricsCache(track.id), anySource = true) ?: return@filter false
-            val lyrics = entry.text.lines.joinToString(" ") { it.text }
-            " $phrase " in " ${clean(lyrics)} "
+            val saved = files.savedLyrics(uid, track.id)
+            val cached = available[lyricsPrefix(uid, track.id)].orEmpty().map { AtomicFile(it) }
+            (listOfNotNull(saved) + cached).any { file ->
+                val lyrics = readLyrics(file, anySource = true)?.text?.lines?.joinToString(" ") { it.text }
+                lyrics != null && " $phrase " in " ${clean(lyrics)} "
+            }
         }
     }
 
@@ -1151,65 +1156,61 @@ internal class MusicStore(val context: Context) {
     private data class CachedLyrics(val text: LyricsText, val raw: String)
     private val lyricsFiles = Any()
 
-    private fun lyricsCache(id: String) = AtomicFile(File(context.cacheDir, "lyrics-${digest(id)}.json"))
+    private fun lyricsPrefix(uid: String, id: String) = "lyrics-" + digest("$uid:$id")
 
-    private fun readLyrics(file: AtomicFile, anySource: Boolean): CachedLyrics? = synchronized(lyricsFiles) {
+    private fun readLyrics(file: AtomicFile, anySource: Boolean,
+                           recording: String? = null, durationMs: Long = 0): CachedLyrics? = synchronized(lyricsFiles) {
         optional {
             val raw = file.readFully().toString(Charsets.UTF_8)
-            LyricsText.fromCache(raw, externalLyrics.cacheKey, anySource)?.let { CachedLyrics(it, raw) }
+            LyricsText.fromCache(raw, externalLyrics.cacheKey, anySource, recording, durationMs)?.let { CachedLyrics(it, raw) }
         }
     }
 
-    suspend fun lyrics(track: Track, inPlayer: Boolean = false): LyricsText = withContext(Dispatchers.IO) {
-        val uid = profile.value?.uid
-        ownLyrics(track)?.let { return@withContext it }
-        // Owner-selected files may use a local LRC, but their ID and tags must
-        // never be submitted to a lyrics provider, even when fallback is on.
-        val embedded = uid?.let { files.localWords(it, track.id) }
-        if (PersonalSongs.imported(track.id)) return@withContext embedded ?: LyricsText()
-        if (embedded != null && embedded.lines.any { it.position != null }) return@withContext embedded
-        fun best(candidate: LyricsText): LyricsText =
-            if (embedded != null && candidate.lines.none { it.position != null }) embedded else candidate
-        val file = lyricsCache(track.id)
-        val pinned = uid?.let { files.savedLyrics(it, track.id) }
-        val saved = pinned?.let { readLyrics(it, anySource = offline) }
-        if (saved != null && (offline || saved.text.source != null)) return@withContext best(saved.text)
-        val cached = readLyrics(file, anySource = offline)
-        if (cached != null && (offline || cached.text.source != null)) {
-            if (uid != null) synchronized(lyricsFiles) { optional { files.saveDownloadLyrics(uid, track.id, cached.raw) } }
-            return@withContext best(cached.text)
+    suspend fun lyrics(track: Track, inPlayer: Boolean = false, playerMs: Long = 0): LyricsText = withContext(Dispatchers.IO) {
+        val uid = requireUser().uid
+        val recording = files.lyricsRecording(uid, track.id, inPlayer)
+        val duration = recording.lookupDuration(playerMs, track.duration)
+        val own = ownLyrics(track, uid, recording)
+        if (own != null && own.timing != LyricsTiming.PLAIN) return@withContext own
+        val local = bestLyrics(own, recording.embedded())
+        // Never send a personal ID, local file contents, or uploaded metadata to a provider.
+        if (PersonalSongs.imported(track.id) || track.uploaded || track.isPodcastEpisode ||
+            local.timing != LyricsTiming.PLAIN) return@withContext local
+        val file = AtomicFile(File(context.cacheDir, lyricsPrefix(uid, track.id) + "-" + digest(recording.key) + ".json"))
+        val pinned = files.savedLyrics(uid, track.id)
+        val saved = pinned?.let { readLyrics(it, offline, recording.key, duration) }
+        val cached = readLyrics(file, offline, recording.key, duration)
+        val previous = bestLyrics(local, saved?.text, cached?.text)
+        if (offline || previous.timing != LyricsTiming.PLAIN) {
+            if (cached != null && previous === cached.text && !offline) synchronized(lyricsFiles) {
+                optional { files.saveDownloadLyrics(uid, track.id, recording, cached.raw) }
+            }
+            return@withContext previous
         }
-        // Serve file tags immediately without requiring a connection. An opt-in
-        // synchronisation lookup can improve them but must never hide them.
-        if (embedded != null && (offline || !externalLyrics.allowLookup(inPlayer))) return@withContext embedded
-        if (offline) throw MusicError("Включён офлайн-режим")
-        val previous = saved ?: cached
         val settings = externalLyrics.cacheKey
         val allowExternal = externalLyrics.allowLookup(inPlayer)
-        // Changing the fallback setting does not invalidate Yandex's answer.
-        // Reuse it to keep a plain text available while trying to find timings.
-        val yandex = if (previous == null) {
-            (pinned?.let { readLyrics(it, anySource = true) } ?: readLyrics(file, anySource = true))
-                ?.text?.takeIf { it.source == LyricsSource.YANDEX }
-        } else null
-        fun lookup() = externalLyrics.find(track, inPlayer, current = {
-            allowExternal && isActive && profile.value?.uid == uid && settings == externalLyrics.cacheKey
+        if (local.lines.isNotEmpty() && !allowExternal && recording.edition != AudioEdition.ORIGINAL) return@withContext local
+        fun current(): Boolean = isActive && !offline && profile.value?.uid == uid &&
+            settings == externalLyrics.cacheKey &&
+            (!inPlayer || files.playingLyricsRecording(uid, track.id)?.key?.let { it == recording.key } != false)
+        // Plain text is a fallback, never a permanent negative cache for timings.
+        // Re-query permitted sources on the next explicit open, including after a failed lookup.
+        fun lookup() = externalLyrics.find(track.copy(duration = duration), inPlayer, current = {
+            allowExternal && current()
         }) {
-            yandex ?: if (AlternateVersions.isSyntheticTrackId(track.id)) LyricsText() else api().lyrics(track.id)
+            if (!current() || AlternateVersions.isSyntheticTrackId(track.id)) LyricsText()
+            else recording.fromYandex(api().lyrics(track.id), duration, track.duration)
         }
-        val text = if (previous == null && embedded == null) lookup() else
-            optional { lookup() } ?: return@withContext best(previous?.text ?: LyricsText())
-        if (text.lines.isNotEmpty() && isActive && profile.value?.uid == uid && settings == externalLyrics.cacheKey) {
-            // A plain Yandex text saved during a download is still a candidate
-            // for synchronization when the user explicitly opens the pane.
-            val downloadOnly = !allowExternal && externalLyrics.hasSources && text.lines.none { it.position != null && it.text.isNotBlank() }
-            val raw = text.toCache(if (downloadOnly) "download-only" else settings)
+        val text = if (previous.lines.isEmpty()) lookup() else optional { lookup() } ?: return@withContext previous
+        if (!current()) return@withContext previous
+        if (text.lines.isNotEmpty()) {
+            val raw = text.toCache(settings, recording.key, duration)
             synchronized(lyricsFiles) {
                 optional { file.writeText(raw) }
-                if (uid != null) optional { files.saveDownloadLyrics(uid, track.id, raw) }
+                optional { files.saveDownloadLyrics(uid, track.id, recording, raw) }
             }
         }
-        best(if (text.lines.isEmpty() && previous != null) previous.text else text)
+        bestLyrics(local, text, previous)
     }
 
     suspend fun lyricsMatches(query: String): List<Track> = coroutineScope {

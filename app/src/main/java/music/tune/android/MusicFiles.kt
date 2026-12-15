@@ -133,8 +133,8 @@ internal class MusicFiles(private val store: MusicStore) {
 
     fun savedLyrics(uid: String, trackId: String): AtomicFile? = words(uid, trackId).takeIf { it.baseFile.exists() }
 
-    fun saveDownloadLyrics(uid: String, trackId: String, data: String) = synchronized(this) {
-        if (downloaded(uid, trackId) != null) words(uid, trackId).writeText(data)
+    fun saveDownloadLyrics(uid: String, trackId: String, recording: LyricsRecording, data: String) = synchronized(this) {
+        if (downloadLyricsRecording(uid, trackId)?.key == recording.key) words(uid, trackId).writeText(data)
     }
 
     private fun pendingAssets(uid: String): Set<String> =
@@ -221,14 +221,42 @@ internal class MusicFiles(private val store: MusicStore) {
     private fun localAudio(uid: String, id: String, preference: String) =
         preferredLocalAudio(id, preference, { local(uid, id) }, store.personal::bundledFile)
 
-    /** Reads only the local file matching the chosen edition, never an arbitrary URI. */
-    fun localWords(uid: String, id: String): LyricsText? {
-        val choice = effectiveVersion(uid, id)
-        if (choice !in setOf("auto", "local") && !PersonalSongs.personalId(id)) return null
-        val manual = local(uid, id)
-        if (manual != null) return optional { manual.inputStream().buffered().use(::embeddedLyrics) }
-        val recording = store.personal.bundledFile(id) ?: return null
-        return optional { recording.inputStream().buffered().use(::embeddedLyrics) }
+    // Resolving a preloaded neighbour must not replace the active track's binding.
+    private val lyricsRecordings = linkedMapOf<Pair<String, String>, LyricsRecording>()
+
+    fun playingLyricsRecording(uid: String, id: String): LyricsRecording? =
+        synchronized(lyricsRecordings) { lyricsRecordings[uid to id] }
+
+    private fun rememberLyricsRecording(uid: String, id: String, recording: LyricsRecording) {
+        synchronized(lyricsRecordings) {
+            lyricsRecordings.remove(uid to id)
+            lyricsRecordings[uid to id] = recording
+            if (lyricsRecordings.size > 32) lyricsRecordings.remove(lyricsRecordings.keys.first())
+        }
+    }
+
+    private fun downloadLyricsRecording(uid: String, id: String): LyricsRecording? {
+        val file = downloaded(uid, id) ?: return null
+        val row = downloadEntries(uid).firstOrNull { it.text("id") == id } ?: return LyricsRecording.fromFile(file)
+        return when (row.text("audioEdition")) {
+            AudioEdition.ORIGINAL.name -> LyricsRecording.original
+            AudioEdition.ALTERNATE.name -> LyricsRecording.alternate(row.text("audioSourceUrl"), row.text("audioRev"),
+                row.optLong("audioDurationMs"))
+            else -> LyricsRecording.fromFile(file) // Local or legacy download of unknown provenance.
+        }
+    }
+
+    private fun alternateLyricsRecording(id: String) = LyricsRecording.alternate(
+        store.versions.canonicalAudioUrl(id), store.versions.canonicalAudioRev(id),
+        store.versions.canonicalAudioDurationMs(id) ?: 0L)
+
+    fun lyricsRecording(uid: String, id: String, inPlayer: Boolean): LyricsRecording {
+        if (inPlayer) playingLyricsRecording(uid, id)?.let { return it }
+        else downloadLyricsRecording(uid, id)?.let { return it }
+        val preference = effectiveVersion(uid, id)
+        localAudio(uid, id, preference)?.let { return LyricsRecording.fromFile(it) }
+        val alternate = preference != "original" && store.allowsPluginAudio(uid, id) && store.versions.hasAudio(id)
+        return if (alternate) alternateLyricsRecording(id) else LyricsRecording.original
     }
 
     fun selectVersion(track: Track, value: String) {
@@ -779,7 +807,11 @@ internal class MusicFiles(private val store: MusicStore) {
         if (store.profile.value?.uid != uid) throw MusicError("Войдите через Яндекс", 401)
         val preference = effectiveVersion(uid, track)
         val offline = store.offline
-        localAudio(uid, track, preference)?.let { return Uri.fromFile(it) }
+        fun resolved(uri: Uri, recording: LyricsRecording): Uri {
+            rememberLyricsRecording(uid, track, recording)
+            return uri
+        }
+        localAudio(uid, track, preference)?.let { return resolved(Uri.fromFile(it), LyricsRecording.fromFile(it)) }
         val alternatives = if (preference == "original") emptyList() else alternateSources(uid, track)
         val edition = if (preference == "alternate" || alternatives.isNotEmpty()) AudioEdition.ALTERNATE else AudioEdition.ORIGINAL
         downloaded(uid, track)?.takeIf {
@@ -795,35 +827,37 @@ internal class MusicFiles(private val store: MusicStore) {
                 }
             }
             true
-        }?.let { return Uri.fromFile(it) }
+        }?.let { return resolved(Uri.fromFile(it), downloadLyricsRecording(uid, track) ?: LyricsRecording.fromFile(it)) }
+        var binding = if (edition == AudioEdition.ALTERNATE) alternateLyricsRecording(track) else LyricsRecording.original
         val quality = store.streamQuality
         val directory = streamDirectory(uid)
         val id = key(track, if (edition == AudioEdition.ALTERNATE) "alternate:${store.versions.audioCacheTag(track)}" else quality)
         existing(directory, id)?.let {
             it.setLastModified(System.currentTimeMillis())
-            return Uri.fromFile(it)
+            return resolved(Uri.fromFile(it), binding)
         }
         if (store.offline) throw MusicError("Включён офлайн-режим")
         if (edition == AudioEdition.ALTERNATE && alternatives.isEmpty()) throw MusicError("Версия недоступна")
         val info = if (edition == AudioEdition.ALTERNATE) Stream(alternatives) else originalSource(uid, track, quality)
         if (!forceFile && info.key == null && edition == AudioEdition.ORIGINAL) {
             val address = info.urls.firstOrNull { it.startsWith("https://") } ?: throw MusicError("Неверная ссылка на трек")
-            return Uri.parse(address)
+            return resolved(Uri.parse(address), binding)
         }
         val file = try {
             fetch(info, directory, id)
         } catch (e: IOException) {
             if (edition != AudioEdition.ALTERNATE || preference != "auto" || store.versions.isSyntheticTrackId(track)) throw e
             store.message("Замена недоступна. Играет версия Яндекса")
+            binding = LyricsRecording.original
             val fallback = originalSource(uid,track,quality)
             if (!forceFile && fallback.key == null) {
                 val url = fallback.urls.firstOrNull { it.startsWith("https://") } ?: throw e
-                return Uri.parse(url)
+                return resolved(Uri.parse(url), binding)
             }
             fetch(fallback,directory,key(track,quality))
         }
         trim(directory, file)
-        return Uri.fromFile(file)
+        return resolved(Uri.fromFile(file), binding)
     }
 
     private fun pinnedAlternatives(id: String) = store.versions.audio(id).filter { pins[it]?.id == id }

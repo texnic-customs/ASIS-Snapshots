@@ -13,6 +13,7 @@ internal data class PlayerGeometry(val widthDp: Int, val heightDp: Int, val pane
     val sidePanel = supportsSidePanel && !panelHidden
     val tallPhone = !sidePanel && heightDp >= 730 && 100L * heightDp >= 192L * widthDp
     val sideBySide = !sidePanel && widthDp >= 470 && widthDp * 10 >= heightDp * 11
+    val liftArtwork = supportsSidePanel && sideBySide && panelHidden
     val controlsWidth = when {
         sidePanel -> widthDp / 2
         sideBySide -> maxOf(286, widthDp / 2)
