@@ -14,7 +14,7 @@ use rodio::mixer::MixerSource;
 use rodio::source::SeekError;
 use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, SampleRate, Source};
 
-use crate::api::FileInfo;
+use crate::api::{FileInfo, Track};
 use crate::crossfade::{FadeOut, Faded};
 use crate::equalizer::{EqSettings, Equalized, Shared};
 use crate::stretch::{Clock, Speed, Stretched};
@@ -228,6 +228,7 @@ pub fn save_file(info: &FileInfo, path: &Path) -> Result<u64, String> {
 /// Следующий трек, который уже начал качаться.
 struct Prepared {
     key: String,
+    original: bool,
     codec: String,
     sound: crate::api::Sound,
     path: PathBuf,
@@ -242,11 +243,41 @@ impl Prepared {
     }
 }
 
+/// При переходе каждый из двух треков сохраняет собственную поправку.
+/// Общий регулятор меняется одновременно для обоих выводов.
+struct PlaybackLevels {
+    master: f32,
+    normalize: bool,
+    gains: [f32; 2],
+}
+
+impl Default for PlaybackLevels {
+    fn default() -> Self {
+        Self { master: 1.0, normalize: false, gains: [1.0; 2] }
+    }
+}
+
+impl PlaybackLevels {
+    fn select(&mut self, index: usize, original: bool, loudness: Option<(f32, f32)>) {
+        self.gains[index] = loudness.filter(|_| original).map_or(1.0, crate::loudness_gain);
+    }
+
+    fn set(&mut self, volume: f32, normalize: bool, pure: bool) {
+        self.master = volume.clamp(0.0, 1.0);
+        self.normalize = normalize && !pure;
+    }
+
+    fn volume(&self, index: usize) -> f32 {
+        if self.normalize { self.master * self.gains[index] } else { self.master }
+    }
+}
+
 /// Устройство вывода и плеер. Клонируется в фоновые задачи.
 #[derive(Clone)]
 pub struct Player {
     /// Два вывода: на переходе старый трек доигрывает на одном, новый начинается на другом.
     outputs: Arc<[rodio::Player; 2]>,
+    playback_levels: Arc<Mutex<PlaybackLevels>>,
     active: Arc<AtomicUsize>,
     /// Затухание играющего трека и нарастание следующего.
     fade_out: Arc<Mutex<Option<FadeOut>>>,
@@ -754,6 +785,7 @@ impl Player {
         watch_device(Arc::downgrade(&slot), relay, lost, signal.clone());
         Ok(Self {
             outputs: Arc::new(outputs),
+            playback_levels: Arc::default(),
             active: Arc::default(),
             fade_out: Arc::default(),
             pending_fade_out: Arc::default(),
@@ -871,26 +903,26 @@ impl Player {
         self.play_for(generation, None, info)
     }
 
-    pub fn play_for(&self, generation: u64, track_id: Option<&str>, info: &FileInfo) -> Result<(), String> {
+    pub fn play_for(&self, generation: u64, track: Option<&Track>, info: &FileInfo) -> Result<(), String> {
         let path = Self::temp_path(generation);
         let progress = Arc::new(Progress::default());
         *self.current.lock().unwrap() = Some(progress.clone());
         let len = download(info, &path, progress.clone())?;
-        self.start(generation, track_id, &path, progress, len, &info.codec)
+        self.start(generation, track, info.original, &path, progress, len, &info.codec)
     }
 
     /// Играет скачанный файл: он уже целиком на диске и после трека не удаляется.
     pub fn play_file(&self, generation: u64, path: &Path, codec: &str) -> Result<(), String> {
-        self.play_file_for(generation, None, path, codec)
+        self.play_file_for(generation, None, false, path, codec)
     }
 
-    pub fn play_file_for(&self, generation: u64, track_id: Option<&str>, path: &Path, codec: &str) -> Result<(), String> {
+    pub fn play_file_for(&self, generation: u64, track: Option<&Track>, original: bool, path: &Path, codec: &str) -> Result<(), String> {
         let len = std::fs::metadata(path).map_err(|_| "Скачанный файл пропал".to_string())?.len();
         let progress = Arc::new(Progress::default());
         progress.written.store(len, Ordering::Release);
         progress.finished.store(true, Ordering::Release);
         *self.current.lock().unwrap() = Some(progress.clone());
-        self.start(generation, track_id, path, progress, len, codec)
+        self.start(generation, track, original, path, progress, len, codec)
     }
 
     /// Начинает качать следующий трек заранее, чтобы он зазвучал без паузы.
@@ -898,7 +930,7 @@ impl Player {
         let path = std::env::temp_dir().join(format!("asis-windows-{}-next-{}.part", std::process::id(), key.replace(':', "-")));
         let progress = Arc::new(Progress::default());
         let len = download(info, &path, progress.clone())?;
-        let new = Prepared { key: key.to_string(), codec: info.codec.clone(), sound: info.sound(), path, progress, len };
+        let new = Prepared { key: key.to_string(), original: info.original, codec: info.codec.clone(), sound: info.sound(), path, progress, len };
         if let Some(old) = self.prepared.lock().unwrap().replace(new) {
             old.discard();
         }
@@ -910,7 +942,7 @@ impl Player {
         self.play_prepared_for(generation, None, key)
     }
 
-    pub fn play_prepared_for(&self, generation: u64, track_id: Option<&str>, key: &str) -> Option<Result<crate::api::Sound, String>> {
+    pub fn play_prepared_for(&self, generation: u64, track: Option<&Track>, key: &str) -> Option<Result<crate::api::Sound, String>> {
         let prepared = {
             let mut slot = self.prepared.lock().unwrap();
             if slot.as_ref().is_none_or(|p| p.key != key) {
@@ -920,10 +952,10 @@ impl Player {
         };
         *self.current.lock().unwrap() = Some(prepared.progress.clone());
         *self.current_file.lock().unwrap() = Some(prepared.path.clone());
-        Some(self.start(generation, track_id, &prepared.path, prepared.progress, prepared.len, &prepared.codec).map(|()| prepared.sound))
+        Some(self.start(generation, track, prepared.original, &prepared.path, prepared.progress, prepared.len, &prepared.codec).map(|()| prepared.sound))
     }
 
-    fn start(&self, generation: u64, track_id: Option<&str>, path: &Path, progress: Arc<Progress>, len: u64, codec: &str) -> Result<(), String> {
+    fn start(&self, generation: u64, track: Option<&Track>, original: bool, path: &Path, progress: Arc<Progress>, len: u64, codec: &str) -> Result<(), String> {
         let open = || -> Result<Reader, String> {
             Ok(Reader { file: File::open(path).map_err(|e| e.to_string())?, pos: 0, len, progress: progress.clone() })
         };
@@ -960,7 +992,16 @@ impl Player {
         let fade_in = self.fade_in.lock().unwrap().take();
         let fade_out = FadeOut::default();
         *self.fade_out.lock().unwrap() = Some(fade_out.clone());
-        let output = self.output();
+        let deck = self.active.load(Ordering::Acquire);
+        let output = &self.outputs[deck];
+        {
+            // Выбираем уровень до первого сэмпла, а не после ответа в UI.
+            let mut levels = self.playback_levels.lock().unwrap();
+            if self.generation.load(Ordering::Acquire) != generation { return Ok(()); }
+            levels.select(deck, original, track.and_then(|t| t.loudness));
+            output.set_volume(levels.volume(deck));
+        }
+        let track_id = track.map(|t| t.id.as_str());
         let clock = Clock::default();
         *self.clock.lock().unwrap() = Some(clock.clone());
         let tapped: Box<dyn Source + Send> = match track_id.filter(|id| crate::audio_profile::get(id).is_none()) {
@@ -1076,10 +1117,16 @@ impl Player {
         self.eq.set(settings);
     }
 
-    pub fn set_volume(&self, volume: f32) {
-        for output in self.outputs.iter() {
-            output.set_volume(volume);
+    pub fn set_volume(&self, volume: f32, normalize: bool, pure: bool) {
+        let mut levels = self.playback_levels.lock().unwrap();
+        levels.set(volume, normalize, pure);
+        for (index, output) in self.outputs.iter().enumerate() {
+            output.set_volume(levels.volume(index));
         }
+    }
+
+    pub fn active_volume(&self) -> f32 {
+        self.output().volume()
     }
 
     /// Ждёт, пока докачается нужное место, поэтому зовётся в фоне.
@@ -1103,6 +1150,50 @@ impl Drop for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_signal_path_preserves_every_stereo_sample() {
+        let samples: Vec<_> = (0..4800).flat_map(|i| {
+            let v = (std::f32::consts::TAU * i as f32 / 48.0).sin() * 0.875;
+            [v, -v]
+        }).collect();
+        let mut levels = PlaybackLevels::default();
+        levels.select(0, true, Some((-8.0, -2.0)));
+        let source = rodio::buffer::SamplesBuffer::new(
+            ChannelCount::new(2).unwrap(), SampleRate::new(48_000).unwrap(), samples.clone(),
+        );
+        let chain = Equalized::new(source, Shared::default());
+        let chain = Faded::new(chain, None, FadeOut::default());
+        let chain = Stretched::new(chain, Speed::default(), Clock::default());
+        let chain = crate::spatial::Spatial::new(chain, Default::default());
+        let chain = crate::reverb::Reverb::new(chain, Default::default());
+        let chain = crate::sq::Pan::new(chain, Default::default());
+        let actual: Vec<_> = chain.amplify(levels.volume(0)).collect();
+        assert_eq!(actual.len(), samples.len());
+        assert!(actual.iter().zip(&samples).all(|(a, b)| a == b));
+    }
+
+    #[test]
+    fn normalization_only_affects_its_own_original_deck_outside_pure_mode() {
+        let mut levels = PlaybackLevels::default();
+        let metadata = Some((-8.0, -2.0));
+        levels.select(0, true, metadata);
+        levels.select(1, false, metadata);
+        levels.set(1.0, true, false);
+        let gain = 10f32.powf(-6.0 / 20.0);
+        assert!((levels.volume(0) - gain).abs() < 1e-6);
+        assert_eq!(levels.volume(1), 1.0);
+        levels.set(0.8, true, false);
+        assert!((levels.volume(0) - 0.8 * gain).abs() < 1e-6);
+        assert_eq!(levels.volume(1), 0.8);
+        levels.set(0.8, true, true);
+        assert_eq!([levels.volume(0), levels.volume(1)], [0.8; 2]);
+        levels.set(0.0, false, false);
+        assert_eq!([levels.volume(0), levels.volume(1)], [0.0; 2]);
+        levels.select(0, true, None);
+        levels.set(1.0, true, false);
+        assert_eq!(levels.volume(0), 1.0);
+    }
 
     #[test]
     fn reader_waits_and_stops_on_cancel() {
@@ -1154,7 +1245,7 @@ Content-Length: 1000
             ranges
         });
         let path = std::env::temp_dir().join(format!("asis-windows-resume-{}", std::process::id()));
-        let info = FileInfo { url, key: None, codec: "mp3".into(), bitrate: 0, quality: String::new() };
+        let info = FileInfo { original: false, url, key: None, codec: "mp3".into(), bitrate: 0, quality: String::new() };
         assert_eq!(save_file(&info, &path).unwrap(), 1000);
         assert_eq!(std::fs::read(&path).unwrap(), data);
         assert_eq!(server.join().unwrap(), [None, Some(400)]);

@@ -31,6 +31,7 @@ pub struct Saved {
     pub quality: String,
     pub bytes: u64,
     pub source_url: Option<String>,
+    pub original: bool,
     pub audio_rev: Option<String>,
     pub audio_duration_ms: Option<u64>,
 }
@@ -42,7 +43,7 @@ impl Saved {
 
     /// Подпись качества, как у трека из сети.
     pub fn sound(&self) -> Sound {
-        FileInfo { url: String::new(), key: None, codec: self.codec.clone(), bitrate: self.bitrate, quality: self.quality.clone() }.sound()
+        FileInfo { original: self.original, url: String::new(), key: None, codec: self.codec.clone(), bitrate: self.bitrate, quality: self.quality.clone() }.sound()
     }
 }
 
@@ -66,6 +67,7 @@ fn value(saved: &Saved) -> Value {
         "bitrate": saved.bitrate,
         "quality": saved.quality,
         "bytes": saved.bytes,
+        "original": saved.original,
     });
     if let Some(url) = &saved.source_url {
         obj["source_url"] = Value::String(url.clone());
@@ -87,6 +89,9 @@ fn from(v: &Value) -> Option<Saved> {
         quality: v["quality"].as_str().unwrap_or_default().to_string(),
         bytes: v["bytes"].as_u64().unwrap_or(0),
         source_url: v["source_url"].as_str().map(str::to_string),
+        // Старые загрузки не отмечали происхождение звука. При сомнении
+        // не используем измерения от другой версии трека с таким же ID.
+        original: v["original"].as_bool().unwrap_or(false),
         audio_rev: v["audio_rev"].as_str().map(str::to_string),
         audio_duration_ms: v["audio_duration_ms"].as_u64().filter(|&d| d > 0),
     })
@@ -126,6 +131,7 @@ pub fn download(track: &Track, quality: &str, token: &str) -> Result<Saved, Stri
         bitrate: info.bitrate,
         quality: info.quality.clone(),
         bytes: 0,
+        original: info.original,
         source_url,
         audio_rev,
         audio_duration_ms,
@@ -331,6 +337,18 @@ mod tests {
         assert_eq!(groups.len(), 2);
         assert_eq!((groups[0].0.as_str(), groups[0].2.len(), groups[0].1.as_slice()), ("a", 2, ["user:onyourwave".to_string()].as_slice()));
         assert_eq!(groups[0].2[1]["event"]["type"], "skip");
+    }
+
+    #[test]
+    fn downloaded_sources_preserve_provenance_and_legacy_files_are_unverified() {
+        let track = Track { id: "42".into(), title: "Song".into(), artists: "Artist".into(), ..Track::default() };
+        let mut raw = json!({"track": session::track_value(&track), "codec": "flac"});
+        assert!(!from(&raw).unwrap().original);
+        for original in [true, false] {
+            raw["original"] = json!(original);
+            let saved = from(&raw).unwrap();
+            assert_eq!(from(&value(&saved)).unwrap().original, original);
+        }
     }
 
     #[test]

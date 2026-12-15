@@ -195,6 +195,8 @@ pub struct Wave {
 
 #[derive(Clone, Debug)]
 pub struct FileInfo {
+    /// Метки R128 относятся только к полной записи, полученной от Яндекса.
+    pub original: bool,
     pub url: String,
     pub key: Option<String>,
     pub codec: String,
@@ -4692,7 +4694,7 @@ fn sign(data: &str) -> String {
 
 pub fn file_info(track_id: &str, quality: &str, token: &str) -> Result<FileInfo, String> {
     let alt = crate::uncensor::file(track_id).filter(|_| quality != "smart_preview")
-        .map(|(url, codec)| FileInfo { url, key: None, quality: actual_quality(&codec, ""), codec, bitrate: 0 });
+        .map(|(url, codec)| FileInfo { original: false, url, key: None, quality: actual_quality(&codec, ""), codec, bitrate: 0 });
     if !crate::hires::requested(quality) {
         return alt.map_or_else(|| yandex_info(track_id, quality, token, false), Ok);
     }
@@ -4729,6 +4731,7 @@ fn yandex_info(track_id: &str, quality: &str, token: &str, only_flac: bool) -> R
     let url = info["url"].as_str().or(info["urls"][0].as_str()).ok_or("Яндекс не дал файл трека")?;
     let codec = info["codec"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
     Ok(FileInfo {
+        original: quality != "smart_preview",
         url: url.to_string(),
         key: info["key"].as_str().filter(|k| !k.is_empty()).map(str::to_string),
         quality: actual_quality(&codec, info["quality"].as_str().unwrap_or_default()),
@@ -5283,7 +5286,7 @@ mod tests {
     #[test]
     fn codec_overrides_a_requested_or_missing_lossless_tier() {
         for tier in ["", "lossless", "lq"] {
-            let file = FileInfo { url: String::new(), key: None, codec: "he-aac-mp4".into(), bitrate: 64, quality: tier.into() };
+            let file = FileInfo { original: true, url: String::new(), key: None, codec: "he-aac-mp4".into(), bitrate: 64, quality: tier.into() };
             let playing = file.sound();
             assert_eq!(playing.label, "HE-AAC, 64 кбит/с");
             assert_ne!(playing.quality, "lossless");
@@ -5297,7 +5300,7 @@ mod tests {
 
     #[test]
     fn labels_sound() {
-        let info = |codec: &str, bitrate| FileInfo { url: String::new(), key: None, codec: codec.to_string(), bitrate, quality: "nq".to_string() };
+        let info = |codec: &str, bitrate| FileInfo { original: true, url: String::new(), key: None, codec: codec.to_string(), bitrate, quality: "nq".to_string() };
         assert_eq!(info("aac-mp4", 256).label(), "AAC, 256 кбит/с");
         let sound = info("aac-mp4", 192).sound();
         assert!(sound.below("lossless"));

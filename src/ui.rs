@@ -213,6 +213,57 @@ pub const NIGHT_OF_KNIGHTS: Colors = Colors {
     danger: color!(0xff4a6a),
 };
 
+// Bright accents are paired with dark labels. Panel opacity is controlled per skin.
+pub const AKANE: Colors = Colors {
+    base: color!(0x0b0b21),
+    content: rgba8(16, 15, 41, 0.38),
+    player: rgba8(17, 15, 46, 0.78),
+    popover: rgba8(25, 22, 53, 0.98),
+    menu: rgba8(25, 22, 53, 0.98),
+    tooltip: color!(0x2b254f),
+    muted: color!(0xc2bedf),
+    faint: rgba8(201, 202, 242, 0.52),
+    accent: color!(0xff90c1),
+    accent_hover: color!(0xffbeda),
+    on_accent: color!(0x210f23),
+    ..NIGHT_OF_KNIGHTS
+};
+pub const SAKURA: Colors = Colors {
+    base: color!(0x190f21),
+    content: rgba8(30, 18, 38, 0.48),
+    player: rgba8(27, 16, 36, 0.80),
+    popover: rgba8(38, 24, 45, 0.98),
+    menu: rgba8(38, 24, 45, 0.98),
+    accent: color!(0xffb49e),
+    accent_hover: color!(0xffd5c9),
+    muted: color!(0xe6cad8),
+    ..AKANE
+};
+pub const WINTER: Colors = Colors {
+    base: color!(0x061224),
+    content: rgba8(5, 18, 37, 0.48),
+    player: rgba8(5, 18, 37, 0.84),
+    popover: rgba8(8, 27, 48, 0.98),
+    menu: rgba8(8, 27, 48, 0.98),
+    accent: color!(0xffd18a),
+    accent_hover: color!(0xffe5b9),
+    muted: color!(0xc1deee),
+    on_accent: color!(0x071b32),
+    ..AKANE
+};
+pub const ECLIPSE: Colors = Colors {
+    base: color!(0x09060c),
+    content: rgba8(14, 6, 14, 0.48),
+    player: rgba8(15, 7, 15, 0.86),
+    popover: rgba8(27, 12, 24, 0.98),
+    menu: rgba8(27, 12, 24, 0.98),
+    accent: color!(0xff3289),
+    accent_hover: color!(0xff67ac),
+    muted: color!(0xd8becd),
+    on_accent: color!(0x08050b),
+    ..AKANE
+};
+
 pub fn palette(skin: Skin) -> &'static Colors {
     match skin {
         Skin::Standard => &DARK,
@@ -221,6 +272,10 @@ pub fn palette(skin: Skin) -> &'static Colors {
         Skin::FrutigerAero => &FRUTIGER_AERO,
         Skin::KokouNoSousei => &KOKOU_NO_SOUSEI,
         Skin::NightOfKnights => &NIGHT_OF_KNIGHTS,
+        Skin::Akane => &AKANE,
+        Skin::Sakura => &SAKURA,
+        Skin::Eclipse => &ECLIPSE,
+        Skin::Winter => &WINTER,
     }
 }
 
@@ -233,6 +288,7 @@ pub fn rim(skin: Skin) -> Color {
         Skin::FrutigerAero => rgba8(255, 255, 255, 0.42),
         Skin::KokouNoSousei => rgba8(189, 204, 216, 0.26),
         Skin::NightOfKnights => rgba8(255, 255, 255, 0.20),
+        Skin::Akane | Skin::Sakura | Skin::Eclipse | Skin::Winter => palette(skin).accent.scale_alpha(0.27),
     }
 }
 
@@ -578,25 +634,6 @@ pub fn player(_: &Theme) -> container::Style {
         return container::Style { border: Border { color: rim(active), width: 1.0, radius: 12.0.into() }, ..fill(Color::TRANSPARENT) };
     }
     container::Style { border: border::rounded(12), ..fill(c().player) }
-}
-
-/// Внизу видна доля прослушанного трека, даже когда указатель вне ползунка.
-pub fn playing_bar(fraction: f32) -> impl Fn(&Theme) -> container::Style {
-    move |theme| {
-        let mut style = player(theme);
-        if themed() || fraction <= 0.0 {
-            return style;
-        }
-        let played = if is_light() { color!(0xffebf4) } else { color!(0x30222e) };
-        let at = fraction.clamp(0.0, 1.0);
-        let gradient = iced::gradient::Linear::new(iced::Degrees(90.0))
-            .add_stop(0.0, played)
-            .add_stop((at - 0.001).max(0.0), played)
-            .add_stop(at, c().player)
-            .add_stop(1.0, c().player);
-        style.background = Some(Background::Gradient(gradient.into()));
-        style
-    }
 }
 
 pub fn tile(_: &Theme) -> container::Style {

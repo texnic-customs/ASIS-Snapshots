@@ -1,5 +1,5 @@
 //! Per-account, per-recording lyric overrides. No clipboard access before a user gesture.
-use crate::{api, ui, App, Message, Section};
+use crate::{api, ui, App, Message};
 use iced::widget::{button, column, container, operation, row, text, text_editor, Id, Space};
 use iced::{Alignment, Border, Element, Length, Task};
 use sha2::{Digest, Sha256};
@@ -196,6 +196,7 @@ impl std::fmt::Debug for Action {
 
 impl App {
     fn clear_lyric_cache(&mut self) {
+        self.lyric_offsets.clear();
         self.lyrics = None;
         self.lyrics_loading = None;
         self.lyrics_rhythm = None;
@@ -216,7 +217,7 @@ impl App {
             let track = track.map(str::to_owned);
             self.manual.bind(self.uid.clone(), track);
             self.clear_lyric_cache();
-        } else if self.section != Section::Lyrics || self.lyrics_closing.is_some() {
+        } else if !self.lyrics_visible() || self.lyrics_closing.is_some() {
             self.cancel_lyric_edit();
         }
     }
@@ -227,7 +228,7 @@ impl App {
 
     pub fn manual_action(&mut self, rev: u64, action: Action) -> Task<Message> {
         let id = self.current_track().map(|t| t.id.as_str());
-        if self.section != Section::Lyrics || self.lyrics_closing.is_some() ||
+        if !self.lyrics_visible() || self.lyrics_closing.is_some() ||
             !self.manual.accept(rev, self.uid.as_deref(), id) {
             return Task::none();
         }

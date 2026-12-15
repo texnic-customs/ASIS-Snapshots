@@ -25,6 +25,10 @@ const AQUARIUM_BYTES: &[u8] = include_bytes!("../assets/aquarium-poster.jpg");
 const FREEZE_BYTES: &[u8] = include_bytes!("../assets/themes/everything-will-freeze.jpg");
 const AERO_BYTES: &[u8] = include_bytes!("../assets/themes/frutiger-aero.jpg");
 const KOKOU_BYTES: &[u8] = include_bytes!("../assets/themes/kokou-no-sousei.jpg");
+const AKANE_BYTES: &[u8] = include_bytes!("../assets/themes/akane.png");
+const SAKURA_BYTES: &[u8] = include_bytes!("../assets/themes/sakura.png");
+const ECLIPSE_BYTES: &[u8] = include_bytes!("../assets/themes/eclipse.png");
+const WINTER_BYTES: &[u8] = include_bytes!("../assets/themes/winter.png");
 const KNIGHTS_BYTES: &[u8] = include_bytes!("../assets/themes/night-of-knights.jpg");
 const KNIGHTS_EYES_BYTES: &[u8] = include_bytes!("../assets/themes/night-of-knights-eyes.png");
 
@@ -141,6 +145,46 @@ pub fn spec(skin: Skin) -> Spec {
             particles_label: "",
             particles_about: "",
         },
+        Skin::Akane => Spec {
+            about: "«Звёздное дитя» · Аканэ в свете софитов и розовый акцент",
+            focus: (0.73, 0.34), saturation: 1.03, contrast: 1.02,
+            vignette_center: (0.73, 0.35), vignette_edge: 0.29,
+            dim_color: Color::from_rgb8(7, 7, 28), panel_color: Color::from_rgb8(12, 11, 35),
+            panel_preview_alpha: 0.28, glass_glow: [0.73, 0.46, 0.84],
+            particles: Particles::Sakura, particles_label: "Лепестки сакуры",
+            particles_about: "Розовые лепестки на фоне плеера",
+            ..spec(Skin::Standard)
+        },
+        Skin::Sakura => Spec {
+            about: "Последняя электричка, огни у реки и цветущая сакура",
+            focus: (0.68, 0.45), saturation: 1.02, contrast: 1.02,
+            vignette_center: (0.70, 0.36), vignette_edge: 0.28,
+            dim_color: Color::from_rgb8(20, 10, 28), panel_color: Color::from_rgb8(30, 16, 34),
+            panel_preview_alpha: 0.30, glass_glow: [1.0, 0.58, 0.71],
+            particles: Particles::Sakura, particles_label: "Лепестки сакуры",
+            particles_about: "Лепестки подхватывает вечерний ветер",
+            ..spec(Skin::Standard)
+        },
+        Skin::Eclipse => Spec {
+            about: "Чёрное небо, малиновая корона и мерцающие звёзды",
+            focus: (0.73, 0.42), saturation: 1.0, contrast: 1.02,
+            vignette_center: (0.72, 0.46), vignette_edge: 0.18,
+            dim_color: Color::from_rgb8(9, 2, 8), panel_color: Color::from_rgb8(12, 6, 13),
+            panel_preview_alpha: 0.30, glass_glow: [1.0, 0.19, 0.48],
+            particles: Particles::Stars, particles_label: "Звёзды",
+            particles_about: "Мягкое мерцание на тёмных участках фона",
+            ..spec(Skin::Standard)
+        },
+        Skin::Winter => Spec {
+            about: "Северное сияние, ёлка в огнях и снег над горным озером",
+            focus: (0.66, 0.43), saturation: 1.0, contrast: 1.0,
+            vignette_center: (0.64, 0.44), vignette_edge: 0.24,
+            dim_color: Color::from_rgb8(5, 15, 33), panel_color: Color::from_rgb8(7, 22, 39),
+            panel_preview_alpha: 0.42, glass_glow: [0.28, 0.80, 0.94],
+            particles: Particles::Snow, particles_label: "Снегопад",
+            particles_about: "Два слоя снежинок плавно движутся с ветром",
+            ..spec(Skin::Standard)
+        },
         Skin::NightOfKnights => Spec {
             about: "Сакуя под луной: алые лепестки, стекло и глаза, горящие под музыку",
             focus: (0.75, 0.25),
@@ -216,6 +260,10 @@ pub fn poster(skin: Skin) -> Option<image::Handle> {
     static AERO: OnceLock<image::Handle> = OnceLock::new();
     static KOKOU: OnceLock<image::Handle> = OnceLock::new();
     static KNIGHTS: OnceLock<image::Handle> = OnceLock::new();
+    static AKANE: OnceLock<image::Handle> = OnceLock::new();
+    static SAKURA: OnceLock<image::Handle> = OnceLock::new();
+    static ECLIPSE: OnceLock<image::Handle> = OnceLock::new();
+    static WINTER: OnceLock<image::Handle> = OnceLock::new();
     match skin {
         Skin::Standard => None,
         Skin::Aquarium => Some(AQUARIUM.get_or_init(|| image::Handle::from_bytes(AQUARIUM_BYTES)).clone()),
@@ -223,6 +271,10 @@ pub fn poster(skin: Skin) -> Option<image::Handle> {
         Skin::FrutigerAero => Some(AERO.get_or_init(|| image::Handle::from_bytes(AERO_BYTES)).clone()),
         Skin::KokouNoSousei => Some(KOKOU.get_or_init(|| image::Handle::from_bytes(KOKOU_BYTES)).clone()),
         Skin::NightOfKnights => Some(KNIGHTS.get_or_init(|| image::Handle::from_bytes(KNIGHTS_BYTES)).clone()),
+        Skin::Akane => Some(AKANE.get_or_init(|| image::Handle::from_bytes(AKANE_BYTES)).clone()),
+        Skin::Sakura => Some(SAKURA.get_or_init(|| image::Handle::from_bytes(SAKURA_BYTES)).clone()),
+        Skin::Eclipse => Some(ECLIPSE.get_or_init(|| image::Handle::from_bytes(ECLIPSE_BYTES)).clone()),
+        Skin::Winter => Some(WINTER.get_or_init(|| image::Handle::from_bytes(WINTER_BYTES)).clone()),
     }
 }
 
@@ -240,6 +292,10 @@ pub fn preview(skin: Skin) -> Option<image::Handle> {
     static AERO: OnceLock<image::Handle> = OnceLock::new();
     static KOKOU: OnceLock<image::Handle> = OnceLock::new();
     static KNIGHTS: OnceLock<image::Handle> = OnceLock::new();
+    static AKANE: OnceLock<image::Handle> = OnceLock::new();
+    static SAKURA: OnceLock<image::Handle> = OnceLock::new();
+    static ECLIPSE: OnceLock<image::Handle> = OnceLock::new();
+    static WINTER: OnceLock<image::Handle> = OnceLock::new();
     match skin {
         Skin::Standard => None,
         Skin::Aquarium => Some(AQUARIUM.get_or_init(|| decode_preview(AQUARIUM_BYTES)).clone()),
@@ -247,6 +303,10 @@ pub fn preview(skin: Skin) -> Option<image::Handle> {
         Skin::FrutigerAero => Some(AERO.get_or_init(|| decode_preview(AERO_BYTES)).clone()),
         Skin::KokouNoSousei => Some(KOKOU.get_or_init(|| decode_preview(KOKOU_BYTES)).clone()),
         Skin::NightOfKnights => Some(KNIGHTS.get_or_init(|| decode_preview(KNIGHTS_BYTES)).clone()),
+        Skin::Akane => Some(AKANE.get_or_init(|| decode_preview(AKANE_BYTES)).clone()),
+        Skin::Sakura => Some(SAKURA.get_or_init(|| decode_preview(SAKURA_BYTES)).clone()),
+        Skin::Eclipse => Some(ECLIPSE.get_or_init(|| decode_preview(ECLIPSE_BYTES)).clone()),
+        Skin::Winter => Some(WINTER.get_or_init(|| decode_preview(WINTER_BYTES)).clone()),
     }
 }
 
@@ -277,6 +337,10 @@ pub fn backdrop_frame(skin: Skin) -> Option<Arc<StaticFrame>> {
     static AERO: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static KOKOU: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static KNIGHTS: OnceLock<Arc<StaticFrame>> = OnceLock::new();
+    static AKANE: OnceLock<Arc<StaticFrame>> = OnceLock::new();
+    static SAKURA: OnceLock<Arc<StaticFrame>> = OnceLock::new();
+    static ECLIPSE: OnceLock<Arc<StaticFrame>> = OnceLock::new();
+    static WINTER: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     match skin {
         Skin::Standard => None,
         Skin::Aquarium => Some(AQUARIUM.get_or_init(|| decode_frame(AQUARIUM_BYTES, None)).clone()),
@@ -284,6 +348,10 @@ pub fn backdrop_frame(skin: Skin) -> Option<Arc<StaticFrame>> {
         Skin::FrutigerAero => Some(AERO.get_or_init(|| decode_frame(AERO_BYTES, None)).clone()),
         Skin::KokouNoSousei => Some(KOKOU.get_or_init(|| decode_frame(KOKOU_BYTES, None)).clone()),
         Skin::NightOfKnights => Some(KNIGHTS.get_or_init(|| decode_frame(KNIGHTS_BYTES, Some(KNIGHTS_EYES_BYTES))).clone()),
+        Skin::Akane => Some(AKANE.get_or_init(|| decode_frame(AKANE_BYTES, None)).clone()),
+        Skin::Sakura => Some(SAKURA.get_or_init(|| decode_frame(SAKURA_BYTES, None)).clone()),
+        Skin::Eclipse => Some(ECLIPSE.get_or_init(|| decode_frame(ECLIPSE_BYTES, None)).clone()),
+        Skin::Winter => Some(WINTER.get_or_init(|| decode_frame(WINTER_BYTES, None)).clone()),
     }
 }
 

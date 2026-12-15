@@ -33,6 +33,7 @@ mod pipe;
 mod glow;
 mod login;
 mod lyrics;
+mod lyric_pane;
 mod manual_lyrics;
 mod rhythm;
 mod media;
@@ -94,9 +95,8 @@ const START_LINK_DELAY: Duration = Duration::from_millis(800);
 /// Не скачавшуюся обложку просим снова через столько.
 const COVER_RETRY: Duration = Duration::from_secs(20);
 const BAR_HEIGHT: f32 = 68.0;
-/// Полоска перемотки: высота и ширина подписей времени.
 const SEEK_HEIGHT: f32 = 20.0;
-const SEEK_TIME: f32 = 40.0;
+const TRACK_SEEK_HEIGHT: f32 = 24.0;
 /// Кнопки трекбара: ширина с полями и расстояние между ними.
 const BAR_MODE: f32 = 38.0;
 const BAR_SIDE: f32 = 38.0;
@@ -211,10 +211,10 @@ const LYRICS_RETURN: f32 = 0.7;
 const LYRICS_GROW: f32 = 0.08;
 /// Насколько яркой становится строка под курсором.
 const LYRICS_HOVER: f32 = 0.85;
-const LYRICS_DIM_NEAR: f32 = 0.5;
+const LYRICS_DIM_NEAR: f32 = 0.64;
 const LYRICS_DIM_STEP: f32 = 0.08;
-const LYRICS_DIM_FAR: f32 = 0.16;
-const LYRICS_CHROME: f32 = 300.0;
+const LYRICS_DIM_FAR: f32 = 0.36;
+const LYRIC_LIST: &str = "player-lyrics";
 /// Как часто запоминать место в треке.
 const SESSION_SAVE: Duration = Duration::from_secs(10);
 /// Шаг перемотки и громкости с клавиатуры.
@@ -1134,6 +1134,7 @@ enum Preview {
     WaveSeeded,
     WaveTune,
     Lyrics,
+    LyricsFull,
     Collection,
     /// Коллекция открыта до прихода аккаунта (с `TUNE_SLOW_ACCOUNT`).
     CollectionEarly,
@@ -1635,6 +1636,8 @@ struct App {
     dialog_fade: Fade<Dialog>,
     /// Плеер на всё окно: открыт ли и как далеко выехал.
     player_full: bool,
+    full_lyrics: bool,
+    lyric_offsets: Vec<f32>,
     full_fade: Fade<()>,
     /// Открытый клип поверх всего окна.
     clip: Option<clips::Watch>,
@@ -1839,6 +1842,7 @@ enum Message {
     LikesPage(usize, Result<Vec<Track>, String>),
     Scrolled(f32),
     LyricsScrolled(f32, f32),
+    LyricGeometry(String, Vec<f32>),
     Retry,
     ListReload,
     AlbumOpen(String, String),
@@ -2496,6 +2500,8 @@ impl App {
             devices_fade: Fade::new(POPUP_OPEN, POPUP_CLOSE),
             dialog_fade: Fade::new(DIALOG_OPEN, DIALOG_CLOSE),
             player_full: false,
+            full_lyrics: false,
+            lyric_offsets: Vec::new(),
             full_fade: Fade::new(FULL_OPEN, FULL_CLOSE),
             clip: None,
             clip_ticket: 0,
@@ -2580,7 +2586,7 @@ impl App {
         if !caption::visible() {
             return false;
         }
-        self.splash.is_some() || self.pin_fade.busy() || self.drag.is_some() || self.queue_scroll.is_some() || (self.section == Section::Lyrics && self.lyrics_back < 1.0) || self.page_veil > 0.0 || self.area_veil > 0.0 || self.track_veil > 0.0 || self.bar_top != self.bar_top_target() || (self.section == Section::Lyrics && self.lyrics_shown != self.lyrics_target) || !self.cover_fades.is_empty() || self.menu_fade.busy() || self.eq_fade.busy() || self.devices_fade.busy() || self.chips_shown < 1.0 || self.lyrics_closing.is_some() || self.lyrics_dots() || (self.section == Section::Lyrics && self.lyrics_hold.is_some()) || self.page_menu_fade.busy() || self.dialog_fade.busy() || self.full_fade.busy() || self.vibe_moving() || (self.full_fade.item.is_some() && !same_color(self.full_tint, self.full_target())) || self.notice_fade.busy() || self.wheel_turn != self.wheel_target || self.wheel_reveal != if self.wheel_open { 1.0 } else { 0.0 }
+        self.splash.is_some() || self.pin_fade.busy() || self.drag.is_some() || self.queue_scroll.is_some() || (self.lyrics_visible() && self.lyrics_back < 1.0) || self.page_veil > 0.0 || self.area_veil > 0.0 || self.track_veil > 0.0 || self.bar_top != self.bar_top_target() || (self.lyrics_visible() && self.lyrics_shown != self.lyrics_target) || !self.cover_fades.is_empty() || self.menu_fade.busy() || self.eq_fade.busy() || self.devices_fade.busy() || self.chips_shown < 1.0 || self.lyrics_closing.is_some() || self.lyrics_dots() || (self.lyrics_visible() && self.lyrics_hold.is_some()) || self.page_menu_fade.busy() || self.dialog_fade.busy() || self.full_fade.busy() || self.vibe_moving() || (self.full_fade.item.is_some() && !same_color(self.full_tint, self.full_target())) || self.notice_fade.busy() || self.wheel_turn != self.wheel_target || self.wheel_reveal != if self.wheel_open { 1.0 } else { 0.0 }
             || (self.wheel_ready() && self.wheel_arrow < 1.0)
             || self.word_now() != self.word_for
             || (self.word_for.is_some() && self.word_level < 1.0)
@@ -2870,9 +2876,9 @@ impl App {
 
     fn apply_volume(&self) {
         if let Some(p) = &self.player {
-            let gain = if self.normalize && !self.studio.pure { self.current_track().and_then(|track| track.loudness).map_or(1.0, loudness_gain) } else { 1.0 };
-            p.reference_volume(if self.muted {0.} else {self.volume});
-            p.set_volume(if self.muted { 0.0 } else { self.volume * gain });
+            let level = if self.muted { 0.0 } else { self.volume };
+            p.reference_volume(level);
+            p.set_volume(level, self.normalize, self.studio.pure);
         }
     }
 
@@ -3025,7 +3031,7 @@ impl App {
             _ => Vec::new(),
         };
         let similar = Task::batch([similar, self.fetch_cover_jobs(block, "200x200")]);
-        let big = self.current_track().filter(|_| self.player_full || self.section == Section::Wave).and_then(|t| Some((format!("{WAVE_BIG}{}", t.id), t.cover.clone()?)));
+        let big = self.current_track().filter(|_| self.player_full || matches!(self.section, Section::Wave | Section::Lyrics)).and_then(|t| Some((format!("{WAVE_BIG}{}", t.id), t.cover.clone()?)));
         let big = self.fetch_cover_jobs(big.into_iter().collect(), "600x600");
         // Играющий трек показан и в плеере, и крупно на главной.
         let current = self.current_track().and_then(|t| Some((t.id.clone(), t.cover.clone()?))).into_iter().collect();
@@ -4289,8 +4295,7 @@ impl App {
         }
         self.vibe_time += elapsed * self.vibe_speed;
         // Уровни сняты после громкости плеера: тихая громкость не должна гасить анимацию.
-        let gain = if self.normalize && !self.studio.pure { self.current_track().and_then(|track| track.loudness).map_or(1.0, loudness_gain) } else { 1.0 };
-        let gain = (self.volume * gain).max(0.05);
+        let gain = self.player.as_ref().map_or(self.volume, Player::active_volume).max(0.05);
         let levels = self.player.as_ref().filter(|_| playing && !self.muted).map_or([0.0; 3], |player| player.levels());
         for ((shown, level), boost) in self.vibe_levels.iter_mut().zip(levels).zip(VIBE_BOOST) {
             let level = (level / gain * boost).min(1.0);
@@ -4479,21 +4484,21 @@ impl App {
         let preview = track.smart_preview;
         let local = self.downloads.iter()
             .find(|saved| saved.track.id == track.id && !preview && (self.offline || (!self.download_replace.contains(&saved.track.id) && !Self::is_downloaded_audio_stale(saved))))
-            .map(|saved| (saved.path(), saved.codec.clone(), saved.sound()));
+            .map(|saved| (saved.path(), saved.codec.clone(), saved.sound(), saved.original));
         let offline_mode = self.offline;
         let start = Task::perform(
             background(move || {
-                let local = local.filter(|(path, _, _)| path.exists());
+                let local = local.filter(|(path, _, _, _)| path.exists());
                 let flac_mode = hires::requested(quality.code());
-                if let Some((path, codec, mut sound)) = local.clone().filter(|(_, codec, _)| !flac_mode || offline_mode || hires::flac(codec)) {
-                    player.play_file_for(generation, Some(&id), &path, &codec)?;
+                if let Some((path, codec, mut sound, original)) = local.clone().filter(|(_, codec, _, _)| !flac_mode || offline_mode || hires::flac(codec)) {
+                    player.play_file_for(generation, Some(&track), original, &path, &codec)?;
                     sound.label.push_str(" · скачано");
                     return Ok(sound);
                 }
                 if offline_mode {
                     if let Some((url, codec)) = uncensor::file(&id).filter(|(url, _)| url.starts_with(uncensor::LOCAL) && !preview) {
-                        let info = api::FileInfo { url, codec, key: None, quality: String::new(), bitrate: 0 };
-                        player.play_for(generation, Some(&id), &info)?;
+                        let info = api::FileInfo { original: false, url, codec, key: None, quality: String::new(), bitrate: 0 };
+                        player.play_for(generation, Some(&track), &info)?;
                         return Ok(info.sound());
                     }
                     return Err("Файл не найден на устройстве".into());
@@ -4501,23 +4506,23 @@ impl App {
                 if preview {
                     if quality == Quality::OnlyFlac { return Err(hires::NO_FLAC.into()); }
                     let info = api::file_info(&id, SMART_PREVIEW, &token)?;
-                    player.play_for(generation, Some(&id), &info)?;
+                    player.play_for(generation, Some(&track), &info)?;
                     return Ok(info.sound());
                 }
-                if let Some(started) = player.play_prepared_for(generation, Some(&id), &preload_key(&id, quality)) {
+                if let Some(started) = player.play_prepared_for(generation, Some(&track), &preload_key(&id, quality)) {
                     return started;
                 }
                 let info = match api::file_info(&id, quality.code(), &token) {
                     Ok(info) => info,
                     Err(_) if quality == Quality::PreferFlac && local.is_some() => {
-                        let (path, codec, mut sound) = local.unwrap();
-                        player.play_file_for(generation, Some(&id), &path, &codec)?;
+                        let (path, codec, mut sound, original) = local.unwrap();
+                        player.play_file_for(generation, Some(&track), original, &path, &codec)?;
                         sound.label.push_str(" · скачано");
                         return Ok(sound);
                     }
                     Err(e) => return Err(e),
                 };
-                player.play_for(generation, Some(&id), &info)?;
+                player.play_for(generation, Some(&track), &info)?;
                 Ok(info.sound())
             }),
             move |result| Message::Started(generation, result),
@@ -5512,14 +5517,14 @@ impl App {
                 self.lyrics_release();
             }
             let held = self.lyrics_hold.is_some();
-            if self.section == Section::Lyrics && held {
+            if self.lyrics_visible() && held {
                 // Пока текст листают руками, строка всё равно подсвечивается, но он не едет.
                 self.lyrics_shown += (self.lyrics_target - self.lyrics_shown) * (elapsed * LYRICS_SPEED).min(1.0);
                 if (self.lyrics_target - self.lyrics_shown).abs() < 0.002 {
                     self.lyrics_shown = self.lyrics_target;
                 }
             }
-            let lyrics = if self.section == Section::Lyrics && !held && (self.lyrics_shown != self.lyrics_target || self.lyrics_back < 1.0 || self.page_veil > 0.0) {
+            let lyrics = if self.lyrics_visible() && !held && (self.lyrics_shown != self.lyrics_target || self.lyrics_back < 1.0 || self.page_veil > 0.0) {
                 self.lyrics_shown += (self.lyrics_target - self.lyrics_shown) * (elapsed * LYRICS_SPEED).min(1.0);
                 if (self.lyrics_target - self.lyrics_shown).abs() < 0.002 {
                     self.lyrics_shown = self.lyrics_target;
@@ -5527,7 +5532,7 @@ impl App {
                 self.lyrics_back = (self.lyrics_back + elapsed / LYRICS_RETURN).min(1.0);
                 let y = (self.lyrics_place() + self.lyrics_gap * (1.0 - smooth_step(self.lyrics_back))).clamp(0.0, 1.0);
                 self.lyrics_set = y;
-                operation::snap_to(Id::new(LIST), scrollable::RelativeOffset { x: 0.0, y })
+                operation::snap_to(Id::new(LYRIC_LIST), scrollable::RelativeOffset { x: 0.0, y })
             } else {
                 Task::none()
             };
@@ -5950,7 +5955,7 @@ impl App {
                         let wave = self.wave_load(vec![api::MY_WAVE.to_string()], None, false);
                         Task::batch([wave, Task::perform(background(|| std::thread::sleep(Duration::from_secs(4))), |()| Message::DevicesOpen)])
                     }
-                    Some(Preview::Lyrics | Preview::LyricsOf(..)) => self.wave_load(vec!["artist:3121".to_string()], None, false),
+                    Some(Preview::Lyrics | Preview::LyricsFull | Preview::LyricsOf(..)) => self.wave_load(vec!["artist:3121".to_string()], None, false),
                     Some(Preview::WaveTune) => {
                         self.preview = None;
                         self.section = Section::Wave;
@@ -6943,11 +6948,28 @@ impl App {
             }
             Message::LikesMore => return self.likes_more(),
             Message::Scrolled(offset) => self.list_offset = offset,
+            Message::LyricGeometry(id, offsets) => {
+                if self.lyrics_visible() && self.current_track().is_some_and(|track| track.id == id) {
+                    self.lyric_offsets = offsets;
+                    if self.lyrics_hold.is_none() && !self.manual.editing() {
+                        let y = self.lyrics_place();
+                        self.lyrics_set = y;
+                        self.lyrics_view = y;
+                        self.lyrics_back = 1.0;
+                        return operation::snap_to(Id::new(LYRIC_LIST), scrollable::RelativeOffset { x: 0.0, y });
+                    }
+                }
+            }
             Message::LyricsScrolled(offset, place) => {
-                self.list_offset = offset;
+                if !self.lyrics_visible() { return Task::none(); }
+                if !self.player_full { self.list_offset = offset; }
                 self.lyrics_view = place;
+                // Обычный текст остаётся там, куда его прокрутили вручную.
+                if self.lyrics_rhythm.is_none() && !self.lyrics.as_ref().and_then(|(_, words)| words.as_ref()).is_some_and(api::Lyrics::synced) {
+                    return Task::none();
+                }
                 // Прокрутили руками: текст стоит, пока его листают, и ещё немного после.
-                if self.section == Section::Lyrics && (place - self.lyrics_set).abs() > 0.002 && self.page_veil == 0.0 {
+                if (place - self.lyrics_set).abs() > 0.002 && self.page_veil == 0.0 {
                     self.lyrics_hold = Some(Instant::now() + LYRICS_HOLD);
                 }
             }
@@ -7231,6 +7253,12 @@ impl App {
                 return self.update(Message::WaveStartSeeds(self.wave_base.clone(), self.wave_title.clone()));
             }
             Message::LyricsToggle => {
+                if self.player_full {
+                    self.full_lyrics = !self.full_lyrics;
+                    self.lyrics_hold = None;
+                    self.lyrics_fresh = true;
+                    return Task::none();
+                }
                 // Как у Tune Client: текст сперва уходит вниз и тает, потом закрывается.
                 if self.section == Section::Lyrics {
                     if self.lyrics_closing.is_none() {
@@ -7283,7 +7311,7 @@ impl App {
             Message::LyricsPulse => return Task::none(),
             Message::LyricsRhythm(id, action) => {
                 use rhythm::Action;
-                let Some(track) = self.current_track().filter(|track| track.id == id && self.section == Section::Lyrics) else {
+                let Some(track) = self.current_track().filter(|track| track.id == id && self.lyrics_visible()) else {
                     return Task::none();
                 };
                 let Some((_, Some(lyrics))) = self.lyrics.as_ref().filter(|(known, _)| *known == id) else {
@@ -7309,7 +7337,7 @@ impl App {
                 let y = if self.lyrics_rhythm.is_some() { self.lyrics_place() } else { 0.0 };
                 self.lyrics_set = y;
                 self.lyrics_view = y;
-                return operation::snap_to(Id::new(LIST), scrollable::RelativeOffset { x: 0.0, y });
+                return operation::snap_to(Id::new(LYRIC_LIST), scrollable::RelativeOffset { x: 0.0, y });
             }
             Message::LyricsSeek(time) => {
                 self.lyrics_release();
@@ -7723,7 +7751,7 @@ impl App {
                         return self.notify("Для этой волны у Яндекса нет треков".to_string());
                     }
                     // Пока грузилась фоновая волна, пользователь мог включить свой список.
-                    Ok(_) if !autoplay && self.current.is_some() && !matches!(self.preview, Some(Preview::Wave | Preview::WaveSeek | Preview::WaveSeeded | Preview::Lyrics | Preview::LyricsOf(..) | Preview::WaveWords | Preview::WaveWheel | Preview::WaveWheelHalf)) => {}
+                    Ok(_) if !autoplay && self.current.is_some() && !matches!(self.preview, Some(Preview::Wave | Preview::WaveSeek | Preview::WaveSeeded | Preview::Lyrics | Preview::LyricsFull | Preview::LyricsOf(..) | Preview::WaveWords | Preview::WaveWheel | Preview::WaveWheelHalf)) => {}
                     Ok((resolved, wave)) => {
                         if album.as_ref().is_some_and(|request| request.manual) && self.active {
                             self.skip_feedback();
@@ -7758,10 +7786,14 @@ impl App {
                         if matches!(self.preview, Some(Preview::WaveSeek)) {
                             self.seeking = Some(5.0);
                         }
-                        if matches!(self.preview, Some(Preview::Lyrics)) {
+                        if matches!(self.preview, Some(Preview::Lyrics | Preview::LyricsFull)) {
                             self.section = Section::Lyrics;
                             self.current = self.queue.iter().position(|track| track.lyrics).or(self.current);
-                            self.position = Duration::from_secs(180);
+                            self.position = Duration::from_secs(60);
+                            if matches!(self.preview, Some(Preview::LyricsFull)) {
+                                self.preview = None;
+                                return Task::batch([covers, Task::done(Message::FullToggle)]);
+                            }
                         }
                         // Текст из LRCLIB и NetEase — у трека без текста Яндекса; или начало трека.
                         if let Some(Preview::LyricsOf(external, seconds)) = self.preview {
@@ -7918,6 +7950,10 @@ impl App {
             Message::MenuClose => {
                 // Esc сначала закрывает меню и окна, потом плеер на всё окно, потом текст песни и очередь.
                 if self.menu.is_none() && self.pin_menu.is_none() && self.eq_menu.is_none() && self.devices_menu.is_none() && self.page_menu.is_none() && self.dialog.is_none() {
+                    if self.player_full && self.full_lyrics {
+                        if self.cancel_lyric_edit() { return Task::none(); }
+                        return self.handle(Message::LyricsToggle);
+                    }
                     if !self.player_full {
                         match self.section {
                             Section::Lyrics => {
@@ -8017,7 +8053,7 @@ impl App {
             }
             Message::MenuLyrics => {
                 self.menu = None;
-                return self.handle(Message::Open(Section::Lyrics));
+                return self.handle(Message::LyricsToggle);
             }
             Message::DialogConfirm => {
                 let (Some(uid), Some(token), Some(dialog)) = (self.uid.clone(), self.token(), self.dialog.clone()) else { return Task::none() };
@@ -8630,6 +8666,7 @@ impl App {
                 return self.backdrop_load();
             }
             Message::NormalizeToggle => {
+                if self.studio.pure { return Task::none(); }
                 self.normalize = !self.normalize;
                 self.apply_volume();
                 self.save_settings();
@@ -9013,6 +9050,9 @@ impl App {
             Message::EqSave => self.save_settings(),
             Message::FullToggle => {
                 self.player_full = !self.player_full && self.current_track().is_some();
+                self.full_lyrics = self.section == Section::Lyrics;
+                self.lyrics_hold = None;
+                self.lyrics_fresh = true;
                 // Плеер выезжает уже в цвете обложки, без перехода от серого.
                 if self.player_full && self.full_fade.item.is_none() {
                     self.full_tint = self.full_target();
@@ -9437,13 +9477,12 @@ impl App {
                 match result {
                     Ok(mut sound) => {
                         if let Some(label)=self.player.as_ref().and_then(|p| p.checked_label(generation)) {
-                            sound=api::FileInfo{url:String::new(),key:None,codec:"flac".into(),quality:"lossless".into(),bitrate:0}.sound();
+                            sound=api::FileInfo{original:false,url:String::new(),key:None,codec:"flac".into(),quality:"lossless".into(),bitrate:0}.sound();
                             sound.label=label;
                         }
                         self.sound = Some(sound);
                         self.active = true;
-                        // У каждого трека своя громкость: выравнивание пересчитывается при смене.
-                        self.apply_volume();
+                        // Уровень записи выбран до старта декодера. Не меняем уровень затухающего трека.
                         self.listen_tick = Some(Instant::now());
                         if let Some(listen) = self.listen.as_mut().filter(|listen| listen.started.is_none()) {
                             listen.started = Some(api::now_stamp());
@@ -9489,6 +9528,9 @@ impl App {
                 if let Some(p) = self.player.clone() {
                     p.toggle();
                     if p.is_paused() {
+                        // При паузе тики останавливаются до следующего запуска.
+                        // Сохраняем реальную позицию для обеих шкал.
+                        self.position = p.position();
                         self.progress_save(false);
                     }
                     // Пауза у самого конца паузой не считается, как и в официальном клиенте.
@@ -9709,7 +9751,7 @@ impl App {
         };
         let look = if self.look == Look::System && visible { time::every(SYSTEM_LOOK_CHECK).map(|_| Message::SystemLookCheck) } else { Subscription::none() };
         let updates = if self.upd.auto && self.preview.is_none() { time::every(UPDATE_EVERY).map(|_| Message::UpdateCheck(false)) } else { Subscription::none() };
-        let pulse = if visible && self.section == Section::Lyrics && self.lyrics_rhythm.is_some() && self.active && self.is_playing() {
+        let pulse = if visible && self.lyrics_visible() && self.lyrics_rhythm.is_some() && self.active && self.is_playing() {
             time::every(Duration::from_millis(100)).map(|_| Message::LyricsPulse)
         } else {
             Subscription::none()
@@ -9817,8 +9859,9 @@ impl App {
         backdrop.particles = if prefs.particles && !self.lite { spec.particles } else { video::Particles::None };
         backdrop.eyes = spec.eyes_reactive && prefs.reactive && !self.lite;
         if backdrop.eyes {
-            let gain = if self.normalize && !self.studio.pure { self.current_track().and_then(|track| track.loudness).map_or(1.0, loudness_gain) } else { 1.0 };
-            let active_gain = if self.is_playing() && !self.muted { (self.volume * gain).max(0.05) } else { 0.0 };
+            let active_gain = if self.is_playing() && !self.muted {
+                self.player.as_ref().map_or(self.volume, Player::active_volume).max(0.05)
+            } else { 0.0 };
             backdrop.audio = self.player.as_ref().map(|p| (p.levels_handle(), active_gain));
         }
         backdrop
@@ -9858,6 +9901,7 @@ impl App {
         let page: Element<'_, Message> = match self.section {
             Section::Home | Section::Books | Section::Kids | Section::Landing => self.view_home(),
             Section::Queue => self.view_queue(),
+            Section::Lyrics if self.full_fade.item.is_some() => Space::new().into(),
             Section::Lyrics => self.view_lyrics(),
             Section::Settings => self.view_settings(),
             Section::Customize => self.view_customize(),
@@ -9963,7 +10007,11 @@ impl App {
         if let Some(backdrop) = self.view_backdrop().filter(|_| !covered) {
             layers = layers.push(backdrop);
         }
-        let mut layers = layers.push(anim::covered(base, covered));
+        // Keep the wallpaper in a single shader pass. The controls underneath
+        // must disappear before the full sheet becomes translucent.
+        let art = self.full_fade.item.is_some() && self.full_fade.shown() >= 0.999
+            && matches!(self.skin, Skin::Akane | Skin::Sakura | Skin::Eclipse | Skin::Winter);
+        let mut layers = layers.push(anim::covered(base, covered || art));
         if let Some(full) = self.view_full() {
             layers = layers.push(anim::covered(full, covered));
         }
@@ -10398,27 +10446,53 @@ impl App {
         reveal(mouse_area(container(mouse_area(window).on_press(Message::DialogInput(self.dialog_text.clone()))).center(Length::Fill).style(move |_| container::Style::default().background(dim))).on_press(Message::MenuClose)).inert(!self.dialog_fade.live).into()
     }
 
-    /// Текст песни: звучащая строка стоит посередине, клик по строке перематывает.
+    /// Из нижней панели открываем разворот в текущем окне. Обложка ведёт в большой плеер.
     fn view_lyrics(&self) -> Element<'_, Message> {
-        let back = back_button();
         let Some(track) = self.current_track() else {
-            return column![back, placeholder("Сейчас ничего не играет", None)].spacing(16).height(Length::Fill).into();
+            return column![back_button(), placeholder("Сейчас ничего не играет", None)].spacing(16).height(Length::Fill).into();
         };
-        let about = column![fit(&track.title).size(24).font(ui::font_headline()).color(ui::c().text), fit(&track.artists).color(ui::c().muted)];
-        let about = about.align_x(Alignment::Center);
-        // Пустое место справа равно кнопке слева, чтобы название стояло точно посередине.
-        let header = row![back, container(about).center_x(Length::Fill).clip(true), Space::new().width(36)].spacing(12).align_y(Alignment::Center);
+        responsive(move |area| {
+            let Some(art) = lyric_pane::page_art(area.width, area.height) else {
+                return self.lyric_panel(track, false);
+            };
+            let picture: Element<'_, Message> = match self.covers.get(&format!("{WAVE_BIG}{}", track.id)).or_else(|| self.covers.get(&track.id)) {
+                Some(handle) => image(handle.clone()).opacity(self.cover_alpha(handle))
+                    .width(art).height(art).content_fit(iced::ContentFit::Cover).border_radius(18).into(),
+                None => container(ui::brand(art * 0.32)).center(art).style(ui::tile).into(),
+            };
+            let sleeve = column![
+                hint(button(picture).padding(0).style(ui::ghost).on_press(Message::FullToggle), "Развернуть плеер"),
+                Space::new().height(14),
+                fit(&track.title).size(23).font(ui::font_headline()).lines(2).color(ui::c().strong),
+                fit(&track.artists).size(16).font(ui::font_medium()).color(ui::c().muted),
+            ].width(art).align_x(Alignment::Center);
+            row![sleeve, self.lyric_panel(track, true)].align_y(Alignment::Center)
+                .spacing((area.width * 0.045).clamp(24.0, 60.0)).height(Length::Fill).into()
+        }).into()
+    }
+
+    fn lyric_panel<'a>(&'a self, track: &'a Track, has_cover: bool) -> Element<'a, Message> {
+        let close = hint(glow(button(ui::icon(ui::CLOSE, 19.0, ui::c().text))
+            .padding(7).style(ui::ghost).on_press(Message::LyricsToggle), 17.0), "Закрыть текст");
+        let label: Element<'a, Message> = if has_cover {
+            text("Текст песни").size(21).font(ui::font_headline()).color(ui::c().strong).into()
+        } else {
+            column![fit(&track.title).size(19).font(ui::font_headline()).color(ui::c().strong),
+                fit(&track.artists).size(14).color(ui::c().muted)].align_x(Alignment::Center).into()
+        };
+        let header = row![container(ui::icon(ui::LYRICS, 20.0, ui::c().accent)).center(33),
+            container(label).center_x(Length::Fill).clip(true), close].spacing(8).align_y(Alignment::Center);
         if let Some(editor) = self.manual.editor() {
-            return column![header, editor].spacing(16).height(Length::Fill).into();
+            return column![header, editor].spacing(12).height(Length::Fill).into();
         }
         let found = self.lyrics.as_ref().filter(|(id, _)| *id == track.id);
         let Some(lyrics) = found.and_then(|(_, lyrics)| lyrics.as_ref()) else {
             let empty = if found.is_some() { self.manual.missing() } else { placeholder("Загружаем текст…", None) };
-            return column![header, empty].spacing(16).height(Length::Fill).into();
+            return column![header, empty].spacing(12).height(Length::Fill).into();
         };
         let guide = self.lyrics_rhythm.as_ref();
         let can_estimate = guide.is_some() || rhythm::available(lyrics, track.duration.as_secs_f32());
-        let mut page = column![header].spacing(16);
+        let mut page = column![header].spacing(12);
         let custom = self.manual.saved.is_some();
         if custom { page = page.push(self.manual.controls()); }
         if can_estimate {
@@ -10444,9 +10518,13 @@ impl App {
             };
             page = page.push(container(controls.spacing(8).align_y(Alignment::Center).wrap()).center_x(Length::Fill));
         }
-        // Запас сверху и снизу на половину страницы: первая и последняя строки тоже встают посередине.
-        let chrome = LYRICS_CHROME + if can_estimate { 48.0 } else { 0.0 } + if custom { 52.0 } else { 0.0 };
-        let room = if lyrics.synced() || guide.is_some() { ((WINDOW.lock().unwrap().1 - chrome) / 2.0).max(0.0) } else { 0.0 };
+        page.push(responsive(move |area| self.lyric_lines(track, lyrics, area.height)))
+            .height(Length::Fill).width(Length::Fill).into()
+    }
+
+    fn lyric_lines<'a>(&'a self, track: &'a Track, lyrics: &'a api::Lyrics, height: f32) -> Element<'a, Message> {
+        let guide = self.lyrics_rhythm.as_ref();
+        let room = if lyrics.synced() || guide.is_some() { height * 0.5 } else { 0.0 };
         let mut lines = column![Space::new().height(room)].spacing(14).width(Length::Fill).align_x(Alignment::Center);
         let size = f32::from(self.lyrics_size);
         for (index, (time, words)) in lyrics.lines.iter().enumerate() {
@@ -10463,8 +10541,13 @@ impl App {
                     let distance = (index as f32 - self.lyrics_shown).abs();
                     let focus = (1.0 - distance).clamp(0.0, 1.0);
                     let dim = (LYRICS_DIM_NEAR - LYRICS_DIM_STEP * (distance - 1.0).max(0.0)).max(LYRICS_DIM_FAR);
-                    let color = ui::c().strong.scale_alpha(dim + (1.0 - dim) * focus);
-                    // Подсветка и клик — только по самой строке, а не по пустому месту рядом.
+                    let base = ui::c().strong;
+                    let lit = ui::c().accent;
+                    let blend = |a: f32, b: f32| a + (b - a) * focus;
+                    let color = iced::Color::from_rgba(
+                        blend(base.r, lit.r), blend(base.g, lit.g), blend(base.b, lit.b), blend(dim, 1.0),
+                    );
+                    // Реагирует только область самой строки.
                     let line = hover_line(container(line.width(Length::Shrink)).padding([2, 4]), color, ui::c().strong.scale_alpha(color.a.max(LYRICS_HOVER)), Message::LyricsSeek(time));
                     container(reveal(line).scale(1.0 + LYRICS_GROW * focus, 0.5, 0.5)).width(Length::Fill).center_x(Length::Fill).padding([0, 20]).into()
                 }
@@ -10480,7 +10563,14 @@ impl App {
         }
         lines = lines.push(Space::new().height(room));
         let hidden = scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(0).scroller_width(0));
-        page.push(ui::scroll(lines).id(LIST).direction(hidden).on_scroll(|viewport| Message::LyricsScrolled(viewport.absolute_offset().y, viewport.relative_offset().y)).height(Length::Fill)).height(Length::Fill).into()
+        let rows = if room > 0.0 {
+            lyric_pane::measure(lines.into(), &track.id, lyrics.lines.len(), height)
+        } else {
+            lines.into()
+        };
+        ui::scroll(rows).id(LYRIC_LIST).direction(hidden)
+            .on_scroll(|v| Message::LyricsScrolled(v.absolute_offset().y, v.relative_offset().y))
+            .height(Length::Fill).width(Length::Fill).into()
     }
 
     /// Конец паузы после прокрутки руками: текст плавно едет к звучащей строке.
@@ -10493,12 +10583,16 @@ impl App {
 
     /// Для песни можно вставить свой текст даже при отключённых внешних источниках.
     fn has_lyrics(&self, track: &Track) -> bool {
-        track.lyrics || !track.remember
+        track.lyrics || !track.remember || self.uid.is_some()
+    }
+
+    fn lyrics_visible(&self) -> bool {
+        if self.player_full { self.full_lyrics } else { self.section == Section::Lyrics }
     }
 
     /// Звучит пауза без слов: её точки пульсируют, им нужны кадры.
     fn lyrics_dots(&self) -> bool {
-        self.section == Section::Lyrics
+        self.lyrics_visible()
             && self.is_playing()
             && self.lyrics.as_ref().and_then(|(_, lyrics)| lyrics.as_ref()).zip(self.lyrics_line).is_some_and(|(lyrics, index)| lyrics.lines.get(index).is_some_and(|(_, words)| words.is_empty()))
     }
@@ -10529,7 +10623,7 @@ impl App {
         let preview_lyrics = self.section == Section::Settings
             && self.settings_tab == SettingsTab::Keyboard
             && self.keyboard_prefs.mode.uses_lyrics();
-        let need_lyrics = self.section == Section::Lyrics
+        let need_lyrics = self.lyrics_visible()
             || (self.keyboard_prefs.enabled && self.keyboard_prefs.mode.uses_lyrics())
             || preview_lyrics;
         if !need_lyrics {
@@ -10553,15 +10647,14 @@ impl App {
             move |result| Message::LyricsLoaded(wanted.clone(), sources, revision, result))
     }
 
-    /// Находит звучащую строку и задаёт, куда прокрутить страницу.
-    /// Куда встать, чтобы фокус был посередине.
+    /// Относительное положение прокрутки, при котором текущая строка по центру.
     fn lyrics_place(&self) -> f32 {
         let count = self.lyrics.as_ref().and_then(|(_, lyrics)| lyrics.as_ref()).map_or(1, |lyrics| lyrics.lines.len().max(1));
-        ((self.lyrics_shown + 0.5) / count as f32).clamp(0.0, 1.0)
+        lyric_pane::position(&self.lyric_offsets, count, self.lyrics_shown)
     }
 
     fn lyrics_follow(&mut self) {
-        if self.section != Section::Lyrics || self.manual.editing() {
+        if !self.lyrics_visible() || self.manual.editing() {
             return;
         }
         let Some((id, Some(lyrics))) = self.lyrics.as_ref().filter(|(id, _)| self.current_track().is_some_and(|t| t.id == *id)) else { return };
@@ -10680,7 +10773,7 @@ impl App {
             }
         }
         // Страница текста показывает только играющий трек.
-        if self.has_lyrics(track) && self.section != Section::Lyrics && self.current_track().is_some_and(|current| current.id == track.id) {
+        if self.has_lyrics(track) && !self.lyrics_visible() && self.current_track().is_some_and(|current| current.id == track.id) {
             items = items.push(item(ui::LYRICS, "Текст песни", Message::MenuLyrics));
             count += 1.0;
         }
@@ -10891,7 +10984,7 @@ impl App {
     /// окне), полоса перемотки и кнопки.
     fn bar_top_y(&self) -> f32 {
         let (_, height) = *WINDOW.lock().unwrap();
-        height - 12.0 - (BAR_TOP_LINE * self.bar_top + SEEK_HEIGHT + BAR_HEIGHT)
+        height - 12.0 - (BAR_TOP_LINE * self.bar_top + TRACK_SEEK_HEIGHT + BAR_HEIGHT)
     }
 
     /// Ползунки эквалайзера: уровень и десять полос с подписями.
@@ -11014,15 +11107,10 @@ impl App {
             }
         }
 
-        let norm_gain = if self.normalize && !self.studio.pure {
-            track.and_then(|t| t.loudness).map_or(1.0, loudness_gain)
-        } else {
-            1.0
-        };
         let gain = if self.muted {
             1.0
         } else {
-            (self.volume * norm_gain).max(0.05)
+            self.player.as_ref().map_or(self.volume, Player::active_volume).max(0.05)
         };
         let gain_bucket = (gain * 50.0).round() as u16;
 
@@ -11597,7 +11685,10 @@ impl App {
     /// Большой плеер на всё окно: обложка, название, перемотка и кнопки. Новый трек
     /// проявляется прозрачностью: фон плеера — градиент, сплошная вуаль легла бы на него
     /// тёмным прямоугольником.
-    fn player_body<'a>(&'a self, track: &'a Track, art: f32, line: f32, gap: f32, wide: bool, compact: bool) -> Element<'a, Message> {
+    fn player_body<'a>(&'a self, track: &'a Track, art: f32, line: f32, gap: f32, wide: bool, compact: bool, pane_height: f32) -> Element<'a, Message> {
+        let pane_width = art;
+        let sleeve = lyric_pane::full_art(line, pane_height);
+        let art = if self.full_lyrics { sleeve.unwrap_or(72.0) } else { art };
         let alpha = anim::ease_out(1.0 - self.track_veil);
         let shift = 10.0 * (1.0 - alpha);
         let radius = (art * 0.045).clamp(12.0, 28.0);
@@ -11616,7 +11707,7 @@ impl App {
                 })
         });
         let cover = reveal(cover).shift(0.0, shift);
-        let small = compact || line < 400.0;
+        let small = compact || line < 400.0 || self.full_lyrics;
         let name_size = (line * 0.079).clamp(24.0, if small { 32.0 } else { 46.0 });
         let artist_size = (line * 0.043).clamp(16.0, 23.0);
         // Пара строк под длинные названия, у артистов сохраняется выбор каждого участника.
@@ -11668,11 +11759,12 @@ impl App {
         }
 
         // Если раздел уже открыт под плеером, достаточно убрать плеер.
-        let lyrics = if self.section == Section::Lyrics { Message::FullToggle } else { Message::LyricsToggle };
+        let lyrics = Message::LyricsToggle;
         let queue = if self.section == Section::Queue { Message::FullToggle } else { Message::QueueToggle };
         let mut tools = row![].align_y(Alignment::Center).spacing(if small { 6 } else { 10 });
         if !track.remember || self.has_lyrics(track) {
-            let face = row![ui::icon(ui::LYRICS, 19.0, ui::c().text), text("Текст").size(14).font(ui::font_medium()).color(ui::c().text)]
+            let color = if self.full_lyrics { ui::c().accent } else { ui::c().text };
+            let face = row![ui::icon(ui::LYRICS, 19.0, color), text("Текст").size(14).font(ui::font_medium()).color(color)]
                 .spacing(7).align_y(Alignment::Center);
             tools = tools.push(shine(button(face).padding([9, 13]).style(ui::secondary).on_press(lyrics), 18.0));
         }
@@ -11700,7 +11792,15 @@ impl App {
             Space::new().height(if small { 24.0 } else { 38.0 }),
             tools,
         ].width(line).align_x(Alignment::Center);
-        if wide {
+        if self.full_lyrics && wide {
+            let mut deck = column![].width(line).align_x(Alignment::Center).spacing(20);
+            if sleeve.is_some() { deck = deck.push(cover); }
+            let pane = container(self.lyric_panel(track, true)).width(pane_width).height(pane_height).clip(true);
+            row![deck.push(controls), pane].spacing(gap).align_y(Alignment::Center).into()
+        } else if self.full_lyrics {
+            let pane = container(self.lyric_panel(track, true)).width(line).height((pane_height - 350.0).max(260.0));
+            column![pane, controls].spacing(gap).align_x(Alignment::Center).into()
+        } else if wide {
             row![cover, controls].spacing(gap).align_y(Alignment::Center).into()
         } else {
             column![cover, controls].spacing(gap).align_x(Alignment::Center).into()
@@ -11718,7 +11818,9 @@ impl App {
         let available = (width - 2.0 * margin).max(200.0);
         let gap = if wide { (width * 0.064).clamp(32.0, 104.0) } else { 20.0 };
         let cover_max = FULL_COVER_MAX * (width / 1420.0).clamp(1.0, 1.24);
-        let art = if wide {
+        let art = if wide && self.full_lyrics {
+            ((available - gap) * 0.51).min(740.0)
+        } else if wide {
             ((available - gap) * 0.485).min(height - 162.0).clamp(WAVE_COVER_MIN, cover_max)
         } else {
             (height - FULL_CHROME - 64.0).clamp(WAVE_COVER_MIN, FULL_COVER_MAX).min(available)
@@ -11746,24 +11848,27 @@ impl App {
         }
         let head = row![collapse, container(context).center_x(Length::Fill).clip(true), container(self.more_button(track, 25.0)).center(44)]
             .spacing(12).align_y(Alignment::Center);
-        let body = self.player_body(track, art, line, gap, wide, compact);
+        let pane_height = (height - caption::HEIGHT - if compact { 98.0 } else { 118.0 }).max(270.0);
+        let body = self.player_body(track, art, line, gap, wide, compact, pane_height);
         // В коротком окне прокручивается только содержимое, шапка остаётся на месте.
         let body = ui::scroll(container(body).center_x(Length::Fill).padding([12, 0])).height(Length::Shrink);
         let page = column![head, container(body).center(Length::Fill)]
             .padding(Padding::new(margin).top(caption::HEIGHT + 8.0).bottom(if compact { 20.0 } else { 40.0 }))
             .width(Length::Fill).height(Length::Fill);
         let tint = self.full_tint;
+        let illustrated = matches!(self.skin, Skin::Akane | Skin::Sakura | Skin::Eclipse | Skin::Winter);
+        let art = illustrated && self.full_fade.shown() >= 0.999;
         let light = ui::is_light();
         let lite = self.lite;
         let base = ui::c().content;
         // Свечение ярче у обложки, а под текстом фон близок к базовому цвету темы.
         let shade = move |mix: f32, opacity: f32| {
-            let mix = if light { mix * 0.65 } else { mix };
+            let mix = if illustrated { mix * 0.14 } else if light { mix * 0.65 } else { mix };
             iced::Color::from_rgba(
                 base.r + (tint.r - base.r) * mix,
                 base.g + (tint.g - base.g) * mix,
                 base.b + (tint.b - base.b) * mix,
-                if lite { 1.0 } else if light { opacity.max(0.82) } else { opacity },
+                if art { 0.17 + 0.49 * opacity } else if illustrated || lite { 1.0 } else if light { opacity.max(0.82) } else { opacity },
             )
         };
         let back = move |_: &iced::Theme| container::Style {
@@ -11777,7 +11882,7 @@ impl App {
             ..container::Style::default()
         };
         let page = container(page).width(Length::Fill).height(Length::Fill).style(back);
-        let page: Element<'_, Message> = if lite {
+        let page: Element<'_, Message> = if illustrated || lite {
             page.into()
         } else {
             let vibe = vibe::Vibe { color: tint, time: self.vibe_time, levels: self.vibe_levels };
@@ -12097,11 +12202,22 @@ impl App {
                 }
                 column![
                     sound,
+                    group("Громкость", vec![
+                        container(row![
+                            text(if self.muted { "Звук выключен".to_string() } else { format!("Уровень ASIS · {:.0} %", self.volume * 100.0) }).color(ui::c().text),
+                            self.view_volume(22.0, Some(132.0)),
+                            button(text("100 %").size(14)).style(ui::secondary).padding([7, 14])
+                                .on_press_maybe((!self.muted && self.volume < 1.0).then_some(Message::Volume(1.0))),
+                        ].spacing(14).align_y(Alignment::Center).wrap().vertical_spacing(8)).padding(8).into(),
+                        toggle("Выравнивать громкость",
+                            if self.studio.pure { "Pure Audio сохраняет исходный уровень. Выключите Pure Audio, чтобы изменить настройку." }
+                            else { "Снижает громкость громких записей по данным Яндекса. Для исходного уровня оставьте выключенным." },
+                            Some(self.normalize && !self.studio.pure), (!self.studio.pure).then_some(Message::NormalizeToggle)),
+                    ]),
                     self.studio_sound(),
                     self.view_equalizer(),
                     group("Воспроизведение", vec![
                         toggle("Плавные переходы между треками", "Конец трека перетекает в начало следующего — у любых треков: свои, скачанные и без цензуры тоже", Some(self.crossfade), Some(Message::CrossfadeToggle)),
-                        toggle("Одинаковая громкость треков", "Тихие и громкие записи звучат на одном уровне, по данным Яндекса о громкости трека", Some(self.normalize), Some(Message::NormalizeToggle)),
                     ]),
                 ]
                 .spacing(28)
@@ -13702,13 +13818,13 @@ impl App {
         self.cover_fades.get(&handle.id()).map_or(1.0, |level| anim::ease_out(*level))
     }
 
-    /// Обложка играющего трека в волне: пока нет крупной, показывает обычную.
-    /// Полоска перемотки с подписями времени по краям. Подписи одной ширины, чтобы полоска не дёргалась.
+    /// Ширина обеих подписей задаётся длительностью, включая часы у подкастов.
     fn seek_line<'a>(&self, track: &Track, width: Length) -> Element<'a, Message> {
         let total = track.duration.as_secs_f32().max(1.0);
-        let shown = self.seeking.unwrap_or(self.position.as_secs_f32()).min(total);
+        let shown = self.seeking.unwrap_or(self.position.as_secs_f32()).clamp(0.0, total);
         let expanded = matches!(width, Length::Fixed(_));
-        let playing = expanded && !self.starting && self.is_playing();
+        let visible = self.clip.is_none() && (expanded || self.full_fade.item.is_none());
+        let playing = visible && !self.lite && !self.starting && self.is_playing();
         let bar = seek::TrackSeek {
             slider: seek::Seek { value: shown, total, on_change: Message::Seek, on_done: Some(Message::SeekDone) },
             id: track.id.clone(),
@@ -13716,13 +13832,15 @@ impl App {
             speed: if playing { self.speed_for(track) } else { 0.0 },
             seeking: self.seeking.is_some(),
         };
-        let time = |value: Duration| text(clock(value)).size(12).color(ui::c().muted).wrapping(Wrapping::None);
+        let time_width = if track.duration.as_secs() >= 3600 { 62.0 } else { 40.0 };
+        let time = |value: Duration| text(clock(value)).size(if expanded { 13 } else { 12 })
+            .font(ui::font_medium()).color(ui::c().muted).wrapping(Wrapping::None);
         row![
-            container(time(Duration::from_secs_f32(shown))).width(SEEK_TIME),
-            canvas(bar).width(Length::Fill).height(if expanded { 26.0 } else { SEEK_HEIGHT }),
-            container(time(track.duration)).align_right(SEEK_TIME),
+            container(time(Duration::from_secs_f32(shown))).width(time_width),
+            canvas(bar).width(Length::Fill).height(if expanded { 28.0 } else { TRACK_SEEK_HEIGHT }),
+            container(time(track.duration)).align_right(time_width),
         ]
-        .spacing(8)
+        .spacing(4)
         .align_y(Alignment::Center)
         .width(width)
         .into()
@@ -13853,12 +13971,12 @@ impl App {
         };
         let bar = container(column![
             top,
-            container(self.seek_line(track, Length::Fill)).padding([0, 8]).height(SEEK_HEIGHT),
+            container(self.seek_line(track, Length::Fill)).padding([0, 10]).height(TRACK_SEEK_HEIGHT),
             container(controls).padding([0, 8]).center_y(BAR_HEIGHT - 4.0).width(Length::Fill),
         ])
         .padding(Padding::ZERO.top(4))
         .width(Length::Fill)
-        .style(ui::playing_bar(self.seeking.unwrap_or(self.position.as_secs_f32()) / track.duration.as_secs_f32().max(1.0)));
+        .style(ui::player);
         if !self.volume_wheel {
             return Some(bar.into());
         }
@@ -14145,9 +14263,11 @@ fn show_window(hwnd: isize) {
 }
 
 /// Множитель громкости, который приводит трек к `LOUDNESS_TARGET` по его R128.
-/// Тихий трек поднимается не выше, чем позволяет его пик, громкий — не тише, чем на 12 дБ.
+/// Как на телефоне, тихие мастера не усиливаем, громкие ослабляем максимум на 12 дБ.
 fn loudness_gain((integrated, peak): (f32, f32)) -> f32 {
-    let db = (LOUDNESS_TARGET - integrated).min(LOUDNESS_PEAK - peak).clamp(-12.0, 6.0);
+    if !integrated.is_finite() { return 1.0; }
+    let headroom = if peak.is_finite() { LOUDNESS_PEAK - peak } else { 0.0 };
+    let db = (LOUDNESS_TARGET - integrated).min(headroom).clamp(-12.0, 0.0);
     10f32.powf(db / 20.0)
 }
 
@@ -14933,6 +15053,7 @@ fn main() -> iced::Result {
             "wave-seeded" => Preview::WaveSeeded,
             "wave-tune" => Preview::WaveTune,
             "lyrics" => Preview::Lyrics,
+            "lyrics-full" => Preview::LyricsFull,
             "lyrics-ext" => Preview::LyricsOf(true, 60),
             "lyrics-start" => Preview::LyricsOf(false, 1),
             "likes" => Preview::Likes,
@@ -15254,10 +15375,12 @@ mod tests {
         let db = |gain: f32| (20.0 * gain.log10() * 10.0).round() / 10.0;
         // Громкий мастер: тише на разницу с целью.
         assert_eq!(db(loudness_gain((-9.2, 1.31))), -4.8);
-        // Тихая запись поднимается, но пик не выходит за −1 dBTP.
-        assert_eq!(db(loudness_gain((-20.0, -3.0))), 2.0);
-        // Пределы: не громче +6 и не тише −12 дБ.
-        assert_eq!(db(loudness_gain((-40.0, -30.0))), 6.0);
+        // Тихая запись не усиливается. Пиковое ограничение остаётся активным.
+        assert_eq!(db(loudness_gain((-20.0, -3.0))), 0.0);
+        assert_eq!(db(loudness_gain((-40.0, -30.0))), 0.0);
+        assert_eq!(db(loudness_gain((-17.0, 1.0))), -2.0);
+        assert_eq!(db(loudness_gain((f32::NAN, 1.0))), 0.0);
+        assert_eq!(db(loudness_gain((-8.0, f32::NAN))), -6.0);
         assert_eq!(db(loudness_gain((10.0, 0.0))), -12.0);
     }
 

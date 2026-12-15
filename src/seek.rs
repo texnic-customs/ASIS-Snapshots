@@ -1,4 +1,4 @@
-//! Полоска перемотки и громкости: при наведении плавно становится толще и показывает бегунок.
+//! Перемотка в обоих плеерах и ползунки громкости.
 
 use std::f32::consts::TAU;
 use std::time::{Duration, Instant};
@@ -40,7 +40,7 @@ impl Seek {
         let hovered = cursor.is_over(bounds);
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                let position = cursor.position_in(bounds).map(|_| cursor.position())??;
+                let position = cursor.position().filter(|_| hovered)?;
                 state.dragging = true;
                 Some(Action::publish((self.on_change)(value_at(position, path, self.total))).and_capture())
             }
@@ -99,8 +99,7 @@ impl canvas::Program<Message> for Seek {
     }
 }
 
-/// Track controls have a visible thumb. The mini player shares its hit testing,
-/// but only the expanded player needs animation frames.
+/// Обе шкалы используют одни координаты для рисования, клика и перетаскивания.
 pub struct TrackSeek {
     pub slider: Seek,
     pub id: String,
@@ -120,16 +119,20 @@ pub struct TrackState {
 }
 
 fn track_path(bounds: Rectangle) -> Rectangle {
-    let edge = (KNOB + 2.0).min((bounds.width - 1.0).max(0.0) * 0.5);
+    // Вмещает максимальный размер бегунка и его ореол с обоих концов.
+    let edge = 10.0_f32.min((bounds.width - 1.0).max(0.0) * 0.5);
     Rectangle { x: bounds.x + edge, width: (bounds.width - 2.0 * edge).max(0.0), ..bounds }
 }
 
+fn thumb_x(rail: Rectangle, value: f32, total: f32) -> f32 {
+    rail.x + rail.width * (value / total.max(0.001)).clamp(0.0, 1.0)
+}
+
 fn comet_offset(t: f32, length: f32, phase: f32, height: f32) -> f32 {
-    let behind = (1.0 - t) * length;
-    let tip = (behind / 9.0).clamp(0.0, 1.0);
-    let envelope = t * t * tip * tip * (3.0 - 2.0 * tip);
-    let amplitude = height.min(9.2) * (length / 26.0).min(1.0);
-    (TAU * behind / 16.0 - phase).sin() * amplitude * envelope
+    // Нулевой наклон и нулевая высота в обеих точках стыка с прямой.
+    let envelope = 16.0 * t * t * (1.0 - t) * (1.0 - t);
+    let amplitude = height.clamp(0.0, 4.8) * (length / 32.0).clamp(0.0, 1.0);
+    (TAU * (1.0 - t) * 1.4 - phase).sin() * amplitude * envelope
 }
 
 impl TrackState {
@@ -137,28 +140,26 @@ impl TrackState {
     /// the audio engine. Limit extrapolation if the decoder or network stalls.
     fn advance(&mut self, bar: &TrackSeek, now: Instant, visible: bool) -> bool {
         let value = bar.slider.value;
-        let moving = visible && bar.expanded && bar.speed > 0.0 && !bar.seeking && !self.slider.dragging;
+        let moving = visible && bar.speed > 0.0 && !bar.seeking && !self.slider.dragging;
         let changed = self.id != bar.id;
         if changed {
             self.id.clone_from(&bar.id);
             self.phase = 0.0;
         }
         let dt = self.last.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32());
-        if changed || bar.seeking || self.slider.dragging || !bar.expanded || dt > 0.75
+        if changed || !moving || dt > 0.75
             || value < self.sample || (value - self.shown).abs() > 0.7 * bar.speed.max(1.0)
         {
             self.shown = value;
-        } else if moving {
+        } else {
             let predicted = (self.shown + dt * bar.speed).min(value + 0.65 * bar.speed);
             self.shown = predicted.max(value);
-        } else if value != self.sample {
-            self.shown = value;
         }
         self.sample = value;
         self.shown = self.shown.clamp(0.0, bar.slider.total);
         let animate = moving && self.shown < bar.slider.total && self.shown < value + 0.65 * bar.speed;
-        if animate {
-            self.phase = (self.phase + dt.min(0.08) * TAU / 1.024) % TAU;
+        if animate && bar.expanded && !changed {
+            self.phase = (self.phase + dt.min(0.08) * TAU / 1.28) % TAU;
         }
         self.last = animate.then_some(now);
         animate
@@ -169,56 +170,91 @@ impl canvas::Program<Message> for TrackSeek {
     type State = TrackState;
 
     fn update(&self, state: &mut TrackState, event: &Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<Action<Message>> {
+        if state.id != self.id {
+            state.slider.dragging = false;
+        }
         let action = self.slider.input(&mut state.slider, event, bounds, cursor, track_path(bounds));
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             let visible = crate::caption::visible() && bounds.width > 1.0 && bounds.height > 1.0;
             if state.advance(self, *now, visible) && action.is_none() {
-                return Some(Action::request_redraw_at(*now + Duration::from_millis(16)));
+                // На нижней панели нет волны. Частоту привязываем к скорости
+                // движения по экрану, чтобы не будить окно 60 раз в секунду.
+                let millis = if self.expanded {
+                    16
+                } else {
+                    (250.0 * self.slider.total / (bounds.width * self.speed)).clamp(33.0, 100.0) as u64
+                };
+                return Some(Action::request_redraw_at(*now + Duration::from_millis(millis)));
             }
+        }
+        if action.is_none() && matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. })) && cursor.is_over(bounds) {
+            return Some(Action::request_redraw());
         }
         action
     }
 
-    fn draw(&self, state: &TrackState, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+    fn draw(&self, state: &TrackState, renderer: &Renderer, _: &Theme, bounds: Rectangle, cursor: mouse::Cursor) -> Vec<Geometry> {
+        if bounds.width < 5.0 || bounds.height < 6.0 {
+            return vec![];
+        }
         let mut frame = Frame::new(renderer, bounds.size());
         let rail = track_path(bounds);
         let x0 = rail.x - bounds.x;
         let mid = bounds.height * 0.5;
-        let value = if self.seeking || state.slider.dragging || !self.expanded || state.id != self.id {
+        let dragging = self.seeking || state.slider.dragging;
+        let value = if dragging || state.id != self.id || self.speed <= 0.0 {
             self.slider.value
         } else {
             state.shown
         };
-        let distance = rail.width * (value / self.slider.total.max(0.001)).clamp(0.0, 1.0);
-        let center = Point::new(x0 + distance, mid);
-        let hover = state.slider.level;
-        let width = if self.expanded { 3.2 + hover * 0.8 } else { 2.4 + hover };
+        let center = Point::new(thumb_x(rail, value, self.slider.total) - bounds.x, mid);
+        let distance = (center.x - x0).clamp(0.0, rail.width);
+        let hover = crate::anim::ease_out(state.slider.level);
+        let width = (if self.expanded { 4.0 } else { 3.0 }) + hover;
+        let radius = if self.expanded { 6.0 + hover } else { 4.5 + hover * 1.5 };
+        let radius = radius.min(x0).min(mid);
         let stroke = |size| Stroke::default().with_width(size).with_line_cap(LineCap::Round).with_line_join(LineJoin::Round);
-        let accent = ui::c().accent;
+        let colors = ui::c();
+        let accent = colors.accent;
         if distance < rail.width {
             let ahead = Path::line(center, Point::new(x0 + rail.width, mid));
-            frame.stroke(&ahead, stroke(width).with_color(ui::c().control_pressed));
+            frame.stroke(&ahead, stroke(width).with_color(colors.control_pressed));
         }
-        let tail = if self.expanded { distance.min(34.0) } else { 0.0 };
-        if distance > tail {
-            let played = Path::line(Point::new(x0, mid), Point::new(center.x - tail, mid));
+        if distance > 0.0 {
+            // Единый контур исключает утолщение в начале волны. При ручной
+            // перемотке оставляем прямую шкалу для точного позиционирования.
+            let tail = if self.expanded && !dragging { (distance - radius).clamp(0.0, 38.0) } else { 0.0 };
+            let played = Path::new(|p| {
+                p.move_to(Point::new(x0, mid));
+                if tail > 1.0 {
+                    let start = (center.x - radius - tail).max(x0);
+                    if start > x0 {
+                        p.line_to(Point::new(start, mid));
+                    }
+                    for step in 1..=40 {
+                        let t = step as f32 / 40.0;
+                        let dy = comet_offset(t, tail, state.phase, mid - width);
+                        p.line_to(Point::new(start + t * tail, mid + dy));
+                    }
+                }
+                p.line_to(center);
+            });
             frame.stroke(&played, stroke(width).with_color(accent));
         }
-        if tail > 0.0 {
-            let path = Path::new(|p| {
-                p.move_to(Point::new(center.x - tail, mid));
-                for step in 1..=64 {
-                    let t = step as f32 / 64.0;
-                    let dy = comet_offset(t, tail, state.phase, (mid - width).max(0.0));
-                    p.line_to(Point::new(center.x - tail * (1.0 - t), mid + dy));
+        // Метка под курсором не сдвигает позицию воспроизведения до клика.
+        if !dragging && hover > 0.0 {
+            if let Some(pos) = cursor.position_in(bounds) {
+                let x = pos.x.clamp(x0, x0 + rail.width);
+                if (center.x - x).abs() > radius + 5.0 {
+                    let h = (width * 0.5 + 2.0 * hover).min(mid - 1.0);
+                    let mark = Path::line(Point::new(x, mid - h), Point::new(x, mid + h));
+                    frame.stroke(&mark, stroke(2.0).with_color(colors.strong.scale_alpha(0.8 * hover)));
                 }
-            });
-            frame.stroke(&path, stroke(width + 3.0).with_color(accent.scale_alpha(0.15)));
-            frame.stroke(&path, stroke(width).with_color(accent));
+            }
         }
-        let radius = if self.expanded { 5.2 + hover * 1.4 } else { 3.5 + hover * 1.8 };
-        let radius = radius.min(x0).min(mid);
         if radius > 0.0 {
+            let halo = (radius + 2.0 + hover).min(x0).min(mid);
+            frame.fill(&Path::circle(center, halo), accent.scale_alpha(0.14 + 0.1 * hover));
             frame.fill(&Path::circle(center, radius), accent);
         }
         vec![frame.into_geometry()]
@@ -251,6 +287,23 @@ mod tests {
     }
 
     #[test]
+    fn both_players_scrub_to_exactly_the_position_under_the_thumb() {
+        for (width, height) in [(300.0, 28.0), (1290.0, 24.0), (421.75, 28.0), (26.0, 24.0)] {
+            let bounds = Rectangle::new(Point::new(127.25, 30.0), Size::new(width, height));
+            let rail = track_path(bounds);
+            let total = 449.0;
+            for value in [0.0, 0.1, 21.0, 124.5, 245.0, 448.9, total] {
+                let x = thumb_x(rail, value, total);
+                assert!(x - 10.0 >= bounds.x && x + 10.0 <= bounds.x + width);
+                let actual = value_at(Point::new(x, 41.0), rail, total);
+                assert!((actual - value).abs() < 0.002, "{actual} != {value}");
+            }
+            assert_eq!(value_at(Point::new(bounds.x, 33.0), rail, total), 0.0);
+            assert_eq!(value_at(Point::new(bounds.x + width, 33.0), rail, total), total);
+        }
+    }
+
+    #[test]
     fn comet_tapers_at_both_ends() {
         for phase in [0.0, 1.0, 2.0, 4.0] {
             for length in [0.0, 1.0, 12.0, 34.0] {
@@ -261,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn tick_smoothing_stops_on_pause_seek_hidden_and_mini() {
+    fn tick_smoothing_stops_on_pause_seek_hidden_and_mini_keeps_a_straight_line() {
         let mut state = TrackState::default();
         let mut bar = TrackSeek {
             slider: Seek { value: 10.0, total: 60.0, on_change: Message::Seek, on_done: Some(Message::SeekDone) },
@@ -272,9 +325,10 @@ mod tests {
         assert!(state.advance(&bar, at + Duration::from_millis(250), true));
         assert_eq!(state.shown, 10.25);
         bar.speed = 0.0;
+        bar.slider.value = 10.27;
         let phase = state.phase;
         assert!(!state.advance(&bar, at + Duration::from_millis(300), true));
-        assert_eq!((state.phase, state.shown), (phase, 10.25));
+        assert_eq!((state.phase, state.shown), (phase, 10.27));
         bar.speed = 1.0;
         bar.seeking = true;
         bar.slider.value = 2.0;
@@ -283,6 +337,15 @@ mod tests {
         bar.seeking = false;
         assert!(!state.advance(&bar, at + Duration::from_secs(2), false));
         bar.expanded = false;
-        assert!(!state.advance(&bar, at + Duration::from_secs(3), true));
+        assert!(state.advance(&bar, at + Duration::from_secs(3), true));
+        assert!(state.advance(&bar, at + Duration::from_millis(3250), true));
+        assert_eq!((state.phase, state.shown), (phase, 2.25));
+        // Пока нет новых данных декодера, шкала не должна убегать вперёд.
+        assert!(!state.advance(&bar, at + Duration::from_millis(3700), true));
+        assert_eq!(state.shown, 2.65);
+        bar.id = "15".into();
+        bar.slider.value = 0.0;
+        assert!(state.advance(&bar, at + Duration::from_secs(4), true));
+        assert_eq!((state.phase, state.shown), (0.0, 0.0));
     }
 }

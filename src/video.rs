@@ -826,6 +826,9 @@ pub enum Particles {
     None,
     Bubbles { color: [f32; 3], count: f32 },
     Petals { count: f32 },
+    Sakura,
+    Stars,
+    Snow,
 }
 
 /// Стеклянная панель над фоном: под ней тот же кусок фона, только размытый и подкрашенный.
@@ -1099,6 +1102,9 @@ impl shader::Primitive for BackdropPrimitive {
             Particles::None => (0.0, 0.0, [0.0; 3]),
             Particles::Bubbles { color, count } => (1.0, count, color),
             Particles::Petals { count } => (2.0, count, [0.0; 3]),
+            Particles::Sakura => (3.0, 0.0, [0.0; 3]),
+            Particles::Snow => (5.0, 0.0, [0.0; 3]),
+            Particles::Stars => (4.0, 0.0, [0.0; 3]),
         };
         let eyes_on = if self.eyes { 1.0 } else { 0.0 };
         let a = &state.audio;
@@ -1379,6 +1385,60 @@ fn petals(local: vec2<f32>, size: vec2<f32>, base: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(color, alpha);
 }
 
+// A petal in a warped grid cell. Bounded work per pixel even on 4K monitors.
+// The layer is independent of the still wallpaper and of the audio stream.
+fn spring_layer(local: vec2<f32>, size: vec2<f32>, base: vec4<f32>, depth: f32) -> vec4<f32> {
+    let time = u.look.w;
+    let pitch = clamp(min(size.x, size.y) * (0.25 + 0.075 * depth), 118.0, 360.0);
+    let st = local / pitch;
+    let travel = time * (0.14 + 0.16 * depth);
+    let wind = 0.18 * sin(0.96 * st.y + 0.60 * time + depth * 4.0);
+    let grid = st + vec2<f32>(travel * 0.31 + wind, -travel);
+    let seed = dot(floor(grid), vec2<f32>(41.0, 181.0)) + depth * 13.0;
+    let h = hash(seed);
+    let center = vec2<f32>(0.24) + 0.52 * vec2<f32>(hash(seed + 11.0), hash(seed + 29.0));
+    let offset = fract(grid) - center;
+    if (dot(offset, offset) > 0.007 || h < 0.35) { return base; }
+    let angle = time * (0.82 + h) + seed;
+    let axis = vec2<f32>(cos(angle), sin(angle));
+    let radius = 0.017 + h * 0.014 + 0.012 * depth;
+    let flip = 0.36 + 0.47 * abs(sin(angle * 0.69));
+    let p = vec2<f32>(dot(offset, axis), dot(offset, vec2<f32>(-axis.y, axis.x)) / flip) / radius;
+    let tip = 0.26 * (1.0 - smoothstep(0.0, 0.34, abs(p.y))) * smoothstep(0.4, 0.8, p.x);
+    let d = length(vec2<f32>(p.x + tip, p.y * (1.15 - 0.38 * p.x)));
+    let light = mix(vec3<f32>(1.0,0.27,0.52), vec3<f32>(1.0,0.86,0.96), clamp(0.54 + p.x * 0.35 + p.y * 0.19, 0.0, 1.0));
+    let a = (1.0 - smoothstep(0.76,1.05,d)) * (0.43 + 0.28 * depth);
+    return vec4<f32>(mix(base.rgb, light, a), base.a + a * (1.0 - base.a));
+}
+
+fn snowfield(local: vec2<f32>, size: vec2<f32>, base: vec4<f32>, depth: f32) -> vec4<f32> {
+    let time = u.look.w;
+    let st = local / clamp(min(size.x,size.y) * (0.085 + 0.075 * depth), 54.0, 208.0);
+    let wind = 0.23 * sin(st.y * 0.38 + time * 0.89 + depth * 1.6);
+    let grid = st + vec2<f32>(wind + time * 0.108, -time * (0.27 + 0.17 * depth));
+    let seed = dot(floor(grid), vec2<f32>(29.0, 73.0)) + depth * 17.0;
+    let delta = fract(grid) - (vec2<f32>(0.08) + 0.84 * vec2<f32>(hash(seed), hash(seed+3.0)));
+    if (dot(delta,delta) > 0.003) { return base; }
+    let h = hash(seed + 5.0);
+    let d = length(delta) / (0.01 + 0.013 * h);
+    let a = (0.30 + 0.54 * h) * (1.0 - smoothstep(0.38, 1.24 + 0.6 * depth, d));
+    return vec4<f32>(mix(base.rgb, vec3<f32>(0.84,0.95,1.0),a),max(base.a,a));
+}
+
+fn starlight(local: vec2<f32>, size: vec2<f32>, base: vec4<f32>) -> vec4<f32> {
+    let grid = local / clamp(min(size.x,size.y) * 0.15, 88.0, 210.0);
+    let seed = dot(floor(grid),vec2<f32>(47.0,173.0));
+    let offset = fract(grid) - (vec2<f32>(0.18) + 0.64 * vec2<f32>(hash(seed + 1.0), hash(seed + 7.0)));
+    if (dot(offset,offset) > 0.004) { return base; }
+    let flicker = 0.5 + 0.5 * sin(u.look.w * (0.62 + hash(seed)) + seed);
+    let rays = abs(offset.x * offset.y);
+    let d = length(offset);
+    let shine = 0.65 * (1.0 - smoothstep(0.0,0.012,d)) +
+                0.38 * (1.0 - smoothstep(0.0,0.00014,rays)) * (1.0 - smoothstep(0.0,0.055,d));
+    let amount = shine * flicker * (1.0 - smoothstep(0.12,0.55,base.r));
+    return vec4<f32>(mix(base.rgb,vec3<f32>(1.0,0.72,0.94),amount),max(base.a,amount));
+}
+
 fn backdrop(pos: vec2<f32>) -> vec4<f32> {
     let local = pos - u.area.xy;
     if (any(local < vec2<f32>(0.0)) || any(local > u.area.zw)) {
@@ -1387,6 +1447,15 @@ fn backdrop(pos: vec2<f32>) -> vec4<f32> {
     var base = vec4<f32>(0.0);
     if (u.extra.y > 0.5) {
         base = vec4<f32>(apply_sakuya(pos, blurred(pos, u.blur.x, pos), 1.0), 1.0);
+    }
+    if (u.mode.y > 4.5) {
+        return snowfield(local, u.area.zw, snowfield(local, u.area.zw, base, 0.0), 1.0);
+    }
+    if (u.mode.y > 3.5) {
+        return starlight(local, u.area.zw, base);
+    }
+    if (u.mode.y > 2.5) {
+        return spring_layer(local, u.area.zw, spring_layer(local, u.area.zw, base, 0.0), 1.0);
     }
     if (u.mode.y > 1.5) {
         return petals(local, u.area.zw, base);
