@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "asis-windows"
-version = "1.1.6"
+version = "1.1.7"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -157,6 +157,7 @@ dependencies = [
  "iced",
  "image",
  "raw-window-handle",
+ "ring",
  "rodio",
  "serde_json",
  "sha2 0.11.1",

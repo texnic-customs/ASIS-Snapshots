@@ -77,6 +77,11 @@ struct Reader {
     progress: Arc<Progress>,
 }
 
+impl symphonia::core::io::MediaSource for Reader {
+    fn is_seekable(&self) -> bool { true }
+    fn byte_len(&self) -> Option<u64> { Some(self.len) }
+}
+
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
@@ -262,6 +267,10 @@ pub struct Player {
     speed: Speed,
     reverb: crate::reverb::Amount,
     eight_d: crate::spatial::Shared,
+    pan: crate::sq::Control,
+    strict: Arc<AtomicBool>,
+    reference: Arc<rodio::Player>,
+    checked: Arc<Mutex<Option<(u64,String)>>>,
     clock: Arc<Mutex<Option<Clock>>>,
     _device: Arc<Mutex<Option<SendDevice>>>,
     /// Сигнал, что устройство пропало и его надо открыть заново.
@@ -759,6 +768,8 @@ impl Player {
             speed: Speed::default(),
             reverb: crate::reverb::Amount::default(),
             eight_d: crate::spatial::Shared::default(),
+            pan: Arc::default(), strict: Arc::default(), checked: Arc::default(),
+            reference: Arc::new(rodio::Player::connect_new(&mixer)),
             clock: Arc::default(),
             _device: slot,
             device_lost: signal,
@@ -792,7 +803,35 @@ impl Player {
     }
 
     /// Останавливает текущий трек и отменяет его загрузку. Вернёт номер нового запуска.
+    pub fn set_pan(&self, position: u8) { self.pan.store(position, Ordering::Release); }
+    pub fn set_strict(&self, strict: bool) { self.strict.store(strict, Ordering::Release); }
+    pub fn checked_label(&self,generation:u64)->Option<String>{
+        self.checked.lock().unwrap().as_ref().filter(|(g,_)| *g==generation).map(|(_,s)|s.clone())
+    }
+    pub fn reference_playing(&self)->bool { !self.reference.empty() }
+    pub fn end_reference(&self) {
+        if !self.reference.empty() { self.reference.clear(); }
+    }
+    pub fn reference_volume(&self, volume:f32) { self.reference.set_volume(volume.clamp(0.,1.)); }
+    pub fn play_reference(&self,path:&Path,volume:f32)->Result<(),String>{
+        let file = File::open(path).map_err(|_|"Нет доступа к файлу")?;
+        self.play_reference_file(file, path.extension().unwrap_or_default().eq_ignore_ascii_case("wav"), volume)
+    }
+    pub fn play_reference_file(&self,file:File,wav:bool,volume:f32)->Result<(),String>{
+        let decoded: Box<dyn Source + Send> = if wav {
+            Box::new(crate::sq::Pcm::from_file(file)?)
+        } else {
+            Box::new(Decoder::try_from(file).map_err(|_| "Не удалось открыть эталон")?)
+        };
+        self.end_reference();
+        self.reference_volume(volume);
+        self.reference.append(decoded);
+        self.reference.play();
+        Ok(())
+    }
+
     pub fn stop(&self) -> u64 {
+        self.end_reference();
         self.clear_fading();
         *self.pending_fade_out.lock().unwrap() = None;
         self.fade_in.lock().unwrap().take();
@@ -885,7 +924,16 @@ impl Player {
     }
 
     fn start(&self, generation: u64, track_id: Option<&str>, path: &Path, progress: Arc<Progress>, len: u64, codec: &str) -> Result<(), String> {
-        let reader = Reader { file: File::open(path).map_err(|e| e.to_string())?, pos: 0, len, progress };
+        let open = || -> Result<Reader, String> {
+            Ok(Reader { file: File::open(path).map_err(|e| e.to_string())?, pos: 0, len, progress: progress.clone() })
+        };
+        let verified = crate::hires::inspect(open()?, false, false)?;
+        if verified.is_none() && (self.strict.load(Ordering::Acquire) || crate::hires::flac(codec)) {
+            progress.cancelled.store(true, Ordering::Release);
+            return Err(crate::hires::NO_FLAC.into());
+        }
+        let codec = verified.as_ref().map_or(codec, |v|v.codec);
+        let reader = open()?;
         // HE-AAC целиком понимает только декодер Windows, остальное — symphonia внутри rodio.
         let decoder: Box<dyn Source + Send> = if codec.starts_with("he-aac") {
             Box::new(crate::heaac::HeAac::new(reader, len)?)
@@ -908,6 +956,7 @@ impl Player {
             }
             return Ok(());
         }
+        *self.checked.lock().unwrap() = verified.map(|s|(generation,s.label));
         let fade_in = self.fade_in.lock().unwrap().take();
         let fade_out = FadeOut::default();
         *self.fade_out.lock().unwrap() = Some(fade_out.clone());
@@ -920,7 +969,7 @@ impl Player {
         };
         let stretched = Stretched::new(Faded::new(Equalized::new(tapped, self.eq.clone()), fade_in, fade_out), self.speed.clone(), clock);
         let spatial = crate::spatial::Spatial::new(stretched, self.eight_d.clone());
-        output.append(crate::reverb::Reverb::new(spatial, self.reverb.clone()));
+        output.append(crate::sq::Pan::new(crate::reverb::Reverb::new(spatial, self.reverb.clone()), self.pan.clone()));
         // Если переход начинается не с нуля, новый трек сразу встаёт на свою точку.
         if let Some((start, _)) = fade_in.filter(|(start, _)| *start >= 0.08) {
             let _ = output.try_seek(Duration::from_secs_f32(start));
@@ -971,6 +1020,7 @@ impl Player {
 
     /// Пауза останавливает и затихающий трек, чтобы переход продолжился с того же места.
     pub fn toggle(&self) {
+        self.end_reference();
         let paused = self.output().is_paused();
         for output in self.outputs.iter() {
             if paused {

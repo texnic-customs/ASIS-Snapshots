@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod hires;
+mod studio;
+mod sq;
+mod sq_remote;
 mod artist_wave;
 mod album_wave;
 mod anim;
@@ -29,6 +33,7 @@ mod pipe;
 mod glow;
 mod login;
 mod lyrics;
+mod manual_lyrics;
 mod rhythm;
 mod media;
 mod heaac;
@@ -1215,6 +1220,7 @@ enum Preview {
 }
 
 struct App {
+    studio: studio::Studio,
     screen: Screen,
     section: Section,
     /// Откуда пришли: кнопка «назад» и боковая кнопка мыши.
@@ -1665,6 +1671,7 @@ struct App {
     wave_tuning: [usize; 4],
     wave_base: Vec<String>,
     /// Текст: для какого трека он загружен, что загружается, куда прокручена страница.
+    manual: manual_lyrics::State,
     lyrics: Option<(String, Option<api::Lyrics>)>,
     lyrics_rhythm: Option<rhythm::Guide>,
     /// Сколько строк синхронного текста сменилось на глазах и ушёл ли отчёт о просмотре.
@@ -1718,6 +1725,8 @@ struct App {
 
 #[derive(Clone, Debug)]
 enum Message {
+    Studio(studio::Action),
+    SaveFlac(Track),
     LoginOpen,
     LoginFinished,
     Logout,
@@ -1867,7 +1876,8 @@ enum Message {
     WaveTune(usize, usize),
     WaveTuneReset,
     LyricsToggle,
-    LyricsLoaded(String, lyrics::Sources, Result<Option<api::Lyrics>, String>),
+    LyricsLoaded(String, lyrics::Sources, u64, Result<manual_lyrics::Found, String>),
+    ManualLyrics(u64, manual_lyrics::Action),
     LyricsRhythm(String, rhythm::Action),
     LyricsPulse,
     LyricsSeek(f32),
@@ -2447,6 +2457,7 @@ impl App {
             repeat: saved.repeat,
             shuffle: saved.shuffle,
             unshuffled: None,
+            studio: studio::Studio::new(saved.pure),
             quality: saved.quality,
             eq: saved.eq,
             crossfade: saved.crossfade,
@@ -2511,6 +2522,7 @@ impl App {
             wave_title: None,
             wave_tuning: saved.wave,
             wave_base: vec![api::MY_WAVE.to_string()],
+            manual: manual_lyrics::State::default(),
             lyrics: None,
             lyrics_rhythm: None,
             lyrics_seen: 0,
@@ -2549,7 +2561,7 @@ impl App {
         app.apply_volume();
         app.apply_speed();
         if let Some(player) = &app.player {
-            player.set_eq(app.eq);
+            player.set_eq(if app.studio.pure { Default::default() } else { app.eq });
         }
         (app, Task::batch([task, window_handle(), window::latest().then(|id| id.map_or(Task::none(), window::size)).map(Message::WindowSize)]))
     }
@@ -2694,7 +2706,7 @@ impl App {
     /// Передаёт эквалайзер плееру. Во время перетаскивания ползунка файл не пишется на каждый шаг.
     fn eq_apply(&self, save: bool) {
         if let Some(player) = &self.player {
-            player.set_eq(self.eq);
+            player.set_eq(if self.studio.pure { Default::default() } else { self.eq });
         }
         if save {
             self.save_settings();
@@ -2814,13 +2826,42 @@ impl App {
     /// С какой скоростью играет трек: книги и подкасты — всегда со своей, музыка — только с
     /// включённой кнопкой скорости, как у Tune Client.
     fn speed_for(&self, track: &Track) -> f32 {
-        if track.remember || self.speed_control { self.speed } else { 1.0 }
+        if !self.studio.pure && (track.remember || self.speed_control) { self.speed } else { 1.0 }
+    }
+
+    fn playback_quality(&self) -> Quality {
+        self.studio.quality(self.quality)
+    }
+
+    fn refresh_quality(&mut self, previous: Quality) -> Task<Message> {
+        self.eq_apply(false);
+        self.apply_speed();
+        self.apply_volume();
+        self.save_settings();
+        if previous == self.playback_quality() { return Task::none(); }
+        self.preloaded = None;
+        let restart = quality_restart(self.starting.then_some(self.starting_paused), self.active,
+            self.player.as_ref().is_some_and(Player::is_paused), self.unhold);
+        if let (Some(paused), Some(index)) = (restart, self.current) {
+            self.restart = Some(paused);
+            self.resume = Some(self.position);
+            self.resume_for = self.current_track().map(|track| track.id.clone());
+            return self.play(index);
+        }
+        Task::none()
     }
 
     fn apply_speed(&self) {
         if let Some(p) = &self.player {
             p.set_speed(self.current_track().map_or(1.0, |track| self.speed_for(track)));
-            p.set_pitch(self.speed_control && self.pitch);
+            p.set_pan(self.studio.pan());
+            p.set_strict(self.playback_quality() == Quality::OnlyFlac);
+            p.set_pitch(!self.studio.pure && self.speed_control && self.pitch);
+            if self.studio.pure {
+                p.set_reverb(0.);
+                p.set_eight_d(Default::default());
+                return;
+            }
             let reverb = f32::from(self.reverb) / 100.0;
             p.set_reverb(if self.eight_d.enabled { reverb.max(0.16 * self.eight_d.depth) } else { reverb });
             p.set_eight_d(self.eight_d);
@@ -2829,13 +2870,14 @@ impl App {
 
     fn apply_volume(&self) {
         if let Some(p) = &self.player {
-            let gain = if self.normalize { self.current_track().and_then(|track| track.loudness).map_or(1.0, loudness_gain) } else { 1.0 };
+            let gain = if self.normalize && !self.studio.pure { self.current_track().and_then(|track| track.loudness).map_or(1.0, loudness_gain) } else { 1.0 };
+            p.reference_volume(if self.muted {0.} else {self.volume});
             p.set_volume(if self.muted { 0.0 } else { self.volume * gain });
         }
     }
 
     fn save_settings(&self) {
-        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
+        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, pure:self.studio.pure, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
     }
 
     /// Куда идти дальше кнопкой или по концу трека. В волне повтора нет: она бесконечна.
@@ -3026,6 +3068,10 @@ impl App {
 
     /// Выход из аккаунта: чужих данных в окне оставаться не должно.
     fn reset(&mut self) {
+        self.studio_lock();
+        self.manual.invalidate();
+        self.lyrics = None;
+        self.lyrics_loading = None;
         self.ynison = None;
         self.ynison_state = ynison::Shared::default();
         self.ynison_sent = None;
@@ -3774,7 +3820,7 @@ impl App {
         }
         let (Some(token), Some(track)) = (self.token(), self.download_queue.pop_front()) else { return Task::none() };
         self.download_now = Some(track.id.clone());
-        let (quality, id) = (self.quality.code(), track.id.clone());
+        let (quality, id) = (self.playback_quality().code(), track.id.clone());
         Task::perform(background(move || offline::download(&track, quality, &token)), move |result| Message::Downloaded(id.clone(), result))
     }
 
@@ -4243,7 +4289,7 @@ impl App {
         }
         self.vibe_time += elapsed * self.vibe_speed;
         // Уровни сняты после громкости плеера: тихая громкость не должна гасить анимацию.
-        let gain = if self.normalize { self.current_track().and_then(|track| track.loudness).map_or(1.0, loudness_gain) } else { 1.0 };
+        let gain = if self.normalize && !self.studio.pure { self.current_track().and_then(|track| track.loudness).map_or(1.0, loudness_gain) } else { 1.0 };
         let gain = (self.volume * gain).max(0.05);
         let levels = self.player.as_ref().filter(|_| playing && !self.muted).map_or([0.0; 3], |player| player.levels());
         for ((shown, level), boost) in self.vibe_levels.iter_mut().zip(levels).zip(VIBE_BOOST) {
@@ -4343,7 +4389,8 @@ impl App {
             };
         }
         // Без сети звучит только скачанное: остальное в очереди пропускается.
-        if self.offline && self.queue.get(index).is_some_and(|track| !self.download_ids.contains(&track.id)) {
+        if self.offline && self.queue.get(index).is_some_and(|track| !self.download_ids.contains(&track.id)
+            && !uncensor::file(&track.id).is_some_and(|(url, _)| url.starts_with(uncensor::LOCAL))) {
             let saved = (index + 1..self.queue.len()).chain(0..index).find(|&i| self.download_ids.contains(&self.queue[i].id));
             return match saved {
                 Some(next) => {
@@ -4386,9 +4433,9 @@ impl App {
                 resume = Some(Duration::from_secs_f32(place));
             }
         }
-        let plan = self.cross_plan.take().filter(|_| restart.is_none() && resume.is_none());
+        let plan = self.cross_plan.take().filter(|_| !self.studio.pure && restart.is_none() && resume.is_none());
         // В волне-сете обычный старт (без перехода) начинается с начала сведения, как в оригинале.
-        if plan.is_none() && self.wave_queue && is_mix(&self.wave_base) && restart.is_none() && resume.is_none() {
+        if !self.studio.pure && plan.is_none() && self.wave_queue && is_mix(&self.wave_base) && restart.is_none() && resume.is_none() {
             let mix_start = track.mix_fade.or(track.fade).map(|fade| fade.in_start).filter(|&start| start >= 0.08);
             resume = mix_start.map(Duration::from_secs_f32);
         }
@@ -4427,20 +4474,32 @@ impl App {
             self.feedback("trackStarted", Some(&track), None);
         }
         let id = track.id.clone();
-        let quality = self.quality;
+        let quality = self.playback_quality();
         // Отрывок трейлера — свой короткий файл: ни скачанный трек, ни подготовленный заранее не подходят.
         let preview = track.smart_preview;
         let local = self.downloads.iter()
             .find(|saved| saved.track.id == track.id && !preview && (self.offline || (!self.download_replace.contains(&saved.track.id) && !Self::is_downloaded_audio_stale(saved))))
             .map(|saved| (saved.path(), saved.codec.clone(), saved.sound()));
+        let offline_mode = self.offline;
         let start = Task::perform(
             background(move || {
-                if let Some((path, codec, mut sound)) = local.filter(|(path, _, _)| path.exists()) {
+                let local = local.filter(|(path, _, _)| path.exists());
+                let flac_mode = hires::requested(quality.code());
+                if let Some((path, codec, mut sound)) = local.clone().filter(|(_, codec, _)| !flac_mode || offline_mode || hires::flac(codec)) {
                     player.play_file_for(generation, Some(&id), &path, &codec)?;
                     sound.label.push_str(" · скачано");
                     return Ok(sound);
                 }
+                if offline_mode {
+                    if let Some((url, codec)) = uncensor::file(&id).filter(|(url, _)| url.starts_with(uncensor::LOCAL) && !preview) {
+                        let info = api::FileInfo { url, codec, key: None, quality: String::new(), bitrate: 0 };
+                        player.play_for(generation, Some(&id), &info)?;
+                        return Ok(info.sound());
+                    }
+                    return Err("Файл не найден на устройстве".into());
+                }
                 if preview {
+                    if quality == Quality::OnlyFlac { return Err(hires::NO_FLAC.into()); }
                     let info = api::file_info(&id, SMART_PREVIEW, &token)?;
                     player.play_for(generation, Some(&id), &info)?;
                     return Ok(info.sound());
@@ -4448,7 +4507,16 @@ impl App {
                 if let Some(started) = player.play_prepared_for(generation, Some(&id), &preload_key(&id, quality)) {
                     return started;
                 }
-                let info = api::file_info(&id, quality.code(), &token)?;
+                let info = match api::file_info(&id, quality.code(), &token) {
+                    Ok(info) => info,
+                    Err(_) if quality == Quality::PreferFlac && local.is_some() => {
+                        let (path, codec, mut sound) = local.unwrap();
+                        player.play_file_for(generation, Some(&id), &path, &codec)?;
+                        sound.label.push_str(" · скачано");
+                        return Ok(sound);
+                    }
+                    Err(e) => return Err(e),
+                };
                 player.play_for(generation, Some(&id), &info)?;
                 Ok(info.sound())
             }),
@@ -4475,7 +4543,7 @@ impl App {
 
     /// Пора начинать переход к следующему треку: оба допускают сведение, трек играет и дошёл до окна затухания.
     fn cross_next(&self) -> Option<(usize, crossfade::FadeWindow)> {
-        if !self.crossfade || (self.repeat == Repeat::One && !self.wave_queue) || self.starting || self.seeking.is_some() || self.resume_seek.is_some() {
+        if self.studio.pure || !self.crossfade || (self.repeat == Repeat::One && !self.wave_queue) || self.starting || self.seeking.is_some() || self.resume_seek.is_some() {
             return None;
         }
         if self.player.as_ref().is_none_or(Player::is_paused) {
@@ -4493,7 +4561,7 @@ impl App {
     }
 
     fn tick_interval(&self) -> Duration {
-        if self.crossfade
+        if self.crossfade && !self.studio.pure
             && self.active
             && !(self.repeat == Repeat::One && !self.wave_queue)
             && !self.starting
@@ -4525,7 +4593,7 @@ impl App {
         if self.download_ids.contains(&next.id) || next.smart_preview {
             return;
         }
-        let (id, quality) = (next.id.clone(), self.quality);
+        let (id, quality) = (next.id.clone(), self.playback_quality());
         let key = preload_key(&id, quality);
         if self.preloaded.as_ref() == Some(&key) {
             return;
@@ -5761,6 +5829,7 @@ impl App {
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
+        let save_flac=matches!(&message,Message::SaveFlac(_));
         if matches!(&message, Message::Toggle | Message::Seek(_) | Message::SeekDone | Message::Previous |
             Message::RepeatNext | Message::ShuffleToggle | Message::QueueRemove(_) | Message::PlayNext(_) | Message::PlayLast(_)) {
             self.cancel_album_request();
@@ -5788,6 +5857,7 @@ impl App {
             }
         }
         match message {
+            Message::Studio(action) => return self.studio_action(action),
             Message::YnisonTick => return self.ynison_tick(),
             message @ (Message::YnisonQueue(..) | Message::DevicesOpen | Message::DeviceSelect(_)) => return self.ynison_handle(message),
             message @ (Message::ClipsLoaded(_)
@@ -7170,8 +7240,9 @@ impl App {
                 }
                 return self.handle(Message::Open(Section::Lyrics));
             }
-            Message::LyricsLoaded(id, sources, result) => {
-                if self.lyrics_loading.as_ref() != Some(&id) || sources != self.lyrics_sources {
+            Message::ManualLyrics(revision, action) => return self.manual_action(revision, action),
+            Message::LyricsLoaded(id, sources, revision, result) => {
+                if self.lyrics_loading.as_ref() != Some(&id) || sources != self.lyrics_sources || self.manual.revision() != revision {
                     return Task::none();
                 }
                 self.lyrics_loading = None;
@@ -7188,7 +7259,8 @@ impl App {
                 self.lyrics_told = false;
                 return match result {
                     Ok(found) => {
-                        self.lyrics = Some((id, found));
+                        self.manual.saved = found.raw;
+                        self.lyrics = Some((id, found.lyrics));
                         self.keyboard_lyrics = None;
                         self.keyboard_last_sync = None;
                         let track = self.current_track().cloned();
@@ -7383,10 +7455,10 @@ impl App {
                     self.wheel_target = (self.wheel_turn + ahead).round();
                 }
             }
-            Message::SaveToFile(track) => {
+            Message::SaveFlac(track) | Message::SaveToFile(track) => {
                 self.menu = None;
                 let Some(token) = self.token() else { return Task::none() };
-                let quality = self.quality.code();
+                let quality = if save_flac { "flac-only" } else { self.playback_quality().code() };
                 let title = track.title.clone();
                 let notice = self.notify_quick(format!("Скачиваем «{title}» в «Загрузки»"));
                 let save = Task::perform(background(move || export::save(&track, quality, &token)), move |result| Message::FileSaved(title.clone(), result));
@@ -7848,7 +7920,10 @@ impl App {
                 if self.menu.is_none() && self.pin_menu.is_none() && self.eq_menu.is_none() && self.devices_menu.is_none() && self.page_menu.is_none() && self.dialog.is_none() {
                     if !self.player_full {
                         match self.section {
-                            Section::Lyrics => return self.handle(Message::LyricsToggle),
+                            Section::Lyrics => {
+                                if self.cancel_lyric_edit() { return Task::none(); }
+                                return self.handle(Message::LyricsToggle);
+                            }
                             Section::Queue => return self.handle(Message::QueueToggle),
                             _ => {}
                         }
@@ -8244,20 +8319,11 @@ impl App {
                 }
             }
             Message::QualitySet(quality) => {
-                let changed = quality != self.quality;
+                let previous = self.playback_quality();
+                if self.studio.pure && quality == Quality::OnlyFlac { return Task::none(); }
+                self.studio.pure = false;
                 self.quality = quality;
-                // Меню остаётся открытым: рядом эквалайзер, его часто крутят следом.
-                self.save_settings();
-                // Играющий трек сразу переходит на новое качество с того же места.
-                let restart = quality_restart(self.starting.then_some(self.starting_paused), self.active,
-                    self.player.as_ref().is_some_and(Player::is_paused), self.unhold);
-                if let (true, Some(paused), Some(index)) = (changed && !self.offline, restart, self.current) {
-                    self.restart = Some(paused);
-                    self.resume = Some(self.position);
-                    self.resume_for = self.current_track().map(|track| track.id.clone());
-                    self.preloaded = None;
-                    return self.play(index);
-                }
+                return self.refresh_quality(previous);
             }
             Message::PreviewFilter(step) => {
                 const WORD: &str = "Mary";
@@ -8863,6 +8929,7 @@ impl App {
             }
             Message::LyricsSourcesSet(sources) => {
                 self.lyrics_sources = sources;
+                self.manual.invalidate();
                 // Текст играющего трека ищется заново уже по новым правилам.
                 self.lyrics = None;
                 self.lyrics_rhythm = None;
@@ -9368,7 +9435,11 @@ impl App {
                 }
                 self.starting = false;
                 match result {
-                    Ok(sound) => {
+                    Ok(mut sound) => {
+                        if let Some(label)=self.player.as_ref().and_then(|p| p.checked_label(generation)) {
+                            sound=api::FileInfo{url:String::new(),key:None,codec:"flac".into(),quality:"lossless".into(),bitrate:0}.sound();
+                            sound.label=label;
+                        }
                         self.sound = Some(sound);
                         self.active = true;
                         // У каждого трека своя громкость: выравнивание пересчитывается при смене.
@@ -9643,7 +9714,10 @@ impl App {
         } else {
             Subscription::none()
         };
-        Subscription::batch([ticks, frames, online, look, sync, updates, pulse]).pipe_media()
+        let references = if self.studio.unlocked() && (self.studio.online.busy() || self.player.as_ref().is_some_and(Player::reference_playing)) {
+            time::every(Duration::from_millis(500)).map(|_|Message::Studio(studio::Action::RefreshStatus))
+        } else { Subscription::none() };
+        Subscription::batch([ticks, frames, online, look, sync, updates, pulse, references]).pipe_media()
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -9743,7 +9817,7 @@ impl App {
         backdrop.particles = if prefs.particles && !self.lite { spec.particles } else { video::Particles::None };
         backdrop.eyes = spec.eyes_reactive && prefs.reactive && !self.lite;
         if backdrop.eyes {
-            let gain = if self.normalize { self.current_track().and_then(|track| track.loudness).map_or(1.0, loudness_gain) } else { 1.0 };
+            let gain = if self.normalize && !self.studio.pure { self.current_track().and_then(|track| track.loudness).map_or(1.0, loudness_gain) } else { 1.0 };
             let active_gain = if self.is_playing() && !self.muted { (self.volume * gain).max(0.05) } else { 0.0 };
             backdrop.audio = self.player.as_ref().map(|p| (p.levels_handle(), active_gain));
         }
@@ -10334,14 +10408,19 @@ impl App {
         let about = about.align_x(Alignment::Center);
         // Пустое место справа равно кнопке слева, чтобы название стояло точно посередине.
         let header = row![back, container(about).center_x(Length::Fill).clip(true), Space::new().width(36)].spacing(12).align_y(Alignment::Center);
+        if let Some(editor) = self.manual.editor() {
+            return column![header, editor].spacing(16).height(Length::Fill).into();
+        }
         let found = self.lyrics.as_ref().filter(|(id, _)| *id == track.id);
         let Some(lyrics) = found.and_then(|(_, lyrics)| lyrics.as_ref()) else {
-            let label = if found.is_some() { "У этого трека нет текста" } else { "Загружаем текст…" };
-            return column![header, placeholder(label, None)].spacing(16).height(Length::Fill).into();
+            let empty = if found.is_some() { self.manual.missing() } else { placeholder("Загружаем текст…", None) };
+            return column![header, empty].spacing(16).height(Length::Fill).into();
         };
         let guide = self.lyrics_rhythm.as_ref();
         let can_estimate = guide.is_some() || rhythm::available(lyrics, track.duration.as_secs_f32());
         let mut page = column![header].spacing(16);
+        let custom = self.manual.saved.is_some();
+        if custom { page = page.push(self.manual.controls()); }
         if can_estimate {
             use rhythm::Action;
             let control = |title: &'static str, action: Action, tip: &'static str| {
@@ -10366,7 +10445,7 @@ impl App {
             page = page.push(container(controls.spacing(8).align_y(Alignment::Center).wrap()).center_x(Length::Fill));
         }
         // Запас сверху и снизу на половину страницы: первая и последняя строки тоже встают посередине.
-        let chrome = LYRICS_CHROME + if can_estimate { 48.0 } else { 0.0 };
+        let chrome = LYRICS_CHROME + if can_estimate { 48.0 } else { 0.0 } + if custom { 52.0 } else { 0.0 };
         let room = if lyrics.synced() || guide.is_some() { ((WINDOW.lock().unwrap().1 - chrome) / 2.0).max(0.0) } else { 0.0 };
         let mut lines = column![Space::new().height(room)].spacing(14).width(Length::Fill).align_x(Alignment::Center);
         let size = f32::from(self.lyrics_size);
@@ -10412,9 +10491,9 @@ impl App {
         }
     }
 
-    /// Можно ли открыть текст: он есть у Яндекса или его поищут в LRCLIB и NetEase.
+    /// Для песни можно вставить свой текст даже при отключённых внешних источниках.
     fn has_lyrics(&self, track: &Track) -> bool {
-        track.lyrics || (self.lyrics_sources.enabled && (self.lyrics_sources.lrclib || self.lyrics_sources.netease) && !track.remember)
+        track.lyrics || !track.remember
     }
 
     /// Звучит пауза без слов: её точки пульсируют, им нужны кадры.
@@ -10446,6 +10525,7 @@ impl App {
 
     /// Запрашивает текст, когда открыта его страница или включена подсветка по тексту, и сменился трек.
     fn lyrics_sync(&mut self) -> Task<Message> {
+        self.sync_lyric_owner();
         let preview_lyrics = self.section == Section::Settings
             && self.settings_tab == SettingsTab::Keyboard
             && self.keyboard_prefs.mode.uses_lyrics();
@@ -10455,17 +10535,22 @@ impl App {
         if !need_lyrics {
             return Task::none();
         }
-        let (Some(track), Some(token)) = (self.current_track().cloned(), self.token()) else { return Task::none() };
-        let id = track.id.clone();
-        if self.lyrics.as_ref().is_some_and(|(known, _)| *known == id) || self.lyrics_loading.as_ref() == Some(&id) {
+        let Some(track) = self.current_track() else { return Task::none() };
+        if self.lyrics.as_ref().is_some_and(|(known, _)| *known == track.id) || self.lyrics_loading.as_ref() == Some(&track.id) {
             return Task::none();
         }
+        let Some(token) = self.token() else { return Task::none() };
+        let track = track.clone();
+        let id = track.id.clone();
         self.lyrics_loading = Some(id.clone());
         self.lyrics_rhythm = None;
         self.lyrics_line = None;
         let wanted = id.clone();
         let sources = self.lyrics_sources;
-        Task::perform(background(move || lyrics::find(&track, sources, &token)), move |result| Message::LyricsLoaded(wanted.clone(), sources, result))
+        let uid = self.uid.clone();
+        let revision = self.manual.revision();
+        Task::perform(background(move || manual_lyrics::find(uid.as_deref(), &track.id, || lyrics::find(&track, sources, &token))),
+            move |result| Message::LyricsLoaded(wanted.clone(), sources, revision, result))
     }
 
     /// Находит звучащую строку и задаёт, куда прокрутить страницу.
@@ -10476,7 +10561,7 @@ impl App {
     }
 
     fn lyrics_follow(&mut self) {
-        if self.section != Section::Lyrics {
+        if self.section != Section::Lyrics || self.manual.editing() {
             return;
         }
         let Some((id, Some(lyrics))) = self.lyrics.as_ref().filter(|(id, _)| self.current_track().is_some_and(|t| t.id == *id)) else { return };
@@ -10630,7 +10715,8 @@ impl App {
         // Обычный файл с тегами и обложкой — для других плееров и устройств.
         if !track.unavailable {
             items = items.push(item(ui::DOWNLOAD, "Скачать в файл", Message::SaveToFile(track.clone())));
-            count += 1.0;
+            items = items.push(item(ui::DOWNLOAD, "Сохранить FLAC", Message::SaveFlac(track.clone())));
+            count += 2.0;
         }
         let public = sharing::public_link(track).is_some();
         let copy_label = if public { "Скопировать ссылку" } else { "Скопировать название…" };
@@ -10774,13 +10860,13 @@ impl App {
         let tint = |color: iced::Color| color.scale_alpha(alpha);
         let mut body = column![container(text("Качество звука").size(16).font(ui::font_medium()).color(tint(ui::c().text))).padding([6, 8])].spacing(2);
         for quality in Quality::ALL {
-            let chosen = quality == self.quality;
+            let chosen = quality == self.playback_quality();
             let mark: Element<'_, Message> = if chosen { ui::icon(ui::CHECK, 20.0, tint(ui::c().accent)) } else { Space::new().width(20).into() };
             let words = column![text(quality.label()).font(ui::font_medium()).color(tint(ui::c().text)), text(quality.about()).size(13).color(tint(ui::c().muted))].spacing(2).width(Length::Fill);
             body = body.push(glow(button(row![words, mark].spacing(12).align_y(Alignment::Center)).width(Length::Fill).padding([8, 8]).style(ui::button_faded(ui::row, alpha)).on_press(Message::QualitySet(quality)), 8.0));
         }
         if let Some(sound) = &self.sound {
-            let suffix = if sound.below(self.quality.code()) { " · ниже выбранного" } else { "" };
+            let suffix = if sound.below(self.playback_quality().code()) { " · ниже выбранного" } else { "" };
             body = body.push(container(text(format!("Сейчас играет: {}{suffix}", sound.label)).size(13).color(tint(ui::c().muted))).padding([4, 8]));
         }
         let line = tint(ui::c().control);
@@ -10788,7 +10874,7 @@ impl App {
         let head = row![text("Эквалайзер").size(16).font(ui::font_medium()).color(ui::c().text.scale_alpha(alpha)).width(Length::Fill), view_switch(Some(eq.enabled))].align_y(Alignment::Center);
         let head = glow(button(head).width(Length::Fill).padding([6, 8]).style(ui::button_faded(ui::row, alpha)).on_press(Message::EqToggle), 8.0);
         if !eq.enabled {
-            return popup_above(body.push(head).into(), x, self.bar_top_y() - 12.0, EQ_POPUP_WIDTH, alpha, live);
+            return popup_above(ui::scroll(body.push(head)).into(), x, self.bar_top_y() - 12.0, EQ_POPUP_WIDTH, alpha, live);
         }
         let presets: Vec<Preset> = (0..equalizer::PRESETS.len()).map(Preset).collect();
         let select = pick_list(presets, Some(Preset(eq.preset)), |preset: Preset| Message::EqPreset(preset.0))
@@ -10798,7 +10884,7 @@ impl App {
             .style(ui::select_faded(alpha))
             .menu_style(ui::select_menu);
         let eq_part = column![head, container(select).padding([0, 8]), self.eq_bands(EQ_POPUP_SLIDER, alpha)].spacing(12);
-        popup_above(body.push(eq_part).into(), x, self.bar_top_y() - 12.0, EQ_POPUP_WIDTH, alpha, live)
+        popup_above(ui::scroll(body.push(eq_part)).into(), x, self.bar_top_y() - 12.0, EQ_POPUP_WIDTH, alpha, live)
     }
 
     /// Верхний край трекбара в окне: под ним отступ окна, в нём строка с названием (в узком
@@ -10855,7 +10941,7 @@ impl App {
                 tools = tools.push(devices);
             }
             // Качество и эквалайзер — одна кнопка, как в оригинале.
-            tools = tools.push(tool(ui::TUNE, self.quality == Quality::Lossless || self.eq.enabled, Message::EqOpen, "Настройки звука"));
+            tools = tools.push(tool(ui::TUNE, matches!(self.playback_quality(), Quality::Lossless | Quality::PreferFlac | Quality::OnlyFlac) || self.eq.enabled, Message::EqOpen, "Настройки звука"));
         }
         if quality && !in_bar {
             if let Some(speed) = self.speed_tool(size) {
@@ -10928,7 +11014,7 @@ impl App {
             }
         }
 
-        let norm_gain = if self.normalize {
+        let norm_gain = if self.normalize && !self.studio.pure {
             track.and_then(|t| t.loudness).map_or(1.0, loudness_gain)
         } else {
             1.0
@@ -11594,7 +11680,7 @@ impl App {
         if let Some(devices) = self.devices_tool(tool_size) {
             tools = tools.push(devices);
         }
-        tools = tools.push(mode(ui::TUNE, self.quality == Quality::Lossless || self.eq.enabled, Message::EqOpen, "Настройки звука"));
+        tools = tools.push(mode(ui::TUNE, matches!(self.playback_quality(), Quality::Lossless | Quality::PreferFlac | Quality::OnlyFlac) || self.eq.enabled, Message::EqOpen, "Настройки звука"));
         if let Some(speed) = self.speed_tool(tool_size) {
             tools = tools.push(speed);
         }
@@ -12000,16 +12086,18 @@ impl App {
                 .into()
             }
             SettingsTab::Sound => {
-                let quality = Quality::ALL.into_iter().fold(row![].spacing(8), |line, quality| line.push(choice(quality.label(), quality == self.quality, Message::QualitySet(quality))));
-                let mut sound = column![title("Качество звука"), quality].spacing(12);
+                let quality = Quality::ALL.into_iter().fold(row![].spacing(8), |line, quality| line.push(choice(quality.label(), quality == self.playback_quality(), Message::QualitySet(quality))));
+                let mut sound = column![title("Качество звука"), quality.wrap().vertical_spacing(8),
+                    text(self.playback_quality().about()).size(13).color(ui::c().muted)].spacing(12);
                 if let Some(playing) = &self.sound {
                     sound = sound.push(text(format!("Сейчас играет: {}", playing.label)).size(13).color(ui::c().muted));
-                    if playing.below(self.quality.code()) {
+                    if playing.below(self.playback_quality().code()) {
                         sound = sound.push(text("Качество текущей записи ниже выбранного.").size(13).color(ui::c().muted));
                     }
                 }
                 column![
                     sound,
+                    self.studio_sound(),
                     self.view_equalizer(),
                     group("Воспроизведение", vec![
                         toggle("Плавные переходы между треками", "Конец трека перетекает в начало следующего — у любых треков: свои, скачанные и без цензуры тоже", Some(self.crossfade), Some(Message::CrossfadeToggle)),
@@ -12027,10 +12115,11 @@ impl App {
             SettingsTab::Downloads => self.view_stored(),
             SettingsTab::Hotkeys => view_hotkeys(),
             SettingsTab::Account => column![
+                self.studio_access(),
                 column![title("Аккаунт"), row![link("Управление аккаунтом", Message::DialogOpen(Dialog::Account)), link("Выйти", Message::DialogOpen(Dialog::Logout))].spacing(8).wrap().vertical_spacing(8)].spacing(12),
                 column![
                     title("О приложении"),
-                    text(format!("ASIS, версия {}", env!("CARGO_PKG_VERSION"))).color(ui::c().muted),
+                    button(text(format!("ASIS, версия {}", env!("CARGO_PKG_VERSION"))).color(ui::c().muted)).style(ui::row).padding([8,2]).on_press(Message::Studio(studio::Action::Tap)),
                     row![link("Что нового", Message::NewsOpen), link("Помощь", Message::OpenLink("https://yandex.ru/support/music/")), link("Условия использования", Message::OpenLink("https://yandex.ru/legal/music_termsofuse/"))].spacing(8).wrap().vertical_spacing(8),
                 ]
                 .spacing(12),
@@ -12429,7 +12518,7 @@ impl App {
                             next.sensitivity = (v / 100.0).clamp(0.2, 2.2);
                             Message::KeyboardSet(next)
                         })
-                        .step(5.0)
+                        .step(5.0_f32)
                         .style(ui::eq_slider(true, 1.0)),
                     ),
                     slider_row(

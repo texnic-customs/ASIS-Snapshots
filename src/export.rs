@@ -94,10 +94,19 @@ pub fn save(track: &Track, quality: &str, token: &str) -> Result<PathBuf, String
 pub fn save_to(track: &Track, quality: &str, token: &str, dir: &Path) -> Result<PathBuf, String> {
     let info = api::file_info(&track.id, quality, token)?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let part = dir.join(format!(".tune-{}.part", std::process::id()));
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let part = dir.join(format!(".asis-{}-{serial}.part", std::process::id()));
     let result = (|| {
         crate::player::save_file(&info, &part)?;
-        let bytes = std::fs::read(&part).map_err(|e| e.to_string())?;
+        let stream = crate::hires::inspect_file(&part, true, true)?;
+        if stream.is_none() && (quality == "flac-only" || crate::hires::flac(&info.codec)) {
+            return Err(crate::hires::NO_FLAC.into());
+        }
+        let bytes = match stream.and_then(|s| s.native) {
+            Some(flac) => flac,
+            None => std::fs::read(&part).map_err(|e| e.to_string())?,
+        };
         let format = Format::of(&bytes, &info.codec);
         let cover = track.cover.as_deref().and_then(|uri| api::cover(uri, "1000x1000"));
         let tags = Tags { title: track.title.clone(), artist: track.artists.clone(), album: track.album_title.clone(), cover };
@@ -341,6 +350,17 @@ mod tests {
 
     fn tags() -> Tags {
         Tags { title: "Трек".into(), artist: "Исполнитель".into(), album: "Альбом".into(), cover: Some(b"\xFF\xD8\xFFjpeg".to_vec()) }
+    }
+
+    #[test]
+    fn verify_tagged_local_flac() {
+        let Some(folder) = std::env::var_os("ASIS_TEST_AUDIO") else { return };
+        let path = std::fs::read_dir(folder).unwrap().flatten().map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))).unwrap();
+        let data = std::fs::read(path).unwrap();
+        let output = flac(&data, &tags()).unwrap();
+        assert_eq!(Format::of(&output, "flac").extension(), "flac");
+        assert!(crate::hires::inspect(std::io::Cursor::new(output), true, false).unwrap().is_some());
     }
 
     #[test]

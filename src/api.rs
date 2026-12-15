@@ -215,7 +215,7 @@ pub struct Sound {
 impl Sound {
     /// Яндекс дал хуже, чем просили.
     pub fn below(&self, asked: &str) -> bool {
-        if asked == "lossless" && self.lossy {
+        if (asked == "lossless" || crate::hires::requested(asked)) && self.lossy {
             return true;
         }
         let rank = |quality: &str| ["lq", "nq", "hq", "lossless"].iter().position(|known| *known == quality);
@@ -4691,14 +4691,33 @@ fn sign(data: &str) -> String {
 }
 
 pub fn file_info(track_id: &str, quality: &str, token: &str) -> Result<FileInfo, String> {
-    // Без цензуры: файл из списка FckCensor вместо файла Яндекса. Формат узнаётся по самому
-    // файлу: в списке бывают и m4a под видом mp3.
-    if let Some((url, codec)) = crate::uncensor::file(track_id).filter(|_| quality != "smart_preview") {
-        return Ok(FileInfo { url, key: None, quality: actual_quality(&codec, ""), codec, bitrate: 0 });
+    let alt = crate::uncensor::file(track_id).filter(|_| quality != "smart_preview")
+        .map(|(url, codec)| FileInfo { url, key: None, quality: actual_quality(&codec, ""), codec, bitrate: 0 });
+    if !crate::hires::requested(quality) {
+        return alt.map_or_else(|| yandex_info(track_id, quality, token, false), Ok);
     }
+    // Synthetic IDs stay local. Explicitly selected lossless modes can prefer
+    // the artist's original to a lossy replacement.
+    if alt.as_ref().is_some_and(|i| crate::hires::flac(&i.codec)) ||
+        crate::uncensor::is_synthetic_track_id(track_id) {
+        return alt.ok_or_else(|| crate::hires::NO_FLAC.to_string());
+    }
+    let requested = yandex_info(track_id, "lossless", token, true)
+        .or_else(|_| yandex_info(track_id, "lossless", token, false));
+    if let Ok(info) = &requested {
+        if crate::hires::flac(&info.codec) { return requested; }
+    }
+    if quality == "flac-only" {
+        return alt.ok_or_else(|| crate::hires::NO_FLAC.to_string());
+    }
+    if let Some(alternate) = alt { return Ok(alternate); }
+    requested
+}
+
+fn yandex_info(track_id: &str, quality: &str, token: &str, only_flac: bool) -> Result<FileInfo, String> {
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs().to_string();
     // HE-AAC просим только в MP4: его кадры декодирует декодер Windows (см. `heaac`).
-    let codecs: Vec<&str> = CODECS.iter().copied().filter(|codec| *codec != "he-aac").collect();
+    let codecs: Vec<&str> = CODECS.iter().copied().filter(|codec| *codec != "he-aac" && (!only_flac || crate::hires::flac(codec))).collect();
     let signature = sign(&format!("{ts}{track_id}{quality}{}{TRANSPORT}", codecs.concat()));
     let codecs = codecs.join(",");
     let v = get(

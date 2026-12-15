@@ -120,7 +120,7 @@ pub fn download(track: &Track, quality: &str, token: &str) -> Result<Saved, Stri
     let audio_duration_ms = crate::uncensor::canonical_audio_duration_ms(&refreshed.id)
         .or_else(|| Some(refreshed.duration.as_millis() as u64).filter(|&d| d > 0));
     let info = api::file_info(&refreshed.id, quality, token)?;
-    let saved = Saved {
+    let mut saved = Saved {
         track: Track { batch: None, ..refreshed.clone() },
         codec: info.codec.clone(),
         bitrate: info.bitrate,
@@ -138,6 +138,17 @@ pub fn download(track: &Track, quality: &str, token: &str) -> Result<Saved, Stri
             return Err(e);
         }
     };
+    match crate::hires::inspect_file(&part, true, false) {
+        Ok(Some(stream)) => {
+            saved.codec = stream.codec.into();
+            saved.quality = "lossless".into();
+        }
+        Ok(None) if quality != "flac-only" && !crate::hires::flac(&info.codec) => {}
+        problem => {
+            let _ = fs::remove_file(&part);
+            return Err(problem.err().unwrap_or_else(|| crate::hires::NO_FLAC.into()));
+        }
+    }
     fs::rename(&part, saved.path()).map_err(|_| "Не удалось сохранить файл трека".to_string())?;
     if let Some(picture) = refreshed.cover.as_deref().and_then(|uri| api::cover(uri, COVER_SIZE)) {
         let _ = fs::write(cover_path(&refreshed.id), picture);

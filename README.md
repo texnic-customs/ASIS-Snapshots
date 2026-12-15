@@ -1,4 +1,4 @@
-# ASIS 1.1.6 для Windows x64
+# ASIS 1.1.7 для Windows x64
 
 ASIS использует аккаунт Яндекс Музыки для поиска, «Моей волны», коллекции и воспроизведения. Это независимый клиент для Windows на Rust с интерфейсом iced. Доступность музыки зависит от аккаунта и условий сервиса.
 
@@ -6,7 +6,7 @@ ASIS использует аккаунт Яндекс Музыки для пои
 
 ## Запуск
 
-В выпуске с Windows-клиентом выберите `ASIS-1.1.6-Windows-x64.exe`. Сохраните его в отдельной папке, куда у вашего пользователя есть право записи. Запустите файл и войдите в свой аккаунт. Для окна входа нужен [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
+В выпуске с Windows-клиентом выберите `ASIS-1.1.7-Windows-x64.exe`. Сохраните его в отдельной папке, куда у вашего пользователя есть право записи. Запустите файл и войдите в свой аккаунт. Для окна входа нужен [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/).
 
 Если у текста песни есть таймкоды, подсветка следует им. Для обычного текста нажмите **По ритму**. ASIS оценивает начало строк по длительности трека, слогам, пунктуации и доступным данным о темпе. Кнопки **−** и **+** сдвигают подсветку на полсекунды. **Отключить** возвращает обычный текст. Это приблизительная разметка, она может расходиться с вокалом.
 
@@ -27,9 +27,9 @@ ASIS использует аккаунт Яндекс Музыки для пои
 cargo build --release --locked
 ```
 
-При стандартном каталоге сборки бинарный файл появится в `target\release\asis-windows.exe`. Для публикации под именем выпуска его можно скопировать в ту же папку под именем `ASIS-1.1.6-Windows-x64.exe`. Установщик NSIS для этого не требуется.
+При стандартном каталоге сборки бинарный файл появится в `target\release\asis-windows.exe`. Для публикации под именем выпуска его можно скопировать в ту же папку под именем `ASIS-1.1.7-Windows-x64.exe`. Установщик NSIS для этого не требуется.
 
-Для сборки 1.1.6 использовано окружение Rust 1.100.1, MSVC 14.51 и Windows SDK 10.0.26100.0. Чтобы повторить параметры оптимизации этой сборки, перед командой [cargo build](https://doc.rust-lang.org/cargo/commands/cargo-build.html) задайте в открытой сессии PowerShell следующие переменные.
+Для сборки 1.1.7 использовано окружение Rust 1.100.1, MSVC 14.51 и Windows SDK 10.0.26100.0. Чтобы повторить параметры оптимизации этой сборки, перед командой [cargo build](https://doc.rust-lang.org/cargo/commands/cargo-build.html) задайте в открытой сессии PowerShell следующие переменные.
 
 ```powershell
 $env:CARGO_PROFILE_RELEASE_LTO = "false"
@@ -52,7 +52,7 @@ cargo test --release --locked rhythm::tests
 
 ## Происхождение и лицензии
 
-В основе Windows-клиента лежит [Tune Native](https://github.com/tune-music/tune-native/tree/d6fa142094bd2d2427c54517028ec6fead46ceda) от участников Tune. Базовая ревизия `d6fa142094bd2d2427c54517028ec6fead46ceda`. Участники ASIS адаптировали клиент 15 декабря 2026 года. Изменения включают собственное оформление, профиль Windows, проверку возврата после входа, выбор волн, текст «По ритму» и обновления с GitHub. Исходный проект и ASIS независимы от Яндекса.
+В основе Windows-клиента лежит [Tune Native](https://github.com/tune-music/tune-native/tree/d6fa142094bd2d2427c54517028ec6fead46ceda) от участников Tune. Базовая ревизия `d6fa142094bd2d2427c54517028ec6fead46ceda`. Участники ASIS адаптировали клиент 15 декабря 2026 года. Изменения включают собственное оформление, профиль Windows, проверку возврата после входа, выбор волн, текст «По ритму», редактор слов, выбор и экспорт FLAC и обновления с GitHub. Исходный проект и ASIS независимы от Яндекса.
 
 - Код распространяется по [GNU GPL версии 3](LICENSE) с идентификатором `GPL-3.0-only`.
 - В [assets/fonts](assets/fonts) находятся производные шрифты Resonant. Действуют лицензии SIL Open Font License 1.1 для [Onest](assets/fonts/Onest-OFL.txt) и [Unbounded](assets/fonts/Unbounded-OFL.txt).
@@ -72,6 +72,7 @@ cargo test --release --locked rhythm::tests
 | [iced](https://crates.io/crates/iced/0.14.0) | 0.14.0 | MIT |
 | [image](https://crates.io/crates/image/0.25.10) | 0.25.10 | MIT OR Apache-2.0 |
 | [raw-window-handle](https://crates.io/crates/raw-window-handle/0.6.2) | 0.6.2 | MIT OR Apache-2.0 OR Zlib |
+| [ring](https://crates.io/crates/ring/0.17.14) | 0.17.14 | Apache-2.0 AND ISC |
 | [rodio](https://crates.io/crates/rodio/0.23.0) | 0.23.0 | MIT OR Apache-2.0 |
 | [serde_json](https://crates.io/crates/serde_json/1.0.154) | 1.0.154 | MIT OR Apache-2.0 |
 | [sha2](https://crates.io/crates/sha2/0.11.1) | 0.11.1 | MIT OR Apache-2.0 |

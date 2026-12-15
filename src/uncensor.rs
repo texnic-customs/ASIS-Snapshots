@@ -273,7 +273,11 @@ pub fn file(id: &str) -> Option<(String, String)> {
         let codec = mine["audio"]["codec"].as_str().unwrap_or("mp3");
         return Some((format!("{LOCAL}{path}"), codec.to_string()));
     }
-    auto_file(id).map(|url| (url, "mp3".to_string()))
+    auto_file(id).map(|url| {
+        let lower = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+        let codec = if lower.ends_with(".flac") { "flac" } else if lower.ends_with(".m4a") { "aac-mp4" } else { "mp3" };
+        (url, codec.to_string())
+    })
 }
 
 /// Ссылка на аудиофайл трека из списка.
