@@ -215,6 +215,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var trackChipsJob: Job? = null
     private val trackChipsCache = mutableMapOf<String, List<TrackFilter>>()
     private var filterField: EditText? = null
+    private var genreSearch: GenreSearch? = null
     private var filterBar: View? = null
     private var filterLauncher: View? = null
     private var selecting = false
@@ -1089,6 +1090,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         trackChipsKey = null
         selectedTrackChip = current.chipId
         filterField = null
+        genreSearch = null
         filterBar = null
         filterLauncher = null
         selecting = false
@@ -1200,6 +1202,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 if (current.screen in TONE_CHROME_SCREENS) detailToolbar = bar
                 if (homeStage == null) content.addView(bar, ui.full(56))
             }
+        }
+        if (current.screen == Screen.STATIONS) {
+            content.isFocusableInTouchMode = true
+            content.requestFocus()
+            content.addView(genreSearchBar(current), ui.full(48).apply {
+                setMargins(ui.dp(16), ui.dp(3), ui.dp(16), ui.dp(8))
+            })
         }
         if (current.screen == Screen.SETTINGS) {
             val body = ui.column().apply { setPadding(0, 0, 0, ui.dp(20)) }
@@ -2026,9 +2035,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
             Screen.CONCERTS -> loadConcerts()
             Screen.WAVE_ROOMS -> loadRooms()
             Screen.STATIONS -> loadRows {
-                store.online { stations() }.flatMap { shelf ->
-                    listOf(heading(shelf.title)) + waveGridRows(shelf.cards)
-                }
+                val index = GenreSearch(store.online { stations() })
+                genreSearch = index
+                stationRows(index)
             }
             Screen.KIDS -> loadKids()
             Screen.STATS -> stats()
@@ -4223,6 +4232,61 @@ class MainActivity : ComponentActivity(), Player.Listener {
         return chip
     }
 
+    private fun stationRows(index: GenreSearch): List<Row> {
+        val shelves = index.filter(trackFilter)
+        if (shelves.isEmpty()) return listOf(Row.Layout {
+            if (trackFilter.isBlank()) ui.pagePlaceholder(Symbol.WAVE, "Пока нет подборок", "Потяните вниз, чтобы обновить список.")
+            else ui.pagePlaceholder(Symbol.SEARCH, "Жанр не найден", "Попробуйте другое название или очистите поиск.")
+        })
+        return shelves.flatMap { listOf(heading(it.title)) + waveGridRows(it.cards) }
+    }
+
+    private fun genreSearchBar(page: Route): View {
+        val field = EditText(this).apply {
+            hint = "Поиск по жанрам"
+            typeface = ui.regular
+            textSize = 16f
+            setTextColor(ui.palette.text)
+            setHintTextColor(ui.palette.muted)
+            background = null
+            setSingleLine()
+            setPadding(0, 0, 0, 0)
+            filters = arrayOf(android.text.InputFilter.LengthFilter(120))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            setText(trackFilter)
+            setSelection(length())
+            setOnEditorActionListener { _, action, event ->
+                if (action == EditorInfo.IME_ACTION_SEARCH || event?.keyCode == KeyEvent.KEYCODE_ENTER) {
+                    hideKeyboard()
+                    true
+                } else false
+            }
+        }
+        filterField = field
+        val clear = ui.icon(Symbol.CLOSE, "Очистить поиск по жанрам", ui.palette.muted) {
+            field.text.clear()
+            field.requestFocus()
+        }.apply {
+            iconSize = 18
+            visibility = if (trackFilter.isEmpty()) View.INVISIBLE else View.VISIBLE
+        }
+        field.doAfterTextChanged {
+            if (route !== page || filterField !== field) return@doAfterTextChanged
+            trackFilter = it?.toString().orEmpty()
+            clear.visibility = if (trackFilter.isEmpty()) View.INVISIBLE else View.VISIBLE
+            restorePosition = null
+            genreSearch?.let { index -> rows(stationRows(index)) }
+        }
+        return ui.row().apply {
+            background = ui.shape(ui.palette.lifted, 14)
+            addView(IconView(this@MainActivity, Symbol.SEARCH, ui.palette.muted).apply { iconSize = 20 },
+                LinearLayout.LayoutParams(ui.dp(46), ui.dp(48)))
+            addView(field, LinearLayout.LayoutParams(0, -1, 1f))
+            addView(clear)
+        }
+    }
+
     private fun waveGridRows(cards: List<Card>) = cards.chunked(2).map { pair ->
         Row.Layout {
             ui.row().apply {
@@ -4250,6 +4314,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         addView(label, LinearLayout.LayoutParams(0, ui.dp(40), 1f))
                         setOnClickListener {
                             val now = QueueItems.context(controller?.currentMediaItem)
+                            if (route.screen == Screen.STATIONS) hideKeyboard()
                             if (card.matchesStation(now)) { cancelWaveRequest(); toggle() } else openCard(card)
                         }
                     }
