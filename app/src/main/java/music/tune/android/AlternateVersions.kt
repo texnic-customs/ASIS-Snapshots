@@ -53,6 +53,10 @@ internal class AlternateVersions(
 
     fun hasFckLoaded(): Boolean = fckCatalog != null
     fun hasCatalogLoaded(): Boolean = tuneCatalog != null
+    fun activeCounts(): Triple<Int,Int,Int> {
+        val list=active()
+        return Triple(list?.audio?.size ?: 0, list?.tracks?.size ?: 0, list?.albums?.size ?: 0)
+    }
     fun hasDiskCachesLoaded(): Boolean = fckDiskLoaded && tuneDiskLoaded
     fun catalogSignature(): String = buildString {
         if (enabled()) append(fckCatalog?.signature.orEmpty())

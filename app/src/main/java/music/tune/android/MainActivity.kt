@@ -155,6 +155,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
     internal val playbackMotion by lazy { PlaybackMotion(this) }
     internal var controller: MediaController? = null
         private set
+    internal var referencePlayer: androidx.media3.exoplayer.ExoPlayer? = null
+    internal var sqPreparing: Job? = null
+    internal fun hqController(): androidx.media3.common.Player? = referencePlayer ?: controller
+    private val versionTaps = VersionTaps()
+    internal val sqZip = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null && store.localRole() != null) importSqZip(uri)
+    }
     private var controllerFuture: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
     private var pendingPlayback: (() -> Unit)? = null
     private var tab = Tab.HOME
@@ -256,6 +263,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var fileExportJob: Job? = null
     private var exportExtension: String? = null
     private var exportOwner: String? = null
+    private var explicitFlac = false
     private var exportPlaylistText: String? = null
     private var mediaPickerPlaylist: Card? = null
     private var coverPickerTarget: ReplacementTarget? = null
@@ -380,6 +388,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         } finally { dialog?.dismiss() }
     }
 
+    internal fun editLyrics(track: Track, fromPlayer: Boolean = false) {
+        openLyricEditor(track, fromPlayer) { playerPanel?.refreshLyrics(track) }
+    }
+
     internal fun chooseLyrics(track: Track) {
         documentTrack = track
         importLyrics.launch(arrayOf("*/*"))
@@ -422,12 +434,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val uri = result.data?.data
         val format = exportExtension
         val owner = exportOwner
+        val wasExplicitFlac = explicitFlac
+        explicitFlac = false
         if (result.resultCode == Activity.RESULT_OK && uri != null && track != null) action {
             if (format == null) throw MusicError("Выберите формат заново")
             if (owner == null || owner != userId) throw MusicError("Аккаунт изменился")
-            store.files.export(track, uri, format)
+            store.files.export(track, uri, format, preparedFlacOnly = wasExplicitFlac)
             toast("Файл сохранён · " + format.uppercase(Locale.ROOT))
-        }
+        } else if (wasExplicitFlac) store.files.cancelFlacExport()
         exportExtension = null
         exportOwner = null
     }
@@ -521,6 +535,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         searchFilter = savedInstanceState?.getInt("searchFilter")?.takeIf { it in FILTERS.indices } ?: 0
         exportExtension = savedInstanceState?.getString("exportExtension")
         exportOwner = savedInstanceState?.getString("exportOwner")
+        explicitFlac = savedInstanceState?.getBoolean("explicitFlac") == true
         documentTrack = savedInstanceState?.getString("document")?.let { optional { Track.parse(org.json.JSONObject(it)) } }
         audioOwner = savedInstanceState?.getString("audioOwner")
         mediaPickerPlaylist = savedInstanceState?.getString("mediaPickerPlaylist")?.let { optional { Card.fromCache(org.json.JSONObject(it)) } }
@@ -704,6 +719,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         outState.putInt("searchFilter", searchFilter)
         outState.putString("exportExtension", exportExtension)
         outState.putString("exportOwner", exportOwner)
+        outState.putBoolean("explicitFlac", explicitFlac)
         outState.putString("document", documentTrack?.stored()?.toString())
         outState.putString("audioOwner", audioOwner)
         outState.putString("mediaPickerPlaylist", mediaPickerPlaylist?.cached()?.toString())
@@ -5048,6 +5064,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (!track.unavailable || ext != null || store.files.has(track)) {
             val label = if (ext == null) "Скачать файлом" else "Скачать файлом · " + ext.uppercase(Locale.ROOT)
             item(label, Symbol.FILE) { downloadFile(track) }
+            if (!track.isPodcastEpisode) item("Сохранить .flac", Symbol.DOWNLOAD_CIRCLE) { downloadFile(track, true) }
         }
         if (anchor != null && (controller?.mediaItemCount ?: 0) > 0) {
             item("Играть следующим", Symbol.QUEUE_NEXT) { enqueue(track, next = true) }
@@ -5092,6 +5109,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
         }
         item("Поделиться", Symbol.SHARE) { shareTrack(track) }
+        item(if (store.hasOwnLyrics(track)) "Изменить свой текст" else "Вставить текст", Symbol.LYRICS) { editLyrics(track) }
         item("Добавить текст из LRC или TXT", Symbol.LYRICS) { chooseLyrics(track) }
         geniusSearchUrl(track)?.takeUnless { store.offline }?.let { url ->
             item("Найти текст на Genius", Symbol.LYRICS) { browser(url) }
@@ -5304,7 +5322,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
-    private fun downloadFile(track: Track) {
+    private fun downloadFile(track: Track, flacOnly: Boolean = false) {
         if (fileExportJob?.isActive == true || documentTrack != null) {
             toast("Дождитесь сохранения предыдущего файла")
             return
@@ -5312,6 +5330,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val uid = userId ?: return
         fileExportJob = action {
             val files = store.files
+            if (flacOnly) {
+                toast("Проверяю запись FLAC…")
+                files.prepareFlacExport(track)
+                lifecycle.withResumed {
+                    if (userId == uid && documentTrack == null) export(track, "flac", true)
+                    else store.files.cancelFlacExport()
+                }
+                return@action
+            }
             suspend fun format() = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { files.extension(track) }
             if (format() == null) {
                 if (userId != uid) return@action
@@ -5330,7 +5357,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
-    private fun export(track: Track, ext: String) {
+    private fun export(track: Track, ext: String, prepared: Boolean = false) {
+        explicitFlac = prepared
         exportOwner = userId
         exportExtension = ext
         documentTrack = track
@@ -5519,6 +5547,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
             add(settingsGroupView("Качество звука", "Максимум запрашивает Lossless, если запись доступна в этом формате. Для замен и личных треков сохраняется качество исходного файла. В мобильной сети расход трафика может вырасти.") {
                 settingsPicker("При прослушивании", store.streamQuality, qualities) { store.streamQuality = it; settings(loadAi = false, force = true) }
                 settingsPicker("При скачивании", store.downloadQuality, qualities) { store.downloadQuality = it; settings(loadAi = false, force = true) }
+                settingsPicker("Моя волна", store.waveFormatMode, waveFormatModes) {
+                    store.waveFormatMode = it
+                    settings(loadAi = false, force = true)
+                }
+                line("Мои FLAC", icon = Symbol.NOTE, chevron = true) { showDownloadAudit() }
             })
             add(settingsGroupView("Загрузки",
                 "В сотовой сети загрузки ждут Wi-Fi, если включён этот режим. Отдельный плейлист можно скачивать автоматически из его меню.") {
@@ -5555,8 +5588,25 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 line("Что нового", chevron = true) { push(Screen.CHANGES) }
                 if (AppUpdates.configured) line("Проверить обновления") { checkForUpdates(manual = true) }
                 line("Журнал ошибок", chevron = true) { push(Screen.ERROR_LOG) }
-                line("ASIS", BuildConfig.VERSION_NAME)
+                line("ASIS", BuildConfig.VERSION_NAME) {
+                    if (versionTaps.hit(android.os.SystemClock.elapsedRealtime())) {
+                        promptLocalAccess { settings(loadAi = false, force = true) }
+                    }
+                }
             })
+            store.localRole()?.let { role ->
+                add(settingsGroupView("HQ Audio") {
+                    line("Настройка сцены", icon = Symbol.SPEAKER, chevron = true) { showHqAudio() }
+                    line("Эталонные записи SQ", icon = Symbol.NOTE, chevron = true) { showSqReferences() }
+                    if (role == LocalRole.ADMIN) line("Администратор", icon = Symbol.GEAR, chevron = true) {
+                        showAdminTools { settings(loadAi = false, force = true) }
+                    }
+                    line("Заблокировать раздел", icon = Symbol.LOCK) {
+                        store.lockLocalAccess()
+                        settings(loadAi = false, force = true)
+                    }
+                })
+            }
             add(settingsGroupView {
                 line("Выйти из аккаунта", color = destructive) {
                     confirm("Выйти из аккаунта?", "Выйти") {
@@ -5630,6 +5680,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun changes() {
         rows(listOf(
             heading("ASIS ${BuildConfig.VERSION_NAME}"),
+            heading("Свой текст песни"),
+            note("Если слова не нашлись, нажмите «Вставить текст». Проверьте черновик и сохраните. Кнопка «Изменить» откроет вашу версию, а «Убрать свой текст» в меню трека вернёт автоматический поиск."),
+            heading("Моя волна"),
+            note("В настройках «Моей волны» появился выбор качества. В режиме «Только FLAC» неподходящие записи пропускаются."),
+            heading("Формат записи"),
+            note("В плеере можно посмотреть формат текущего источника. В разделе качества звука можно проверить скачанные треки. Пункт «Сохранить .flac» сохраняет доступные для экспорта записи без перекодирования."),
+            heading("Ранее"),
             note("При первом запуске выбран розовый «Неон». Если вы уже настроили цвет, он сохранится."),
             heading("Коллекция и поиск"),
             note("В «Понравившихся» видны чужие плейлисты, которые вы отметили сердцем. Свои собраны отдельно. Искать треки можно в списках артиста и в альбомах."),
@@ -5785,6 +5842,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
+    internal fun adminClearLog() { if (store.localRole() == LocalRole.ADMIN) errorLog.clear() }
+    internal fun adminOpenLog() { if (store.localRole() == LocalRole.ADMIN) push(Screen.ERROR_LOG) }
+    internal fun adminCheckUpdates() { if (store.localRole() == LocalRole.ADMIN) checkForUpdates(manual=true) }
     private fun errorLogRows() {
         rows(if (errorLog.isEmpty()) listOf(note("Ошибок пока нет")) else listOf(
             shortcut(Symbol.SHARE, "Скопировать журнал") {
@@ -6393,6 +6453,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     override fun onStop() {
+        referencePlayer?.pause()
         playbackMotion.stop()
         videoPanel?.pause()
         super.onStop()
@@ -6507,6 +6568,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     override fun onDestroy() {
+        if (explicitFlac && !isChangingConfigurations) store.files.cancelFlacExport()
+        referencePlayer?.release()
+        referencePlayer = null
         updatePrompt?.dismiss()
         updatePrompt = null
         toastHide?.let { if (::root.isInitialized) root.removeCallbacks(it) }

@@ -1,0 +1,169 @@
+package music.tune.android
+
+import android.graphics.Color
+import android.text.Editable
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.View
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+internal val waveFormatModes = listOf("any" to "Любое качество", "prefer" to "Предпочитать FLAC", "strict" to "Только FLAC")
+internal var MusicStore.waveFormatMode: String
+    get() = preferences.getString("waveFlac","any")?.takeIf { id -> waveFormatModes.any { it.first == id } } ?: "any"
+    set(value) { if (waveFormatMode != value) preferences.edit().putString("waveFlac",value).apply() }
+
+// Fixed header and scrolling content on both cover and unfolded screens.
+internal class ToolPanel(val host: MainActivity, name: String, val onClose: () -> Unit = {}) {
+    val ui=host.ui
+    val shell=ui.column()
+    val sheet=host.bottomSheet(shell,scrollContent=false)
+    val list=ui.column().apply { setPadding(ui.dp(18),0,ui.dp(18),ui.dp(24)) }
+    val scroll=ScrollView(host).apply { addView(list) }
+    init {
+        shell.addView(ui.row().apply {
+            setPadding(ui.dp(18),0,ui.dp(8),0)
+            addView(ui.line(name,21,bold=true).apply { typeface=ui.display },ui.weight())
+            addView(ui.icon(Symbol.CLOSE,"Закрыть"){ sheet.dismiss() })
+        },ui.full(58))
+        shell.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
+        sheet.setOnDismissListener { onClose() }
+    }
+    fun show() {
+        sheet.show()
+        sheet.window?.setLayout(minOf(host.resources.displayMetrics.widthPixels,ui.dp(650)),
+            minOf(ui.dp(790),(host.resources.displayMetrics.heightPixels*.86f).toInt()))
+    }
+    fun note(value:String) = ui.text(value,14,ui.palette.muted).apply {
+        setLineSpacing(ui.dp(2).toFloat(),1f)
+        setPadding(0,ui.dp(6),0,ui.dp(10))
+        list.addView(this,ui.full())
+    }
+    fun section(value:String) {
+        list.addView(ui.text(value,17,ui.palette.accentText,true).apply {
+            setPadding(0,ui.dp(16),0,ui.dp(6))
+        },ui.full())
+    }
+    fun row(name:String,subtitle:String="",icon:Symbol=Symbol.CHEVRON_RIGHT,click:()->Unit) =
+        ui.row().apply {
+            minimumHeight=ui.dp(56)
+            setPadding(ui.dp(14),ui.dp(10),ui.dp(12),ui.dp(10))
+            isFocusable=true
+            background=ui.touch(ui.palette.lifted,12)
+            addView(ui.column().apply {
+                addView(ui.text(name,15,bold=true),ui.full())
+                if (subtitle.isNotBlank()) addView(ui.text(subtitle,12,ui.palette.muted).apply {
+                    setPadding(0,ui.dp(4),ui.dp(6),0)
+                },ui.full())
+            },ui.weight())
+            addView(IconView(host,icon,ui.palette.accentText),LinearLayout.LayoutParams(ui.dp(22),ui.dp(22)))
+            setOnClickListener { click() }
+            list.addView(this,ui.full().apply { topMargin=ui.dp(6) })
+        }
+}
+
+internal fun MainActivity.showRecordingDetails(track:Track) {
+    val info=store.files.playingFormat(track.id) ?: "Формат ещё не определён"
+    val sheet=ui.column().apply { setPadding(ui.dp(20),ui.dp(20),ui.dp(20),ui.dp(25)) }
+    val dlg=bottomSheet(sheet)
+    sheet.addView(ui.text("Формат записи",22,bold=true))
+    sheet.addView(ui.text(info,17,ui.palette.accentText,true).apply { setPadding(0,ui.dp(14),0,ui.dp(8)) })
+    sheet.addView(ui.text(track.artistText+" · "+track.title,15))
+    val explanation = if (info.endsWith("по данным сервиса")) "Звёздочка означает, что формат сообщил сервис. Сам файл не проверялся. "
+        else "Характеристики источника. "
+    sheet.addView(ui.text(explanation+"Телефон и подключённое устройство могут изменить сигнал при выводе.",13,ui.palette.muted).apply {
+        setPadding(0,ui.dp(10),0,ui.dp(16))
+    })
+    sheet.addView(ui.button("Готово",true){dlg.dismiss()},ui.full())
+    dlg.show()
+    dlg.window?.setLayout(minOf(resources.displayMetrics.widthPixels,ui.dp(530)),-2)
+}
+
+internal fun MainActivity.showDownloadAudit() {
+    val uid=store.profile.value?.uid ?: return
+    var task: Job?=null
+    var typing: Job?=null
+    val panel=ToolPanel(this,"Мои FLAC") { task?.cancel(); typing?.cancel() }
+    val progress=panel.note("Проверяю форматы скачанных записей на устройстве…")
+    panel.show()
+    task=action(onError={ progress.text=it }) {
+        val all=store.files.inspectDownloads()
+        if (!panel.sheet.isShowing || store.profile.value?.uid != uid) return@action
+        if (all.isEmpty()) {
+            progress.text="В ASIS пока нет скачанных песен. Скачайте музыку для офлайн-прослушивания и вернитесь сюда."
+            return@action
+        }
+        val flac=all.filter { it.second?.flac == true }
+        progress.text="Подтверждено FLAC · "+flac.size+" из "+all.size+"\n"+
+            all.groupingBy { it.second?.codec ?: "Не определено" }.eachCount().entries.joinToString("     ") { it.key+" "+it.value }
+        val filter=ui.row()
+        panel.list.addView(filter,ui.full(44))
+        val query=EditText(this).apply {
+            hint="Название или исполнитель"
+            setHintTextColor(ui.palette.muted)
+            setTextColor(ui.palette.text)
+            setSingleLine()
+            textSize=15f
+            setPadding(ui.dp(14),0,ui.dp(14),0)
+            background=ui.shape(ui.palette.lifted,12)
+        }
+        panel.list.addView(query,ui.full(46).apply { topMargin=ui.dp(10) })
+        val rows=ui.column()
+        panel.list.addView(rows,ui.full())
+        var only=true
+        fun render() {
+            val text=query.text.toString().trim()
+            val items=(if (only) flac else all).filter { (it.first.artistText+" "+it.first.title).contains(text,true) }
+            val tracks=items.map { it.first }
+            filter.removeAllViews()
+            listOf(true to "FLAC",false to "Все загрузки").forEach { (mode,label) ->
+                filter.addView(ui.chip(label,only==mode){ only=mode;render() }.apply { setPadding(0,0,0,0) },
+                    ui.weight().apply { height=ui.dp(40);marginEnd=ui.dp(4) })
+            }
+            rows.removeAllViews()
+            if (items.isEmpty()) rows.addView(ui.text(if (text.isBlank()) "Загрузок в формате FLAC пока нет" else "Ничего не найдено",14,ui.palette.muted)
+                .apply { setPadding(0,ui.dp(24),0,ui.dp(18)); gravity=Gravity.CENTER })
+            fun page(offset:Int) {
+                val end=minOf(offset+40,items.size)
+                for (i in offset until end) {
+                    val (track,details)=items[i]
+                    rows.addView(ui.column().apply {
+                        background=ui.touch()
+                        setPadding(ui.dp(4),ui.dp(12),ui.dp(4),ui.dp(12))
+                        addView(ui.line(track.title,16,bold=true))
+                        addView(ui.line(track.artistText,13,ui.palette.muted))
+                        addView(ui.text(details?.label ?: "Не определено",12,
+                            if(details?.flac==true) ui.palette.accentText else ui.palette.muted))
+                        setOnClickListener {
+                            if(store.profile.value?.uid != uid) return@setOnClickListener
+                            panel.sheet.dismiss()
+                            if(only) playTracks(tracks,i,PlayContext("local-flac",name="Мои FLAC"),false)
+                            else trackMenu(track)
+                        }
+                        setOnLongClickListener { trackMenu(track);true }
+                    },ui.full())
+                    rows.addView(ui.divider(),ui.full(1))
+                }
+                if (end<items.size) rows.addView(ui.button("Показать ещё") {
+                    rows.removeViewAt(rows.childCount-1)
+                    page(end)
+                },ui.full())
+            }
+            page(0)
+        }
+        query.addTextChangedListener(object: TextWatcher {
+            override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int) {}
+            override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                typing?.cancel()
+                typing=lifecycleScope.launch { delay(150);render() }
+            }
+        })
+        render()
+    }
+}

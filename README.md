@@ -2,13 +2,13 @@
   <a href="docs/asis.svg"><img src="docs/asis.png" width="116" alt="Знак ASIS"></a>
   <h1>ASIS</h1>
   <p><strong>Своя версия музыки. Одна очередь для любимых треков и личных записей.</strong></p>
-  <p>1.1.6 &nbsp;·&nbsp; Сборка 117 &nbsp;·&nbsp; 15.12.2026 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Kotlin &nbsp;·&nbsp; Media3</p>
+  <p>1.1.7 &nbsp;·&nbsp; Сборка 119 &nbsp;·&nbsp; 15.12.2026 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Kotlin &nbsp;·&nbsp; Media3</p>
   <p><a href="https://github.com/texnic-customs/ASIS">Канал обновлений</a> &nbsp;·&nbsp; <a href="https://github.com/texnic-customs/ASIS/blob/main/docs/guide.pdf">Руководство</a> &nbsp;·&nbsp; <a href="PRIVACY.md">Приватность</a> &nbsp;·&nbsp; <a href="LICENSE">GPLv3</a></p>
 </div>
 
 ASIS объединяет «Мою волну» Яндекс Музыки, личные аудиофайлы и альтернативные версии треков. Это неофициальный Android-клиент на основе Tune. Он работает самостоятельно, без изменения официального приложения, отдельного патчера или домашнего сервера.
 
-[Исходники 1.1.6](https://github.com/texnic-customs/ASIS-Snapshots/tree/android-v1.1.6-mini) соответствуют [выпуску для Android](https://github.com/texnic-customs/ASIS/releases/tag/v1.1.6). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
+[Исходники 1.1.7](https://github.com/texnic-customs/ASIS-Snapshots/tree/v1.1.7) соответствуют [выпуску для Android](https://github.com/texnic-customs/ASIS/releases/tag/v1.1.7). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
 
 <p align="center">
   <a href="https://github.com/texnic-customs/ASIS#screenshots"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/home.jpg" width="32%" alt="Моя волна на Samsung Galaxy S23 Ultra"></a>
@@ -31,6 +31,8 @@ ASIS объединяет «Мою волну» Яндекс Музыки, ли�
 
 <a id="controls"></a>
 ## Управление
+
+Если у песни нет слов, нажмите «Вставить текст», проверьте черновик и сохраните. «Изменить» открывает исходный текст вместе с разметкой LRC. В настройках волны доступен выбор FLAC, а в меню трека можно сохранить доступный FLAC отдельным файлом.
 
 Войдите в свой аккаунт Яндекса. Доступ к каталогу и формат звука зависят от аккаунта и подписки. Нажмите круглую кнопку на главной, чтобы запустить «Мою волну».
 

@@ -6,6 +6,19 @@ import org.json.JSONObject
 
 private val formatName = Regex("[a-z0-9._-]{1,40}")
 
+/** Display a remote codec as a provider hint, never as measured FLAC. */
+internal fun streamLabel(codec: String?): String? {
+    val name = when (codec) {
+        "flac", "flac-mp4" -> "FLAC"
+        "alac", "alac-mp4" -> "ALAC"
+        "mp3" -> "MP3"
+        "aac", "aac-mp4" -> "AAC"
+        "he-aac", "he-aac-mp4" -> "HE-AAC"
+        else -> return null
+    }
+    return "$name · по данным сервиса"
+}
+
 /** Missing codec information is unknown, not an indication of MP3 or FLAC. */
 internal fun parseOriginalAudio(info: JSONObject): Stream {
     val urls = (listOf(info.opt("url")) + info.arr("urls").items())

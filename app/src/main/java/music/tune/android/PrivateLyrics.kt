@@ -5,6 +5,7 @@ import android.util.AtomicFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import org.json.JSONObject
 
 private fun MusicStore.ownFile(track: Track, uid: String) =
     AtomicFile(File(context.filesDir,"lrc-" + digest(uid) + "-" + digest(track.id)))
@@ -45,9 +46,39 @@ internal suspend fun MusicStore.importLyrics(track: Track, uri: Uri, inPlayer: B
         }
         content.toString()
     } ?: throw MusicError("Не удалось прочитать текст")
-    val parsed = privateLyrics(text)
+    savePrivateLyrics(track, uid, recording, text)
+}
+
+internal fun lyricDocument(text: String, key: String): String {
+    val original = text.removePrefix("\ufeff").replace("\r\n","\n").replace('\r','\n')
+    return JSONObject(privateLyrics(original).toCache("local", key)).put("original",original).toString()
+}
+
+// Keep the source, including LRC tags and spacing. Older imports only stored parsed rows.
+internal fun editableLyrics(raw: String): String {
+    val obj = JSONObject(raw)
+    if (obj.has("original")) return obj.getString("original")
+    val parsed = LyricsText.fromCache(raw, null, true) ?: throw MusicError("Текст не читается")
+    fun stamp(ms: Long) = java.lang.String.format(java.util.Locale.ROOT, "%02d:%02d.%03d",
+        ms / 60000, ms / 1000 % 60, ms % 1000)
+    return parsed.lines.joinToString("\n") { line ->
+        val prefix = line.position?.let { "[" + stamp(it) + "]" }.orEmpty()
+        val body = StringBuilder(line.text)
+        line.words.asReversed().forEach { word -> body.insert(word.start, "<"+stamp(word.position)+">") }
+        prefix + body
+    }
+}
+
+internal suspend fun MusicStore.lyricDraft(track: Track, uid: String) = withContext(Dispatchers.IO) {
+    val file = ownFile(track, uid)
+    if (file.baseFile.isFile) editableLyrics(file.readFully().toString(Charsets.UTF_8)) else null
+}
+
+internal suspend fun MusicStore.savePrivateLyrics(track: Track, uid: String, recording: LyricsRecording,
+                                                  text: String) = withContext(Dispatchers.IO) {
+    val data = lyricDocument(text, recording.key)
     if (profile.value?.uid != uid) throw MusicError("Аккаунт сменился")
-    ownFile(track,uid).writeText(parsed.toCache("local", recording.key))
+    ownFile(track,uid).writeText(data)
 }
 
 internal suspend fun MusicStore.offlineWave(): List<Track> {

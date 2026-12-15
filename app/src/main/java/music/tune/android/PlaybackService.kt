@@ -27,6 +27,8 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaConstants
 import androidx.media3.session.DefaultMediaNotificationProvider
@@ -81,7 +83,10 @@ internal object QueueItems {
             .setTitle(track.title).setArtist(track.artistText).setAlbumTitle(track.album?.title)
             .setArtworkUri(mediaArtwork(track.cover, 600)).setIsPlayable(true).setIsBrowsable(false)
             .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC).setExtras(data).build())
-        if (uid != null) builder.setUri(Uri.Builder().scheme("tune-audio").authority("track").appendPath(uid).appendPath(track.id).build())
+        if (uid != null) builder.setUri(Uri.Builder().scheme("tune-audio").authority("track")
+            .appendPath(uid).appendPath(track.id).apply {
+                if (source.kind == "radio" || source.kind == "local-flac") appendQueryParameter("source", source.kind)
+            }.build())
         return builder.build()
     }
 
@@ -137,9 +142,26 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     @Volatile private var forceFile: String? = null
     @Volatile private var activeTrackId: String? = null
     private lateinit var musicHaptics: MusicHaptics
+    private val pureAudio get() = store.preferences.getBoolean("pureAudio", false)
+    private var flacSkips = 0
 
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "pureAudio" || key == "waveFlac" && QueueItems.context(player.currentMediaItem).kind == "radio") {
+            flacSkips = 0
+            // Re-resolve the current and pre-buffered media sources; a lossy track
+            // must not keep playing underneath a newly selected strict policy.
+            if (player.currentMediaItem != null && player.playbackState != Player.STATE_ENDED &&
+                (player.playbackState != Player.STATE_IDLE || player.playerError != null)) reloadSource()
+        }
         when {
+            key == "pureAudio" -> {
+                if (pureAudio) SqScene.mix = SqMix()
+                effects = SoundSettings.tuning(store.preferences)
+                musicHaptics.update(effects)
+                crossfade?.settingsChanged()
+                speed()
+                volume(QueueItems.track(player.currentMediaItem))
+            }
             key == "equalizer" || key == "eqEnabled" || key == "preamp" || key == "reverb" ||
                 key == "eightD" || key == "eightDMode" || key == "eightDPeriod" ||
                 key == "eightDSmoothness" || key == "eightDDepth" || key == "eightDSensitivity" ||
@@ -169,9 +191,19 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         val resolving = ResolvingDataSource.Factory(upstream) { spec ->
             val (uid, track) = spec.uri.pathSegments.takeIf { it.size == 2 }
                 ?: throw MusicError("Не удалось открыть трек")
-            spec.withUri(resolveAudio(uid, track))
+            spec.withUri(resolveAudio(uid, track, spec.uri.getQueryParameter("source")))
         }
-        player = ExoPlayer.Builder(this, soundRenderers(enableHaptics = true)).setMediaSourceFactory(DefaultMediaSourceFactory(resolving))
+        val mediaSources = DefaultMediaSourceFactory(resolving).setLoadErrorHandlingPolicy(
+            object : DefaultLoadErrorHandlingPolicy() {
+                override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                    // A confirmed codec mismatch is permanent. Retrying it would
+                    // download the same file multiple times before a radio skip.
+                    if (generateSequence(info.exception as Throwable) { it.cause }
+                            .any { it is MusicError && it.status == FLAC_UNAVAILABLE }) return C.TIME_UNSET
+                    return super.getRetryDelayMsFor(info)
+                }
+            })
+        player = ExoPlayer.Builder(this, soundRenderers(enableHaptics = true)).setMediaSourceFactory(mediaSources)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             .setHandleAudioBecomingNoisy(true)
@@ -182,15 +214,15 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 it.addListener(this)
             }
         crossfade = Crossfade(player, scope, create = {
-            ExoPlayer.Builder(this, soundRenderers(enableHaptics = false)).setMediaSourceFactory(DefaultMediaSourceFactory(resolving))
+            ExoPlayer.Builder(this, soundRenderers(enableHaptics = false)).setMediaSourceFactory(mediaSources)
                 .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), false)
                 .build()
-        }, setting = { store.preferences.getInt("crossfade", -1) }, gain = ::baseVolume,
+        }, setting = { if (pureAudio) 0 else store.preferences.getInt("crossfade", -1) }, gain = ::baseVolume,
             restoreGain = { volume(QueueItems.track(player.currentMediaItem)) },
             warm = { item ->
                 val uid = activeUser
                 val track = QueueItems.track(item)
-                if (uid != null && track != null) resolveAudio(uid, track.id)
+                if (uid != null && track != null) resolveAudio(uid, track.id, QueueItems.context(item).kind)
             },
             sleepAtEnd = {
                 SleepTimer.blockFade(store.sleepTimer.value, SystemClock.elapsedRealtime(),
@@ -264,11 +296,26 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         session?.notifyChildrenChanged("tune:playlists", store.ownPlaylists.value.size + store.savedPlaylists.value.size, null)
     }
 
-    private fun resolveAudio(uid: String, id: String): Uri {
-        if (!OpenAudio.temporary(id)) return store.files.resolve(uid, id, id == forceFile)
+    private fun reloadSource() {
+        val position = player.currentPosition
+        val mayPlay = player.playWhenReady
+        crossfade?.settingsChanged()
+        forceFile = null
+        player.stop()
+        player.seekTo(position)
+        player.prepare()
+        player.playWhenReady = mayPlay
+    }
+
+    private fun resolveAudio(uid: String, id: String, source: String?): Uri {
+        if (source == "local-flac") return store.files.resolveDownloadedFlac(uid, id)
+        if (!OpenAudio.temporary(id)) return store.files.resolve(uid, id, id == forceFile, wave = source == "radio")
         if (uid != store.profile.value?.uid) throw MusicError("Аккаунт изменился")
         val file = OpenAudio.file(this, uid, id)
         if (!file.isFile) throw MusicError("Откройте файл заново")
+        val details = inspectAudio(file)
+        if (pureAudio && details?.flac != true) throw flacUnavailable()
+        store.files.recordFormat(uid, id, details?.label)
         return Uri.fromFile(file)
     }
 
@@ -460,14 +507,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 }
                 QueueItems.RELOAD_VERSION -> {
                     if (player.currentMediaItem?.mediaId == args.getString("track")) {
-                        val position = player.currentPosition
-                        val mayPlay = player.playWhenReady
-                        crossfade?.settingsChanged()
-                        forceFile = null
-                        player.stop()
-                        player.seekTo(position)
-                        player.prepare()
-                        player.playWhenReady = mayPlay
+                        reloadSource()
                     }
                 }
                 else -> return super.onCustomCommand(session, controller, command, args)
@@ -638,6 +678,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) flacSkips = 0
         cancelAlbumRequest()
         cancelWaveExtension(unlessSession = QueueItems.context(mediaItem).wave)
         // A seek during prefetch already satisfied a pending skip.
@@ -691,6 +732,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
+        if (isPlaying) flacSkips = 0
         activeTrackId = player.currentMediaItem?.mediaId
         musicHaptics.setPlaying(isPlaying)
         NowPlayingWidget.update(this, QueueItems.track(player.currentMediaItem), isPlaying)
@@ -739,6 +781,32 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         val track = QueueItems.track(player.currentMediaItem) ?: return
         val detail = generateSequence(error as Throwable) { it.cause }.filterIsInstance<MusicError>().firstOrNull()
         val from = QueueItems.context(player.currentMediaItem)
+        if (detail?.status == FLAC_UNAVAILABLE) {
+            val failed = player.currentMediaItem
+            if ((from.kind != "radio" && from.kind != "local-flac") || !player.playWhenReady || ++flacSkips >= 10) {
+                player.pause()
+                store.message(if (flacSkips >= 10) "В очереди не нашлось FLAC среди 10 треков"
+                    else detail.message ?: "FLAC недоступен")
+                flacSkips = 0
+                return
+            }
+            // Wait for the player to enter IDLE before seeking. Do not count
+            // format misses as manual skips or fall back to an unverified file.
+            scope.launch {
+                kotlinx.coroutines.yield()
+                if (!player.playWhenReady || player.currentMediaItem != failed || player.playerError !== error) return@launch
+                if (player.hasNextMediaItem()) {
+                    player.seekToNextMediaItem()
+                    player.prepare()
+                } else if (from.wave != null) {
+                    extendWave(play = true)
+                } else {
+                    player.pause()
+                    store.message("В очереди больше нет доступного FLAC")
+                }
+            }
+            return
+        }
         val network = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
         if (from.wave != null && !from.isArtistStation() && (store.offline || network?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) != true ||
                 detail?.cause is java.io.IOException && detail.status == 0)) {
@@ -793,7 +861,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
     override fun onPlaybackParametersChanged(parameters: androidx.media3.common.PlaybackParameters) {
         listen?.progress?.changeSpeed(SystemClock.elapsedRealtime(), parameters.speed)
-        store.preferences.edit().putFloat("speed", parameters.speed).apply()
+        if (pureAudio) speed() else store.preferences.edit().putFloat("speed", parameters.speed).apply()
     }
     private fun soundRenderers(enableHaptics: Boolean = true) = object : DefaultRenderersFactory(this) {
         override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink {
@@ -826,7 +894,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     private fun speed() {
-        val speed = store.preferences.getFloat("speed", 1f).coerceIn(.5f, 2f)
+        val speed = if (pureAudio) 1f else store.preferences.getFloat("speed", 1f).coerceIn(.5f, 2f)
         val pitch = if (store.preferences.getBoolean("pitchWithSpeed", false)) speed else 1f
         val parameters = androidx.media3.common.PlaybackParameters(speed, pitch)
         if (player.playbackParameters != parameters) player.playbackParameters = parameters
@@ -836,7 +904,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         levels?.cancel()
         if (crossfade?.mixing == true) return
         player.volume = baseVolume(track)
-        if (!store.preferences.getBoolean("normalize", true) || track == null || track.loudness != null || store.offline ||
+        if (pureAudio || !store.preferences.getBoolean("normalize", true) || track == null || track.loudness != null || store.offline ||
             store.versions.isSyntheticTrackId(track.id)) return
         levels = scope.launch {
             val updated = optional { store.online { tracks(listOf(track.id)) } }?.firstOrNull() ?: return@launch
@@ -845,7 +913,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     private fun baseVolume(track: Track?): Float {
-        return if (track != null && store.preferences.getBoolean("normalize", true)) SoundSettings.gain(track) else 1f
+        return if (!pureAudio && track != null && store.preferences.getBoolean("normalize", true)) SoundSettings.gain(track) else 1f
     }
 
     private fun cancelWaveExtension(unlessSession: String? = null) {
@@ -966,6 +1034,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                     if (!current()) return@launch
                     if (request.playNext || player.playbackState == Player.STATE_ENDED && player.playWhenReady) {
                         forwardCommand(request.manual) { player.seekToNextMediaItem() }
+                        if (current() && player.playbackState == Player.STATE_IDLE) player.prepare()
                         if (current()) player.play()
                     }
                 } else if (request.playNext) {

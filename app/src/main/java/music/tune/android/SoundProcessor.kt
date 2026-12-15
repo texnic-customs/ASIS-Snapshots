@@ -111,18 +111,25 @@ internal class SoundProcessor(
     private val tuning: () -> PcmTuning,
 ) : BaseAudioProcessor() {
     private var renderer: SoundDsp? = null
+    private var stage: SqMixer? = null
+    private val neutral = PcmTuning()
     private var hapticAnalyzer: HapticBeatAnalyzer? = null
     private var frame = FloatArray(0)
     private var streamMediaUs: Long = C.TIME_UNSET
 
-    override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat =
-        if (inputAudioFormat.encoding == C.ENCODING_PCM_16BIT) inputAudioFormat else AudioFormat.NOT_SET
+    override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat = when {
+        inputAudioFormat.encoding != C.ENCODING_PCM_16BIT -> AudioFormat.NOT_SET
+        // Duplicate a mono channel so the same five scene positions are available.
+        inputAudioFormat.channelCount == 1 -> AudioFormat(inputAudioFormat.sampleRate, 2, inputAudioFormat.encoding)
+        else -> inputAudioFormat
+    }
 
     override fun onFlush() {
         if (inputTimestampUs != null) BeatClock.flush()
-        val size = inputAudioFormat.channelCount.coerceAtLeast(0)
+        val size = outputAudioFormat.channelCount.coerceAtLeast(0)
         frame = FloatArray(size)
         streamMediaUs = C.TIME_UNSET
+        stage = if (size == 2 && inputAudioFormat.sampleRate > 0) SqMixer(inputAudioFormat.sampleRate, SqScene.mix) else null
         renderer = if (size > 0 && inputAudioFormat.sampleRate > 0) SoundDsp(inputAudioFormat.sampleRate, size) else null
         hapticAnalyzer = if (size > 0 && inputAudioFormat.sampleRate > 0 && (onHapticBeat != null || onHapticTexture != null)) {
             HapticBeatAnalyzer(inputAudioFormat.sampleRate)
@@ -134,6 +141,7 @@ internal class SoundProcessor(
 
     override fun onReset() {
         renderer = null
+        stage = null
         hapticAnalyzer = null
         frame = FloatArray(0)
         streamMediaUs = C.TIME_UNSET
@@ -145,23 +153,32 @@ internal class SoundProcessor(
         if (inputTimestampUs != null) {
             BeatClock.sample(inputBuffer, inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
         }
-        val output = replaceOutputBuffer(inputBuffer.remaining())
-        val options = tuning()
+        val mono = inputAudioFormat.channelCount == 1
+        val output = replaceOutputBuffer(if (mono) inputBuffer.remaining() * 2 else inputBuffer.remaining())
+        val target = SqScene.mix
+        val mixer = stage
+        mixer?.configure(target)
+        val stageActive = mixer?.active == true
+        val options = if (stageActive) neutral else tuning()
         val dsp = renderer
         dsp?.update(options)
-        if (!options.active || dsp == null) {
+        if ((!mono && !options.active && !stageActive) || dsp == null) {
             output.put(inputBuffer)
         } else {
             inputBuffer.order(ByteOrder.nativeOrder())
-            while (inputBuffer.remaining() >= frame.size * 2) {
-                for (index in frame.indices) frame[index] = inputBuffer.short / 32768f
-                dsp.process(frame)
+            while (inputBuffer.remaining() >= inputAudioFormat.channelCount * 2) {
+                if (mono) {
+                    frame[0] = inputBuffer.short / 32768f
+                    frame[1] = frame[0]
+                } else for (index in frame.indices) frame[index] = inputBuffer.short / 32768f
+                if (stageActive) mixer?.process(frame)
+                else if (options.active) dsp.process(frame)
                 for (sample in frame) output.putShort((sample * 32768f).roundToInt().coerceIn(-32768, 32767).toShort())
             }
             if (inputBuffer.hasRemaining()) output.put(inputBuffer)
         }
         output.flip()
-        val channels = inputAudioFormat.channelCount
+        val channels = outputAudioFormat.channelCount
         AudioMeter.sample(output, channels)
         val beatSink = onHapticBeat
         val textureSink = onHapticTexture

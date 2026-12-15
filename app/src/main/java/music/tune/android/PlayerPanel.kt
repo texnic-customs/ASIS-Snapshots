@@ -140,6 +140,8 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         gravity = Gravity.CENTER
     }
     private var lastStatusSignature: String? = null
+    private var formatLabel: String? = null
+    private var nextFormatCheck = 0L
     private val soundButton = ui.icon(Symbol.SETTINGS, "Настройки звука", click = ::showSound)
     private val sleepButton = ui.icon(Symbol.MOON, "Таймер сна", click = ::sleepTimer)
     private var dragging = false
@@ -524,11 +526,25 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         val speedChanged = abs(speed - 1f) > 0.001f
         val sleep = store.sleepTimer.value
         val sleepMinutes = SleepTimer.remaining(sleep, SystemClock.elapsedRealtime())?.let { (it + 59_999L) / 60_000L }
-        val sig = "${track.id}:$hasUncensor:$uncensored:$canSwitch:$hasLocal:$soundActive:$speed:$sleepMinutes:${sleep.afterTrack}"
+        val details = store.files.playingFormat(track.id)
+        formatLabel = details
+        val sig = "${track.id}:$hasUncensor:$uncensored:$canSwitch:$hasLocal:$soundActive:$speed:$sleepMinutes:${sleep.afterTrack}:$details"
         if (sig == lastStatusSignature) return
         lastStatusSignature = sig
 
         statusRow.removeAllViews()
+        if (details != null) {
+            val short = details.substringBefore(" · ").take(14) + if (details.endsWith("по данным сервиса")) "*" else ""
+            val color = if (short == "FLAC") Palette.accent else subdued
+            statusRow.addView(ui.line(short, 10, color, bold = true).apply {
+                gravity = Gravity.CENTER
+                setPadding(ui.dp(7),0,ui.dp(7),0)
+                background = ui.touch(ColorUtils.setAlphaComponent(color, 35), 10)
+                contentDescription = "Формат записи. $details"
+                isFocusable = true
+                setOnClickListener { activity.showRecordingDetails(track) }
+            }, LinearLayout.LayoutParams(-2, ui.dp(20)))
+        }
         if (!hasUncensor && !soundActive && !sleep.active) return
 
         val accentBg = ColorUtils.setAlphaComponent(Palette.accent, 46)
@@ -614,7 +630,12 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                 seek.invalidate()
             }
         }
-        if (store.sleepTimer.value.stopAtMs != null) updateStatusIcons()
+        val clock = SystemClock.elapsedRealtime()
+        if (clock >= nextFormatCheck) {
+            nextFormatCheck = clock + 800L
+            if (store.sleepTimer.value.stopAtMs != null ||
+                activity.currentTrack()?.let { store.files.playingFormat(it.id) } != formatLabel) updateStatusIcons()
+        }
         if (!showingLyrics) return
         val id = currentId ?: return
         val uid = store.profile.value?.uid ?: return
@@ -832,6 +853,12 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             timedLyrics = text.timing != LyricsTiming.PLAIN
             wordLyrics = text.timing == LyricsTiming.WORDS
             lyrics = lines
+            if (text.source == LyricsSource.LOCAL && store.hasOwnLyrics(track)) {
+                lyricBody.addView(ui.row().apply {
+                    addView(ui.line("Мой текст", 15, subdued, true), ui.weight())
+                    addView(ui.button("Изменить") { activity.editLyrics(track, fromPlayer = true) })
+                }, ui.full().apply { bottomMargin = ui.dp(14) })
+            }
             if (!timedLyrics) {
                 val prompt = ui.column().apply { gravity = Gravity.CENTER }
                 prompt.addView(ui.text("Текст без синхронизации", 15, subdued, bold = true).apply {
@@ -845,7 +872,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                         gravity = Gravity.CENTER
                     }, ui.full().apply { topMargin = ui.dp(6) })
                 }
-                if (store.externalLyrics.canOffer(track)) {
+                if (text.source != LyricsSource.LOCAL && store.externalLyrics.canOffer(track)) {
                     prompt.addView(automaticLyrics(track, sync = true), ui.full().apply { topMargin = ui.dp(18) })
                 }
                 lyricBody.addView(prompt, ui.full().apply { bottomMargin = ui.dp(20) })
@@ -1042,8 +1069,11 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         lyricBody.addView(ui.text(heading, 18, Color.WHITE, bold = true).apply {
             gravity = Gravity.CENTER
         }, ui.full().apply { bottomMargin = ui.dp(10) })
+        lyricBody.addView(ui.button("Вставить текст", primary = true) {
+            activity.editLyrics(track, fromPlayer = true)
+        }, ui.full().apply { bottomMargin = ui.dp(8) })
         if (offer) lyricBody.addView(automaticLyrics(track, sync = false), ui.full())
-        else if (!offline && !personal) lyricBody.addView(ui.button("Повторить", primary = true) { refreshLyrics(track) },
+        else if (!offline && !personal) lyricBody.addView(ui.button("Повторить") { refreshLyrics(track) },
             LinearLayout.LayoutParams(-2, -2))
         val options = ui.row().apply {
             gravity = Gravity.CENTER

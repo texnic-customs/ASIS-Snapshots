@@ -14,8 +14,13 @@ android {
         applicationId = "ru.texnic.music"
         minSdk = 26
         targetSdk = 35
-        versionCode = 117
-        versionName = "1.1.6"
+        versionCode = 119
+        versionName = "1.1.7"
+        for (field in listOf("ASIS_ADMIN_VERIFIER", "ASIS_HQ_VERIFIER")) {
+            val verifier = providers.environmentVariable(field).orElse("").get()
+            require(verifier.isEmpty() || verifier.matches(Regex("[a-f0-9]{32}:[a-f0-9]{64}")))
+            buildConfigField("String", field, "\"$verifier\"")
+        }
         buildConfigField("String", "UPDATE_FEED_URL", "\"$updateFeedUrl\"")
     }
 
@@ -25,6 +30,12 @@ android {
     }
 
     buildFeatures { buildConfig = true }
+    // Optional local reference tracks are excluded from standard builds.
+    val sqAssets = providers.environmentVariable("ASIS_SQ_ASSETS").orNull
+    if (!sqAssets.isNullOrBlank()) {
+        sourceSets["main"].assets.srcDir(sqAssets)
+        androidResources.noCompress += "zip"
+    }
 }
 
 kotlin { jvmToolchain(21); compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }

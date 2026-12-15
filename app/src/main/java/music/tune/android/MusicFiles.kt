@@ -98,6 +98,11 @@ internal class MusicFiles(private val store: MusicStore) {
     private val activeAssets = mutableSetOf<Pair<String, String>>()
     private val forcedReplace = ConcurrentHashMap.newKeySet<String>()
     private val streamCache = ConcurrentHashMap<String, Pair<Long, Stream>>()
+    private val formats = object : LinkedHashMap<Pair<String, String>, String>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, String>, String>?) = size > 32
+    }
+    private data class PreparedFlac(val uid: String, val track: String, val file: File)
+    private val preparedFlac = java.util.concurrent.atomic.AtomicReference<PreparedFlac?>(null)
     @Volatile private var coverIndexUid: String? = null
     @Volatile private var coverFolder: File? = null
     private val savedCoverNames = ConcurrentHashMap.newKeySet<String>()
@@ -327,12 +332,14 @@ internal class MusicFiles(private val store: MusicStore) {
         audioRev: String? = null,
         audioDurationMs: Long? = null,
         format: SavedAudioFormat? = null,
+        clearAudioExport: Boolean = false,
     ) = synchronized(this) {
         val entries = downloadEntries(uid)
         val tracks = if (edition == null) {
             entries.filterNot { it.text("id") == track.id }
         } else {
             val row = track.stored().put("audioEdition", edition.name)
+            if (clearAudioExport) row.put("clearAudioExport", true)
             format?.writeTo(row)
             if (sourceUrl != null) row.put("audioSourceUrl", sourceUrl)
             if (!audioRev.isNullOrBlank()) row.put("audioRev", audioRev)
@@ -396,6 +403,7 @@ internal class MusicFiles(private val store: MusicStore) {
                         row.text("audioEdition")?.let { put("audioEdition", it) }
                         row.text("audioSourceUrl")?.let { put("audioSourceUrl", it) }
                         row.text("audioRev")?.let { put("audioRev", it) }
+                        if (row.optBoolean("clearAudioExport", false)) put("clearAudioExport", true)
                         SavedAudioFormat.read(row)?.writeTo(this)
                         if (preservedDuration > 0) put("audioDurationMs", preservedDuration)
                     }
@@ -458,6 +466,8 @@ internal class MusicFiles(private val store: MusicStore) {
     fun switchUser(uid: String?) {
         if (user == uid) return
         stopQueue()
+        cancelFlacExport()
+        synchronized(formats) { formats.clear() }
         pending.clear()
         forcedReplace.clear()
         streamCache.clear()
@@ -601,7 +611,8 @@ internal class MusicFiles(private val store: MusicStore) {
                         }
                         // Keep a complete file and its index entry even if cancellation races with the final move.
                         val format = SavedAudioFormat.of(saved.extension, edition, quality, stream)
-                        updateIndex(uid, updatedTrack, edition, canonUrl, canonRev, canonDur, format)
+                        updateIndex(uid, updatedTrack, edition, canonUrl, canonRev, canonDur, format,
+                            clearAudioExport = stream?.key == null)
                     }
                     forcedReplace.remove(track.id)
                     _status.value = _status.value - track.id
@@ -775,14 +786,44 @@ internal class MusicFiles(private val store: MusicStore) {
         return saved.takeIf { matchingExport(preference, alternative, downloadEdition(uid, id), store.offline) }
     }
 
-    suspend fun export(track: Track, target: Uri, expectedExtension: String? = null) {
+    suspend fun export(track: Track, target: Uri, expectedExtension: String? = null, preparedFlacOnly: Boolean = false) {
         if (target.scheme != "content" || target.authority.isNullOrBlank()) throw MusicError("Выберите файл через системное меню")
         val uid = store.requireUser().uid
+        if (preparedFlacOnly) {
+            val prepared = preparedFlac.get()?.takeIf {
+                expectedExtension == "flac" && it.uid == uid && it.track == track.id
+            } ?: throw MusicError("Срок сохранения истёк. Выберите FLAC заново")
+            if (!preparedFlac.compareAndSet(prepared, null)) throw MusicError("Выберите трек заново")
+            try {
+                withContext(Dispatchers.IO) {
+                    if (store.profile.value?.uid != uid || !prepared.file.isFile) throw MusicError("Выберите трек заново")
+                    val task = currentCoroutineContext()
+                    prepared.file.inputStream().use { input ->
+                        val output = context.contentResolver.openOutputStream(target, "wt")
+                            ?: throw MusicError("Не удалось открыть файл")
+                        output.use {
+                            val block = ByteArray(64 * 1024)
+                            while (true) {
+                                task.ensureActive()
+                                if (store.profile.value?.uid != uid) throw MusicError("Аккаунт изменился")
+                                val n = input.read(block)
+                                if (n < 0) break
+                                it.write(block, 0, n)
+                            }
+                        }
+                    }
+                }
+            } finally {
+                prepared.file.delete()
+            }
+            return
+        }
         withContext(Dispatchers.IO) {
             val preference = effectiveVersion(uid, track.id)
             val file = localAudio(uid, track.id, preference) ?: exportDownload(uid, track.id, preference)
                 ?: throw MusicError("Сначала скачайте выбранную версию трека")
             verifyExportExtension(file.extension, expectedExtension)
+            if (expectedExtension == "flac" && inspectAudio(file)?.flac != true) throw flacUnavailable()
             file.inputStream().use { input ->
                 if (store.profile.value?.uid != uid) throw MusicError("Аккаунт изменился")
                 val out = context.contentResolver.openOutputStream(target, "wt") ?: throw MusicError("Не удалось открыть файл")
@@ -802,14 +843,100 @@ internal class MusicFiles(private val store: MusicStore) {
         return (local ?: exportDownload(uid, track.id, preference))?.extension
     }
 
+    fun playingFormat(id: String): String? {
+        val uid = store.profile.value?.uid ?: return null
+        return synchronized(formats) { formats[uid to id] }
+    }
+
+    fun recordFormat(uid: String, id: String, details: String?) {
+        synchronized(formats) {
+            formats.remove(uid to id)
+            if (details != null && store.profile.value?.uid == uid) formats[uid to id] = details
+        }
+    }
+
+    suspend fun inspectDownloads(): List<Pair<Track, AudioDetails?>> = withContext(Dispatchers.IO) {
+        val uid = store.requireUser().uid
+        val task = currentCoroutineContext()
+        downloaded().map { track ->
+            task.ensureActive()
+            if (store.profile.value?.uid != uid) throw MusicError("Аккаунт изменился")
+            track to downloaded(uid, track.id)?.let(::inspectAudio)
+        }
+    }
+
+    fun cancelFlacExport() {
+        preparedFlac.getAndSet(null)?.file?.delete()
+    }
+
+    /** The local FLAC collection is a list of specific downloaded files. Never consult
+     * the catalogue or use an edition override to play a different copy by that ID. */
+    fun resolveDownloadedFlac(uid: String, track: String): Uri {
+        if (store.profile.value?.uid != uid) throw MusicError("Аккаунт изменился", 401)
+        val file = downloaded(uid, track) ?: throw flacUnavailable()
+        val details = inspectAudio(file)?.takeIf { it.flac } ?: throw flacUnavailable()
+        if (store.profile.value?.uid != uid) throw MusicError("Аккаунт изменился", 401)
+        recordFormat(uid, track, details.label)
+        rememberLyricsRecording(uid, track, downloadLyricsRecording(uid, track) ?: LyricsRecording.fromFile(file))
+        return Uri.fromFile(file)
+    }
+
+    suspend fun prepareFlacExport(track: Track) = withContext(Dispatchers.IO) {
+        val uid = store.requireUser().uid
+        val task = currentCoroutineContext()
+        fun checkUser() {
+            task.ensureActive()
+            if (store.profile.value?.uid != uid) throw MusicError("Аккаунт изменился")
+        }
+        cancelFlacExport()
+        val folder = File(context.cacheDir, "flac-export").apply { mkdirs() }
+        folder.listFiles()?.filter { System.currentTimeMillis() - it.lastModified() > 600_000L }?.forEach { it.delete() }
+        val temp = File.createTempFile("audio-", ".part", folder)
+        val source = File(folder, UUID.randomUUID().toString())
+        try {
+            val result = findFlac(uid, track.id, effectiveVersion(uid, track.id), exportSource = source, check = ::checkUser)
+            checkUser()
+            temp.outputStream().buffered().use { writeFlac(result.file, it, ::checkUser) }
+            if (inspectAudio(temp)?.flac != true) throw flacUnavailable()
+            checkUser()
+            val ready = PreparedFlac(uid, track.id, temp)
+            preparedFlac.getAndSet(ready)?.file?.delete()
+            store.scope.launch(Dispatchers.IO) {
+                delay(600_000L)
+                if (preparedFlac.compareAndSet(ready, null)) temp.delete()
+            }
+            Unit
+        } catch (e: Throwable) {
+            temp.delete()
+            throw e
+        } finally {
+            existing(folder, source.name)?.delete()
+        }
+    }
+
     // Called by ExoPlayer on its loader thread, including when it preloads a new item.
-    fun resolve(uid: String, track: String, forceFile: Boolean, preview: Boolean = false): Uri {
+    fun resolve(uid: String, track: String, forceFile: Boolean, preview: Boolean = false, wave: Boolean = false): Uri {
         if (store.profile.value?.uid != uid) throw MusicError("Войдите через Яндекс", 401)
         val preference = effectiveVersion(uid, track)
         val offline = store.offline
-        fun resolved(uri: Uri, recording: LyricsRecording): Uri {
-            if (!preview) rememberLyricsRecording(uid, track, recording)
+        fun resolved(uri: Uri, recording: LyricsRecording, label: String? = null): Uri {
+            if (!preview) {
+                val details = label ?: if (uri.scheme == "file") uri.path?.let { inspectAudio(File(it))?.label } else null
+                recordFormat(uid, track, details)
+                rememberLyricsRecording(uid, track, recording)
+            }
             return uri
+        }
+        val policy = flacMode(wave, store.preferences.getString("waveFlac", "any"),
+            store.preferences.getBoolean("pureAudio", false))
+        if (policy != FlacMode.ANY) {
+            val result = try {
+                findFlac(uid, track, preference)
+            } catch (error: IOException) {
+                if (policy == FlacMode.STRICT || error is MusicError && error.status in listOf(401, 429)) throw error
+                null
+            }
+            if (result != null) return resolved(Uri.fromFile(result.file), result.recording, result.details.label)
         }
         localAudio(uid, track, preference)?.let { return resolved(Uri.fromFile(it), LyricsRecording.fromFile(it)) }
         val alternatives = if (preference == "original") emptyList() else alternateSources(uid, track)
@@ -841,7 +968,7 @@ internal class MusicFiles(private val store: MusicStore) {
         val info = if (edition == AudioEdition.ALTERNATE) Stream(alternatives) else originalSource(uid, track, quality)
         if (!forceFile && info.key == null && edition == AudioEdition.ORIGINAL) {
             val address = info.urls.firstOrNull { it.startsWith("https://") } ?: throw MusicError("Неверная ссылка на трек")
-            return resolved(Uri.parse(address), binding)
+            return resolved(Uri.parse(address), binding, streamLabel(info.codec))
         }
         val file = try {
             fetch(info, directory, id)
@@ -852,12 +979,124 @@ internal class MusicFiles(private val store: MusicStore) {
             val fallback = originalSource(uid,track,quality)
             if (!forceFile && fallback.key == null) {
                 val url = fallback.urls.firstOrNull { it.startsWith("https://") } ?: throw e
-                return resolved(Uri.parse(url), binding)
+                return resolved(Uri.parse(url), binding, streamLabel(fallback.codec))
             }
             fetch(fallback,directory,key(track,quality))
         }
         trim(directory, file)
         return resolved(Uri.fromFile(file), binding)
+    }
+
+    private data class Verified(val file: File, val recording: LyricsRecording, val details: AudioDetails)
+
+    /** Honour a pinned edition. Never infer FLAC from a cached quality request, suffix or MP4 wrapper. */
+    private fun findFlac(
+        uid: String, track: String, preference: String, exportSource: File? = null, check: () -> Unit = {},
+    ): Verified {
+        val forExport = exportSource != null
+        fun checkAccount() {
+            check()
+            if (uid != store.profile.value?.uid) throw MusicError("Аккаунт изменился", 401)
+        }
+        fun verify(file: File?, lyrics: () -> LyricsRecording): Verified? {
+            file ?: return null
+            checkAccount()
+            val details = inspectAudio(file)?.takeIf { it.flac } ?: return null
+            return Verified(file, lyrics(), details)
+        }
+        val manual = if (OpenAudio.temporary(track)) OpenAudio.file(context, uid, track)
+            else localAudio(uid, track, preference)
+        if (manual != null) verify(manual) { LyricsRecording.fromFile(manual) }?.let { return it }
+        if (OpenAudio.temporary(track) || preference == "local" || PersonalSongs.personalId(track)) throw flacUnavailable()
+
+        val originalAllowed = preference != "alternate" && !store.versions.isSyntheticTrackId(track)
+        val alternateAllowed = preference != "original" && store.allowsPluginAudio(uid, track)
+        val cache = streamDirectory(uid)
+        val originalKey = key(track, "verified-flac")
+        val alternateKey = key(track, "alternate:" + store.versions.audioCacheTag(track))
+        downloaded(uid, track)?.let { file ->
+            val row = downloadEntries(uid).firstOrNull { it.text("id") == track } ?: return@let
+            val current = when (row.text("audioEdition")) {
+                AudioEdition.ORIGINAL.name -> originalAllowed && (!forExport || row.optBoolean("clearAudioExport", false))
+                AudioEdition.ALTERNATE.name -> alternateAllowed &&
+                    row.text("audioSourceUrl") == store.versions.canonicalAudioUrl(track) &&
+                    row.text("audioRev") == store.versions.canonicalAudioRev(track)
+                AudioEdition.LOCAL.name -> false // The current local recording was checked above.
+                else -> preference == "auto" && !forExport && store.offline
+            }
+            if (current) verify(file) { downloadLyricsRecording(uid, track) ?: LyricsRecording.fromFile(file) }
+                ?.let { return it }
+        }
+        // A file export must not borrow a stale streaming response.
+        if (!forExport) {
+            if (alternateAllowed) verify(existing(cache, alternateKey)) { alternateLyricsRecording(track) }?.let { return it }
+            if (originalAllowed) {
+                verify(existing(cache, originalKey)) { LyricsRecording.original }?.let { return it }
+                verify(existing(cache, key(track, "lossless"))) { LyricsRecording.original }?.let { return it }
+            }
+        }
+        if (store.offline) throw flacUnavailable()
+        val connection = if (forExport) downloadConnection() else DownloadConnection()
+        connection.wait?.let { throw MusicError(it.label) }
+        fun load(source: Stream, id: String, recording: LyricsRecording): Verified? {
+            if (forExport && source.key != null) return null
+            checkAccount()
+            // Keep this transfer isolated from ExoPlayer replacing its cache concurrently.
+            val file = if (exportSource != null) {
+                fetch(source, requireNotNull(exportSource.parentFile), exportSource.name, connection.wifi) { checkAccount() }
+            } else {
+                fetch(source, cache, id, connection.wifi) { checkAccount() }.also { trim(cache, it) }
+            }
+            return verify(file) { recording }
+        }
+        val alternatives = if (alternateAllowed) alternateSources(uid, track) else emptyList()
+        var networkError: IOException? = null
+        fun tryAlternates(urls: List<String>): Verified? {
+            for (url in urls) {
+                try {
+                    val id = key(track, "flac:" + pins[url]?.hash)
+                    val existing = if (forExport) null else existing(cache, id)
+                    if (existing != null) {
+                        verify(existing) { alternateLyricsRecording(track) }?.let { return it }
+                        continue
+                    }
+                    load(Stream(listOf(url)), id, alternateLyricsRecording(track))?.let { return it }
+                } catch (error: IOException) {
+                    if (error is MusicError && error.status in listOf(401, 429)) throw error
+                    networkError = error
+                }
+            }
+            return null
+        }
+        tryAlternates(alternatives.filter { it.endsWith(".flac", true) })?.let { return it }
+        if (originalAllowed) {
+            val api = store.api()
+            for (transport in if (forExport) listOf("raw") else listOf("raw", "encraw")) {
+                checkAccount()
+                val reply = try {
+                    try {
+                        api.file(track, "lossless", transport, onlyFlac = true)
+                    } catch (error: MusicError) {
+                        if (error.status != 400 && error.status != 200) throw error
+                        // Some servers only accept a complete codec preference list.
+                        api.file(track, "lossless", transport)
+                    }
+                } catch (error: MusicError) {
+                    if (error.status == 0 || error.status == 401 || error.status == 429 || error.status >= 500) throw error
+                    continue
+                }
+                if (reply.codec != null && reply.codec != "flac" && reply.codec != "flac-mp4") continue
+                try {
+                    load(reply, originalKey, LyricsRecording.original)?.let { return it }
+                } catch (error: IOException) {
+                    if (error is MusicError && error.status in listOf(401, 429)) throw error
+                    networkError = error
+                }
+            }
+        }
+        tryAlternates(alternatives.filterNot { it.endsWith(".mp3", true) || it.endsWith(".flac", true) })
+            ?.let { return it }
+        throw networkError ?: flacUnavailable()
     }
 
     private fun pinnedAlternatives(id: String) = store.versions.audio(id).filter { pins[it]?.id == id }

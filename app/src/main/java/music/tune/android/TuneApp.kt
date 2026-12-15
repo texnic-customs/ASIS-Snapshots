@@ -48,6 +48,7 @@ class TuneApp : Application() {
         AppAccents.select(store.preferences.getInt("appAccent", 0))
         // Apply the owner's highest-quality preference once when upgrading the old app.
         val prefs = store.preferences
+        if (prefs.getBoolean("pureAudio",false) && store.localRole() == null) store.disableHqAudio()
         if (!prefs.getBoolean("maxAudio110",false)) prefs.edit()
             .putString("streamQuality","lossless").putString("downloadQuality","lossless")
             .putBoolean("maxAudio110",true).apply()
@@ -313,6 +314,7 @@ internal class MusicStore(val context: Context) {
     }
 
     fun logout() {
+        lockLocalAccess()
         val current = profile.value?.uid
         val remaining = accounts().filterNot { it.uid == current }
         token = null
@@ -421,6 +423,7 @@ internal class MusicStore(val context: Context) {
         if (_profile.value?.uid != account.uid) {
             loadUserBaseState(account.uid)
         }
+        if (_profile.value?.uid != null && _profile.value?.uid != account.uid) lockLocalAccess()
         _profile.value = account
         applyCatalogLibraryOverlay(account.uid)
         files.switchUser(account.uid)
@@ -1171,8 +1174,8 @@ internal class MusicStore(val context: Context) {
         val recording = files.lyricsRecording(uid, track.id, inPlayer)
         val duration = recording.lookupDuration(playerMs, track.duration)
         val own = ownLyrics(track, uid, recording)
-        if (own != null && own.timing != LyricsTiming.PLAIN) return@withContext own
-        val local = bestLyrics(own, recording.embedded())
+        if (own != null && own.lines.isNotEmpty()) return@withContext own
+        val local = bestLyrics(recording.embedded())
         // Never send a personal ID, local file contents, or uploaded metadata to a provider.
         if (PersonalSongs.imported(track.id) || track.uploaded || track.isPodcastEpisode ||
             local.timing != LyricsTiming.PLAIN) return@withContext local

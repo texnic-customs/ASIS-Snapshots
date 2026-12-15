@@ -33,6 +33,7 @@ internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Trac
     )
     val selected = store.preferences.getStringSet("waveSettings",emptySet()).orEmpty().toMutableSet()
     var options = store.wavePrefs()
+    var audioMode = store.waveFormatMode
     var tab = if (calibration) 1 else 0
     var cleared = false
     val songs = (options.examples + listOfNotNull(currentTrack()) + recent)
@@ -59,6 +60,7 @@ internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Trac
     fun save() {
         if (store.profile.value?.uid != uid) return
         store.saveWavePrefs(options)
+        store.waveFormatMode = audioMode
         store.preferences.edit().putStringSet("waveSettings",selected.toSet()).apply()
     }
     shell.addView(ui.row().apply {
@@ -118,7 +120,29 @@ internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Trac
                     },ui.full().apply { topMargin = ui.dp(5) })
                 }
             }
-            body.addView(ui.button("Сбросить фильтры") { selected.clear(); fill() }.apply {
+            body.addView(ui.text("Формат записей", 17, bold = true).apply {
+                setPadding(0, ui.dp(16), 0, ui.dp(6))
+            })
+            waveFormatModes.forEach { (mode, label) ->
+                val active = mode == audioMode
+                body.addView(ui.row().apply {
+                    setPadding(ui.dp(10), 0, ui.dp(10), 0)
+                    isSelected = active
+                    isFocusable = true
+                    background = ui.touch(if (active) AppAccents.tint(0x1a) else Color.TRANSPARENT, 9)
+                    addView(ui.text(label, 15, if (active) ui.palette.accentText else ui.palette.text, true), ui.weight())
+                    addView(IconView(context, if (active) Symbol.CHECK_CIRCLE else Symbol.CIRCLE,
+                        if (active) ui.palette.accentText else ui.palette.muted), LinearLayout.LayoutParams(ui.dp(22), ui.dp(22)))
+                    setOnClickListener { audioMode = mode; fill() }
+                }, ui.full(44))
+            }
+            body.addView(caption(when {
+                store.preferences.getBoolean("pureAudio", false) -> "Пока включён Pure Audio, для музыки действует режим «Только FLAC»."
+                audioMode == "strict" -> "Если FLAC не подтверждён, волна пропустит песню. Доступных треков может стать меньше."
+                audioMode == "prefer" -> "Если FLAC недоступен, волна сможет включить другую версию."
+                else -> "Качество зависит от выбранной записи и настроек звука."
+            }))
+            body.addView(ui.button("Сбросить фильтры") { selected.clear(); audioMode = "any"; fill() }.apply {
                 background = ui.touch()
                 setTextColor(ui.palette.muted)
             },ui.full())

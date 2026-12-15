@@ -42,6 +42,7 @@ internal object SoundSettings {
     }
 
     fun tuning(prefs: SharedPreferences): PcmTuning {
+        if (prefs.getBoolean("pureAudio", false)) return PcmTuning()
         val active = enabled(prefs)
         return PcmTuning(
             gains = if (active) gains(prefs).map { it / 2f } else emptyList(),
