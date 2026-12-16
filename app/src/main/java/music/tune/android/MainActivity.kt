@@ -4571,10 +4571,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
             if (scroll.width == 0 || !scroll.isAttachedToWindow) return
             val start = scroll.scrollX
             val end = start + scroll.width
-            val firstVisible = tiles.indexOfFirst { it.right > start && it.left < end }
-            if (firstVisible >= 0) {
-                val lastVisible = tiles.indexOfLast { it.right > start && it.left < end }
-                val lastPrefetched = minOf(lastVisible + prefetch, tiles.lastIndex)
+            val reversed = tiles.size > 1 && tiles.first().left > tiles.last().left
+            val firstVisible = firstVisibleIndex(tiles.size, if (reversed) -end else start) {
+                if (reversed) -tiles[it].left else tiles[it].right
+            }
+            var stop = firstVisible
+            while (stop < tiles.size && tiles[stop].left < end && tiles[stop].right > start) stop++
+            if (stop > firstVisible) {
+                val lastPrefetched = minOf(stop - 1 + prefetch, tiles.lastIndex)
                 for (index in firstVisible..lastPrefetched) {
                     if (requested[index]) continue
                     requested[index] = true
@@ -5587,7 +5591,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val prefs = store.preferences
         val qualities = soundQualityOptions
         val appearanceOptions = listOf("system" to "Как в системе", "dark" to "Тёмная", "light" to "Светлая")
-        val transitionOptions = listOf(0 to "Выключен", -1 to "Авто", 3 to "3 секунды", 5 to "5 секунд", 8 to "8 секунд")
+        val transitionOptions = listOf(0 to "Выключен", -1 to "Авто", 3 to "3 секунды", 5 to "5 секунд", 8 to "8 секунд", 15 to "15 секунд")
         val destructive = if (ui.palette.light) 0xffba2828.toInt() else 0xffff6861.toInt()
         val downloaded = store.files.downloaded()
         val savedScrollY = restorePosition?.offset ?: scroll.scrollY
@@ -5687,11 +5691,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
             })
             add(settingsGroupView("Воспроизведение",
-                "«Авто» использует точки перехода Яндекса и сведение в волнах-сетах. Для треков без разметки переход занимает 4 секунды.") {
+                "С DJ режим «Авто» сводит до 15 секунд с учётом звучания. Без DJ используются точки перехода Яндекса или 4 секунды для песен без разметки.") {
                 val stored = prefs.getInt("crossfade", -1)
                 settingsPicker("Плавный переход", stored.takeIf { value -> transitionOptions.any { it.first == value } } ?: -1,
                     transitionOptions) { prefs.edit().putInt("crossfade", it).apply(); settings(loadAi = false, force = true) }
-                mixOptions(prefs)
+                mixOptions(prefs, store)
                 normalization(prefs)
             })
             add(settingsGroupView {
@@ -5874,25 +5878,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun changes() {
-        rows(listOf(
-            heading("ASIS ${BuildConfig.VERSION_NAME}"),
-            heading("Свой текст песни"),
-            note("Если слова не нашлись, нажмите «Вставить текст». Проверьте черновик и сохраните. Кнопка «Изменить» откроет вашу версию, а «Убрать свой текст» в меню трека вернёт автоматический поиск."),
-            heading("Моя волна"),
-            note("В настройках «Моей волны» появился выбор качества. В режиме «Только FLAC» неподходящие записи пропускаются."),
-            heading("Формат записи"),
-            note("В плеере можно посмотреть формат текущего источника. В разделе качества звука можно проверить скачанные треки. Пункт «Сохранить .flac» сохраняет доступные для экспорта записи без перекодирования."),
-            heading("Ранее"),
-            note("При первом запуске выбран розовый «Неон». Если вы уже настроили цвет, он сохранится."),
-            heading("Коллекция и поиск"),
-            note("В «Понравившихся» видны чужие плейлисты, которые вы отметили сердцем. Свои собраны отдельно. Искать треки можно в списках артиста и в альбомах."),
-            heading("Плеер и волна"),
-            note("У участников записи появились фото. На Fold обновили отступы. Подборка по артисту проверяет первый трек. После конца альбома без повтора запускается волна по нему."),
-            heading("Тексты"),
-            note("Для текста без таймкодов включите «По ритму». Подсветка приблизительная. Время можно подстроить вручную."),
-            heading("Поделиться и сообщить"),
-            note("Отправьте ссылку на песню из плеера. В меню трека можно подготовить сообщение о цензуре или ошибке в тексте. Проверьте его перед публикацией на GitHub.")
-        ))
+        rows(buildList {
+            releaseHistory.forEach { release ->
+                add(heading("ASIS ${release.version}"))
+                release.phone.forEach { add(note(it)) }
+            }
+        })
     }
 
     internal fun openDevices() {
@@ -5933,8 +5924,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun SettingsGroup.lyricsPreferences() {
         val prefs = store.preferences
-        val enabled = prefs.getBoolean("lyricsExternal", false)
-        toggle("Автопоиск текста, если нет синхронизации", enabled, "При открытии текста выбранные сервисы получат исполнителя и название песни. Личные файлы не отправляются.") {
+        val enabled = store.externalLyrics.enabled
+        toggle("Автопоиск текста, если нет синхронизации", enabled, "По умолчанию LRCLIB получает название песни и имена исполнителей, если у Яндекса нет синхронного текста. Личные файлы не отправляются.") {
             prefs.edit().putBoolean("lyricsExternal", it).apply()
             settings(loadAi = false, force = true)
         }

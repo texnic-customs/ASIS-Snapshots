@@ -163,7 +163,7 @@ internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Trac
             option("Подбор на телефоне",options.enabled) { options=options.copy(enabled=!options.enabled) }
             if (options.enabled) {
                 option("Учитывать, как я слушаю",options.learn) { options=options.copy(learn=!options.learn) }
-                option("Умная волна · эксперимент",options.smart) { options=options.copy(smart=!options.smart) }
+                option("Умная волна · эксперимент",options.smart) { options=options.withSmart(!options.smart) }
                 if (options.smart) body.addView(caption("Сравниваем темп, энергию, тембр, язык и год песен с вашими ориентирами и текущей очередью. При включённом обучении учитываем дослушивания и пропуски. Анализ остаётся на устройстве."))
                 if (options.learn) body.addView(caption("Дослушанные треки поднимают выше похожих артистов, их совместные песни и близкие жанры. После раннего пропуска трек не попадёт в новые подборки Моей волны 48 часов."))
                 option("Больше свежих релизов",options.freshReleases) { options=options.copy(freshReleases=!options.freshReleases) }

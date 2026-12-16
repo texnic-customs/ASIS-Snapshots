@@ -842,29 +842,29 @@ internal fun trackTimestampUs(stamp: Long, offset: Long): Long =
     if (stamp == C.TIME_UNSET || offset == C.TIME_UNSET) C.TIME_UNSET else (stamp - offset).coerceAtLeast(0L)
 
 @OptIn(UnstableApi::class)
-internal class AudioClockSink(delegate: AudioSink) : ForwardingAudioSink(delegate) {
+internal class AudioClockSink(delegate: AudioSink, private val publishClock: Boolean = true) : ForwardingAudioSink(delegate) {
     companion object {
         @Volatile private var output: WeakReference<AudioClockSink>? = null
 
         /** Same timeline as the PCM input stamps, including offsets at gapless transitions. */
-        fun audibleOutputMs(nowMs: Long): Long? {
-            val sink = output?.get() ?: return null
-            if (nowMs - sink.audibleUptimeMs !in 0L..250L) return null
-            val stamp = sink.audibleNowUs(nowMs)
-            return if (stamp >= 0L) stamp / 1000L else null
+        fun spectrumPositionMs(nowMs: Long, positionMs: Long): Long {
+            val sink = output?.get() ?: return positionMs
+            val stamp = if (nowMs - sink.audibleUptimeMs in 0L..250L) sink.audibleNowUs(nowMs) else C.TIME_UNSET
+            return spectrumClockMs(positionMs, stamp.takeIf { it >= 0L },
+                sink.streamOffsetUs.takeUnless { it == C.TIME_UNSET })
         }
     }
 
     @Volatile var lastInputPresentationUs: Long = C.TIME_UNSET
         private set
     // Keep the renderer clock for haptics and spectrum, but pass song time to ASR.
-    private var streamOffsetUs = C.TIME_UNSET
+    @Volatile private var streamOffsetUs = C.TIME_UNSET
     val trackInputUs: Long get() = trackTimestampUs(lastInputPresentationUs, streamOffsetUs)
 
     override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
         if (streamOffsetUs != outputStreamOffsetUs) {
             streamOffsetUs = outputStreamOffsetUs
-            LocalWordClock.flush()
+            if (publishClock) LocalWordClock.flush()
         }
         super.setOutputStreamOffsetUs(outputStreamOffsetUs)
     }
@@ -873,7 +873,7 @@ internal class AudioClockSink(delegate: AudioSink) : ForwardingAudioSink(delegat
     @Volatile private var playbackSpeed: Float = 1f
 
     init {
-        if (!BuildConfig.IS_WATCH) output = WeakReference(this)
+        if (publishClock && !BuildConfig.IS_WATCH) output = WeakReference(this)
     }
 
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {

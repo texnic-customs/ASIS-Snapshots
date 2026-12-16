@@ -83,8 +83,8 @@ internal class SoundSheet(private val activity: MainActivity) {
         rows.removeAllViews()
         addEqualizer()
         addQuality()
-        rows.addView(SettingsGroup(ui, "Переходы", "Длительность задаётся в настройках воспроизведения. В режиме чистого звука DJ отключён.").apply {
-            mixOptions(prefs)
+        rows.addView(SettingsGroup(ui, "Переходы и подбор", "Длительность задаётся в настройках воспроизведения. В режиме чистого звука DJ отключён.").apply {
+            mixOptions(prefs, activity.store)
         }.view, ui.full())
         if (!BuildConfig.IS_WATCH) rows.addView(SettingsGroup(ui, "Тексты песен",
             "Сначала включите «Распознавать слова» на треке без синхронизации. Анализ использует батарею. Звук остаётся на телефоне.").apply {

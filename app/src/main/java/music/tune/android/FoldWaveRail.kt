@@ -64,7 +64,10 @@ internal class FoldWaveRail(
     private val report = Runnable {
         pendingReport = false
         if (isShown && windowVisibility == VISIBLE) {
-            for (slot in slots) {
+            val first = firstVisibleIndex(slots.size, scrollY - stack.top) { slots[it].bottom }
+            for (i in first until slots.size) {
+                val slot = slots[i]
+                if (stack.top + slot.top >= scrollY + height) break
                 if (!slot.reported && slot.getLocalVisibleRect(visible) && visible.height() * 2 > slot.height) {
                     slot.reported = true
                     seen(slot.item)
@@ -147,7 +150,11 @@ internal class FoldWaveRail(
         val half = height * .5f
         if (half <= 0f || width <= 0) return
         val middle = scrollY + half - stack.top
-        for (slot in slots) {
+        val pad = (slotHeight + 1) * 2
+        val first = firstVisibleIndex(slots.size, scrollY - stack.top - pad) { slots[it].bottom }
+        for (i in first until slots.size) {
+            val slot = slots[i]
+            if (stack.top + slot.top >= scrollY + height + pad) break
             val delta = slot.top + slot.height * .5f - middle
             if (abs(delta) <= half + slot.height * 1.65f) slot.loadCover()
         }

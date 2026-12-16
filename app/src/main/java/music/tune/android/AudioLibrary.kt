@@ -70,27 +70,46 @@ internal class ToolPanel(val host: MainActivity, name: String, val onClose: () -
 }
 
 internal fun MainActivity.showRecordingDetails(track:Track) {
-    val info=store.files.playingFormat(track.id) ?: "Формат ещё не определён"
     val sheet=ui.column().apply { setPadding(ui.dp(20),ui.dp(20),ui.dp(20),ui.dp(25)) }
     val dlg=bottomSheet(sheet)
-    sheet.addView(ui.text("Формат записи",22,bold=true))
-    sheet.addView(ui.text(info,17,ui.palette.accentText,true).apply { setPadding(0,ui.dp(14),0,ui.dp(8)) })
+    sheet.addView(ui.text("Спектр и формат",22,bold=true))
+    val source=ui.text(store.files.playingFormat(track.id) ?: "Формат не определён",17,ui.palette.accentText,true)
+    sheet.addView(source.apply { setPadding(0,ui.dp(14),0,ui.dp(8)) })
     sheet.addView(ui.text(track.artistText+" · "+track.title,15))
     if (!BuildConfig.IS_WATCH) {
-        sheet.addView(TrackSpectrum(this, track.id), ui.full(120).apply { topMargin = ui.dp(14) })
+        val spectrum = TrackSpectrum(this, track.id)
+        sheet.addView(spectrum, ui.full(120).apply { topMargin = ui.dp(14) })
+        val signal = ui.text("", 14, ui.palette.text)
+        sheet.addView(signal, ui.full().apply { topMargin = ui.dp(8) })
         val details = ui.text("", 14, ui.palette.text, true)
         sheet.addView(details, ui.full().apply { topMargin = ui.dp(8) })
         val uid = store.profile.value?.uid
-        val original = uid != null && store.files.playingLyricsRecording(uid, track.id)?.edition == AudioEdition.ORIGINAL
         val job = lifecycleScope.launch {
             val profile = withContext(Dispatchers.IO) { store.audioProfiles.get(track.id) }
-            if (store.profile.value?.uid == uid) details.text = analysisLabel(track, profile, original)
+            // Metadata can arrive after this sheet opens, especially for streams
+            // and after changing the quality while the same track is selected.
+            while (store.profile.value?.uid == uid) {
+                val info = store.files.playingFormat(track.id)
+                val decoded = controller?.decoderInfo(track.id)
+                val title = info ?: decoded?.let { "$it · данные декодера" } ?: "Формат не определён"
+                if (source.text != title) source.text = title
+                val signalLabel = listOfNotNull(
+                    decoded?.takeIf { info != null }?.let { "Декодер · $it" },
+                    spectrumPcmLabel(spectrum.measuredFormat)
+                ).joinToString("\n")
+                if (signal.text != signalLabel) signal.text = signalLabel
+                signal.visibility = if (signalLabel.isEmpty()) View.GONE else View.VISIBLE
+                val original = uid != null && store.files.playingLyricsRecording(uid, track.id)?.edition == AudioEdition.ORIGINAL
+                val stats = analysisLabel(track,profile,original)
+                if (details.text != stats) details.text = stats
+                details.visibility = if (stats.isEmpty()) View.GONE else View.VISIBLE
+                delay(750L)
+            }
+            dlg.dismiss()
         }
         dlg.setOnDismissListener { job.cancel() }
     }
-    val explanation = if (info.endsWith("по данным сервиса")) "Звёздочка означает, что формат сообщил сервис. Сам файл не проверялся. "
-        else "Характеристики источника. "
-    sheet.addView(ui.text(explanation+"Телефон и подключённое устройство могут изменить сигнал при выводе.",13,ui.palette.muted).apply {
+    sheet.addView(ui.text("Спектр измеряется по сигналу в плеере. Параметры исходной записи и выхода устройства могут отличаться.",13,ui.palette.muted).apply {
         setPadding(0,ui.dp(10),0,ui.dp(16))
     })
     sheet.addView(ui.button("Готово",true){dlg.dismiss()},ui.full())

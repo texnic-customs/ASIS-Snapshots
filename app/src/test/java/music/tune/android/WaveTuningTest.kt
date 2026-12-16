@@ -12,6 +12,21 @@ class WaveTuningTest {
     private val c=song("3","C")
     private val p=WavePreferences()
 
+    @Test fun djPicksCompatibleIntroOnlyAmongComparableSongs() {
+        val anchor = song("10","X")
+        val input = listOf(a,b,c)
+        val mix: (Track,Track)->Double? = { _, next -> if (next == b) 1.0 else 0.0 }
+        for (spacing in listOf(true,false)) {
+            val prefs = p.copy(spacing=spacing)
+            assertEquals(b,WaveTuning.rank(input,listOf(anchor),prefs,transition=mix).first())
+            assertEquals(input,WaveTuning.rank(input,listOf(anchor),prefs,transition={_,_->null}))
+            assertEquals(a,WaveTuning.rank(input,listOf(anchor),prefs,dislikes=setOf(b.id),transition=mix).first())
+            assertEquals(a,WaveTuning.rank(input,listOf(anchor),prefs.copy(examples=listOf(a)),transition=mix).first())
+            assertEquals(input,WaveTuning.rank(input,listOf(anchor),prefs.copy(enabled=false),transition={_,_->error("disabled")}))
+            assertEquals(a,WaveTuning.rank(input,emptyList(),prefs,transition=mix).first())
+        }
+    }
+
     @Test fun personalSkipsAndSignals() {
         assertTrue(WaveTuning.rank(listOf(a),emptyList(),p,skipped=setOf(a.id)).isEmpty())
         assertEquals(listOf(c,b),WaveTuning.rank(listOf(a,b,c),emptyList(),p,skipped=setOf(a.id),

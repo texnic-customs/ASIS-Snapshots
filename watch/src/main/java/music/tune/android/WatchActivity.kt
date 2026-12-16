@@ -401,6 +401,15 @@ class WatchActivity : ComponentActivity() {
         screen("Настройки",::menu) {
             row("Оформление",Symbol.GRID,skin.title+" · "+AppAccents.current.name) { appearance() }
             row("Обновления",Symbol.DOWNLOAD,updates.label,active=updates.available) { updates.open() }
+            row("Что нового", Symbol.LIBRARY, BuildConfig.VERSION_NAME) {
+                screen("Что нового", ::options) {
+                    for (release in releaseHistory) {
+                        if (release.watch.isEmpty()) continue
+                        note("ASIS ${release.version}", 15, Palette.accent)
+                        release.watch.forEach { note(it, 13, Color.WHITE) }
+                    }
+                }
+            }
             row("Качество",Symbol.NOTE,if (s.economy) "Экономия" else "Обычное") {
                 screen("Звук",::options) {
                     row("Экономия",Symbol.NOTE,"Меньше трафика",active=s.economy) { engine.economy(true); options() }
@@ -411,11 +420,20 @@ class WatchActivity : ComponentActivity() {
             row("Наушники",Symbol.OUTPUT,"Bluetooth") { headphones() }
             row(if (link.paired()) "Перепривязать" else "Подключить",Symbol.LINK,"Телефон") { intro() }
             if (s.signedIn) {
-                if (store.externalLyrics.hasSources) {
-                    row("Тексты",Symbol.LYRICS,"Выключить внешний поиск") {
-                        store.preferences.edit().putBoolean("lyricsExternal",false).apply()
+                val autoText = store.externalLyrics.hasSources
+                row("Тексты", Symbol.LYRICS, if (autoText) "LRCLIB включён" else "LRCLIB выключен", active=autoText) {
+                    store.preferences.edit().putBoolean("lyricsExternal", !autoText).apply()
+                    options()
+                }
+                note("При поиске LRCLIB получает название песни и исполнителей.")
+                val uid = store.profile.value?.uid
+                if (uid != null) {
+                    val current = store.wavePrefs()
+                    row("Умная волна", Symbol.NOTE, "Эксперимент", active=current.enabled && current.smart) {
+                        if (store.profile.value?.uid == uid) store.saveWavePrefs(store.wavePrefs().withSmart(!(current.enabled && current.smart)))
                         options()
                     }
+                    note("Подбор по звучанию и реакциям для новых треков волны на часах.")
                 }
                 row("Обновить",Symbol.LIBRARY,"Коллекцию") {
                     load("Коллекция",::options,{ engine.refreshAccount() }) {

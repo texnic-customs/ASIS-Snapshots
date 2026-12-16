@@ -160,6 +160,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     private var levels: Job? = null
     private var normalizing = false
     private var crossfade: Crossfade? = null
+    private val djBus = DjBus()
     private var resumeWave: Job? = null
     private val connectivity get() = getSystemService(ConnectivityManager::class.java)
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -264,20 +265,26 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             ExoPlayer.Builder(this, soundRenderers(enableHaptics = false)).setMediaSourceFactory(mediaSources)
                 .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), false)
                 .build()
-        }, setting = { if (pureAudio) 0 else store.preferences.getInt("crossfade", -1) },
+        }, setting = { djFadeSetting(store.preferences.getInt("crossfade", -1),
+                store.preferences.getBoolean("smartDj", false), pureAudio) },
+            djBus = djBus,
             gain = { SoundSettings.gain(it.takeIf(::canNormalize)) },
             restoreGain = { volume(QueueItems.track(player.currentMediaItem)) },
-            warm = { item ->
+            analyzeEdges = { a, b -> !pureAudio && store.preferences.getBoolean("smartDj", false) &&
+                !skipAlbumBlend(a, b, store.preferences.getBoolean("gaplessAlbums", false)) },
+            warm = { item, head, keep ->
                 val uid = activeUser
                 val track = QueueItems.track(item)
-                if (uid != null && track != null) resolveAudio(uid, track.id, QueueItems.context(item).kind)
+                if (uid != null && track != null) {
+                    val uri = resolveAudio(uid, track.id, QueueItems.context(item).kind)
+                    if (head != null && keep()) store.scanDjEdge(uid, track, uri, head, keep)
+                }
             },
             refine = { a, b, w ->
                 when {
-                    store.preferences.getBoolean("gaplessAlbums", false) &&
-                        !a.album?.id.isNullOrBlank() && a.album?.id == b.album?.id -> null
+                    pureAudio || skipAlbumBlend(a, b, store.preferences.getBoolean("gaplessAlbums", false)) -> null
                     store.preferences.getBoolean("smartDj", false) -> withContext(Dispatchers.IO) {
-                        store.adaptiveFade(a, b, w)
+                        store.adaptiveFade(a, b, w)?.copy(dj = true)
                     }
                     else -> w
                 }
@@ -974,14 +981,14 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 .setEnableFloatOutput(false)
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .setAudioProcessors(arrayOf(
-                    AudioProfileProcessor(store.audioProfiles, store.scope) { activeTrackId },
+                    AudioProfileProcessor(store.audioProfiles, store.scope) { if (enableHaptics) activeTrackId else null },
                     processor,
+                    DjTransitionProcessor(djBus, incoming = enableHaptics) { clockSink?.trackInputUs ?: C.TIME_UNSET },
                 ))
                 .build()
-            if (!enableHaptics) return baseSink
-            return AudioClockSink(baseSink).also {
+            return AudioClockSink(baseSink, publishClock = enableHaptics).also {
                 clockSink = it
-                musicHaptics.attachClock(it)
+                if (enableHaptics) musicHaptics.attachClock(it)
             }
         }
     }

@@ -26,6 +26,71 @@ class PlayedSpectrumTest {
         assertTrue(it.all { level -> level in 0f..1f })
     }
 
+    @Test fun inspectorUsesRendererTimeAndProjectsSongPositionWhenClockIsStale() {
+        val offsetUs = 1_000_000_000_000L
+        val capture = SpectrumCapture()
+        val pcm = tone(750)
+        capture.accept(pcm,48_000,1,offsetUs + 26_100_000L)
+        val values = FloatArray(SpectrumCapture.BANDS)
+        // The old inspector used media position directly and could never see this frame.
+        assertFalse(capture.read(26_120L,values))
+        assertTrue(capture.at(spectrumClockMs(26_100L,offsetUs + 26_120_000L,offsetUs)).max() > .8f)
+        assertTrue(capture.at(spectrumClockMs(26_120L,null,offsetUs)).max() > .8f)
+        assertEquals(SpectrumFormat(48_000,1),capture.format)
+        capture.reset()
+        assertNull(capture.format)
+        val nextOffset = offsetUs + 150_000_000L
+        capture.accept(tone(1500,96_000,true),96_000,2,nextOffset + 250_000L)
+        assertFalse(capture.read(spectrumClockMs(270,null,offsetUs),values))
+        assertTrue(capture.at(spectrumClockMs(270,null,nextOffset)).max() > .8f)
+        assertEquals(SpectrumFormat(96_000,2),capture.format)
+        assertEquals(270L,spectrumClockMs(270,null,null))
+        assertEquals(0L,spectrumClockMs(10,null,-25_000))
+    }
+
+    @Test fun closingEqualizerDoesNotResetTheInspectorOrConversely() {
+        val panel = Any()
+        val bar = Any()
+        try {
+            val capture = PlayedSpectrum.request(panel,false)
+            assertSame(capture,PlayedSpectrum.request(bar,false))
+            val data = tone(1000)
+            PlayedSpectrum.sample(data,48_000,1) { 0L }
+            PlayedSpectrum.release(bar)
+            assertSame(capture,PlayedSpectrum.request(panel,true))
+            assertTrue(capture.at(20).max() > .8f)
+            PlayedSpectrum.request(bar,false)
+            PlayedSpectrum.request(panel,false)
+            PlayedSpectrum.release(panel)
+            assertSame(capture,PlayedSpectrum.request(bar,false))
+            assertTrue(capture.at(20).max() > .8f)
+        } finally {
+            PlayedSpectrum.release(panel)
+            PlayedSpectrum.release(bar)
+        }
+        PlayedSpectrum.sample(tone(200),48_000,1) { fail("hidden capture"); 0L }
+    }
+
+    @Test fun longBluetoothOrSpeedBufferKeepsFramesUntilTheyAreAudible() {
+        val capture = SpectrumCapture()
+        capture.accept(tone(1500),48_000,1,0L)
+        capture.accept(ByteBuffer.allocate(48_000*2*3),48_000,1,21_333L)
+        assertTrue(capture.at(20).max() > .8f)
+        assertTrue(capture.at(2990).all { it == 0f })
+    }
+
+    @Test fun displaySeparatesDecoderMetadataFromPcmAndBoundsWaitingTime() {
+        assertEquals("FLAC · 96000 Гц · 2 кан.",decoderLabel("audio/flac",96_000,2,-1))
+        assertEquals("MP3 · 44100 Гц · 2 кан. · 320 кбит/с",decoderLabel("audio/mpeg",44_100,2,320_000))
+        assertEquals("AAC",decoderLabel("audio/mp4a-latm",-1,-1,-1))
+        assertNull(decoderLabel(null,-1,-1,0))
+        assertNull(spectrumPcmLabel(null))
+        assertEquals("На анализе · PCM 16 бит · 48000 Гц · стерео",spectrumPcmLabel(SpectrumFormat(48_000,2)))
+        assertEquals("Ожидаем сигнал",missingSignalLabel(2200,false))
+        assertEquals("Нет доступа к PCM в этом режиме",missingSignalLabel(2500,false))
+        assertEquals("Не удалось синхронизировать звук",missingSignalLabel(2500,true))
+    }
+
     @Test fun trueFrequencyMovesFromBassToTrebleEvenForOppositeStereoPhases() {
         for (rate in listOf(44_100, 48_000, 96_000)) {
             val capture = SpectrumCapture()

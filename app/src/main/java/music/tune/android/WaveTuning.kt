@@ -18,6 +18,8 @@ internal data class WavePreferences(
     val freshReleases: Boolean = false,
     val smart: Boolean = false,
 ) {
+    fun withSmart(on: Boolean) = copy(enabled = enabled || on, smart = on)
+
     fun encode(): String = JSONObject().put("spacing",spacing).put("skipAi",skipAi).put("enabled",enabled)
         .put("learn",learn).put("freshReleases",freshReleases).put("smart",smart)
         .put("songs",JSONArray(examples.take(WAVE_HINTS).map(Track::stored))).toString()
@@ -59,9 +61,16 @@ internal suspend fun MusicStore.tuneWave(batch: List<Track>, recent: List<Track>
             settings.examples, recent.takeLast(8), likes.value, dislikes.value,
             if (settings.learn) learning.acousticHistory() else emptyList(), audioProfiles::get
         ) else null
+        val dj = !BuildConfig.IS_WATCH && preferences.getBoolean("smartDj", false) &&
+            !preferences.getBoolean("pureAudio", false) && preferences.getInt("crossfade", -1) != 0
+        val albums = preferences.getBoolean("gaplessAlbums", false)
+        val mix: ((Track, Track) -> Double?)? = if (!dj) null else { a,b ->
+            if (skipAlbumBlend(a,b,albums) || a.isPodcastEpisode || b.isPodcastEpisode) null
+            else djCompatibility(a,b)
+        }
         WaveTuning.rank(batch,recent,settings,likes.value,dislikes.value,played,favorites,avoid,avoidGenres,
             diversity.contains("settingDiversity:discover"),diversity.contains("settingDiversity:favorite"),learning.skipped,learning::score,
-            acoustic = { adaptive?.score(it) ?: 0.0 })
+            acoustic = { adaptive?.score(it) ?: 0.0 }, transition = mix)
     }
     if (uid != profile.value?.uid) throw MusicError("Аккаунт сменился")
     return tuned
@@ -92,6 +101,7 @@ internal object WaveTuning {
         favorites: Set<String> = emptySet(), avoid: Set<String> = emptySet(), avoidGenres: Set<String> = emptySet(),
         discover: Boolean = false, familiar: Boolean = false,
         skipped: Set<String> = emptySet(), affinity: (Track) -> Double = { 0.0 },
+        transition: ((Track, Track) -> Double?)? = null,
         year: Int = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR),
         acoustic: (Track) -> Double = { 0.0 },
     ): List<Track> {
@@ -134,24 +144,52 @@ internal object WaveTuning {
             Pick(t, artists, score)
         }
         return buildList(pool.size) {
-            if (!prefs.spacing) {
+            if (!prefs.spacing && transition == null) {
                 remaining.sortByDescending { it.base }
                 remaining.mapTo(this) { it.track }
             } else {
                 // Update only candidates sharing a credit with the last pick. Keep the
                 // exact age of each match, including collaborations and local aliases.
                 val byArtist = hashMapOf<String, MutableList<Pick>>()
-                for (pick in remaining) for (key in pick.artists) byArtist.getOrPut(key) { mutableListOf() }.add(pick)
+                if (prefs.spacing) for (pick in remaining) for (key in pick.artists)
+                    byArtist.getOrPut(key) { mutableListOf() }.add(pick)
                 fun mark(keys: Set<String>, position: Int) {
                     for (key in keys) byArtist[key]?.forEach { it.lastMatch = position }
                 }
                 val history = recent.takeLast(3)
                 history.forEachIndexed { index, track -> mark(artistKeys(track), index - history.size) }
+                // Only compare transitions for close contenders. Profiles are local,
+                // and a match must never undo a block or override a strong preference.
+                val top = IntArray(3)
+                val values = DoubleArray(3)
                 while (remaining.isNotEmpty()) {
-                    val best = remaining.indices.maxBy { index ->
-                        val pick = remaining[index]
-                        pick.base - when (size - pick.lastMatch) {
+                    values.fill(Double.NEGATIVE_INFINITY)
+                    val previous = lastOrNull() ?: recent.lastOrNull()
+                    val limit = if (transition != null && previous != null) minOf(3, remaining.size) else 1
+                    for (i in remaining.indices) {
+                        val pick = remaining[i]
+                        val value = pick.base - when (size - pick.lastMatch) {
                             1 -> 12.0; 2 -> 6.0; 3 -> 3.0; else -> 0.0
+                        }
+                        var j = limit - 1
+                        if (value <= values[j]) continue
+                        while (j > 0 && value > values[j - 1]) {
+                            top[j] = top[j - 1]
+                            values[j] = values[j - 1]
+                            j--
+                        }
+                        top[j] = i
+                        values[j] = value
+                    }
+                    var best = top[0]
+                    if (limit > 1 && transition != null && previous != null) {
+                        var winner = Double.NEGATIVE_INFINITY
+                        for (i in 0 until limit) {
+                            if (values[0] - values[i] > 1.2) break
+                            val match = transition(previous,remaining[top[i]].track)
+                                ?.takeIf(Double::isFinite)?.coerceIn(0.0,1.0) ?: .5
+                            val score = values[i] + 1.2 * (match - .5)
+                            if (score > winner) { best = top[i]; winner = score }
                         }
                     }
                     val chosen = remaining.removeAt(best)

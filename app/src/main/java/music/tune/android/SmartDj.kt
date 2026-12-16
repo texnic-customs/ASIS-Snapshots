@@ -5,6 +5,17 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlin.math.roundToInt
 
+// Provider fades can be silence trims as short as 0.4 s. Use them as cue
+// points rather than limits on the duration of a DJ mix.
+internal fun djFadeSetting(setting: Int, dj: Boolean, pure: Boolean): Int = when {
+    pure || setting == 0 -> 0
+    dj && setting < 0 -> 15
+    else -> setting
+}
+
+internal fun skipAlbumBlend(a: Track, b: Track, gapless: Boolean) =
+    gapless && !a.album?.id.isNullOrBlank() && a.album?.id == b.album?.id
+
 // Four anonymous counters per account. No song IDs or audio are stored by the DJ.
 internal fun djKey(uid: String, group: Int) = "dj.v1." + digest(uid) + "." + group
 
@@ -34,14 +45,17 @@ internal data class DjFeedback(val completed: Int = 0, val skipped: Int = 0) {
     }
 }
 
-internal fun MusicStore.adaptiveFade(a: Track, b: Track, base: FadeWindow): FadeWindow {
-    val from = audioProfiles.get(a.id)
-    val to = audioProfiles.get(b.id)
-    val planned = smartDjWindow(a, b, base, from, to)
+internal fun MusicStore.adaptiveFade(a: Track, b: Track, base: FadeWindow): FadeWindow? {
+    val tail = djEdge(a.id,false)
+    val head = djEdge(b.id,true)
+    val cues = djCues(base,tail,head) ?: return null
+    val from = tail?.profile ?: audioProfiles.get(a.id)
+    val to = head?.profile ?: audioProfiles.get(b.id)
+    val planned = smartDjWindow(a,b,cues,from,to)
     val uid = profile.value?.uid ?: return planned
     if (!learningEnabled()) return planned
-    val tempo = a.waveBpm ?: from?.tempo ?: return planned
-    val distance = tempoDistance(tempo, b.waveBpm ?: to?.tempo) ?: return planned
+    val tempo = from?.tempo?.takeIf { from.pulse >= .15f } ?: a.waveBpm ?: return planned
+    val distance = tempoDistance(tempo, to?.tempo?.takeIf { to.pulse >= .15f } ?: b.waveBpm) ?: return planned
     val voices = (from?.vocal ?: 0f) > .6f && (to?.vocal ?: 0f) > .6f
     val group = (if (distance > .055f) 2 else 0) + (if (voices) 1 else 0)
     val memory = DjFeedback.read(preferences.getInt(djKey(uid, group), 0))
@@ -52,38 +66,49 @@ internal fun MusicStore.adaptiveFade(a: Track, b: Track, base: FadeWindow): Fade
 internal fun smartDjWindow(a: Track, b: Track, base: FadeWindow, from: AudioProfile?, to: AudioProfile?): FadeWindow {
     val limit = minOf(base.end - base.start, base.incomingEnd - base.incomingStart)
     if (limit < 800L) return base
-    val tempo = a.waveBpm ?: from?.tempo
-    val distance = tempoDistance(tempo, b.waveBpm ?: to?.tempo)
-    val first = a.waveEnergy ?: from?.energy
-    val second = b.waveEnergy ?: to?.energy
+    val tempo = from?.tempo?.takeIf { from.pulse >= .15f } ?: a.waveBpm
+    val distance = tempoDistance(tempo, to?.tempo?.takeIf { to.pulse >= .15f } ?: b.waveBpm)
+    val first = from?.energy ?: a.waveEnergy
+    val second = to?.energy ?: b.waveEnergy
     val energy = if (first != null && second != null) abs(first - second) else null
     val difference = if (a.loudness != null && b.loudness != null) abs(a.loudness - b.loudness) else null
     val voices = (from?.vocal ?: 0f) > .6f && (to?.vocal ?: 0f) > .6f
     if (distance == null && energy == null && difference == null && !voices) return base
     var span = limit
     // Keep overlapping lead vocals short and avoid long blends of incompatible beats.
-    if (voices) span = minOf(span, 1_800L)
-    if ((energy ?: 0f) > .35f || (difference ?: 0.0) > 6.0) span = minOf(span, 2_500L)
+    val longMix = limit > 5_000L
+    if (voices) span = minOf(span, if (longMix) 7_500L else 3_200L)
+    if ((energy ?: 0f) > .42f || (difference ?: 0.0) > 7.0) span = minOf(span, if (longMix) 9_000L else 3_800L)
     if (distance != null && tempo != null) {
         span = when {
-            distance > .12f -> minOf(span, 1_400L)
-            distance > .055f -> minOf(span, 2_400L)
+            distance > .15f -> minOf(span, if (longMix) 6_000L else 3_000L)
+            distance > .085f -> minOf(span, if (longMix) 10_000L else 4_500L)
             else -> span
         }
         val beat = 60_000.0 / tempo
         val count = (span / beat).toInt()
         if (count >= 2) {
-            val beats = if (count >= 4) count / 4 * 4 else count
+            val beats = if (longMix) count else if (count >= 8) count / 4 * 4 else count
             span = minOf(span, (beats * beat).roundToLong())
         }
     }
     return base.copy(start = base.end - span, incomingEnd = base.incomingStart + span)
 }
 
-internal fun SettingsGroup.mixOptions(prefs: SharedPreferences) {
-    toggle("Умный DJ", prefs.getBoolean("smartDj", false),
-        "Учитывает темп, энергию и вокал. При включённом обучении волны подстраивает длину сведения по пропускам и дослушиваниям.") {
-        prefs.edit().putBoolean("smartDj", it).apply()
+internal fun SettingsGroup.mixOptions(prefs: SharedPreferences, store: MusicStore) {
+    toggle("Умный DJ", prefs.getBoolean("smartDj", false) && prefs.getInt("crossfade",-1) != 0,
+        "Сравнивает концовку и вступление. Плавно убирает бас и раскрывает верх новой песни. В «Авто» сводит до 15 секунд. Анализ может расходовать дополнительный трафик.") {
+        val edit = prefs.edit().putBoolean("smartDj", it)
+        if (it && prefs.getInt("crossfade",-1) == 0) edit.putInt("crossfade", -1)
+        edit.apply()
+    }
+    val uid = store.profile.value?.uid
+    if (uid != null) {
+        val wave = store.wavePrefs()
+        toggle("Умная волна · эксперимент", wave.enabled && wave.smart,
+            "Меняет порядок новых рекомендаций по звучанию, ориентирам и реакциям на этом устройстве. Включает подбор на телефоне. Работает независимо от DJ.") {
+            if (store.profile.value?.uid == uid) store.saveWavePrefs(store.wavePrefs().withSmart(it))
+        }
     }
     toggle("Альбомы без пауз", prefs.getBoolean("gaplessAlbums", false),
         "Внутри одного альбома доигрывает треки полностью и соединяет без наложения.") {

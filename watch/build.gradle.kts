@@ -15,8 +15,8 @@ android {
         targetSdk = 35
         buildConfigField("boolean", "IS_WATCH", "true")
         buildConfigField("String", "ASIS_PAGES_HOST", "\"\"")
-        versionCode = 128
-        versionName = "1.1.13"
+        versionCode = 129
+        versionName = "1.1.14"
         buildConfigField("String", "ASIS_ADMIN_VERIFIER", "\"\"")
         buildConfigField("String", "ASIS_HQ_VERIFIER", "\"\"")
         buildConfigField("String", "UPDATE_FEED_URL", "\"https://api.github.com/repos/texnic-customs/ASIS/releases/latest\"")
@@ -57,3 +57,21 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }
+
+// Fail a release build if the current version lacks an in-app summary.
+val summariesFile = rootProject.file("app/src/main/java/music/tune/android/ReleaseSummary.kt")
+val releaseVersion = requireNotNull(android.defaultConfig.versionName)
+val checkReleaseSummary by tasks.registering {
+    inputs.file(summariesFile)
+    inputs.property("version", releaseVersion)
+    doLast {
+        val first = summariesFile.readText().substringAfter("val releaseHistory = listOf(")
+            .trimStart().substringBefore("\n    ReleaseSummary(")
+        check(first.startsWith("ReleaseSummary(\"$releaseVersion\",") &&
+            first.substringAfter("listOf(", "").substringBefore("), listOf(").contains('"') &&
+            first.substringAfter("), listOf(", "").contains('"')) {
+            "Добавьте сводку для телефона и часов в ReleaseSummary.kt для $releaseVersion"
+        }
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(checkReleaseSummary) }

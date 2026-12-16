@@ -47,8 +47,12 @@ internal class WatchPage(val ui: TuneUi, title: String) : ScrollView(ui.context)
         val radius = height / 2f
         if (radius < 1f) return
         val middle = scrollY + radius
-        for (i in 0 until column.childCount) {
+        val first = firstVisibleIndex(column.childCount, (middle - 1.5f * radius).toInt()) {
+            column.getChildAt(it).bottom
+        }
+        for (i in first until column.childCount) {
             val item = column.getChildAt(i)
+            if (item.top > middle + 1.5f * radius) break
             val delta = abs((item.top + item.bottom) / 2f - middle) / radius
             if (delta > 1.5f) continue
             val edge = ((delta - .47f) / .55f).coerceIn(0f,1f)

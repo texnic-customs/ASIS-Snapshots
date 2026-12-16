@@ -96,7 +96,7 @@ internal fun lrclibRetryAt(header: String?, now: Long): Long {
 internal class ExternalLyrics(private val store: MusicStore) {
     private val retryAt = ConcurrentHashMap<String, Long>()
     private val prefs get() = store.preferences
-    private val enabled get() = prefs.getBoolean("lyricsExternal", false)
+    val enabled get() = prefs.getBoolean("lyricsExternal", true)
     private val netEase get() = enabled && prefs.getBoolean("lyricsNetEase", false)
     private val lrclib get() = enabled && prefs.getBoolean("lyricsLRCLIB", true)
     private val configuredMirror get() = prefs.getString("lyricsMirror", null)?.let(::lyricsMirror)

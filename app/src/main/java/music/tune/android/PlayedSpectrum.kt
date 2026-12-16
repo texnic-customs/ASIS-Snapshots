@@ -6,6 +6,15 @@ import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
+// ExoPlayer may begin at 10^12 µs, and advances its stream offset on a
+// gapless transition. Both consumers must read the PCM timeline, not track ms.
+internal fun spectrumClockMs(mediaMs: Long, audibleUs: Long?, streamOffsetUs: Long?): Long {
+    if (audibleUs != null && audibleUs >= 0L) return audibleUs / 1000L
+    return (mediaMs.coerceAtLeast(0L) + (streamOffsetUs ?: 0L) / 1000L).coerceAtLeast(0L)
+}
+
+internal data class SpectrumFormat(val rate: Int, val channels: Int)
+
 /** Preserve peaks if only a few columns fit, interpolate between bands on wide screens. */
 internal fun spectrumBar(levels: FloatArray, index: Int, columns: Int): Float {
     if (columns <= levels.size) {
@@ -26,20 +35,29 @@ internal fun spectrumBar(levels: FloatArray, index: Int, columns: Int): Float {
 internal object PlayedSpectrum {
     @Volatile private var capture: SpectrumCapture? = null
     @Volatile private var requestedNs = 0L
-    private var owner: Any? = null // opaque UI token, never a View or Context
+    // Both the seek bar and the inspector can be visible. Closing one must
+    // not throw away buffered measurements still needed by the other.
+    private class Reader(val token: Any, var lastNs: Long)
+    private val readers = mutableListOf<Reader>() // UI thread only, no views
 
     fun request(token: Any, saving: Boolean): SpectrumCapture {
-        owner = token
-        requestedNs = System.nanoTime()
+        val now = System.nanoTime()
+        for (i in readers.lastIndex downTo 0) {
+            if (now - readers[i].lastNs > 1_000_000_000L) readers.removeAt(i)
+        }
+        val owner = readers.firstOrNull { it.token === token }
+        if (owner == null) readers.add(Reader(token,now)) else owner.lastNs = now
+        requestedNs = now
         val current = capture ?: SpectrumCapture().also { capture = it }
         current.saving = saving
         return current
     }
 
     fun release(token: Any) {
-        if (owner !== token) return
-        owner = null
-        capture = null
+        val i = readers.indexOfFirst { it.token === token }
+        if (i < 0) return
+        readers.removeAt(i)
+        if (readers.isEmpty()) capture = null
     }
 
     fun flush() {
@@ -67,7 +85,8 @@ internal class SpectrumCapture {
         val levels = FloatArray(BANDS)
     }
 
-    private val frames = Array(48) { Frame() }
+    // Allow several seconds of decoder lead with Bluetooth or speed changes.
+    private val frames = Array(128) { Frame() }
     private var next = 0
     private val re = FloatArray(N)
     private val im = FloatArray(N)
@@ -80,8 +99,11 @@ internal class SpectrumCapture {
     private var inputFrames = 0L
     private var lastHintUs = -1L
     @Volatile var saving = false
+    @Volatile var format: SpectrumFormat? = null
+        private set
 
     fun reset() {
+        format = null
         for (frame in frames) frame.at = -1L
         used = 0
         skip = 0
@@ -111,6 +133,7 @@ internal class SpectrumCapture {
             lastHintUs = hintUs
         }
         if (lastHintUs < 0) return
+        if (format == null) format = SpectrumFormat(sampleRate, channelCount)
         val stride = channels * 2
         val count = pcm.remaining() / stride
         var index = 0

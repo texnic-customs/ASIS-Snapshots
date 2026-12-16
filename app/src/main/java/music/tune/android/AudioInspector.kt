@@ -3,7 +3,11 @@ package music.tune.android
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.os.PowerManager
+import android.os.SystemClock
 import android.view.View
+import androidx.media3.common.C
+import androidx.media3.common.DeviceInfo
+import androidx.media3.common.Player
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -18,6 +22,49 @@ internal fun analysisLabel(track: Track, profile: AudioProfile?, original: Boole
     }
 }.joinToString("   ·   ")
 
+internal fun spectrumPcmLabel(format: SpectrumFormat?): String? = format?.let {
+    val channels = when (it.channels) { 1 -> "моно"; 2 -> "стерео"; else -> "${it.channels} кан." }
+    "На анализе · PCM 16 бит · ${it.rate} Гц · $channels"
+}
+
+internal fun decoderLabel(mime: String?, sampleRate: Int, channels: Int, bitrate: Int): String? {
+    val codec = when (mime) {
+        "audio/flac" -> "FLAC"
+        "audio/mpeg" -> "MP3"
+        "audio/mp4a-latm", "audio/aac" -> "AAC"
+        "audio/alac" -> "ALAC"
+        "audio/vorbis" -> "Vorbis"
+        "audio/opus" -> "Opus"
+        "audio/raw" -> "PCM"
+        else -> null
+    }
+    val parts = listOfNotNull(codec, sampleRate.takeIf { it > 0 }?.let { "$it Гц" },
+        channels.takeIf { it > 0 }?.let { "$it кан." },
+        bitrate.takeIf { it >= 1000 }?.let { "${it / 1000} кбит/с" })
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+}
+
+/** Some source paths (temporary files, explicit downloads, streamed audio)
+ * have no complete file header available to the format resolver. */
+internal fun Player.decoderInfo(trackId: String): String? {
+    if (currentMediaItem?.mediaId != trackId || !isCommandAvailable(Player.COMMAND_GET_TRACKS)) return null
+    for (group in currentTracks.groups) {
+        if (group.type != C.TRACK_TYPE_AUDIO) continue
+        for (i in 0 until group.length) {
+            if (!group.isTrackSelected(i)) continue
+            val format = group.getTrackFormat(i)
+            return decoderLabel(format.sampleMimeType,format.sampleRate,format.channelCount,format.averageBitrate)
+        }
+    }
+    return null
+}
+
+internal fun missingSignalLabel(elapsedMs: Long, gotPcm: Boolean): String = when {
+    elapsedMs < 2500L -> "Ожидаем сигнал"
+    gotPcm -> "Не удалось синхронизировать звук"
+    else -> "Нет доступа к PCM в этом режиме"
+}
+
 /** Reads the same timestamped PCM as the EQ seek bar. No microphone or generated signal. */
 internal class TrackSpectrum(private val host: MainActivity, private val trackId: String) : View(host) {
     private val token = Any()
@@ -27,6 +74,9 @@ internal class TrackSpectrum(private val host: MainActivity, private val trackId
     private val bars = FloatArray(fft.size)
     private val labelSize = host.ui.dp(12).toFloat()
     private val colors = host.ui.palette
+    private var waitingSince = -1L
+    var measuredFormat: SpectrumFormat? = null
+        private set
 
     init {
         contentDescription = "Спектр записи от низких частот к высоким. 32 полосы."
@@ -41,14 +91,31 @@ internal class TrackSpectrum(private val host: MainActivity, private val trackId
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val player = host.controller
-        val playing = player?.isPlaying == true && player.currentMediaItem?.mediaId == trackId
+        val now = SystemClock.uptimeMillis()
+        val unavailable = when {
+            host.referencePlayer?.isPlaying == true -> "Играет отдельная запись SQ"
+            player == null -> "Плеер не подключён"
+            player.currentMediaItem?.mediaId != trackId -> "Выбран другой трек"
+            player.deviceInfo.playbackType == DeviceInfo.PLAYBACK_TYPE_REMOTE -> "Звук на другом устройстве"
+            player.playerError != null -> "Ошибка воспроизведения"
+            player.playbackState == Player.STATE_BUFFERING -> "Буферизация"
+            player.playbackState == Player.STATE_ENDED -> "Трек завершён"
+            !player.playWhenReady -> "Пауза"
+            !player.isPlaying -> "Нет воспроизведения"
+            else -> null
+        }
+        val playing = unavailable == null && player != null
         val saving = power?.isPowerSaveMode == true
-        val measured = if (playing && isShown) {
-            PlayedSpectrum.request(token, saving).read(player.currentPosition, fft)
+        val capture = if (playing && isShown && windowVisibility == VISIBLE) {
+            PlayedSpectrum.request(token, saving)
         } else {
             PlayedSpectrum.release(token)
-            false
+            null
         }
+        val measured = capture != null && player != null &&
+            capture.read(AudioClockSink.spectrumPositionMs(now, player.currentPosition), fft)
+        if (measured || !playing) waitingSince = -1L else if (waitingSince < 0L) waitingSince = now
+        measuredFormat = capture?.format
         val step = width.toFloat() / fft.size
         val bottom = height - 2f * labelSize
         paint.color = colors.muted
@@ -66,8 +133,10 @@ internal class TrackSpectrum(private val host: MainActivity, private val trackId
         canvas.drawText("−60 … 0 dBFS", width / 2f, height - labelSize * .5f, paint)
         if (!measured) {
             bars.fill(0f)
-            canvas.drawText(if (playing) "Ожидаем сигнал" else "Нет воспроизведения",
-                width / 2f, bottom * .55f, paint)
+            val label = unavailable ?: missingSignalLabel(now - waitingSince,measuredFormat != null)
+            paint.textSize = minOf(labelSize, labelSize * width / paint.measureText(label).coerceAtLeast(1f))
+            canvas.drawText(label, width / 2f, bottom * .55f, paint)
+            paint.textSize = labelSize
         } else {
             paint.color = colors.accentText
             for (i in bars.indices) {
