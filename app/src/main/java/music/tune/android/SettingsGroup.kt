@@ -7,6 +7,8 @@ import android.widget.LinearLayout
 import android.widget.Switch
 
 internal class SettingsGroup(private val ui: TuneUi, title: String, footer: String) {
+    internal data class Entry(val view: View, val title: String, val keywords: String)
+    internal val entries = mutableListOf<Entry>()
     private val card = ui.column().apply {
         background = ui.shape(if (ui.palette.light) android.graphics.Color.WHITE else ui.palette.panel, 12)
         clipToOutline = true
@@ -23,21 +25,36 @@ internal class SettingsGroup(private val ui: TuneUi, title: String, footer: Stri
         }, ui.full())
     }
 
-    fun add(view: View) {
+    fun add(view: View, label: String = "", keywords: String = "") {
+        if (label.isNotBlank()) entries += Entry(view, label, keywords)
         if (card.childCount > 0) card.addView(ui.divider(), ui.full(1).apply { marginStart = ui.dp(16) })
         card.addView(view, ui.full())
     }
 
     fun line(title: String, value: String = "", icon: Symbol? = null, color: Int = ui.palette.text,
-             chevron: Boolean = false, checked: Boolean = false, enabled: Boolean = true, click: (() -> Unit)? = null) = add(lineView().apply {
+             chevron: Boolean = false, checked: Boolean = false, enabled: Boolean = true, keywords: String = "", click: (() -> Unit)? = null) = add(lineView().apply {
         icon?.let { addView(IconView(ui.context, it, color), LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)).apply {
             marginEnd = ui.dp(10)
         }) }
-        addView(ui.text(title, 16, if (enabled) color else ui.palette.muted), ui.weight())
-        if (value.isNotBlank()) addView(ui.text(value, 15, ui.palette.muted).apply {
-            fontFeatureSettings = "tnum"
-            setPadding(ui.dp(8), 0, 0, 0)
-        })
+        val label = ui.text(title, 16, if (enabled) color else ui.palette.muted)
+        if (value.isBlank()) {
+            addView(label, ui.weight())
+        } else {
+            val status = ui.text(value, 15, ui.palette.muted).apply { fontFeatureSettings = "tnum" }
+            val reserved = 64 + 10 + (if (chevron) 25 else 0) + (if (checked) 26 else 0) + (if (icon != null) 34 else 0)
+            val available = ui.dp((resources.configuration.screenWidthDp - reserved).coerceAtLeast(0))
+            if (label.paint.measureText(title) + status.paint.measureText(value) > available) {
+                addView(ui.column().apply {
+                    addView(label)
+                    addView(ui.space(2))
+                    addView(status.apply { textSize = 14f })
+                }, ui.weight())
+            } else {
+                addView(label, ui.weight())
+                status.setPadding(ui.dp(8), 0, 0, 0)
+                addView(status)
+            }
+        }
         if (checked) addView(IconView(ui.context, Symbol.CHECK, ui.palette.accentText).apply {
             iconSize = 16
         }, LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)).apply { marginStart = ui.dp(6) })
@@ -50,10 +67,11 @@ internal class SettingsGroup(private val ui: TuneUi, title: String, footer: Stri
             setOnClickListener { click() }
             isFocusable = true
         }
-    })
+    }, title, keywords)
 
-    fun toggle(title: String, checked: Boolean, subtitle: String = "", enabled: Boolean = true, change: (Boolean) -> Unit) =
-        add(toggleRow(title,checked,subtitle,enabled,change))
+    fun toggle(title: String, checked: Boolean, subtitle: String = "", enabled: Boolean = true,
+               keywords: String = "", change: (Boolean) -> Unit) =
+        add(toggleRow(title,checked,subtitle,enabled,change), title, keywords)
 
     private fun toggleRow(title: String, checked: Boolean, subtitle: String, enabled: Boolean, change: (Boolean) -> Unit) =
         lineView().apply {
@@ -86,8 +104,7 @@ internal class SettingsGroup(private val ui: TuneUi, title: String, footer: Stri
             container.removeAllViews()
             container.addView(toggleRow("Выравнивать громкость",
                 !pure && SoundSettings.normalizationEnabled(prefs),
-                if (pure) "В режиме Pure Audio сохраняется исходный уровень. Выключите Pure Audio, чтобы изменить настройку."
-                else "Снижает уровень громких записей. Для исходной громкости оставьте выключенным.",
+                if (pure) "Недоступно в режиме Pure Audio" else "Снижает уровень громких записей",
                 !pure) { value ->
                 if (!prefs.getBoolean("pureAudio",false)) prefs.edit().putBoolean("normalize",value).apply()
             },ui.full())
@@ -104,7 +121,7 @@ internal class SettingsGroup(private val ui: TuneUi, title: String, footer: Stri
                 prefs.unregisterOnSharedPreferenceChangeListener(listener)
             }
         })
-        add(container)
+        add(container, "Выравнивать громкость", "нормализация звука тише громче pure audio")
     }
 
     fun lineView() = ui.row().apply {

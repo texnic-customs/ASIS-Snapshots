@@ -209,13 +209,14 @@ private class ThemeGallery(
         setPadding(ui.dp(16), 0, ui.dp(16), 0)
         addView(strip)
     }
-    private val cards = AsisThemes.all.map { theme ->
+    private val cards: List<ThemeCard> = AsisThemes.all.map { theme ->
         ThemeCard(ui, theme).apply {
             setOnClickListener {
                 if (theme.id != AsisThemes.selected(prefs)) {
                     AsisThemes.select(prefs, theme.id)
                     onThemeSelected(theme.id)
                 }
+                previewMotion(AsisThemes.motion(prefs))
             }
         }
     }
@@ -227,7 +228,10 @@ private class ThemeGallery(
             intArrayOf(ui.palette.accent, ui.palette.line)
         )
         setOnCheckedChangeListener { _, enabled ->
-            if (enabled != AsisThemes.motion(prefs)) AsisThemes.setMotion(prefs, enabled)
+            if (enabled != AsisThemes.motion(prefs)) {
+                AsisThemes.setMotion(prefs, enabled)
+                cards.firstOrNull { it.isSelected }?.previewMotion(enabled)
+            }
         }
     }
     private val value = ui.line("", 15, ui.palette.accentText, true).apply {
@@ -249,7 +253,6 @@ private class ThemeGallery(
             }
             override fun onStopTrackingTouch(bar: SeekBar) {
                 dragging = false
-                cards.forEach { it.previewDim(0) }
                 AsisThemes.setDim(prefs, bar.progress)
             }
         })
@@ -306,16 +309,26 @@ private class ThemeGallery(
 
     private fun sync() {
         val id = AsisThemes.selected(prefs)
-        cards.forEach { it.highlight(it.theme.id == id) }
+        val shade = AsisThemes.dim(prefs)
+        cards.forEach {
+            val active = it.theme.id == id
+            it.highlight(active)
+            it.previewDim(if (active) shade else 0)
+        }
         controls.visibility = if (id == AsisThemes.STANDARD) GONE else VISIBLE
         motion.isChecked = AsisThemes.motion(prefs)
-        dim.progress = AsisThemes.dim(prefs)
+        dim.progress = shade
         value.text = "${dim.progress}%"
     }
 }
 
 private class ThemeCard(private val ui: TuneUi, val theme: AsisTheme) : FrameLayout(ui.context) {
     private val art = if (theme.id == AsisThemes.STANDARD) null else ThemeArtwork(context, theme)
+    private var effects: ThemeEffectsView? = null
+    private val stopPreview = Runnable {
+        effects?.let { removeView(it) }
+        effects = null
+    }
     private val check = IconView(context, Symbol.CHECK, Color.BLACK).apply {
         iconSize = 16
         background = ui.shape(ui.palette.accent, 16)
@@ -352,8 +365,28 @@ private class ThemeCard(private val ui: TuneUi, val theme: AsisTheme) : FrameLay
 
     fun previewDim(percent: Int) { art?.setDim(percent) }
 
+    // Use the same particles as the full scene, briefly and only for a tapped card.
+    fun previewMotion(enabled: Boolean) {
+        removeCallbacks(stopPreview)
+        stopPreview.run()
+        if (!enabled || !isSelected || art == null || !isShown ||
+            (context as? MainActivity)?.playbackMotion?.enabled != true) return
+        effects = ThemeEffectsView(context, theme.id, motion = true).also {
+            it.dockInsetPx = 0
+            addView(it, 1, LayoutParams(-1, -1))
+        }
+        postDelayed(stopPreview, 3_500L)
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(stopPreview)
+        stopPreview.run()
+        super.onDetachedFromWindow()
+    }
+
     fun highlight(active: Boolean) {
         if (isSelected == active && foreground != null) return
+        if (!active && effects != null) previewMotion(false)
         isSelected = active
         check.visibility = if (active) VISIBLE else INVISIBLE
         foreground = ui.shape(Color.TRANSPARENT, 16).apply {

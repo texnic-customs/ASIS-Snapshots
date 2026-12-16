@@ -241,6 +241,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var adapter: PageAdapter? = null
     private var settingsScroll: ScrollView? = null
     private var settingsBody: LinearLayout? = null
+    private var settingsDirectory: SettingsDirectory? = null
+    private val openSettingsGroups = mutableSetOf<String>()
     private var lyricsMirrorField: EditText? = null
     private var pendingSettingsRefresh = false
     private var listHasContent = false
@@ -657,6 +659,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         updateSystemBars()
         tab = savedInstanceState?.getString("tab")?.let { optional { Tab.valueOf(it) } } ?: Tab.HOME
         if (savedInstanceState?.getBoolean("reopenSettings") == true) stack.addLast(Route(Screen.SETTINGS))
+        savedInstanceState?.getStringArrayList("settingsGroups")?.let(openSettingsGroups::addAll)
         searchDraft = savedInstanceState?.getString("search").orEmpty()
         searchText = searchDraft.trim()
         searchFilter = savedInstanceState?.getInt("searchFilter")?.takeIf { it in FILTERS.indices } ?: 0
@@ -694,6 +697,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     playerPanel != null -> closePlayer(animate = true)
                     reordering -> setReordering(false)
                     selecting -> endSelection()
+                    settingsDirectory?.close() == true -> Unit
                     filterBar != null -> closeTrackSearch()
                     stack.isNotEmpty() -> { stack.removeLast(); render() }
                     tab != Tab.HOME -> switchTab(Tab.HOME)
@@ -843,6 +847,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         super.onSaveInstanceState(outState)
         outState.putString("tab", tab.name)
         outState.putBoolean("reopenSettings", reopenSettings)
+        if (route.screen == Screen.SETTINGS) outState.putStringArrayList("settingsGroups", ArrayList(openSettingsGroups))
         outState.putString("search", searchField?.text?.toString() ?: searchDraft)
         outState.putInt("searchFilter", searchFilter)
         outState.putString("exportExtension", exportExtension)
@@ -1061,6 +1066,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         scene?.bottomSpace = bottom + dockH
         list?.let { it.setPadding(it.paddingLeft, it.paddingTop, it.paddingRight, scrollBottom) }
         settingsScroll?.let { it.setPadding(it.paddingLeft, it.paddingTop, it.paddingRight, scrollBottom) }
+        settingsDirectory?.bottomPadding(scrollBottom)
         bottomFade?.let { blur ->
             blur.visibility = if (dockH > 0) View.VISIBLE else View.GONE
             val h = bottom + dockH + ui.dp(if (miniVisible) 5 else 26)
@@ -1276,6 +1282,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         settingsScroll = null
         settingsBody = null
+        settingsDirectory = null
         lyricsMirrorField = null
         pendingSettingsRefresh = false
         list?.adapter = null
@@ -1382,6 +1389,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
             settingsScroll = scroll
             settingsBody = body
             content.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+            settingsDirectory = SettingsDirectory(ui, openSettingsGroups, scroll, content,
+                getSystemService(InputMethodManager::class.java)).also { it.install(topBar as FrameLayout) }
         } else {
             val pageAdapter = PageAdapter()
             val pageList = (if (current.screen == Screen.DETAILS && current.card?.kind == Kind.PLAYLIST)
@@ -5588,6 +5597,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         pendingSettingsRefresh = false
         val scroll = settingsScroll ?: return
         val body = settingsBody ?: return
+        val directory = settingsDirectory ?: return
+        directory.begin()
         val prefs = store.preferences
         val qualities = soundQualityOptions
         val appearanceOptions = listOf("system" to "Как в системе", "dark" to "Тёмная", "light" to "Светлая")
@@ -5604,7 +5615,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     line("Обновить приложение", color = ui.palette.accentText) { showUpdate(update) }
                 })
             }
-            add(settingsGroupView("Аккаунт", "Без Плюса Яндекс отдаёт только отрывки треков.") {
+            add(directory.section("Аккаунт", Symbol.ACCOUNT, account.name.ifBlank { "Профиль Яндекса" },
+                "Без Плюса Яндекс отдаёт только отрывки треков.", keywords = "профиль вход подписка плюс") {
                 add(lineView().apply {
                     addView(ui.text(account.name.take(1).uppercase(), 20, Color.BLACK, bold = true).apply {
                         gravity = Gravity.CENTER
@@ -5625,13 +5637,22 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     })
                 })
                 store.accounts().filterNot { it.uid == account.uid }.forEach { saved ->
-                    line(saved.name.ifBlank { saved.login }, "Переключиться", Symbol.ACCOUNT) { action { store.switchAccount(saved) } }
+                    line(saved.name.ifBlank { saved.login }, "Переключиться", Symbol.ACCOUNT,
+                        keywords = "сменить аккаунт") { action { store.switchAccount(saved) } }
                 }
                 line("Добавить аккаунт", color = ui.palette.accentText) {
                     login.launch(Intent(this@MainActivity, LoginActivity::class.java).putExtra(LoginActivity.ADD_ACCOUNT, true))
                 }
+                line("Выйти из аккаунта", color = destructive) {
+                    confirm("Выйти из аккаунта?", "Выйти") {
+                        store.logout()
+                        CookieManager.getInstance().removeAllCookies(null)
+                    }
+                }
             })
-            add(settingsGroupView("Медиатека", "За раз можно добавить до 300 файлов. В онлайн-волне каждая личная песня появляется не чаще раза в неделю. Через поиск её можно включить в любой момент. Для замены звука выберите «Подменить аудиофайл» в меню песни.") {
+            add(directory.section("Медиатека", Symbol.LIBRARY, "Мои файлы и каталоги",
+                "За раз можно добавить до 300 файлов. Для замены звука выберите «Подменить аудиофайл» в меню песни. Записи из дополнительных каталогов загружаются с GitHub, обложки могут приходить с Яндекса, GitHub, Genius и jsDelivr.",
+                notice = "При загрузке из каталогов GitHub видит IP и путь к треку.") {
                 line("Добавить песню",icon = Symbol.ADD,chevron = true) { openPersonalEditor() }
                 line("Добавить из папки",icon = Symbol.FILE,chevron = true) {
                     batch.pickerOwner=userId
@@ -5642,28 +5663,20 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     batch.pickerOwner = userId
                     importPersonal.launch(arrayOf("audio/*"))
                 }
-                toggle("Добавленные песни в волне",prefs.getBoolean("personalWave",true)) {
-                    prefs.edit().putBoolean("personalWave",it).apply()
-                }
+                toggle("Без цензуры", store.alternateEnabled, keywords = "замена оригинал github", change = ::setAlternateEnabled)
+                toggle("Каталог Tune", store.catalogEnabled, keywords = "дополнительный каталог github", change = ::setCatalogEnabled)
+                line("Статистика", icon = Symbol.STATS, chevron = true, keywords = "сколько минут слушал") { push(Screen.STATS) }
             })
-            add(settingsGroupView(footer = "Звук из встроенного списка загружается с GitHub. Сервис видит IP и путь к треку. Обложки могут загружаться с Яндекса, GitHub, Genius и jsDelivr. Без сети доступны личные записи и сохранённые файлы.") {
-                toggle("Без цензуры", store.alternateEnabled, change = ::setAlternateEnabled)
-            })
-            add(settingsGroupView(footer = "Дополнительный каталог Tune. Аудио загружается с GitHub, обложки могут приходить с jsDelivr. Синхронизация Tune Sync отключена.") {
-                toggle("Каталог Tune", store.catalogEnabled, change = ::setCatalogEnabled)
-            })
-            add(settingsGroupView {
-                line("Статистика", icon = Symbol.STATS, chevron = true) { push(Screen.STATS) }
-            })
-            add(settingsGroupView("Оформление") {
+            add(directory.section("Оформление", Symbol.PHOTO, "Темы, цвет и шкала трека",
+                "В окнах выбора цвета и шкалы сравните варианты. Для сохранения нажмите «Применить». Фоновая тема меняется сразу при выборе.") {
                 add(AsisThemes.gallery(ui, prefs) {
                     if (ui.palette.light != lightMode) {
                         reopenSettings = true
                         recreate()
                     }
-                })
+                }, "Темы", "фон анимация затемнение " + AsisThemes.all.joinToString(" ") { it.name })
                 line("Цвет приложения", AppAccents.current.name, icon = Symbol.CIRCLE,
-                    color = ui.palette.accentText, chevron = true) {
+                    color = ui.palette.accentText, chevron = true, keywords = "акцент неон розовый жёлтый") {
                     chooseAccent { color ->
                         prefs.edit().putInt("appAccent", color).apply()
                         AppAccents.select(color)
@@ -5677,12 +5690,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     syncHomeTitle()
                     playerPanel?.update()
                 }
-                settingsPicker("Шкала трека", prefs.getString("progressMotion", "comet") ?: "comet",
-                    trackScaleOptions) {
-                    prefs.edit().putString("progressMotion", it).apply()
-                    settings(loadAi = false, force = true)
-                }
-                add(TrackScalePreview(ui))
+                trackScalePicker(this@MainActivity, prefs) { settings(loadAi = false, force = true) }
                 settingsPicker("Стандартная тема", appearance, appearanceOptions) {
                     prefs.edit().putString("appearance", it).apply()
                     AsisThemes.select(prefs, AsisThemes.STANDARD)
@@ -5690,20 +5698,39 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     recreate()
                 }
             })
-            add(settingsGroupView("Воспроизведение",
-                "С DJ режим «Авто» подбирает переход до 40 секунд по ритму и вокалу. Без DJ используются точки перехода Яндекса или 4 секунды для песен без разметки.") {
+            add(directory.section("Звук", Symbol.SPEAKER, "Эквалайзер, DJ и качество",
+                "В «Авто» DJ подбирает переход до 40 секунд по ритму и вокалу. Без DJ работают точки перехода Яндекса или 4 секунды для песен без разметки. В Pure Audio эффекты отключены. Максимальное качество зависит от записи. Lossless увеличивает расход трафика.") {
+                line("Эквалайзер и эффекты", icon = Symbol.SETTINGS, chevron = true,
+                    keywords = "бас частоты эквалайзер реверб 8d скорость темп вибрация тон") {
+                    SoundSheet(this@MainActivity, quickControls = false).show {
+                        if (route.screen == Screen.SETTINGS) settings(loadAi = false, force = true)
+                    }
+                }
                 val stored = prefs.getInt("crossfade", -1)
                 settingsPicker("Плавный переход", stored.takeIf { value -> transitionOptions.any { it.first == value } } ?: -1,
                     transitionOptions) { prefs.edit().putInt("crossfade", it).apply(); settings(loadAi = false, force = true) }
-                mixOptions(prefs, store)
+                mixOptions(prefs) { settings(loadAi = false, force = true) }
                 normalization(prefs)
+                settingsPicker("При прослушивании", store.streamQuality, qualities) { store.streamQuality = it; settings(loadAi = false, force = true) }
+                settingsPicker("При скачивании", store.downloadQuality, qualities) { store.downloadQuality = it; settings(loadAi = false, force = true) }
+                settingsPicker("Формат волны", store.waveFormatMode, waveFormatModes) {
+                    store.waveFormatMode = it
+                    settings(loadAi = false, force = true)
+                }
+                line("Мои FLAC", icon = Symbol.NOTE, chevron = true) { showDownloadAudit() }
             })
-            add(settingsGroupView {
+            add(directory.section("Устройства", Symbol.OUTPUT, "Яндекс Музыка, часы и ПК",
+                "Для обмена с ПК подключите устройства к одной сети Wi-Fi. Подключение часов и управление устройствами Яндекс Музыки настраиваются отдельно.") {
                 line("Устройства Яндекс Музыки", icon = Symbol.OUTPUT, chevron = true, click = ::openDevices)
-                line("Часы Galaxy Watch", icon = Symbol.CLOCK, chevron = true) { showWatchLink() }
-                line("Обмен с ПК", icon = Symbol.OUTPUT, chevron = true) { libraryExchange() }
+                line("Часы Galaxy Watch", icon = Symbol.CLOCK, chevron = true, keywords = "wearplay wear os самсунг установка") { showWatchLink() }
+                line("Обмен с ПК", icon = Symbol.OUTPUT, chevron = true, keywords = "windows синхронизация компьютер wifi") { libraryExchange() }
             })
-            add(settingsGroupView("Моя волна") {
+            add(directory.section("Моя волна", Symbol.WAVE, "Калибровка и подбор",
+                "В калибровке можно включить умный подбор, скрыть песни с меткой ИИ и выбрать ориентиры. Настройка «Меньше ИИ» меняет рекомендации аккаунта Яндекса. Личные файлы появляются в онлайн-волне не чаще раза в неделю каждый.") {
+                line("Калибровка Моей волны", chevron = true, keywords = "умная волна обучение подбор фильтр пропускать ии-треки ориентиры меньше повторов рекомендации жанры артисты") { waveSettings(true) }
+                toggle("Файлы с телефона", prefs.getBoolean("personalWave",true), keywords = "личные локальные добавленные песни") {
+                    prefs.edit().putBoolean("personalWave",it).apply()
+                }
                 toggle("Подборки на главной", prefs.getBoolean("waveWheel", true), "По настроению, жанрам и артистам") {
                     prefs.edit().putBoolean("waveWheel", it).apply()
                     cachedHomeWaveHead = null
@@ -5714,19 +5741,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     if (!it) store.waveExtras.stopWords()
                     updateWordCard()
                 }
-                toggle("Свои треки в «Моей волне»", prefs.getBoolean("uploadsInWave", false),
-                    "Загруженные вами треки из «Мне нравится» иногда попадаются в волне") {
+                toggle("Мои загрузки в Яндексе", prefs.getBoolean("uploadsInWave", false),
+                    "Из плейлиста «Мне нравится»", keywords = "загруженные свои песни") {
                     prefs.edit().putBoolean("uploadsInWave", it).apply()
                 }
-                toggle("Удалённые треки в «Моей волне»", prefs.getBoolean("restoredInWave", true),
-                    "Треки, которые Яндекс удалил, а «Без цензуры» вернул, попадаются в волне по вашему вкусу") {
+                toggle("Восстановленные треки", prefs.getBoolean("restoredInWave", true),
+                    "Из каталога «Без цензуры»", keywords = "удаленные песни") {
                     prefs.edit().putBoolean("restoredInWave", it).apply()
-                }
-            })
-            add(settingsGroupView("Рекомендации", "В рекомендациях будет реже встречаться музыка, созданная с помощью ИИ") {
-                line("Калибровка Моей волны") { waveSettings(true) }
-                toggle("Пропускать ИИ-треки", store.wavePrefs().skipAi, "Убирать из Моей волны треки с известной ИИ-меткой. Неразмеченные записи могут остаться.") {
-                    store.saveWavePrefs(store.wavePrefs().copy(skipAi = it))
                 }
                 toggle("Меньше ИИ в аккаунте Яндекса", reduceAi == true, enabled = reduceAi != null && !store.offline) { enabled ->
                     action(onError = { toast(it); settings(loadAi = false, force = true) }) {
@@ -5736,21 +5757,25 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     }
                 }
             })
-            add(settingsGroupView("Текст песен", "Внешние источники выключены по умолчанию. Если их включить, сторонние сайты получат поисковый запрос или название и исполнителя.") {
+            val lyricsActive = store.externalLyrics.enabled
+            val lrclibActive = prefs.getBoolean("lyricsLRCLIB",true)
+            val neteaseActive = prefs.getBoolean("lyricsNetEase",false)
+            val providers = listOfNotNull("LRCLIB".takeIf { lrclibActive }, "NetEase".takeIf { neteaseActive })
+            val lyricSummary = when {
+                !lyricsActive -> "Автопоиск выключен"
+                providers.isEmpty() -> "Выберите источник"
+                else -> providers.joinToString(" · ")
+            }
+            add(directory.section("Тексты песен", Symbol.LYRICS, lyricSummary,
+                "Если у Яндекса нет синхронного текста, поиск по умолчанию обращается к LRCLIB. Личные файлы не отправляются. Для фоновой синхронизации сначала нажмите «Распознавать слова» на треке без разметки. Обработка идёт на устройстве и расходует заряд.",
+                notice = "При автопоиске внешние сервисы получают название трека и исполнителей.",
+                keywords = "слова lyrics синхронизация текст песни источники приоритет") {
                 lyricsPreferences()
             })
-            add(settingsGroupView("Качество звука", "Максимум запрашивает Lossless, если запись доступна в этом формате. Для замен и личных треков сохраняется качество исходного файла. В мобильной сети расход трафика может вырасти.") {
-                settingsPicker("При прослушивании", store.streamQuality, qualities) { store.streamQuality = it; settings(loadAi = false, force = true) }
-                settingsPicker("При скачивании", store.downloadQuality, qualities) { store.downloadQuality = it; settings(loadAi = false, force = true) }
-                settingsPicker("Моя волна", store.waveFormatMode, waveFormatModes) {
-                    store.waveFormatMode = it
-                    settings(loadAi = false, force = true)
-                }
-                line("Мои FLAC", icon = Symbol.NOTE, chevron = true) { showDownloadAudit() }
-            })
-            add(settingsGroupView("Загрузки",
-                "В сотовой сети загрузки ждут Wi-Fi, если включён этот режим. Отдельный плейлист можно скачивать автоматически из его меню.") {
-                toggle("Только по Wi-Fi", store.wifiOnly) { store.wifiOnly = it }
+            add(directory.section("Загрузки", Symbol.DOWNLOAD, "Офлайн и память",
+                "В режиме «Только по Wi-Fi» загрузки ждут подключения к Wi-Fi. Автозагрузку отдельного плейлиста можно включить в его меню. Кэш хранится отдельно от скачанных треков.",
+                keywords = "память хранилище") {
+                toggle("Только по Wi-Fi", store.wifiOnly, keywords = "wifi вайфай сеть трафик") { store.wifiOnly = it }
                 toggle("Скачивать «Мне нравится»", store.autoDownload()) { store.setAutoDownload(enabled = it) }
                 toggle("Офлайн-режим", store.offline) {
                     store.offline = it
@@ -5758,8 +5783,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     settings(loadAi = !it, force = true)
                     if (!it) action { store.refreshAccount(); store.refreshVersions() }
                 }
-            })
-            add(settingsGroupView("Память", "Скачанная музыка хранится в памяти приложения. Android может освободить место в кэше при нехватке памяти.") {
                 line("Скачанная музыка", settingsStorage?.first?.let(::fileSize).orEmpty(), chevron = true) { push(Screen.STORAGE) }
                 line("Кэш", settingsStorage?.second?.let(::fileSize).orEmpty())
                 line("Очистить кэш", color = ui.palette.accentText) {
@@ -5775,7 +5798,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     }
                 }
             })
-            add(settingsGroupView("Обновления ASIS", "При открытии приложение запрашивает номер выпуска у GitHub. Аккаунт Яндекса и история прослушивания не передаются. Установку подтверждаете вы.") {
+            add(directory.section("Приложение", Symbol.GEAR, "ASIS ${BuildConfig.VERSION_NAME} · Обновления",
+                "Проверка версии не передаёт аккаунт Яндекса и историю прослушивания. Установку подтверждаете вы.",
+                notice = "Обновления проверяются через GitHub.", keywords = "обновления версия о программе") {
                 toggle("Проверять при запуске", prefs.getBoolean("updatesAtStart", true)) { enabled ->
                     prefs.edit().putBoolean("updatesAtStart", enabled).apply()
                     if (enabled) checkForUpdates() else if (!manualUpdatePending) updateCheck?.cancel()
@@ -5790,7 +5815,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
             })
             store.localRole()?.let { role ->
-                add(settingsGroupView("HQ Audio") {
+                add(directory.section("HQ Audio", Symbol.SPEAKER, "Автозвук и доступ") {
                     line("Настройка сцены", icon = Symbol.SPEAKER, chevron = true) { showHqAudio() }
                     line("Эталонные записи SQ", icon = Symbol.NOTE, chevron = true) { showSqReferences() }
                     if (role == LocalRole.ADMIN) line("Администратор", icon = Symbol.GEAR, chevron = true) {
@@ -5807,15 +5832,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     }
                 })
             }
-            add(settingsGroupView {
-                line("Выйти из аккаунта", color = destructive) {
-                    confirm("Выйти из аккаунта?", "Выйти") {
-                        store.logout()
-                        CookieManager.getInstance().removeAllCookies(null)
-                    }
-                }
-            })
         }.forEach { group -> body.addView(group, ui.full()) }
+        directory.finish()
         pageHasRows = true
         if (savedScrollY > 0) scroll.post { scroll.scrollTo(0, savedScrollY) }
         if (settingsStorage == null && settingsStorageJob?.isActive != true) refreshSettingsStorage()
@@ -5897,7 +5915,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun <T> SettingsGroup.settingsPicker(title: String, selected: T, options: List<Pair<T, String>>, onSelect: (T) -> Unit) {
         val index = options.indexOfFirst { it.first == selected }
-        line(title, options.getOrNull(index)?.second.orEmpty(), chevron = true) {
+        val aliases = when (title) {
+            "Плавный переход" -> "кроссфейд crossfade длительность секунды"
+            "При прослушивании", "При скачивании", "Формат волны" -> "качество музыки flac флак lossless"
+            else -> ""
+        }
+        line(title, options.getOrNull(index)?.second.orEmpty(), chevron = true,
+            keywords = aliases + " " + options.joinToString(" ") { it.second }) {
             choose(title, options.map { it.second }, index) { onSelect(options[it].first) }
         }
     }
@@ -5924,30 +5948,53 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun SettingsGroup.lyricsPreferences() {
         val prefs = store.preferences
-        val enabled = store.externalLyrics.enabled
-        toggle("Автопоиск текста, если нет синхронизации", enabled, "По умолчанию LRCLIB получает название песни и имена исполнителей, если у Яндекса нет синхронного текста. Личные файлы не отправляются.") {
-            prefs.edit().putBoolean("lyricsExternal", it).apply()
+        val state = LyricSettingsVisibility(store.externalLyrics.enabled,
+            prefs.getBoolean("lyricsLRCLIB", true), prefs.getBoolean("lyricsNetEase", false))
+        fun update(key: String, value: Boolean) {
+            prefs.edit().putBoolean(key, value).apply()
             settings(loadAi = false, force = true)
         }
-        if (!enabled) return
-        toggle("Искать текст и при скачивании музыки", prefs.getBoolean("lyricsOnDownload", false)) {
-            prefs.edit().putBoolean("lyricsOnDownload", it).apply()
+        toggle("Автопоиск текста", state.automatic, keywords = if (state.automatic) "автоматический" else
+            "включить lrclib netease сначала зеркало поиск при скачивании") {
+            update("lyricsExternal", it)
         }
-        val lrclib = prefs.getBoolean("lyricsLRCLIB", true)
-        toggle("LRCLIB", lrclib) {
-            prefs.edit().putBoolean("lyricsLRCLIB", it).apply()
-            settings(loadAi = false, force = true)
+        if (prefs.getBoolean("syncWords", false)) {
+            toggle("Синхронизация в фоне", prefs.getBoolean("backgroundWords", false),
+                "На устройстве, с дополнительным расходом заряда", keywords = "распознавание слов фоновая") {
+                prefs.edit().putBoolean("backgroundWords", it).apply()
+            }
+        } else {
+            line("Как включить распознавание", icon = Symbol.MIC, chevron = true,
+                keywords = "синхронизация в фоне фоновая слова") {
+                val body = ui.column().apply {
+                    setPadding(ui.dp(22),ui.dp(20),ui.dp(22),ui.dp(24))
+                    addView(ui.text("Синхронизация на телефоне",18,bold=true))
+                    addView(ui.space(10))
+                    addView(ui.text("Откройте текст без временных меток и нажмите «Распознавать слова». После загрузки модели здесь появится переключатель фоновой синхронизации.",15))
+                }
+                bottomSheet(body).show()
+            }
         }
-        toggle("NetEase Cloud Music", prefs.getBoolean("lyricsNetEase", false)) {
-            prefs.edit().putBoolean("lyricsNetEase", it).apply()
+        if (!state.automatic) return
+        toggle("LRCLIB", state.lrclib, keywords = if (!state.lrclib) "зеркало lrclib сначала netease" else "") {
+            update("lyricsLRCLIB", it)
         }
-        toggle("Сначала NetEase", prefs.getBoolean("lyricsNetEaseFirst", false)) {
+        toggle("NetEase Cloud Music", state.netEase, keywords = if (!state.netEase) "сначала netease" else "") {
+            update("lyricsNetEase", it)
+        }
+        if (state.priority) toggle("Сначала NetEase", prefs.getBoolean("lyricsNetEaseFirst", false),
+                keywords = "приоритет порядок источников") {
             prefs.edit().putBoolean("lyricsNetEaseFirst", it).apply()
         }
-        toggle("Искать и там, где у Яндекса есть свой текст", prefs.getBoolean("lyricsAlways", false)) {
-            prefs.edit().putBoolean("lyricsAlways", it).apply()
+        if (state.canSearch) {
+            toggle("Искать при скачивании", prefs.getBoolean("lyricsOnDownload", false)) {
+                prefs.edit().putBoolean("lyricsOnDownload", it).apply()
+            }
+            toggle("Искать даже при наличии текста Яндекса", prefs.getBoolean("lyricsAlways", false)) {
+                prefs.edit().putBoolean("lyricsAlways", it).apply()
+            }
         }
-        if (lrclib) {
+        if (state.mirror) {
             val mirror = prefs.getString("lyricsMirror", "").orEmpty()
             val field = EditText(this@MainActivity).apply {
                 setSingleLine()
@@ -5958,7 +6005,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 if (Build.VERSION.SDK_INT >= 29) {
                     textCursorDrawable = ui.shape(ui.palette.accentText, 1).apply { setSize(ui.dp(2), ui.dp(18)) }
                 }
-                hint = "Зеркало, например lrclib.example.com"
+                hint = "Адрес зеркала LRCLIB"
                 contentDescription = "Зеркало LRCLIB"
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 imeOptions = EditorInfo.IME_ACTION_DONE
@@ -6003,7 +6050,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         getSystemService(InputMethodManager::class.java).showSoftInput(field, InputMethodManager.SHOW_IMPLICIT)
                     }
                 }
-            })
+            }, "Зеркало LRCLIB", "адрес сервер")
         }
     }
 

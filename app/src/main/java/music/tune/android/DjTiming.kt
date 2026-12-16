@@ -19,6 +19,43 @@ internal fun readyForHandoff(main: Long, shadow: Long, buffered: Long, end: Long
     abs(main - shadow) <= 45L && end - main >= 350L &&
         buffered >= minOf(2500L, (end - shadow - 100).coerceAtLeast(0))
 
+// A seek can land inside the original scan or mix. Give a cold pair a
+// bounded chance to produce a grid, reserving time for the muted renderer.
+internal fun djScanWaitMs(window: FadeWindow, position: Long, speed: Float): Long {
+    val early = (window.start - position - 5_000L) / speed
+    val left = (window.end - position) / speed
+    val late = ((left - 3_000f) * .16f).coerceIn(0f, 4_000f)
+    return maxOf(early, late).toLong().coerceIn(0L, 15_500L)
+}
+
+// Never rewind the current track or skip the beginning of the next one.
+// Rebuild both envelopes together so DSP and the player use the same timeline.
+internal fun FadeWindow.fitDjWindow(position: Long, speed: Float): FadeWindow? {
+    if (!dj) return this
+    val left = end - position
+    val lead = (left * .30f).coerceIn(900f * speed, 3_000f * speed).roundToLong().coerceAtLeast(750L)
+    val earliest = position + lead
+    if (earliest <= start) return this
+    if (end - earliest < maxOf(500L, (750f * speed).roundToLong())) return null
+    val plan = mixPlan
+    if (plan != null) {
+        val bar = plan.sourceBeat * 4
+        val bars = kotlin.math.ceil((earliest - start) / bar)
+        val cue = start + (bars * bar).roundToLong()
+        val intro = ((end - cue) / plan.speed).roundToLong()
+        if (minOf(end - cue, intro) >= 6_000L && incomingStart + intro <= incomingEnd) {
+            return copy(start = cue, incomingEnd = incomingStart + intro)
+        }
+    }
+    // A very short tail has no time for tempo correction or a full phrase.
+    return limitMix(end - earliest).copy(mixPlan = null)
+}
+
+// Some sinks keep reporting PLAYING at a position just short of EOF.
+// Only infer completion near the end, after the clock has stopped moving.
+internal fun djTailDrained(remaining: Long, stalledMs: Long) =
+    remaining <= 150L && stalledMs >= 300L
+
 internal fun djProgress(played: Long, remaining: Long, rate: Float, previous: Float, playing: Boolean): Float {
     if (!playing || played <= 0L) return previous
     val left = remaining / rate.coerceIn(.97f,1.03f)

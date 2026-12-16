@@ -28,6 +28,10 @@ internal object AppAccents {
     fun tint(alpha: Int) = ColorUtils.setAlphaComponent(current.color, alpha)
 }
 
+internal fun TuneUi.appearanceSampleBackground(color: Int) = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+    intArrayOf(ColorUtils.blendARGB(Color.BLACK, color, .43f), 0xff171418.toInt(), Color.BLACK)
+).apply { cornerRadius = dp(17).toFloat() }
+
 internal fun MainActivity.chooseAccent(applyColor: (Int) -> Unit) {
     val body = ui.column().apply { setPadding(ui.dp(16), ui.dp(20), ui.dp(16), ui.dp(22)) }
     val sheet = bottomSheet(body)
@@ -38,13 +42,18 @@ internal fun MainActivity.chooseAccent(applyColor: (Int) -> Unit) {
     val label = ui.line("", 20, Color.WHITE, true)
     val demo = IconView(this, Symbol.PLAY, Color.BLACK).apply { iconSize = 21 }
     val heart = IconView(this, Symbol.HEART_FILLED, draft.color).apply { iconSize = 26 }
-    val preview = ui.row().apply {
-        setPadding(ui.dp(16), 0, ui.dp(14), 0)
-        addView(demo, LinearLayout.LayoutParams(ui.dp(46), ui.dp(46)))
-        addView(label, ui.weight().apply { marginStart = ui.dp(12) })
-        addView(heart, LinearLayout.LayoutParams(ui.dp(36), ui.dp(36)))
+    val sample = TrackScalePreview(ui, TrackScale.from(store.preferences.getString("progressMotion", null)))
+    val preview = ui.column().apply {
+        setPadding(0, ui.dp(12), 0, ui.dp(6))
+        addView(ui.row().apply {
+            setPadding(ui.dp(16), 0, ui.dp(14), 0)
+            addView(demo, LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)))
+            addView(label, ui.weight().apply { marginStart = ui.dp(12) })
+            addView(heart, LinearLayout.LayoutParams(ui.dp(36), ui.dp(36)))
+        }, ui.full())
+        addView(sample, ui.full(32))
     }
-    body.addView(preview, ui.full(84))
+    body.addView(preview, ui.full())
     body.addView(ui.space(12))
     val dots = mutableListOf<View>()
     val applyButton = ui.line("Применить", 17, Color.BLACK, true).apply {
@@ -57,9 +66,8 @@ internal fun MainActivity.chooseAccent(applyColor: (Int) -> Unit) {
         }
     }
     fun refresh() {
-        preview.background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
-            intArrayOf(ColorUtils.blendARGB(Color.BLACK, draft.color, .43f), 0xff171418.toInt(), Color.BLACK)
-        ).apply { cornerRadius = ui.dp(17).toFloat() }
+        preview.background = ui.appearanceSampleBackground(draft.color)
+        sample.accent = draft.color
         demo.background = ui.shape(draft.color, 24)
         heart.tint = draft.color
         heart.invalidate()

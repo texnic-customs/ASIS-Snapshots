@@ -702,7 +702,8 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     }
 
     private fun followPhrase(plan: RhythmLyrics, index: Int) {
-        if (lyricScroll.height <= 0 || lyricRows.firstOrNull()?.height == 0) return
+        if (lyricScroll.height <= 0 || lyricRows.size != plan.plain.size ||
+            lyricRows.isEmpty() || lyricRows.first().height == 0) return
         val blocks = phrases ?: plan.phrases(
             visualLines = { lyricRows[it].lineCount },
             fits = { first, last ->
@@ -1042,13 +1043,22 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                 lyricBody.alpha = 0f
                 lyricBody.animate().alpha(1f).setDuration(220).start()
             }
+            // progress() may rebind the same song once Media3 reports its
+            // recording or duration. Never start the old guide on the new rows.
+            val renderedRows = lyricRows
             progress()
-            lyricScroll.post { startLocal?.invoke(); progress() }
+            lyricScroll.post {
+                if (lyricRows !== renderedRows || !showingLyrics || currentId != track.id ||
+                    !lyricScroll.isAttachedToWindow) return@post
+                startLocal?.invoke()
+                progress()
+            }
         }
     }
 
     private fun startRhythm(id: String, plan: RhythmLyrics, prompt: View, recognize: Boolean = false) {
-        if (timedLyrics || !showingLyrics) return
+        if (timedLyrics || !showingLyrics || currentId != id || !prompt.isAttachedToWindow ||
+            lyricRows.size != plan.plain.size) return
         if (!recognize) wordJob?.cancel()
         listening = recognize
         rhythm = plan
@@ -1412,8 +1422,6 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         })
     }
 
-    private enum class PlayerDrag { VERTICAL, HORIZONTAL, CHILD }
-
     private inner class PlayerSurface : FrameLayout(activity) {
         private var downX = 0f
         private var downY = 0f
@@ -1421,11 +1429,16 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         private var dragOriginY = 0f
         private var drag: PlayerDrag? = null
         private var startsInLyrics = false
+        private var allowHold = false
+        private var multiplePointers = false
+        private var downTrack: String? = null
+        private var downIndex = -1
         private var velocity: VelocityTracker? = null
         private val location = IntArray(2)
         private val slop = ViewConfiguration.get(activity).scaledTouchSlop
 
         private fun startedIn(child: View): Boolean {
+            if (!child.isShown) return false
             child.getLocationOnScreen(location)
             return downX >= location[0] && downX < location[0] + child.width &&
                 downY >= location[1] && downY < location[1] + child.height
@@ -1440,9 +1453,14 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                 downY = event.rawY
                 dragOriginX = 0f
                 dragOriginY = 0f
+                downTrack = currentId
+                downIndex = player?.currentMediaItemIndex ?: -1
+                multiplePointers = false
                 startsInLyrics = showingLyrics && startedIn(lyricScroll)
-                drag = if (startedIn(seek) || side?.root?.let(::startedIn) == true ||
-                    artistLink.overflows && startedIn(artistLink)) PlayerDrag.CHILD else null
+                // Hold a lyric to calibrate it, or hold a long credit before scrolling its names.
+                allowHold = startsInLyrics || (artistLink.overflows && startedIn(artistLink))
+                drag = if (PlayerSwipe.childOnly(startedIn(seek), side?.root?.let(::startedIn) == true, startsInLyrics))
+                    PlayerDrag.CHILD else null
             }
             val worldX = event.rawX - event.x
             val worldY = event.rawY - event.y
@@ -1451,23 +1469,25 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             event.offsetLocation(-worldX, -worldY)
             val dx = event.rawX - downX
             val dy = event.rawY - downY
-            if (drag == null && action == MotionEvent.ACTION_POINTER_DOWN) drag = PlayerDrag.CHILD
-            if (drag == null && action == MotionEvent.ACTION_MOVE && maxOf(kotlin.math.abs(dx), kotlin.math.abs(dy)) > slop) {
-                drag = when {
-                    kotlin.math.abs(dx) > kotlin.math.abs(dy) && (!showingLyrics || side != null) -> PlayerDrag.HORIZONTAL
-                    kotlin.math.abs(dx) > kotlin.math.abs(dy) || dy < 0f ||
-                        (!startedIn(toolbar) && layout.canScrollVertically(-1)) ||
-                        startsInLyrics && lyricScroll.canScrollVertically(-1) -> PlayerDrag.CHILD
-                    else -> PlayerDrag.VERTICAL
-                }
-                if (drag != PlayerDrag.CHILD) {
+            if (action == MotionEvent.ACTION_POINTER_DOWN) {
+                multiplePointers = true
+                if (drag == null) drag = PlayerDrag.CHILD
+            }
+            if (drag == null && action == MotionEvent.ACTION_MOVE) {
+                val held = allowHold && event.eventTime - event.downTime >= ViewConfiguration.getLongPressTimeout()
+                val canDismiss = (startedIn(toolbar) || !layout.canScrollVertically(-1)) &&
+                    (!startsInLyrics || (side == null && !lyricScroll.canScrollVertically(-1)))
+                drag = PlayerSwipe.axis(dx, dy, slop, held, canDismiss)
+                if (drag == PlayerDrag.HORIZONTAL || drag == PlayerDrag.VERTICAL) {
+                    // Cancel the original click/long press once. Only this surface commits a track change.
                     val cancel = MotionEvent.obtain(event).apply { this.action = MotionEvent.ACTION_CANCEL }
                     super.dispatchTouchEvent(cancel)
                     cancel.recycle()
                     animate().cancel()
                     if (drag == PlayerDrag.HORIZONTAL) {
-                        dragOriginX = dx
-                        art.startDrag()
+                        dragOriginX = dx.coerceIn(-slop.toFloat(), slop.toFloat())
+                        if (art.isShown) art.startDrag()
+                        if (showingLyrics) lyricScroll.animate().cancel()
                     } else {
                         dragOriginY = dy
                     }
@@ -1479,7 +1499,14 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                         if (drag == PlayerDrag.VERTICAL) {
                             translationY = (dy - dragOriginY).coerceAtLeast(0f)
                             setSurfaceCornerRadius(if (translationY > 0f) ui.dp(36).toFloat() else 0f)
-                        } else art.drag(dx - dragOriginX)
+                        } else if (!multiplePointers) {
+                            val distance = dx - dragOriginX
+                            if (art.isShown) art.drag(distance)
+                            if (showingLyrics && ValueAnimator.areAnimatorsEnabled()) {
+                                val limit = lyricScroll.width * .13f
+                                lyricScroll.translationX = (distance * .32f).coerceIn(-limit, limit)
+                            }
+                        }
                     }
                     if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) settle(action, dx, dy)
                     true
@@ -1503,8 +1530,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         }
 
         private fun settle(action: Int, dx: Float, dy: Float) {
-            val complete = action == MotionEvent.ACTION_UP
-            val moveX = dx - dragOriginX
+            val complete = action == MotionEvent.ACTION_UP && !multiplePointers
             val moveY = dy - dragOriginY
             velocity?.computeCurrentVelocity(1000)
             if (drag == PlayerDrag.VERTICAL) {
@@ -1517,17 +1543,26 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                     if (translationY == 0f) setSurfaceCornerRadius(0f)
                 }.start()
             } else {
-                val projected = moveX + (velocity?.xVelocity ?: 0f) * .18f
-                if (complete && (kotlin.math.abs(moveX) > ui.dp(70) ||
-                        (kotlin.math.abs(moveX) > ui.dp(20) && kotlin.math.abs(projected) > ui.dp(220)))) {
-                    if (moveX < 0) art.finishDrag(1, activity::next) else art.finishDrag(-1, activity::previousTrack)
-                } else art.settle()
+                if (lyricScroll.translationX != 0f) {
+                    lyricScroll.animate().translationX(0f).setDuration(150).start()
+                }
+                val sameItem = downTrack == currentId && downIndex == (player?.currentMediaItemIndex ?: -1)
+                val direction = PlayerSwipe.direction(dx, velocity?.xVelocity ?: 0f,
+                    resources.displayMetrics.density, complete && sameItem)
+                if (direction == 0) {
+                    if (art.isShown) art.settle()
+                    return
+                }
+                val change = if (direction > 0) activity::next else activity::previousTrack
+                if (art.isShown) art.finishDrag(direction, change) else change()
             }
         }
 
         override fun onDetachedFromWindow() {
             velocity?.recycle()
             velocity = null
+            lyricScroll.animate().cancel()
+            lyricScroll.translationX = 0f
             super.onDetachedFromWindow()
         }
     }

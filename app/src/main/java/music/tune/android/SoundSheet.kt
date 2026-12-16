@@ -41,7 +41,7 @@ internal val soundQualityOptions = listOf(
     "lq" to "Экономное",
 )
 
-internal class SoundSheet(private val activity: MainActivity) {
+internal class SoundSheet(private val activity: MainActivity, private val quickControls: Boolean = true) {
     private val ui = TuneUi(activity)
     private val prefs = activity.store.preferences
     private val rows = ui.column()
@@ -82,17 +82,12 @@ internal class SoundSheet(private val activity: MainActivity) {
         val offset = scroll.scrollY
         rows.removeAllViews()
         addEqualizer()
-        addQuality()
-        rows.addView(SettingsGroup(ui, "Переходы и подбор", "Длительность задаётся в настройках воспроизведения. В режиме чистого звука DJ отключён.").apply {
-            mixOptions(prefs, activity.store)
-        }.view, ui.full())
-        if (!BuildConfig.IS_WATCH) rows.addView(SettingsGroup(ui, "Тексты песен",
-            "Сначала включите «Распознавать слова» на треке без синхронизации. Анализ использует батарею. Звук остаётся на телефоне.").apply {
-            toggle("Подготовить синхронизацию в фоне", prefs.getBoolean("backgroundWords", false),
-                "Запоминает время строк для сохранённых текстов. Скачанные песни анализирует заранее, остальные по ходу воспроизведения.") {
-                prefs.edit().putBoolean("backgroundWords", it).apply()
-            }
-        }.view, ui.full())
+        if (quickControls) {
+            addQuality()
+            rows.addView(SettingsGroup(ui, "Переходы", "Длительность можно изменить в настройках звука.").apply {
+                mixOptions(prefs, ::render)
+            }.view, ui.full())
+        }
         addSpatialEffects()
         addPlayback()
         addReset()

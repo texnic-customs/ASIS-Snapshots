@@ -53,12 +53,13 @@ internal fun seekCenter(width: Int, inset: Int, tick: Int, limit: Int, rtl: Bool
 }
 
 /** All decorations stay on the played side. Only the equalizer uses live PCM levels. */
-private class PositionWave(private val host: View) :
+private class PositionWave(private val host: View, preview: TrackScale? = null) :
     View.OnAttachStateChangeListener {
     private val unit = host.resources.displayMetrics.density
     private val motion = PlaybackMotion.forProgress(host)
-    private val preferences = (host.context.applicationContext as? TuneApp)?.store?.preferences
-    private var scale = TrackScale.COMET
+    // A picker owns a draft. Only the live player listens for committed changes.
+    private val preferences = if (preview == null) (host.context.applicationContext as? TuneApp)?.store?.preferences else null
+    private var scale = preview ?: TrackScale.COMET
     private val styleListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == null || key == STYLE) readStyle()
     }
@@ -108,9 +109,10 @@ private class PositionWave(private val host: View) :
         host.addOnAttachStateChangeListener(this)
     }
 
-    private fun readStyle() {
-        scale = TrackScale.from(preferences?.getString(STYLE, null))
-        if (BuildConfig.IS_WATCH && scale == TrackScale.EQUALIZER) scale = TrackScale.CLASSIC
+    private fun readStyle() = setStyle(TrackScale.from(preferences?.getString(STYLE, null)))
+
+    fun setStyle(style: TrackScale) {
+        scale = if (BuildConfig.IS_WATCH && style == TrackScale.EQUALIZER) TrackScale.CLASSIC else style
         if (scale != TrackScale.EQUALIZER) unbindSpectrum()
         if (!scale.animated) hold()
         host.invalidate()
@@ -126,7 +128,7 @@ private class PositionWave(private val host: View) :
 
     override fun onViewAttachedToWindow(v: View) {
         preferences?.registerOnSharedPreferenceChangeListener(styleListener)
-        readStyle()
+        if (preferences != null) readStyle()
     }
 
     override fun onViewDetachedFromWindow(v: View) {
@@ -337,10 +339,17 @@ private class PositionWave(private val host: View) :
 
 /** A non-interactive sample. It uses the same painter and motion limits as the player. */
 @SuppressLint("ViewConstructor")
-internal class TrackScalePreview(private val ui: TuneUi) : View(ui.context) {
-    private val wave = PositionWave(this).apply { playing = true }
+internal class TrackScalePreview(private val ui: TuneUi, style: TrackScale) : View(ui.context) {
+    private val wave = PositionWave(this, style).apply { playing = true }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
     private val unit = resources.displayMetrics.density
+    var accent = ui.palette.accent
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    fun showStyle(style: TrackScale) = wave.setStyle(style)
 
     init {
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -358,11 +367,11 @@ internal class TrackScalePreview(private val ui: TuneUi) : View(ui.context) {
         val end = seekCenter(width, inset, 100, 100, rtl)
         val current = seekCenter(width, inset, 67, 100, rtl)
         val center = height * .5f
-        paint.color = ColorUtils.setAlphaComponent(ui.palette.text, 52)
+        paint.color = 0x32ffffff
         paint.strokeWidth = unit * 3.5f
         canvas.drawLine(current, center, end, center, paint)
-        wave.drawPlayed(canvas, start, current, abs(end - start), ui.palette.accent, paint.strokeWidth)
-        paint.color = ui.palette.accent
+        wave.drawPlayed(canvas, start, current, abs(end - start), accent, paint.strokeWidth)
+        paint.color = accent
         canvas.drawCircle(current, center, unit * 5.3f, paint)
     }
 }

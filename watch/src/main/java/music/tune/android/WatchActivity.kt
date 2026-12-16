@@ -518,10 +518,10 @@ class WatchActivity : ComponentActivity() {
 
     private fun intro(reason: String = "") {
         screen("Подключение") {
-            note(reason.ifBlank { "На телефоне откройте ASIS → Настройки → Часы Galaxy Watch." },13,Color.WHITE)
+            note(reason.ifBlank { "На телефоне откройте ASIS → Настройки → Устройства → Часы Galaxy Watch." },13,Color.WHITE)
             row("Связать",Symbol.LINK,active=true) { pair() }
             if (engine.state.signedIn) row("К плееру",Symbol.PLAY) { player() }
-            if (reason.isNotBlank()) note("На телефоне откройте ASIS → Настройки → Часы Galaxy Watch.")
+            if (reason.isNotBlank()) note("На телефоне откройте ASIS → Настройки → Устройства → Часы Galaxy Watch.")
             note("Сверьте код. После входа часы смогут играть по Wi-Fi или LTE без телефона.")
             row("Назад",Symbol.BACK) { player() }
         }

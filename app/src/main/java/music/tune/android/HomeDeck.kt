@@ -45,7 +45,11 @@ internal class HomeDeck(
         gravity = Gravity.CENTER
         setPadding(ui.dp(5),0,ui.dp(5),0)
         setAutoSizeTextTypeUniformWithConfiguration(11,if(compact) 27 else 36,1,TypedValue.COMPLEX_UNIT_SP)
-        setOnClickListener { track?.let(activity::openTrackArtist) }
+        isFocusable = true
+        setOnClickListener {
+            val item = track ?: return@setOnClickListener
+            if (item.artists.any { it.id.isNotBlank() }) activity.openTrackArtist(item) else open()
+        }
         pressFeedback(.985f)
     }
     private val title = ui.line("",16,ui.palette.muted,true).apply {
@@ -121,8 +125,8 @@ internal class HomeDeck(
             name.maxLines = if (artists.length>23 && ' ' in artists) 2 else 1
             name.text = artists
         }
-        name.isClickable = item.artists.any { it.id.isNotBlank() }
-        name.isFocusable = name.isClickable
+        name.contentDescription = if (item.artists.any { it.id.isNotBlank() }) artists
+            else "$artists, открыть плеер"
         title.text = item.title + if(item.explicit) "  Ⓔ" else ""
         face.bind(item.cover,600)
         if (changed) {

@@ -45,9 +45,33 @@ internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Trac
         previewButtons.forEach { (key, show) -> show(key == id, key == id && busy) }
     }
     sheet.setOnDismissListener { preview.close() }
+    val info = ui.text("ⓘ", 20, ui.palette.muted).apply {
+        gravity = Gravity.CENTER
+        contentDescription = "Как работает калибровка"
+        background = ui.touch()
+        isFocusable = true
+        setOnClickListener {
+            val detail = ui.column().apply {
+                setPadding(ui.dp(22), ui.dp(20), ui.dp(22), ui.dp(24))
+                addView(ui.text("Калибровка",21,bold=true))
+                fun explain(title: String, detail: String) {
+                    addView(ui.space(14))
+                    addView(ui.text(title,16,bold=true))
+                    addView(ui.space(5))
+                    addView(ui.text(detail,15,ui.palette.muted))
+                }
+                explain("Как я слушаю", "Дослушанные песни повышают шансы похожих треков. После раннего пропуска трек не попадёт в новые подборки волны 48 часов.")
+                explain("Умная волна", "Сравнивает темп, энергию, тембр, язык и год песен с ориентирами и очередью. При включённом обучении учитывает дослушивания и пропуски. Анализ остаётся на телефоне.")
+                explain("ИИ-треки", "Фильтр работает только с известными метками. Для аккаунта Яндекса есть отдельная настройка «Меньше ИИ».")
+                explain("Ориентиры", "Нажмите на обложку для отрывка на 15 секунд, на название для выбора трека. Лайки в Яндексе не изменятся.")
+            }
+            bottomSheet(detail).show()
+        }
+    }
     val head = ui.row().apply {
         setPadding(ui.dp(18),0,ui.dp(6),0)
         addView(ui.line("Моя волна",23,bold=true),ui.weight())
+        addView(info,LinearLayout.LayoutParams(ui.dp(44),ui.dp(48)))
         addView(ui.icon(Symbol.CLOSE,"Закрыть") { sheet.dismiss() })
     }
     val tabs = ui.row().apply { setPadding(ui.dp(16),0,ui.dp(16),0) }
@@ -83,6 +107,7 @@ internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Trac
     }
     fun fill() {
         val previous = scroll.scrollY
+        info.visibility = if (tab == 1) View.VISIBLE else View.GONE
         previewButtons.clear()
         if (tab != 1 || !options.enabled) preview.stop()
         tabs.removeAllViews()
@@ -164,8 +189,6 @@ internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Trac
             if (options.enabled) {
                 option("Учитывать, как я слушаю",options.learn) { options=options.copy(learn=!options.learn) }
                 option("Умная волна · эксперимент",options.smart) { options=options.withSmart(!options.smart) }
-                if (options.smart) body.addView(caption("Сравниваем темп, энергию, тембр, язык и год песен с вашими ориентирами и текущей очередью. При включённом обучении учитываем дослушивания и пропуски. Анализ остаётся на устройстве."))
-                if (options.learn) body.addView(caption("Дослушанные треки поднимают выше похожих артистов, их совместные песни и близкие жанры. После раннего пропуска трек не попадёт в новые подборки Моей волны 48 часов."))
                 option("Больше свежих релизов",options.freshReleases) { options=options.copy(freshReleases=!options.freshReleases) }
                 option("Меньше повторов",options.spacing) { options=options.copy(spacing=!options.spacing) }
             }
@@ -180,11 +203,10 @@ internal fun MainActivity.showWaveStudio(calibration: Boolean, recent: List<Trac
             }.apply { background=ui.touch() },ui.full())
             else body.addView(caption("История обучения очищена"))
             option("Пропускать ИИ-треки",options.skipAi) { options=options.copy(skipAi=!options.skipAi) }
-            if (options.skipAi) body.addView(caption("Фильтр работает только с известными метками. В настройках можно также включить «Меньше ИИ» для аккаунта."))
             if (options.enabled) {
                 body.addView(ui.text("Ваши ориентиры · " + options.examples.size + "/$WAVE_HINTS",19,bold=true)
                     .apply { setPadding(0,ui.dp(12),0,0) })
-                body.addView(caption("Нажмите на обложку, чтобы послушать 15 секунд. Нажмите на название, чтобы выбрать ориентир. Лайки в Яндексе не изменятся."))
+                body.addView(caption("Обложка включает отрывок, название выбирает трек."))
                 songs.forEach { song ->
                     val active = options.examples.any { it.id == song.id }
                     body.addView(ui.row().apply {

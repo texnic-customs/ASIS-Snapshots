@@ -97,23 +97,19 @@ internal fun smartDjWindow(a: Track, b: Track, base: FadeWindow, from: AudioProf
     return base.copy(start = base.end - span, incomingEnd = base.incomingStart + span)
 }
 
-internal fun SettingsGroup.mixOptions(prefs: SharedPreferences, store: MusicStore) {
-    toggle("Умный DJ", prefs.getBoolean("smartDj", false) && prefs.getInt("crossfade",-1) != 0,
-        "В «Авто» сводит по ритму до 40 секунд. Может слегка менять темп уходящего трека. Анализ расходует дополнительный трафик.") {
+internal fun SettingsGroup.mixOptions(prefs: SharedPreferences, refresh: () -> Unit) {
+    val transitionOff = prefs.getInt("crossfade", -1) == 0
+    val pure = prefs.getBoolean("pureAudio",false)
+    toggle("Умный DJ", prefs.getBoolean("smartDj", false) && !transitionOff,
+        if (pure) "Недоступен в Pure Audio" else "Сведение по ритму. Дополнительный трафик",
+        enabled = !pure, keywords = "диджей диджэй сведение микс ритм") {
         val edit = prefs.edit().putBoolean("smartDj", it)
-        if (it && prefs.getInt("crossfade",-1) == 0) edit.putInt("crossfade", -1)
+        if (it && transitionOff) edit.putInt("crossfade", -1)
         edit.apply()
-    }
-    val uid = store.profile.value?.uid
-    if (uid != null) {
-        val wave = store.wavePrefs()
-        toggle("Умная волна · эксперимент", wave.enabled && wave.smart,
-            "Меняет порядок новых рекомендаций по звучанию, ориентирам и реакциям на этом устройстве. Включает подбор на телефоне. Работает независимо от DJ.") {
-            if (store.profile.value?.uid == uid) store.saveWavePrefs(store.wavePrefs().withSmart(it))
-        }
+        if (it && transitionOff) refresh()
     }
     toggle("Альбомы без пауз", prefs.getBoolean("gaplessAlbums", false),
-        "Внутри одного альбома доигрывает треки полностью и соединяет без наложения.") {
+        "Без наложения внутри альбома", keywords = "gapless") {
         prefs.edit().putBoolean("gaplessAlbums", it).apply()
     }
 }

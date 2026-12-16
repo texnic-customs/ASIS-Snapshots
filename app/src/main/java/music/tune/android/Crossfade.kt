@@ -10,6 +10,7 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -121,6 +122,8 @@ internal class Crossfade(
     private val djBus: DjBus = DjBus(),
 ) : Player.Listener {
     private var running: Job? = null
+    private var released = false
+    private var revision = 0L
     private var auxiliary: ExoPlayer? = null
     private var handingOff = false
     private var attempted: Pair<MediaItem, Int>? = null
@@ -133,7 +136,7 @@ internal class Crossfade(
     init { main.addListener(this) }
 
     fun schedule() {
-        if (!main.isPlaying || setting() == 0 || running?.isActive == true || main.repeatMode == Player.REPEAT_MODE_ONE) return
+        if (released || !main.isPlaying || setting() == 0 || running != null || main.repeatMode == Player.REPEAT_MODE_ONE) return
         val from = main.currentMediaItem ?: return
         val nextIndex = main.nextMediaItemIndex.takeIf { it != C.INDEX_UNSET && it != main.currentMediaItemIndex } ?: return
         val to = main.getMediaItemAt(nextIndex)
@@ -144,7 +147,8 @@ internal class Crossfade(
         val mix = context.kind == "radio" && context.item?.split(',')?.any { it.startsWith("mix-") } == true
         var window = fadeWindow(current, next, main.duration, setting(), mix) ?: return
         if (main.currentPosition > window.end - 500) return
-        running = scope.launch {
+        // Publish the job before the first callback on Dispatchers.Main.immediate.
+        val task = scope.launch(start = CoroutineStart.LAZY) {
             val job = currentCoroutineContext()[Job]
             var reschedule = false
             var warmFrom: Job? = null
@@ -168,12 +172,13 @@ internal class Crossfade(
                     warmTo = head
                     // They are independent workers. Never hold the playback thread or
                     // wait past the time needed to prepare the second player.
-                    val available = (window.start - main.currentPosition - 5_000) / main.playbackParameters.speed
-                    withTimeoutOrNull(available.toLong().coerceIn(0L, 15_500L)) { tail.join(); head.join() }
+                    val available = djScanWaitMs(window, main.currentPosition, main.playbackParameters.speed)
+                    withTimeoutOrNull(available) { tail.join(); head.join() }
                     if (!stillOn(from,to,nextIndex) || sleepAtEnd()) return@launch
                 }
                 window = refine(current, next, window) ?: return@launch
                 if (!stillOn(from, to, nextIndex) || sleepAtEnd() || main.currentPosition >= window.end - 300) return@launch
+                window = window.fitDjWindow(main.currentPosition, main.playbackParameters.speed) ?: return@launch
                 attempted = from to nextIndex
                 if (!analyze) {
                     warmFrom = prepare(from,null)
@@ -195,21 +200,32 @@ internal class Crossfade(
                 outgoing.volume = 0f
                 outgoing.playbackParameters = main.playbackParameters
                 val preRollAt = (window.start - 2_500L).coerceAtLeast(main.currentPosition + 500L).coerceAtMost(window.end - 400L)
+                // AudioTrack can report PLAYING well before its first frame moves.
+                // Start the muted deck slightly earlier and measure real clock
+                // motion before deciding which way to correct a clock offset.
+                val startLead = if (window.dj) (115L * main.playbackParameters.speed).roundToLong() else 45L
                 outgoing.setMediaItem(from, preRollAt)
                 outgoing.prepare()
                 while (isActive && stillOn(from, to, nextIndex) && !sleepAtEnd() && main.currentPosition < window.end - 300) {
                     if (outgoing.playerError != null) return@launch
-                    if (outgoing.playbackState == Player.STATE_READY && main.currentPosition >= preRollAt - 45L) break
+                    if (outgoing.playbackState == Player.STATE_READY && main.currentPosition >= preRollAt - startLead) break
                     delay(if (preRollAt - main.currentPosition <= 250L) 15L else 40L)
                 }
                 if (!stillOn(from, to, nextIndex) || sleepAtEnd() ||
                     outgoing.playbackState != Player.STATE_READY || main.currentPosition >= window.end - 300) return@launch
+                // A slow source may have missed the muted lead-in during preparation.
+                // Allow one further adjustment before making either deck audible.
+                if (window.dj && main.currentPosition > preRollAt + 250L) {
+                    window = window.fitDjWindow(main.currentPosition, main.playbackParameters.speed) ?: return@launch
+                    djBus.window = window
+                }
                 val outGain = main.volume
                 outgoing.volume = 0f
                 outgoing.play()
                 val readyDeadline = SystemClock.elapsedRealtime() + 600L
                 while (isActive && stillOn(from, to, nextIndex) && !sleepAtEnd() &&
-                    !outgoing.isPlaying && SystemClock.elapsedRealtime() < readyDeadline) {
+                    (!outgoing.isPlaying || (window.dj && outgoing.currentPosition <= preRollAt)) &&
+                    SystemClock.elapsedRealtime() < readyDeadline && main.currentPosition < window.start) {
                     if (outgoing.playerError != null || outgoing.playbackState == Player.STATE_ENDED) return@launch
                     delay(10)
                 }
@@ -221,7 +237,8 @@ internal class Crossfade(
                         outgoing.seekTo((main.currentPosition + 120L).coerceAtMost(window.end - 350L))
                         delay(180L)
                     } else if (abs(drift) > 9L && window.start - main.currentPosition > 120L) {
-                        val factor = 1f + (drift / 480f).coerceIn(-0.065f, 0.065f)
+                        val maxChange = if (window.dj && window.start - main.currentPosition < 1200L) .12f else .065f
+                        val factor = 1f + (drift / 480f).coerceIn(-maxChange, maxChange)
                         val target = main.playbackParameters.speed * factor
                         if (abs(target - outgoing.playbackParameters.speed) > .005f)
                             outgoing.playbackParameters = PlaybackParameters(target, main.playbackParameters.pitch)
@@ -242,7 +259,6 @@ internal class Crossfade(
                         outgoing.totalBufferedDuration, window.end)) return@launch
                 mixing = true
                 activeTarget = to
-                handingOff = true
                 transitioning = true
                 for (step in 1..8) {
                     if (!outgoing.isPlaying || outgoing.playerError != null) return@launch
@@ -267,6 +283,7 @@ internal class Crossfade(
                 val fadeSpan = (window.end - outBase).coerceAtLeast(300L)
                 val inSpan = (window.incomingEnd - window.incomingStart).coerceAtLeast(300L)
                 if (window.dj) djBus.incomingArmed = true
+                handingOff = true
                 if (window.incomingStart > 0) main.seekTo(nextIndex, window.incomingStart) else main.seekToNextMediaItem()
                 transitioning = false
                 handingOff = false
@@ -275,12 +292,19 @@ internal class Crossfade(
                 var inStartedAt: Long? = null
                 var inGain = 1f
                 var lastProgress = 0f
+                var lastOutPos = 0L
+                var movedAt = fadeStart
                 while (isActive && main.currentMediaItem == to && main.playWhenReady) {
                     if (main.playerError != null) break
                     val elapsed = ((SystemClock.elapsedRealtime() - fadeStart) * main.playbackParameters.speed).toLong().coerceAtLeast(0L)
                     val outPos = if (outgoing.currentPosition >= outBase) outgoing.currentPosition - outBase else elapsed
                     val sourceElapsed = if (timing != null) outPos else maxOf(outPos, elapsed)
-                    val outPart = if (outDone || outgoing.playbackState == Player.STATE_ENDED || outgoing.playerError != null) 1f
+                    if (outPos > lastOutPos) {
+                        movedAt = SystemClock.elapsedRealtime()
+                        lastOutPos = outPos
+                    }
+                    val drained = timing != null && djTailDrained(fadeSpan - outPos, SystemClock.elapsedRealtime() - movedAt)
+                    val outPart = if (outDone || drained || outgoing.playbackState == Player.STATE_ENDED || outgoing.playerError != null) 1f
                     else (sourceElapsed.toFloat() / fadeSpan).coerceIn(0f, 1f)
                     if (!outDone && outPart >= 1f) {
                         outDone = true
@@ -341,6 +365,8 @@ internal class Crossfade(
                 if (reschedule) scope.launch { schedule() }
             }
         }
+        running = task
+        if (!task.start() && running === task) running = null
     }
 
     private fun easeOut(progress: Float): Float {
@@ -358,20 +384,24 @@ internal class Crossfade(
             nextIndex in 0 until main.mediaItemCount && main.getMediaItemAt(nextIndex) == to
 
     private fun cancel(reset: Boolean = true) {
+        if (released) return
         if (reset) attempted = null
+        val request = ++revision
         val previous = running
         previous?.cancel()
         scope.launch {
             previous?.join()
-            if (running === previous || running == null) {
-                running = null
+            if (request == revision && !released) {
+                if (running === previous) running = null
                 schedule()
             }
         }
     }
 
     override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
-        if (handingOff) return
+        // Only the synchronous seek to the incoming item belongs to the mixer.
+        // A user seek during the short gain handoff also invalidates the plan.
+        if (handingOff && main.currentMediaItem == activeTarget) return
         if (mixing && main.currentMediaItem == activeTarget && reason != Player.DISCONTINUITY_REASON_SEEK) return
         cancel()
     }
@@ -385,7 +415,7 @@ internal class Crossfade(
 
     override fun onEvents(player: Player, events: Player.Events) {
         if (events.contains(Player.EVENT_PLAY_WHEN_READY_CHANGED) && !main.playWhenReady) auxiliary?.pause()
-        if (handingOff) return
+        if (handingOff || (transitioning && main.playWhenReady)) return
         if (mixing) {
             val targetChanged = main.currentMediaItem != activeTarget
             val stopped = !main.playWhenReady
@@ -416,6 +446,7 @@ internal class Crossfade(
     fun settingsChanged() = cancel()
 
     fun release() {
+        released = true
         djBus.window = null
         main.removeListener(this)
         running?.cancel()
