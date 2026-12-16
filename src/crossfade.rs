@@ -2,7 +2,7 @@
 //! от `inStart` до `inStop`, старый затихает от `outStart` до `outStop` и там кончается.
 
 use std::f32::consts::FRAC_PI_2;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -100,6 +100,13 @@ pub fn anchor_out(out: (f32, f32), live_position: f32) -> (f32, f32) {
     (start, stop)
 }
 
+// Pre-arm a DJ transition before the UI tick crosses the cue point. The
+// audio thread gates the first incoming frame until the actual cue.
+pub fn due(plan: FadeWindow, position: f32, dj: bool) -> bool {
+    let lead = if dj && plan.fade_in.1 > plan.fade_in.0 { 0.35 } else { 0.0 };
+    position + lead >= plan.out.0 && position < plan.out.1 - 0.05
+}
+
 pub fn late_in(window: (f32, f32), out: (f32, f32), now: f32, audible: bool) -> Option<(f32, f32)> {
     if !audible { return None; }
     let (start, stop) = anchor_out(out, now);
@@ -112,12 +119,22 @@ struct Envelope {
     window: AtomicU64,
     sweep: AtomicBool,
     cancel_in: AtomicBool,
+    brake: AtomicU32,
+    cue: crate::dj::End,
 }
 
 #[derive(Clone, Default)]
 pub struct FadeOut(Arc<Envelope>);
 
 impl FadeOut {
+    pub fn cue(&self) -> crate::dj::End { self.0.cue.clone() }
+
+    pub fn arm_dj(&self, start: f32, stop: f32, brake: f32) {
+        let amount = if stop - start >= 4. { brake.clamp(0., 0.055) } else { 0. };
+        self.0.brake.store(amount.to_bits(), Ordering::Relaxed);
+        self.arm_mix(start, stop, true);
+    }
+
     /// Начало и конец затухания в секундах от начала трека.
     pub fn arm(&self, start: f32, stop: f32) {
         self.arm_mix(start, stop, false);
@@ -164,28 +181,74 @@ struct Sweep {
     alpha: f32,
     wet: f32,
     incoming: bool,
+    budget: f32,
+    knee: f32,
 }
 
 impl Sweep {
     fn update(&mut self, incoming: bool, t: f32, rate: u32) -> f32 {
         self.incoming = incoming;
+        let smooth = |x: f32| x * x * (3. - 2. * x);
+        // Keep the dominant deck clear while there is only a hint of the
+        // other one. Exchange bass and open the new top near the crossover.
         let (hz, wet) = if incoming {
-            (360. * 40.0_f32.powf(t), ((1. - t) * 3.).clamp(0., 1.))
+            (300. * 54.0_f32.powf(smooth(t)), ((0.82 - t) * 2.8).clamp(0., 1.))
         } else {
-            (30. * 36.0_f32.powf(t), (t * 4.).clamp(0., 1.))
+            (24. * 32.0_f32.powf(smooth(t)), ((t - 0.2) * 3.).clamp(0., 1.))
         };
-        self.wet = wet * wet * (3. - 2. * wet);
+        self.wet = smooth(wet);
         self.alpha = 1. - (-std::f32::consts::TAU * hz / rate as f32).exp();
-        // Complementary gains. Both tracks are audible through more of
-        // the overlap than with the regular squared fade.
-        let (rise, fall) = (t * FRAC_PI_2).sin_cos();
-        (if incoming { rise } else { fall }) / (rise + fall)
+        // Near-constant power for unrelated signals. Reserve the crest
+        // budget per deck so even correlated full-scale kicks can sum safely.
+        let (rise, fall) = (smooth(t) * FRAC_PI_2).sin_cos();
+        let gain = if incoming { rise } else { fall.max(0.) };
+        self.budget = gain / (rise + fall.max(0.));
+        self.knee = self.budget * (1. - 0.18 * rise * fall.max(0.) * 2.);
+        gain * (1. - 0.12 * rise * fall.max(0.))
+    }
+
+    fn protect(&self, sample: f32) -> f32 {
+        let excess = sample.abs() - self.knee;
+        if excess <= 0. { return sample; }
+        let width = self.budget - self.knee;
+        (self.knee + width * (excess / (width + excess))).copysign(sample)
     }
 
     fn apply(&mut self, channel: u16, sample: f32) -> f32 {
         let Some(low) = self.low.get_mut(channel as usize) else { return sample; };
         *low += self.alpha * (sample - *low);
         if self.incoming { sample + (*low - sample) * self.wet } else { sample - *low * self.wet }
+    }
+}
+
+// Short, frame-coherent varispeed release. Only the fading deck consumes
+// audio more slowly; both envelopes and the incoming clock keep real time.
+#[derive(Default)]
+struct Release {
+    last: [f32; 8],
+    next: [f32; 8],
+    ready: bool,
+    fraction: f32,
+}
+
+impl Release {
+    fn read(&mut self, source: &mut impl Source, rate: f32) -> Option<()> {
+        let channels = source.channels().get() as usize;
+        if !self.ready {
+            for x in &mut self.last[..channels] { *x = source.next()?; }
+            self.ready = true;
+        } else {
+            self.fraction += rate;
+            if self.fraction < 1. { return Some(()); }
+            self.fraction -= 1.;
+            self.last = self.next;
+        }
+        for x in &mut self.next[..channels] { *x = source.next()?; }
+        Some(())
+    }
+
+    fn sample(&self, c: usize) -> f32 {
+        self.last[c] + (self.next[c] - self.last[c]) * self.fraction
     }
 }
 
@@ -200,12 +263,15 @@ pub struct Faded<S: Source> {
     gain: f32,
     incoming_dj: bool,
     sweep: Sweep,
+    dj_active: bool,
+    cued: bool,
+    release: Release,
 }
 
 impl<S: Source> Faded<S> {
     pub fn new(source: S, fade_in: Option<(f32, f32)>, fade_out: FadeOut) -> Self {
         Self { source, fade_in, fade_out, frames: 0, offset: 0.0, channel: 0, gain: 1.0,
-            incoming_dj: false, sweep: Sweep::default() }
+            incoming_dj: false, sweep: Sweep::default(), dj_active: false, cued: false, release: Release::default() }
     }
 
     pub fn with_dj(mut self, enabled: bool) -> Self {
@@ -213,9 +279,18 @@ impl<S: Source> Faded<S> {
         self
     }
 
+    pub fn starting_at(mut self, seconds: f32) -> Self {
+        self.offset = seconds;
+        self
+    }
+
     fn place(&self) -> f32 {
         self.offset + self.frames as f32 / self.source.sample_rate().get() as f32
     }
+}
+
+impl<S: Source> Drop for Faded<S> {
+    fn drop(&mut self) { self.fade_out.0.cue.release(); }
 }
 
 impl<S: Source> Iterator for Faded<S> {
@@ -227,28 +302,45 @@ impl<S: Source> Iterator for Faded<S> {
             let position = self.place();
             let fade_out = self.fade_out.get();
             if fade_out.is_some_and(|(_, stop)| position >= stop) {
+                self.fade_out.0.cue.release();
                 return None;
             }
             if self.fade_in.is_some_and(|(_, end)| position >= end || self.fade_out.0.cancel_in.load(Ordering::Acquire)) {
                 self.fade_in = None;
                 self.sweep = Sweep::default();
             }
-            if let Some(window) = fade_out.filter(|_| self.fade_out.0.sweep.load(Ordering::Relaxed)) {
+            self.dj_active = false;
+            if let Some(window) = fade_out.filter(|w| position >= w.0 && self.fade_out.0.sweep.load(Ordering::Relaxed)) {
+                if !self.cued {
+                    self.fade_out.0.cue.release();
+                    self.cued = true;
+                }
+                self.dj_active = true;
                 self.gain = self.sweep.update(false, part(position, window), self.source.sample_rate().get());
+                let depth = f32::from_bits(self.fade_out.0.brake.load(Ordering::Relaxed));
+                let tail = ((window.1 - window.0) * 0.30).min(2.);
+                let remaining = window.1 - position;
+                if depth > 0. && remaining < tail && self.source.channels().get() <= 8 {
+                    let x = 1. - remaining / tail;
+                    self.release.read(&mut self.source, 1. - depth * x * x * (3. - 2. * x))?;
+                }
             } else if let Some(window) = self.fade_in.filter(|_| self.incoming_dj) {
+                self.dj_active = true;
                 self.gain = self.sweep.update(true, part(position, window), self.source.sample_rate().get());
             } else {
                 self.gain = gain(position, self.fade_in, fade_out);
             }
         }
-        let mut sample = self.source.next()?;
+        let mut sample = if self.release.ready { self.release.sample(self.channel as usize) }
+            else { self.source.next()? };
         if self.sweep.wet > 0. { sample = self.sweep.apply(self.channel, sample); }
         self.channel += 1;
         if self.channel >= self.source.channels().get() {
             self.channel = 0;
             self.frames += 1;
         }
-        Some(sample * self.gain)
+        let y = sample * self.gain;
+        Some(if self.dj_active { self.sweep.protect(y) } else { y })
     }
 }
 
@@ -275,6 +367,7 @@ impl<S: Source> Source for Faded<S> {
         self.frames = 0;
         self.channel = 0;
         self.sweep = Sweep::default();
+        self.release = Release::default();
         Ok(())
     }
 }
@@ -304,8 +397,107 @@ mod tests {
         let mut b = Sweep::default();
         for i in 0..=100 {
             let t = i as f32 / 100.;
-            assert!(close(a.update(true, t, 44100) + b.update(false, t, 44100), 1.));
+            let left = a.update(true, t, 44100);
+            let right = b.update(false, t, 44100);
+            let power = left * left + right * right;
+            assert!((0.88..=1.001).contains(&power));
+            assert!(a.protect(left) + b.protect(right) <= 1.0001);
+            assert!(a.protect(left * -1.5) + b.protect(right * -1.5) >= -1.0001);
         }
+    }
+
+    #[test]
+    fn prepared_deck_waits_for_pcm_cue_and_brake_is_local_to_the_outgoing_tail() {
+        use crate::dj::{End, Joined};
+        let plan = FadeWindow { out: (1., 33.), fade_in: (0., 32.) };
+        assert!(!due(plan,0.6,true));
+        assert!(due(plan,0.7,true));
+        assert!(!due(plan,0.7,false));
+        assert!(!due(FadeWindow { fade_in: (0.,0.), ..plan },0.7,true));
+        let pcm = || rodio::buffer::SamplesBuffer::new(
+            ChannelCount::new(2).unwrap(), SampleRate::new(8_000).unwrap(),
+            (0..(34 * 8000)).flat_map(|i| [0.4 * (i as f32 * std::f32::consts::TAU / 20.).sin(), 0.0]).collect::<Vec<_>>());
+        let fall = FadeOut::default();
+        let mut incoming = Joined::new(Faded::new(pcm(), Some((0.,32.)), FadeOut::default()).with_dj(true), Some(fall.cue()), End::default());
+        let mut outgoing = Faded::new(pcm(),None,fall.clone());
+        let control = FadeOut::default();
+        let mut dry = Faded::new(pcm(),None,control.clone());
+        fall.arm_dj(1.,33.,0.055);
+        control.arm_dj(1.,33.,0.);
+        let mut zeroes = [0;2];
+        let mut last = [0.;2];
+        let mut incoming_ref = Faded::new(pcm(), Some((0.,32.)), FadeOut::default()).with_dj(true);
+        for i in 0..33 * 8000 {
+            let x = outgoing.next().unwrap();
+            let y = dry.next().unwrap();
+            let z = incoming.next().unwrap();
+            if i < 8000 {
+                assert_eq!(z,0.);
+            } else {
+                assert_eq!(z,incoming_ref.next().unwrap());
+                assert_eq!(incoming_ref.next(),Some(0.));
+            }
+            if i < 31 * 8000 { assert_eq!(x,y); }
+            else {
+                for (j,t) in [x,y].into_iter().enumerate() {
+                    if last[j] <= 0. && t > 0. { zeroes[j] += 1; }
+                    last[j] = t;
+                }
+            }
+            assert_eq!(incoming.next(),Some(0.));
+            assert_eq!(outgoing.next(),Some(0.));
+            assert_eq!(dry.next(),Some(0.));
+        }
+        assert_eq!(outgoing.next(),None);
+        assert!(zeroes[0] < zeroes[1] - 10, "{zeroes:?}");
+        assert!(incoming.next().is_some());
+    }
+
+    #[test]
+    fn both_players_pause_and_resume_together_and_cancelling_restores_dry_pcm() {
+        use crate::dj::{End, Joined};
+        let channels = ChannelCount::new(2).unwrap();
+        let rate = SampleRate::new(44_100).unwrap();
+        let (mixer, mut mix) = rodio::mixer::mixer(channels, rate);
+        let a = rodio::Player::connect_new(&mixer);
+        let b = rodio::Player::connect_new(&mixer);
+        let signal = |c: usize| {
+            let samples: Vec<_> = (0..44_100*6).flat_map(|i| {
+                let mut frame = [0.,0.];
+                frame[c] = (i as f32 * std::f32::consts::TAU / 32.).sin() * 0.4;
+                frame
+            }).collect();
+            rodio::buffer::SamplesBuffer::new(channels, rate, samples)
+        };
+        let fall = FadeOut::default();
+        let rise = FadeOut::default();
+        fall.arm_dj(0.35,4.35,0.);
+        a.append(Joined::new(Faded::new(signal(0),None,fall.clone()),None,End::default()));
+        b.append(Joined::new(Faded::new(signal(1),Some((0.,4.)),rise.clone()).with_dj(true),Some(fall.cue()),End::default()));
+        let mut read = |frames: usize| -> [f32;2] {
+            let mut sum = [0.;2];
+            for _ in 0..frames { for channel in &mut sum { *channel += mix.next().unwrap().abs(); } }
+            sum.map(|s| s / frames as f32)
+        };
+        // Rodio starts the empty queues in mono for one device block.
+        // Verify channel separation after the first layout negotiation.
+        read(1024);
+        assert_eq!(read(6976)[1],0.);
+        read(90000);
+        let levels = read(2200);
+        assert!(levels.iter().all(|v| *v > 0.09), "{levels:?}");
+        a.pause(); b.pause();
+        read(4410);
+        assert_eq!(read(22050),[0.,0.]);
+        a.play(); b.play();
+        read(4410);
+        let resumed = read(2200);
+        assert!(resumed.iter().zip(levels).all(|(a,b)| (a-b).abs() < 0.04));
+        a.stop(); rise.cancel_in();
+        read(4410);
+        let dry = read(2200);
+        assert_eq!(dry[0],0.);
+        assert!((dry[1] - 0.254).abs() < 0.01);
     }
 
     #[test]

@@ -18,6 +18,8 @@ use crate::api::{FileInfo, Track};
 use crate::crossfade::{FadeOut, Faded};
 use crate::equalizer::{EqSettings, Equalized, Shared};
 use crate::stretch::{Clock, Speed, Stretched};
+#[path = "read_ahead.rs"]
+mod read_ahead;
 
 type Ctr128 = ctr::Ctr128BE<aes::Aes128>;
 type Ctr256 = ctr::Ctr128BE<aes::Aes256>;
@@ -308,12 +310,13 @@ impl Recording {
 pub struct Player {
     /// Два вывода: на переходе старый трек доигрывает на одном, новый начинается на другом.
     outputs: Arc<[rodio::Player; 2]>,
+    output_rate: SampleRate,
     playback_levels: Arc<Mutex<PlaybackLevels>>,
     active: Arc<AtomicUsize>,
     /// Затухание играющего трека и нарастание следующего.
     fade_out: Arc<Mutex<Option<FadeOut>>>,
     pending_fade_out: Arc<Mutex<Option<(u64, FadeOut, Option<Clock>, (f32, f32))>>>,
-    fade_in: Arc<Mutex<Option<((f32, f32), bool)>>>,
+    fade_in: Arc<Mutex<Option<((f32, f32), bool, f32)>>>,
     /// Загрузка и файл трека, который затихает после перехода.
     fading: Arc<Mutex<Option<(Option<Arc<Progress>>, Option<PathBuf>)>>>,
     current: Arc<Mutex<Option<Arc<Progress>>>>,
@@ -692,9 +695,11 @@ impl<S: Source> ProfileTap<S> {
             return;
         }
         if self.analyzer.ready() || (force && self.analyzer.has_minimum()) {
+            // A silent or side-only recording may have no profile. Do not
+            // run a full analysis again on every sample after that point.
+            self.saved = true;
             if let Some(profile) = self.analyzer.finalize() {
                 crate::audio_profile::put(&self.track_id, profile);
-                self.saved = true;
             }
         }
     }
@@ -849,6 +854,7 @@ impl Player {
         watch_device(Arc::downgrade(&slot), relay, lost, signal.clone());
         Ok(Self {
             outputs: Arc::new(outputs),
+            output_rate: rate,
             playback_levels: Arc::default(),
             active: Arc::default(),
             fade_out: Arc::default(),
@@ -950,7 +956,7 @@ impl Player {
 
     /// Начинает переход: играющий трек затихает между `out` и там кончается, следующий
     /// запуск нарастает между `fade_in` на другом выводе. Вернёт номер нового запуска.
-    pub fn crossfade(&self, out: (f32, f32), fade_in: (f32, f32), dj: bool) -> u64 {
+    pub fn crossfade(&self, out: (f32, f32), fade_in: (f32, f32), dj: bool, brake: f32) -> u64 {
         self.clear_fading();
         let old_fade = self.fade_out.lock().unwrap().take();
         let old_clock = self.clock.lock().unwrap().clone();
@@ -960,7 +966,7 @@ impl Player {
         *self.fading.lock().unwrap() = Some((progress, Some(file)));
         self.active.fetch_xor(1, Ordering::AcqRel);
         self.output().clear();
-        *self.fade_in.lock().unwrap() = Some((fade_in, dj && fade_in.1 > fade_in.0));
+        *self.fade_in.lock().unwrap() = Some((fade_in, dj && fade_in.1 > fade_in.0, brake));
         self.hold.store(false, Ordering::Release);
         let new_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *self.pending_fade_out.lock().unwrap() = old_fade.map(|fade| (new_gen, fade, old_clock, out));
@@ -1061,7 +1067,7 @@ impl Player {
         let codec = verified.as_ref().map_or(codec, |v|v.codec);
         let reader = open()?;
         // HE-AAC целиком понимает только декодер Windows, остальное — symphonia внутри rodio.
-        let decoder: Box<dyn Source + Send> = if codec.starts_with("he-aac") {
+        let mut decoder: Box<dyn Source + Send> = if codec.starts_with("he-aac") {
             Box::new(crate::heaac::HeAac::new(reader, len)?)
         } else {
             Box::new(
@@ -1094,12 +1100,26 @@ impl Player {
         }
         *self.checked.lock().unwrap() = verified.map(|s|(generation,s.label));
         let incoming = self.fade_in.lock().unwrap().take();
-        let dj = incoming.is_some_and(|(_, dj)| dj);
-        let mut fade_in = incoming.map(|(window, _)| window);
+        let dj = incoming.is_some_and(|(_, dj, _)| dj);
+        let brake = incoming.map_or(0., |(_, _, depth)| depth);
+        let mut fade_in = incoming.map(|(window, _, _)| window);
         let pending_out = {
             let mut slot = self.pending_fade_out.lock().unwrap();
             if slot.as_ref().is_some_and(|(gen, _, _, _)| *gen == generation) { slot.take() } else { None }
         };
+        // Seek and prime the PCM queue on the startup thread. Preloading
+        // compressed bytes alone does not protect the mixer from decode
+        // bursts, disk writes or analysis on two decks at the same time.
+        let mut offset = fade_in.map_or(0., |w| w.0).max(0.);
+        let seek_failed = offset >= 0.08 && decoder.try_seek(Duration::from_secs_f32(offset)).is_err();
+        if seek_failed || offset < 0.08 { offset = 0.; }
+        if dj && seek_failed { fade_in = Some((0., 0.4)); }
+        let tapped: Box<dyn Source + Send> = match track.map(|t| t.id.as_str()).filter(|id| crate::audio_profile::get(id).is_none()) {
+            Some(id) => Box::new(ProfileTap::new(decoder, id.to_string())),
+            None => decoder,
+        };
+        let ready = read_ahead::ReadAhead::new(tapped, self.output_rate)?;
+        if self.generation.load(Ordering::Acquire) != generation { return Ok(()); }
         // Decoder startup and a stalled download can shorten a transition.
         // The two envelopes must still end together. If the old deck has
         // already run dry, let the new one start immediately at full level.
@@ -1122,33 +1142,32 @@ impl Player {
             levels.select(deck, original, track.and_then(|t| t.loudness));
             output.set_volume(levels.volume(deck));
         }
-        let track_id = track.map(|t| t.id.as_str());
         let clock = Clock::default();
         *self.clock.lock().unwrap() = Some(clock.clone());
-        let tapped: Box<dyn Source + Send> = match track_id.filter(|id| crate::audio_profile::get(id).is_none()) {
-            Some(id) => Box::new(ProfileTap::new(decoder, id.to_string())),
-            None => decoder,
-        };
-        let faded = Faded::new(Equalized::new(tapped, self.eq.clone()), fade_in, fade_out.clone()).with_dj(dj);
-        let stretched = Stretched::new(faded, self.speed.clone(), clock);
+        let faded = Faded::new(Equalized::new(ready, self.eq.clone()), fade_in, fade_out.clone())
+            .with_dj(dj).starting_at(offset);
+        let stretched = Stretched::new(faded, self.speed.clone(), clock).starting_at(offset);
         let spatial = crate::spatial::Spatial::new(stretched, self.eight_d.clone());
         let album_join = fade_in == Some((0.0, 0.0));
         let end = crate::dj::End::default();
-        let previous = self.ending.lock().unwrap().replace(end.clone()).filter(|_| album_join);
         let rendered = crate::sq::Pan::new(crate::reverb::Reverb::new(spatial, self.reverb.clone()), self.pan.clone());
-        output.append(crate::dj::Joined::new(rendered, previous, end));
-        // Если переход начинается не с нуля, новый трек сразу встаёт на свою точку.
-        let seek_failed = fade_in.is_some_and(|(start, _)| start >= 0.08 &&
-            output.try_seek(Duration::from_secs_f32(start)).is_err());
-        if dj && seek_failed { fade_out.cancel_in(); }
+        if self.generation.load(Ordering::Acquire) != generation { return Ok(()); }
+        let mut previous = self.ending.lock().unwrap().replace(end.clone()).filter(|_| album_join);
         if let Some((_, old_fade, old_clock, out)) = pending_out.filter(|_| !album_join) {
             let live = old_clock.as_ref().map_or(out.0, |c| c.get().as_secs_f32());
             let anchored = if dj && seek_failed { (live, live + 0.4) }
                 else { crate::crossfade::anchor_out(out, live) };
-            if dj { old_fade.arm_mix(anchored.0, anchored.1, true); }
+            if dj {
+                if fade_in.is_some() && live < out.0 && !seek_failed {
+                    previous = Some(old_fade.cue());
+                }
+                old_fade.arm_dj(anchored.0, anchored.1, brake);
+            }
             else { old_fade.arm(anchored.0, anchored.1); }
         }
-        if self.hold.swap(false, Ordering::AcqRel) {
+        let preserve_pause = incoming.is_some() && !self.outputs[1 - deck].empty() && self.outputs[1 - deck].is_paused();
+        output.append(crate::dj::Joined::new(rendered, previous, end));
+        if self.hold.swap(false, Ordering::AcqRel) || preserve_pause {
             output.pause();
         } else {
             output.play();
@@ -1186,7 +1205,7 @@ impl Player {
     /// Пауза останавливает и затихающий трек, чтобы переход продолжился с того же места.
     pub fn toggle(&self) {
         self.end_reference();
-        let paused = self.output().is_paused();
+        let paused = self.is_paused();
         for output in self.outputs.iter() {
             if paused {
                 output.play();
@@ -1197,7 +1216,12 @@ impl Player {
     }
 
     pub fn is_paused(&self) -> bool {
-        self.output().is_paused()
+        // The freshly cleared deck is paused while its decoder opens.
+        // Use the audible deck until both are attached to the mixer.
+        let active = self.active.load(Ordering::Acquire);
+        let next = &self.outputs[active];
+        let old = &self.outputs[1 - active];
+        if next.empty() && !old.empty() { old.is_paused() } else { next.is_paused() }
     }
 
     /// Трек после перехода ещё затихает.

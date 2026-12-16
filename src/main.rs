@@ -203,6 +203,7 @@ const HISTORY_HEAD: f32 = 40.0;
 /// Сколько строк держать готовыми за краем экрана.
 const ROW_MARGIN: usize = 6;
 const LIST: &str = "list";
+const WAVE_SCROLL: &str = "wave-home";
 /// Ширина окна настроек волны.
 const TUNE_WIDTH: f32 = 560.0;
 /// Страница текста: размер строк и как быстро она догоняет звучащую строку.
@@ -227,7 +228,7 @@ const HISTORY_LIMIT: usize = 200;
 /// Сколько подсказок колеса видно сразу: о них Яндекс узнаёт как о показанных.
 const WHEEL_SEEN: usize = 8;
 /// Ширина подписи ближней подсказки колеса.
-const WHEEL_LABEL: f32 = 320.0;
+const WHEEL_LABEL: f32 = 520.0;
 /// Сколько пикселей прокрутки тачпада — один щелчок колёсика.
 const WHEEL_SCROLL_PIXELS: f32 = 60.0;
 /// На сколько шагов колесо может убежать вперёд от видимого.
@@ -3426,7 +3427,12 @@ impl App {
         self.wheel_on && self.wheel.as_ref().is_some_and(|(_, items)| !items.is_empty())
     }
 
-    /// Экран колеса: подсказки в ряд, подпись ближней и стрелка назад к волне.
+    fn show_wheel(&mut self, open: bool) {
+        self.wheel_open = open && self.wheel_ready();
+        self.wheel_scroll = 0.0;
+    }
+
+    /// Расширенный просмотр подборок. Возврат не меняет музыку и позицию в сетке.
     fn view_wheel(&self) -> Element<'_, Message> {
         responsive(move |size| self.wheel_layer(size.width, size.height)).into()
     }
@@ -3438,14 +3444,14 @@ impl App {
         let front = (turn.round() as i64).rem_euclid(count as i64) as usize;
         // Пока колесо крутится, подпись приглушена: ближняя ещё не встала на место.
         let settled = (1.0 - 2.0 * (turn - turn.round()).abs()).clamp(0.0, 1.0);
-        let middle = (height * 0.42).max(wheel::FRONT / 2.0 + 70.0);
+        let (middle, diameter) = home_wheel_size(height);
         let mut layer = stack![Space::new().width(Length::Fill).height(Length::Fill)];
         let mut order: Vec<(usize, wheel::Spot)> = (0..count).map(|at| (at, wheel::spot(wheel::offset(at, turn, count), width))).filter(|(_, spot)| spot.shown > 0.0).collect();
         // Дальние рисуются первыми: ближние ложатся поверх.
         order.sort_by(|a, b| a.1.near.total_cmp(&b.1.near));
         for (at, spot) in order {
             let item = &items[at];
-            let side = spot.side;
+            let side = spot.side * diameter / wheel::FRONT;
             let radius = side / 2.0;
             let playing = self.wave_queue && matches!(&item.action, api::WheelAction::Wave(seeds) if *seeds == self.wave_base);
             let back = item.color.as_deref().and_then(ui::hex_color).unwrap_or(ui::c().tile);
@@ -3455,10 +3461,12 @@ impl App {
             // Чёткая и размытая обложки смешиваются: к краям полосы остаётся одна размытая.
             let mut disc = stack![container(Space::new().width(side).height(side)).style(move |_| container::Style::default().background(back.scale_alpha(spot.shown)).border(iced::border::rounded(radius)))];
             if let Some(handle) = sharp {
-                disc = disc.push(image(handle.clone()).opacity(fade * (1.0 - spot.blur * blurred.map_or(0.0, |_| 1.0))).width(side).height(side).border_radius(radius));
+                disc = disc.push(image(handle.clone()).opacity(fade * (1.0 - spot.blur * blurred.map_or(0.0, |_| 1.0))).width(side).height(side).content_fit(iced::ContentFit::Cover).border_radius(radius));
+            } else {
+                disc = disc.push(wave_placeholder(side, radius, spot.shown));
             }
             if let Some(handle) = blurred.filter(|_| spot.blur > 0.0) {
-                disc = disc.push(image(handle.clone()).opacity(fade * spot.blur).width(side).height(side).border_radius(radius));
+                disc = disc.push(image(handle.clone()).opacity(fade * spot.blur).width(side).height(side).content_fit(iced::ContentFit::Cover).border_radius(radius));
             }
             let shade = iced::Color::BLACK.scale_alpha(spot.dark * spot.shown);
             disc = disc.push(container(Space::new().width(side).height(side)).style(move |_| container::Style::default().background(shade).border(iced::border::rounded(radius))));
@@ -3474,18 +3482,40 @@ impl App {
             layer = layer.push(pin(disc).x(spot.x - radius).y(middle - radius));
         }
         let item = &items[front];
-        let mut label = column![text(item.title.as_str()).size(22).font(ui::font_medium()).color(ui::c().strong.scale_alpha(settled)).width(WHEEL_LABEL).align_x(Alignment::Center).wrapping(Wrapping::WordOrGlyph)].spacing(4).align_x(Alignment::Center);
-        if !item.subtitle.is_empty() {
-            label = label.push(text(item.subtitle.as_str()).size(13).color(ui::c().muted.scale_alpha(settled)).width(WHEEL_LABEL).align_x(Alignment::Center));
+        let label_w = (width - 64.0).min(WHEEL_LABEL);
+        let label_size = if height < 440.0 { 19 } else { 22 };
+        let title_lines = if height < 254.0 { 1 } else { 2 };
+        let mut label = column![fit(&item.title).size(label_size).font(ui::font_headline())
+            .lines(title_lines).color(ui::c().strong.scale_alpha(settled))].spacing(4).align_x(Alignment::Center);
+        if !item.subtitle.is_empty() && height >= 280.0 {
+            label = label.push(fit(&item.subtitle).size(13).color(ui::c().muted.scale_alpha(settled)));
         }
-        layer = layer.push(pin(label).x(width / 2.0 - WHEEL_LABEL / 2.0).y(middle + wheel::FRONT / 2.0 + 22.0));
         let arrow = |icon, step: f32| shine(button(container(ui::icon(icon, 20.0, ui::c().text)).center(20)).padding(9).style(ui::secondary).on_press(Message::WheelSpin(step)), 20.0);
-        layer = layer.push(pin(arrow(ui::LEFT, -1.0)).x(12.0).y(middle - 19.0));
-        layer = layer.push(pin(arrow(ui::RIGHT, 1.0)).x(width - 50.0).y(middle - 19.0));
-        // Назад к волне — той же стрелкой вверху, что и раскрыла колесо.
-        // Страница волны ушла вниз — туда и возвращаемся.
-        let back = shine(button(row![ui::icon(ui::COLLAPSE, 18.0, ui::c().text), text("Моя волна").size(14).color(ui::c().text)].spacing(6).align_y(Alignment::Center)).padding([7, 16]).style(ui::secondary).on_press(Message::WheelShow(false)), 20.0);
-        layer = layer.push(pin(back).x(width / 2.0 - 64.0).y(height - 60.0));
+        if count > 1 {
+            layer = layer.push(pin(arrow(ui::LEFT, -1.0)).x(16.0).y(middle - 19.0));
+            layer = layer.push(pin(arrow(ui::RIGHT, 1.0)).x(width - 54.0).y(middle - 19.0));
+        }
+        let close = hint(shine(button(ui::icon(ui::WINDOW_CLOSE, 18.0, ui::c().text)).padding(10)
+            .style(ui::secondary).on_press(Message::WheelShow(false)), 19.0), "К Моей волне · Esc");
+        let head = row![
+            text("Все подборки").size(22).font(ui::font_headline()).color(ui::c().strong),
+            text(format!("{} из {count}", front + 1)).size(14).color(ui::c().muted),
+            Space::new().width(Length::Fill),
+            close,
+        ].spacing(12).align_y(Alignment::Center).width(width - 40.0);
+        layer = layer.push(pin(head).x(20.0).y(14.0));
+        let (icon, title) = match &item.action {
+            api::WheelAction::Wave(_) => (ui::PLAY, "Слушать"),
+            api::WheelAction::Album(_) => (ui::RIGHT, "К альбому"),
+            api::WheelAction::WaveForTwo => (ui::RIGHT, "Пригласить"),
+            api::WheelAction::Setting => (ui::TUNE, "Настроить"),
+        };
+        let action = row![ui::icon(icon, 17.0, ui::c().on_accent), text(title).size(15)
+            .font(ui::font_headline()).color(ui::c().on_accent)].spacing(8).align_y(Alignment::Center);
+        let choose = shine(button(container(action).center_x(150)).padding([10, 0])
+            .style(ui::accent).on_press(Message::WheelPick(front)), 22.0);
+        let caption = column![label, choose].width(label_w).spacing(15).align_x(Alignment::Center);
+        layer = layer.push(pin(caption).x((width - label_w) / 2.0).y(middle + diameter / 2.0 + 14.0));
         mouse_area(layer)
             .on_scroll(|delta| {
                 let lines = match delta {
@@ -4545,7 +4575,11 @@ impl App {
         self.sound = None;
         // Переход: играющий трек затихает сам, новый нарастает поверх него.
         let (generation, start_pos) = match plan {
-            Some(plan) => (player.crossfade(plan.out, plan.fade_in, adaptive), Duration::from_secs_f32(plan.fade_in.0)),
+            Some(plan) => {
+                let brake = self.current_track().filter(|_| adaptive && self.speed_for(&track) == 1.)
+                    .map_or(0., |prev| dj::brake(prev, &track));
+                (player.crossfade(plan.out, plan.fade_in, adaptive, brake), Duration::from_secs_f32(plan.fade_in.0))
+            }
             None => (player.stop(), resume.unwrap_or(Duration::ZERO)),
         };
         player.set_speed(self.speed_for(&track));
@@ -4654,7 +4688,8 @@ impl App {
         let next_track = self.queue.get(next)?;
         let plan = self.cross_plan_between(current, next_track)?;
         let position = self.position.as_secs_f32();
-        if position < plan.out.0 || position >= plan.out.1 - 0.05 {
+        let adaptive = self.dj && !self.muted && !(self.wave_queue && is_mix(&self.wave_base));
+        if !crossfade::due(plan, position, adaptive) {
             return None;
         }
         Some((next, plan))
@@ -6699,6 +6734,10 @@ impl App {
                 }
             }
             Message::Back => {
+                if self.section == Section::Wave && self.wheel_open && !self.player_full {
+                    self.show_wheel(false);
+                    return Task::none();
+                }
                 if let Some(place) = self.history.pop() {
                     self.forward.push(self.here());
                     return self.go(place);
@@ -6711,6 +6750,13 @@ impl App {
                 }
             }
             Message::TabOpen(section) => {
+                if self.wheel_open {
+                    self.show_wheel(false);
+                    if section == Section::Wave && self.section == Section::Wave && self.tab == Section::Wave {
+                        self.player_full = false;
+                        return Task::none();
+                    }
+                }
                 if section != self.tab {
                     return self.tab_switch(section);
                 }
@@ -6718,13 +6764,15 @@ impl App {
                 self.player_full = false;
                 if self.section == section {
                     self.list_offset = 0.0;
-                    return operation::scroll_to(Id::new(LIST), scrollable::AbsoluteOffset { x: 0.0, y: 0.0 });
+                    let list = if section == Section::Wave { WAVE_SCROLL } else { LIST };
+                    return operation::scroll_to(Id::new(list), scrollable::AbsoluteOffset { x: 0.0, y: 0.0 });
                 }
                 self.history.clear();
                 self.forward.clear();
                 return self.section_enter(section);
             }
             Message::Open(section) => {
+                if self.wheel_open { self.show_wheel(false); }
                 if is_tab(section) && section != self.tab {
                     return self.tab_switch(section);
                 }
@@ -7547,6 +7595,7 @@ impl App {
                         self.wheel_turn = start;
                         self.wheel_target = start;
                         self.wheel = Some((id, items));
+                        if !self.wheel_ready() { self.show_wheel(false); }
                         if matches!(self.preview, Some(Preview::WaveWheelHalf)) {
                             self.wheel_open = true;
                             self.wheel_reveal = 0.5;
@@ -7654,7 +7703,7 @@ impl App {
                     self.wheel_target = self.wheel_target.round() + step;
                 }
             }
-            Message::WheelShow(open) => self.wheel_open = open && self.wheel_ready(),
+            Message::WheelShow(open) => self.show_wheel(open),
             Message::WheelScroll(lines) => {
                 // Сменилось направление — накопленное в другую сторону забывается.
                 if lines * self.wheel_scroll < 0.0 {
@@ -7800,7 +7849,7 @@ impl App {
             }
             Message::WheelToggle => {
                 self.wheel_on = !self.wheel_on;
-                self.wheel_open = false;
+                self.show_wheel(false);
                 self.save_settings();
                 self.wheel_key = None;
                 return self.wheel_load();
@@ -7814,8 +7863,12 @@ impl App {
                     return Task::none();
                 }
                 self.wheel_feedbacks.push(api::wheel_feedback(&id, "CLICK", &item, at));
+                self.show_wheel(false);
                 return match item.action {
-                    api::WheelAction::Wave(seeds) => self.update(Message::WaveStartSeeds(seeds, Some(item.title))),
+                    api::WheelAction::Wave(seeds) => Task::batch([
+                        self.update(Message::WaveStartSeeds(seeds, Some(item.title))),
+                        operation::snap_to(Id::new(WAVE_SCROLL), scrollable::RelativeOffset::START),
+                    ]),
                     api::WheelAction::Album(album) => self.update(Message::AlbumOpen(album, item.title)),
                     api::WheelAction::WaveForTwo => {
                         let feedbacks = std::mem::take(&mut self.wheel_feedbacks);
@@ -8173,6 +8226,7 @@ impl App {
                                 return self.handle(Message::LyricsToggle);
                             }
                             Section::Queue => return self.handle(Message::QueueToggle),
+                            Section::Wave if self.wheel_open => return self.handle(Message::WheelShow(false)),
                             _ => {}
                         }
                     }
@@ -11778,7 +11832,7 @@ impl App {
             .into()
     }
 
-    /// Главная сохраняет источник текущей песни и место под ряд подборок.
+    /// Обложка и сетка подборок прокручиваются вместе, в том числе при узком окне.
     fn view_wave(&self) -> Element<'_, Message> {
         if self.uid.is_none() {
             // Пока висит ошибка, волна не настраивается: обещать загрузку нечестно.
@@ -11797,8 +11851,12 @@ impl App {
         let playing = self.is_playing();
         let room = (self.main_width() - WAVE_TITLE_GAP).max(280.0);
         let height = WINDOW.lock().unwrap().1;
-        let compact = height < 755.0;
-        let side = home_art_size(height, room, compact, self.wave_queue && !tuned.is_empty());
+        // На узком окне название и громкость переезжают в дополнительную строку плеера.
+        let space = height - if self.current_track().is_some() { BAR_TOP_LINE * self.bar_top_target() } else { 0.0 };
+        let compact = space < 755.0;
+        let short = space < 640.0 && active.is_some();
+        let side = home_art_size(space, room, self.wave_queue && !tuned.is_empty())
+            .max(if active.is_some() { 106.0 } else { 148.0 });
         let moving = !self.lite && !self.player_full && self.wheel_reveal < 0.01 && playing;
         let mut tools = row![].spacing(8).align_y(Alignment::Center);
         if (!self.wave_queue && active.is_some()) || (self.wave_queue && self.wave_base != [api::MY_WAVE]) {
@@ -11826,7 +11884,7 @@ impl App {
         let mut body = column![head].spacing(0).align_x(Alignment::Center);
         let tint = active.and_then(|t| self.cover_tints.get(&t.id).copied()).unwrap_or(ui::c().accent);
         let stage_width = (side * 2.25).min(room);
-        let stage_height = side + if compact { 32.0 } else { 52.0 };
+        let stage_height = side + if short { 16.0 } else if compact { 32.0 } else { 52.0 };
         let glow_art = canvas(ui::CoverLight { moving, tint }).width(stage_width).height(stage_height);
         let mut stage = stack![glow_art].width(stage_width).height(stage_height);
         if let Some(track) = active {
@@ -11866,18 +11924,18 @@ impl App {
             body = body.push(Space::new().height(8)).push(text(tuned).size(14).color(ui::c().accent));
         }
         if let Some((_, hints)) = self.wheel.as_ref().filter(|_| self.wheel_ready()) {
-            let n = hints.len().min(if room > 1080.0 { 5 } else if room > 825.0 { 4 } else { 3 });
-            let card_w = (room - 14.0 * (n - 1) as f32) / n as f32;
-            let h = if compact { 68.0_f32 } else { 82.0 };
+            let (columns, card_w) = home_grid(room, hints.len());
+            let h = if compact { 72.0_f32 } else { 94.0 };
             let header = row![
                 text("Подборки").size(21).font(ui::font_headline()).color(ui::c().strong),
                 Space::new().width(Length::Fill),
                 button(text("Все").size(17).font(ui::font_headline()).color(ui::c().accent))
                     .padding([3,5]).style(ui::ghost).on_press(Message::WheelShow(true))
             ].width(room).align_y(Alignment::Center);
-            let mut cards = row![].spacing(14);
+            let mut cards = column![].spacing(WAVE_CARD_GAP).width(room);
             let palette = [0x6046a7u32, 0xab304f, 0x16777b, 0x354c96, 0xb25835];
-            for (at,item) in hints.iter().take(n).enumerate() {
+            let card = |at: usize, item: &api::WheelItem| {
+                let active = self.wave_queue && matches!(&item.action, api::WheelAction::Wave(seeds) if *seeds == self.wave_base);
                 let base = item.color.as_deref().and_then(ui::hex_color).unwrap_or_else(|| {
                     let v = palette[at % palette.len()];
                     iced::Color::from_rgb8((v>>16) as u8,(v>>8) as u8,v as u8)
@@ -11885,11 +11943,14 @@ impl App {
                 let color = move |_: &iced::Theme, status: button::Status| {
                     let gain = match status {button::Status::Hovered => 0.9,button::Status::Pressed => 0.55,_=>0.72};
                     let mix = |l: f32| iced::Color::from_rgb(0.06 + l*base.r,0.04 + l*base.g,0.08 + l*base.b);
-                    let grad = iced::gradient::Linear::new(iced::Radians(1.05)).add_stop(0.0,mix(0.3)).add_stop(1.0,mix(gain));
+                    let grad = iced::gradient::Linear::new(iced::Radians(1.05))
+                        .add_stop(0.0,mix(0.26)).add_stop(0.65,mix(gain * 0.56)).add_stop(1.0,mix(gain));
+                    let border = iced::border::rounded(13);
                     button::Style { background: Some(iced::Background::Gradient(grad.into())),
-                        border: iced::border::rounded(13), text_color:iced::Color::WHITE,..button::Style::default() }
+                        border: if active { border.color(ui::c().accent).width(2) } else { border },
+                        text_color:iced::Color::WHITE,..button::Style::default() }
                 };
-                let mut label = column![].spacing(4).width(Length::Fill);
+                let mut label = column![].spacing(3).width(Length::Fill);
                 let kind = match &item.action {
                     api::WheelAction::Wave(seeds) if seeds.iter().any(|key| key.starts_with("artist:")) => "Артист",
                     api::WheelAction::Wave(seeds) if seeds.iter().any(|key| key.starts_with("genre:")) => "Жанр",
@@ -11901,44 +11962,47 @@ impl App {
                 if !compact {
                     label = label.push(text(kind).size(12).font(ui::font_medium()).color(iced::Color::WHITE.scale_alpha(0.82)));
                 }
-                label = label.push(fit(&item.title).size(if card_w < 200.0 { 14 } else { 16 })
-                    .lines(2).font(ui::font_headline()).color(iced::Color::WHITE));
+                label = label.push(fit(&item.title).size(if compact { 14 } else { 15 })
+                    .lines(3).font(ui::font_headline()).color(iced::Color::WHITE));
                 let mut line = row![container(label).width(Length::Fill).clip(true)].spacing(6).align_y(Alignment::Center);
+                let s = (h-18.0).min(card_w * 0.27);
                 if let Some(pic) = self.covers.get(&format!("{WHEEL_COVER}{}", item.id)) {
-                    let s = (h-14.0).min(card_w * 0.31);
-                    line = line.push(image(pic.clone()).width(s).height(s).border_radius(10));
+                    line = line.push(image(pic.clone()).width(s).height(s).content_fit(iced::ContentFit::Cover).border_radius(10));
+                } else {
+                    line = line.push(wave_placeholder(s, 10.0, 1.0));
                 }
                 let card = button(container(line).center_y(Length::Fill).width(Length::Fill).clip(true))
                     .width(card_w).height(h).padding(Padding::new(7.0).left(13))
                     .style(color).on_press(Message::WheelPick(at));
-                cards = cards.push(shine(card, 14.0));
+                shine(card, 14.0)
+            };
+            for (line, entries) in hints.chunks(columns).enumerate() {
+                let mut strip = row![].spacing(WAVE_CARD_GAP);
+                for (slot, item) in entries.iter().enumerate() {
+                    strip = strip.push(card(line * columns + slot, item));
+                }
+                cards = cards.push(strip);
             }
-            body = body.push(Space::new().height(if compact {14} else {22}))
-                .push(header).push(Space::new().height(10)).push(cards);
+            body = body.push(Space::new().height(if short {8} else if compact {14} else {22}))
+                .push(header).push(Space::new().height(if short {6} else {10})).push(cards);
         }
 
-        // Место под карточку оставлено заранее, даже пока её нет: страница не прыгает.
-        let body = match self.view_word() {
-            Some(word) => body.push(Space::new().height(20)).push(word),
-            None if self.words_on && self.current_track().is_some_and(|track| !track.ugc) => body.push(Space::new().height(20.0 + WORD_SLOT)),
-            None => body,
-        };
-        // Не влезает в окно — экран прокручивается, а не сжимает карточки; влезает — стоит посередине.
-        let page = ui::scroll(container(body).center_x(Length::Fill).padding([16, 0])).height(Length::Shrink);
-        let page: Element<'_, Message> = container(page).center(Length::Fill).into();
-        if !self.wheel_ready() {
-            return page;
+        if let Some(word) = self.view_word() {
+            body = body.push(Space::new().height(20)).push(word);
         }
-        let shown = smooth_step(self.wheel_reveal);
-        if shown == 0.0 {
-            return page;
-        }
-        let (_, height) = *WINDOW.lock().unwrap();
-        // Колесо спускается сверху, страница волны уходит вниз.
+        let page = ui::scroll(container(body).center_x(Length::Fill).padding(Padding::ZERO.top(if short { 6 } else { 16 }).bottom(16)))
+            .id(Id::new(WAVE_SCROLL)).height(Length::Shrink);
+        let page = container(page).center(Length::Fill);
+        // Постоянное дерево страницы сохраняет позицию прокрутки при выходе из «Все».
+        let shown = if self.wheel_ready() { smooth_step(self.wheel_reveal) } else { 0.0 };
         let page = reveal(page).shift(0.0, shown * height).scale(1.0 - 0.1 * shown, 0.5, 1.0).inert(shown > 0.0);
-        let wheel = reveal(self.view_wheel()).shift(0.0, -(1.0 - shown) * height * 0.7).scale(0.9 + 0.1 * shown, 0.5, 0.5).inert(shown < 1.0);
-        // Обрезка слоем: страница и колесо при движении не заходят на плеер и боковую панель.
-        reveal(container(stack![page, wheel]).width(Length::Fill).height(Length::Fill)).clip().into()
+        let mut layers = stack![page];
+        if shown > 0.0 {
+            let wheel = reveal(self.view_wheel()).shift(0.0, -(1.0 - shown) * height * 0.7)
+                .scale(0.9 + 0.1 * shown, 0.5, 0.5).inert(shown < 1.0);
+            layers = layers.push(wheel);
+        }
+        reveal(container(layers).width(Length::Fill).height(Length::Fill)).clip().into()
     }
 
     /// Большой плеер на всё окно: обложка, название, перемотка и кнопки. Новый трек
@@ -12484,7 +12548,7 @@ impl App {
                     group("Воспроизведение", vec![
                         toggle("Умный DJ",
                             if self.studio.pure { "Для переходов выключите Pure Audio." }
-                            else { "Сравнивает концовку и вступление. До 15 секунд плавно убирает бас уходящей песни (HPF) и раскрывает верх новой (LPF). Внутри альбома треки идут без наложения." },
+                            else { "Подбирает переход до 40 секунд по ритму концовки и вступления. Мягко передаёт бас, иногда замедляет уходящий трек. Внутри альбома песни идут без наложения." },
                             Some(self.dj && !self.studio.pure), (!self.studio.pure).then_some(Message::DjToggle)),
                         toggle("Умная волна · эксперимент",
                             "Только для Моей волны. На этом ПК учитываются реакции, время дня, близкие артисты, жанры и звучание.",
@@ -12501,7 +12565,7 @@ impl App {
             }
             SettingsTab::Recommendations => group("Рекомендации", vec![
                 toggle("Меньше ИИ", "В рекомендациях будет реже встречаться музыка, созданная с помощью ИИ", self.ai_less, self.ai_less.map(|enabled| Message::AiLessSet(!enabled))),
-                toggle("Колесо волны", "Подсказки волн по настроению, жанру и артистам над Моей волной", Some(self.wheel_on), Some(Message::WheelToggle)),
+                toggle("Подборки", "Музыка по настроению, жанрам и артистам на экране Моей волны", Some(self.wheel_on), Some(Message::WheelToggle)),
                 toggle("Слова в волне", "Короткие факты о треках от ИИ на экране Моей волны", Some(self.words_on), Some(Message::WordsToggle)),
             ]),
             SettingsTab::Downloads => self.view_stored(),
@@ -15288,22 +15352,79 @@ fn tracks_word(n: usize) -> &'static str {
     }
 }
 
+const WAVE_CARD_GAP: f32 = 14.0;
+
+fn wave_placeholder(side: f32, radius: f32, alpha: f32) -> Element<'static, Message> {
+    let accent = ui::c().accent;
+    let dark = iced::Color::from_rgb(0.04 + accent.r * 0.22, 0.03 + accent.g * 0.22, 0.07 + accent.b * 0.22);
+    let gradient = iced::gradient::Linear::new(iced::Radians(2.4))
+        .add_stop(0.0, accent.scale_alpha(alpha)).add_stop(1.0, dark.scale_alpha(alpha));
+    container(ui::icon(ui::WAVE, side * 0.50, iced::Color::WHITE.scale_alpha(alpha * 0.94)))
+        .center(side).style(move |_| container::Style::default()
+            .background(iced::Background::Gradient(gradient.into())).border(iced::border::rounded(radius))).into()
+}
+
+fn home_wheel_size(height: f32) -> (f32, f32) {
+    // Уведомления и офлайн-плашка уменьшают доступную высоту даже при том же размере окна.
+    let spare = if height < 254.0 { 166.0 } else if height < 280.0 { 194.0 } else { 216.0 };
+    let diameter = (height - spare).clamp(36.0, wheel::FRONT);
+    let center = 63.0 + diameter / 2.0 + (height - spare - diameter).max(0.0) / 2.0;
+    (center, diameter)
+}
+
+#[test]
+fn wheel_reserves_header_caption_and_action_on_short_desktops() {
+    for height in [232.0, 254.0, 280.0, 302.0, 400.0, 620.0, 1024.0] {
+        let (center, diameter) = home_wheel_size(height);
+        assert!(center - diameter / 2.0 >= 60.0);
+        let caption = if height < 254.0 { 25.0 } else if height < 280.0 { 50.0 } else if height < 440.0 { 71.0 } else { 79.0 };
+        assert!(center + diameter / 2.0 + 14.0 + caption + 15.0 + 40.0 <= height);
+    }
+}
+
+fn home_grid(room: f32, count: usize) -> (usize, f32) {
+    // Оставляем место для заголовка и обложки, не растягиваем неполную строку.
+    let fit = ((room + WAVE_CARD_GAP) / (218.0 + WAVE_CARD_GAP)).floor() as usize;
+    let columns = fit.min(count).clamp(1, 6);
+    (columns, (room - WAVE_CARD_GAP * (columns - 1) as f32) / columns as f32)
+}
+
+#[test]
+fn wave_grid_keeps_all_picks_and_partial_rows_in_bounds() {
+    for window in [900.0, 960.0, 1024.0, 1280.0, 1440.0, 1920.0, 2560.0] {
+        let room = window - SIDEBAR - 12.0 - WAVE_TITLE_GAP;
+        for count in 0..=48 {
+            let (columns, width) = home_grid(room, count);
+            assert!((1..=6).contains(&columns) && width >= 218.0);
+            assert!((width * columns as f32 + WAVE_CARD_GAP * (columns - 1) as f32 - room).abs() < 0.01);
+            let entries: Vec<_> = (0..count).collect();
+            for (row, group) in entries.chunks(columns).enumerate() {
+                for (i, pick) in group.iter().enumerate() {
+                    assert_eq!(*pick, row * columns + i);
+                }
+            }
+        }
+    }
+}
+
 // Reserve the desktop chrome, player and cards before sizing the artwork.
-fn home_art_size(height: f32, room: f32, compact: bool, tuned: bool) -> f32 {
-    let reserved = if compact { 486.0 } else { 556.0 };
-    (height - reserved - if tuned { 26.0 } else { 0.0 }).clamp(148.0, 426.0).min(room * 0.56)
+fn home_art_size(space: f32, room: f32, tuned: bool) -> f32 {
+    let reserved = if space < 640.0 { 454.0 } else if space < 755.0 { 490.0 } else { 568.0 };
+    (space - reserved - if tuned { 26.0 } else { 0.0 }).clamp(106.0, 426.0).min(room * 0.56)
 }
 
 #[test]
 fn desktop_home_keeps_suggestions_above_player() {
-    for h in [660.0, 720.0, 754.0, 755.0, 768.0, 820.0, 851.0, 900.0, 1080.0, 1440.0] {
+    for h in [600.0, 640.0, 660.0, 675.0, 720.0, 754.0, 755.0, 768.0, 820.0, 851.0, 900.0, 1080.0, 1440.0] {
         for w in [900.0, 1024.0, 1280.0, 1920.0] {
             for tuned in [false, true] {
                 let room = w - SIDEBAR - 12.0 - WAVE_TITLE_GAP;
-                let side = home_art_size(h, room, h < 755.0, tuned);
-                let chrome = if h < 755.0 { 481.0 } else { 550.0 };
-                assert!(side + chrome + if tuned { 26.0 } else { 0.0 } <= h);
-                assert!(side <= room * 0.56 && side >= 148.0);
+                for space in [h, h - BAR_TOP_LINE] {
+                    let side = home_art_size(space, room, tuned);
+                    let chrome = if space < 640.0 { 449.0 } else if space < 755.0 { 485.0 } else { 562.0 };
+                    assert!(side + chrome + if tuned { 26.0 } else { 0.0 } <= space + 5.0);
+                    assert!(side <= room * 0.56 && side >= 106.0);
+                }
             }
         }
     }

@@ -135,6 +135,12 @@ impl<S: Source> Stretched<S> {
         self.clock.set(self.base + frame / self.rate);
     }
 
+    pub fn starting_at(mut self, seconds: f32) -> Self {
+        self.base = seconds as f64;
+        self.tick(0.);
+        self
+    }
+
     /// Дочитывает вход, пока в буфере нет кадра `until`. Ложь — трек кончился раньше.
     fn fill(&mut self, until: u64) -> bool {
         while self.buf_start + self.mono.len() as u64 <= until {
