@@ -165,6 +165,48 @@ fn external(text: &str, source: &'static str) -> Lyrics {
     Lyrics { lines, authors: Vec::new(), view: None, source }
 }
 
+// Если в уже найденном LRC пропущены строки, берём текст целиком только
+// при однозначном совпадении в обе стороны. Повтор припева не угадываем.
+fn combine(plain: Option<&Lyrics>, timed: Lyrics) -> Lyrics {
+    let Some(plain) = plain.filter(|l| !l.synced() && l.lines.len() <= 1500) else { return timed; };
+    let key = |s: &str| s.to_lowercase().replace('ё', "е").chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+    let full: Vec<_> = plain.lines.iter().map(|(_, v)| key(v)).collect();
+    let cues: Vec<_> = timed.lines.iter().filter(|(_, s)| !s.is_empty()).map(|(t, s)| (*t, key(s))).collect();
+    if cues.len() < 3 || cues.len() >= full.len() || cues.len() * 4 < full.len() * 3
+        || cues.iter().any(|(t, s)| s.is_empty() || t.is_none_or(|v| !v.is_finite() || v < 0.0))
+        || cues.windows(2).any(|p| p[0].0 >= p[1].0) {
+        return timed;
+    }
+    let mut left = 0;
+    let mut indices = Vec::new();
+    for (_, words) in &cues {
+        let Some(delta) = full[left..].iter().position(|v| v == words) else { return timed; };
+        left += delta;
+        indices.push(left);
+        left += 1;
+    }
+    let mut right = full.len();
+    for ((_, words), &i) in cues.iter().zip(&indices).rev() {
+        if full[..right].iter().rposition(|v| v == words) != Some(i) { return timed; }
+        right = i;
+    }
+    if indices[0] != 0 || indices.last() != Some(&(full.len() - 1))
+        || timed.lines.iter().skip(1).any(|(_, words)| words.is_empty()) { return timed; }
+    let mut merged = plain.clone();
+    for ((stamp, _), i) in cues.into_iter().zip(indices) { merged.lines[i].0 = stamp; }
+    if let Some(first) = timed.lines.first().filter(|(_, s)| s.is_empty()) {
+        merged.lines.insert(0, first.clone());
+    }
+    merged.source = match (plain.source, timed.source) {
+        ("Яндекс Музыка", "NetEase") => "Яндекс Музыка · метки NetEase",
+        ("Яндекс Музыка", "LRCLIB") => "Яндекс Музыка · метки LRCLIB",
+        ("LRCLIB", "NetEase") => "LRCLIB · метки NetEase",
+        ("NetEase", "LRCLIB") => "NetEase · метки LRCLIB",
+        _ => return timed,
+    };
+    merged
+}
+
 /// Текст трека: Яндекс, LRCLIB и NetEase — в порядке из настроек.
 pub fn find(track: &Track, sources: Sources, token: &str) -> Result<Option<Lyrics>, String> {
     let mut yandex: Option<Option<Lyrics>> = None;
@@ -186,7 +228,10 @@ pub fn find(track: &Track, sources: Sources, token: &str) -> Result<Option<Lyric
         }
         // Чужая база не ответила — не беда, есть другие.
         match search(track) {
-            Ok(Some(found)) if found.synced() => return Ok(Some(found)),
+            Ok(Some(found)) if found.synced() => {
+                let plain = yandex.as_ref().and_then(Option::as_ref).or(fallback.as_ref());
+                return Ok(Some(combine(plain, found)));
+            }
             Ok(found) => fallback = fallback.or(found),
             Err(e) => api::log(&format!("текст песни: {e}")),
         }
@@ -214,6 +259,17 @@ mod tests {
         assert!(!sources.enabled);
         assert!(!sources.always);
         assert!(find(&Track::default(), sources, "").unwrap().is_none());
+    }
+
+    #[test]
+    fn existing_timecodes_are_kept_when_the_provider_omitted_a_phrase() {
+        let raw = external("Первая\nВторая\nТретья\nФинал", "Яндекс Музыка");
+        let lrc = external("[00:01.00]Первая!\n[00:03.00]Третья\n[00:04.00]Финал", "LRCLIB");
+        let result = combine(Some(&raw), lrc.clone());
+        assert_eq!(result.lines[1], (None, "Вторая".into()));
+        assert_eq!(result.lines[2].0, Some(3.0));
+        let ambiguous = external("Первая\nТретья\nТретья\nФинал", "Яндекс Музыка");
+        assert_eq!(combine(Some(&ambiguous), lrc.clone()), lrc);
     }
 
     #[test]

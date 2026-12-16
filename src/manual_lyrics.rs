@@ -196,15 +196,12 @@ impl std::fmt::Debug for Action {
 
 impl App {
     fn clear_lyric_cache(&mut self) {
-        self.lyric_offsets.clear();
         self.lyrics = None;
         self.lyrics_loading = None;
         self.lyrics_rhythm = None;
-        self.lyrics_hold = None;
+        self.lyrics_due = None;
+        self.lyrics_jump = None;
         self.lyrics_line = None;
-        self.lyrics_shown = -1.0;
-        self.lyrics_target = -1.0;
-        self.lyrics_fresh = true;
         self.lyrics_seen = 0;
         self.lyrics_told = false;
         self.keyboard_lyrics = None;

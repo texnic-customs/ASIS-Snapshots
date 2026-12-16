@@ -8,11 +8,14 @@ pub enum Action {
     Start,
     Earlier,
     Later,
+    Mark(usize),
     Stop,
 }
 
 pub struct Guide {
     starts: Vec<f32>,
+    base: Vec<f32>,
+    marks: Vec<(usize, f32)>,
     duration: f32,
     offset: f32,
     next_profile_check: Option<f32>,
@@ -31,7 +34,7 @@ pub fn available(lyrics: &Lyrics, duration: f32) -> bool {
         && lyrics.lines.iter().any(|(_, s)| !heading(s) && s.chars().any(char::is_alphanumeric))
 }
 
-// Те же веса для слогов, концов фраз и пауз, что в Android-клиенте.
+// Слоги, окончания фраз и паузы.
 fn weight(line: &str) -> f64 {
     if heading(line) {
         return 3.0;
@@ -50,7 +53,41 @@ fn weight(line: &str) -> f64 {
             _ => 0.0,
         };
     }
-    total
+    // У длинной строки обычно плотнее произношение. Ограничиваем влияние
+    // длины на накопленный сдвиг следующих куплетов.
+    0.55 * total.min(26.0) + 0.45 * (total.min(36.0) * 7.0).sqrt()
+}
+
+// Внутри интервала учитываем исходную длительность каждой фразы. Снаружи
+// сохраняем ближайший сдвиг, сжимая только часть, которая вышла бы за трек.
+fn remap(base: &[f32], marks: &[(usize, f32)], duration: f32) -> Option<Vec<f32>> {
+    let &(first, start) = marks.first()?;
+    let &(last, end) = marks.last()?;
+    if last >= base.len() || start < 0.0 || end >= duration
+        || marks.windows(2).any(|p| p[0].0 >= p[1].0 || p[0].1 >= p[1].1) {
+        return None;
+    }
+    let mut result = Vec::with_capacity(base.len());
+    let mut k = 0;
+    for (i, &t) in base.iter().enumerate() {
+        while k < marks.len() && marks[k].0 < i { k += 1; }
+        let value = if k < marks.len() && marks[k].0 == i {
+            marks[k].1
+        } else if i < first {
+            start - (base[first] - t) * (start / base[first]).min(1.0)
+        } else if i > last {
+            end + (t - base[last]) * ((duration - end) / (duration - base[last])).min(1.0)
+        } else {
+            let (left, a) = marks[k - 1];
+            let (right, b) = marks[k];
+            a + (b - a) * ((t - base[left]) / (base[right] - base[left]))
+        };
+        if !value.is_finite() || value >= duration || result.last().is_some_and(|&prev| prev >= value) {
+            return None;
+        }
+        result.push(value.max(0.0));
+    }
+    Some(result)
 }
 
 impl Guide {
@@ -69,11 +106,48 @@ impl Guide {
             starts.push((cursor as f32).max(earliest).min(latest));
             cursor += w * unit;
         }
-        let mut guide = Self { starts, duration, offset: 0.0, next_profile_check: Some(0.0) };
+        let mut guide = Self { starts, duration, offset: 0.0, next_profile_check: Some(0.0), base: vec![], marks: vec![] };
         if let Some(bpm) = bpm {
             guide.align(bpm, -1.0);
         }
         Some(guide)
+    }
+
+    /// Используем уже полученные метки. Пропуски заполняются только между
+    /// проверенными точками и на краях, весь исходный LRC остаётся доступен.
+    pub fn from_sync(lyrics: &Lyrics, duration: f32) -> Option<Self> {
+        let mut plain = lyrics.clone();
+        let mut real = Vec::new();
+        for (index, (time, _)) in plain.lines.iter_mut().enumerate() {
+            if let Some(t) = time.take().filter(|v| v.is_finite() && (0.0..duration).contains(v)) {
+                if real.last().is_none_or(|&(_, prev)| prev < t) {
+                    real.push((index, t));
+                }
+            }
+        }
+        let mut guide = Self::new(&plain, duration, None)?;
+        guide.starts = remap(&guide.starts, &real, duration)?;
+        guide.next_profile_check = None;
+        Some(guide)
+    }
+
+    pub fn mark(&mut self, index: usize, time: f32) -> bool {
+        if !time.is_finite() || !(0.0..self.duration).contains(&time) || index >= self.starts.len() {
+            return false;
+        }
+        let mut marks = self.marks.clone();
+        match marks.binary_search_by_key(&index, |m| m.0) {
+            Ok(i) => marks[i].1 = time,
+            Err(i) => marks.insert(i, (index, time)),
+        }
+        let base = if self.base.is_empty() { &self.starts } else { &self.base };
+        let Some(updated) = remap(base, &marks, self.duration) else { return false; };
+        if self.base.is_empty() { self.base = self.starts.clone(); }
+        self.starts = updated;
+        self.marks = marks;
+        self.offset = 0.0;
+        self.next_profile_check = None;
+        true
     }
 
     // Не сдвигаем уже показанные строки, если анализатор закончил позже.
@@ -115,10 +189,11 @@ impl Guide {
     }
 
     pub fn label(&self) -> String {
+        let title = if self.marks.is_empty() { "Примерно".to_string() } else { format!("Меток {}", self.marks.len()) };
         if self.offset == 0.0 {
-            "Примерно".to_owned()
+            title
         } else {
-            format!("Примерно · {:+.1} с", self.offset).replace('.', ",")
+            format!("{title} · {:+.1} с", self.offset).replace('.', ",")
         }
     }
 
@@ -155,6 +230,39 @@ mod tests {
         assert!(!available(&plain(&["[Интро]", "", "♪"]), 60.0));
         assert!(!available(&plain(&["Слова"]), f32::NAN));
         assert!(!available(&plain(&["Слова"]), 0.0));
+    }
+
+    #[test]
+    fn existing_partial_timestamps_anchor_missing_words() {
+        let mut words = plain(&["Раз", "Два", "Три", "Раз"]);
+        words.lines[0].0 = Some(3.0);
+        words.lines[2].0 = Some(7.0);
+        words.lines[3].0 = Some(21.0);
+        let guide = Guide::from_sync(&words, 28.0).unwrap();
+        assert_eq!(guide.seek(0), Some(3.0));
+        assert!((guide.seek(1).unwrap() - 5.0).abs() < 0.001);
+        assert_eq!(guide.seek(2), Some(7.0));
+        assert_eq!(guide.seek(3), Some(21.0));
+        assert_eq!(words.lines[1].0, None);
+    }
+
+    #[test]
+    fn user_anchors_correct_drift_and_keep_the_same_time_on_click() {
+        let mut guide = Guide::new(&plain(&["Раз"; 10]), 60.0, None).unwrap();
+        assert!(guide.mark(5, 28.0));
+        assert!(guide.mark(1, 8.0));
+        assert!((guide.seek(3).unwrap() - 18.0).abs() < 0.001);
+        assert!(guide.mark(5, 32.0));
+        assert!((guide.seek(3).unwrap() - 20.0).abs() < 0.001);
+        assert_eq!(guide.line_at(32.0), Some(5));
+        assert_eq!(guide.seek(1), Some(8.0));
+        let before = guide.starts.clone();
+        assert!(!guide.mark(3, 35.0));
+        assert!(!guide.mark(3, f32::NAN));
+        assert_eq!(guide.starts, before);
+        assert!(guide.mark(8, 59.0));
+        assert!(guide.starts.windows(2).all(|p| p[0] < p[1]));
+        assert!(guide.seek(9).unwrap() < 60.0);
     }
 
     #[test]

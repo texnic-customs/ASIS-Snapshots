@@ -90,6 +90,7 @@ const TICK_HIDDEN: Duration = Duration::from_secs(1);
 const CROSS_TICK: Duration = Duration::from_millis(50);
 const COVER: f32 = 40.0;
 const BAR_COVER: f32 = 52.0;
+const OPEN_PLAYER_HINT: &str = "Развернуть плеер на всё окно · W / Ц";
 /// Ссылка, которой запустили Tune, открывается чуть позже первого экрана.
 const START_LINK_DELAY: Duration = Duration::from_millis(800);
 /// Не скачавшуюся обложку просим снова через столько.
@@ -135,8 +136,6 @@ const QUICK_NOTICE_TIME: Duration = Duration::from_millis(1200);
 /// Сколько пикселей прокрутки — один щелчок колеса. Колесо проходит через плавную прокрутку
 /// (`anim::smooth`): она дробит щелчок на порции ровно на столько пикселей.
 const WHEEL_PIXELS: f32 = anim::WHEEL_STEP;
-/// Сколько текст песни ждёт после прокрутки руками, прежде чем вернуться к звучащей строке.
-const LYRICS_HOLD: Duration = Duration::from_secs(5);
 /// Через сколько после наведения появляется подсказка у кнопки.
 const HINT_DELAY: Duration = Duration::from_millis(600);
 /// Сколько держится уведомление об удалении с кнопкой отмены.
@@ -204,17 +203,6 @@ const TUNE_WIDTH: f32 = 560.0;
 const LYRICS_RISE: f32 = 16.0;
 /// Сколько длится закрытие текста.
 const LYRICS_CLOSE: f32 = 0.25;
-const LYRICS_SPEED: f32 = 5.0;
-/// За сколько секунд текст возвращается к звучащей строке, если его прокрутили.
-const LYRICS_RETURN: f32 = 0.7;
-/// На сколько увеличена звучащая строка и как гаснут остальные с каждой строкой расстояния.
-const LYRICS_GROW: f32 = 0.08;
-/// Насколько яркой становится строка под курсором.
-const LYRICS_HOVER: f32 = 0.85;
-const LYRICS_DIM_NEAR: f32 = 0.64;
-const LYRICS_DIM_STEP: f32 = 0.08;
-const LYRICS_DIM_FAR: f32 = 0.36;
-const LYRIC_LIST: &str = "player-lyrics";
 /// Как часто запоминать место в треке.
 const SESSION_SAVE: Duration = Duration::from_secs(10);
 /// Шаг перемотки и громкости с клавиатуры.
@@ -1077,6 +1065,12 @@ fn is_overlay(section: Section) -> bool {
     matches!(section, Section::Lyrics | Section::Queue)
 }
 
+enum LyricHeader {
+    Track,
+    WithCover,
+    FullPlayer,
+}
+
 /// Куда возвращает кнопка «назад».
 #[derive(Clone)]
 struct Place {
@@ -1512,6 +1506,7 @@ struct App {
     keyboard_prefs: keylight::Prefs,
     volume_wheel: bool,
     volume_step: u8,
+    track_style: settings::TrackStyle,
     speed_control: bool,
     speed_step: f32,
     pitch: bool,
@@ -1530,10 +1525,6 @@ struct App {
     splash: Option<(Instant, Option<Instant>)>,
     /// Текст песни или очередь закрываются: насколько ушли вниз и растаяли, потом — «назад».
     lyrics_closing: Option<f32>,
-    /// Текст прокрутили руками: до этого времени он не возвращается к звучащей строке.
-    lyrics_hold: Option<Instant>,
-    /// Куда текст прокрутил сам Tune: отличить свою прокрутку от прокрутки руками.
-    lyrics_set: f32,
     /// Колесо над плеером и кнопкой скорости: накопленные доли щелчка (тачпад шлёт мелко).
     wheel_rest: f32,
     /// Свои значения в полях настроек, пока их вводят.
@@ -1637,7 +1628,6 @@ struct App {
     /// Плеер на всё окно: открыт ли и как далеко выехал.
     player_full: bool,
     full_lyrics: bool,
-    lyric_offsets: Vec<f32>,
     full_fade: Fade<()>,
     /// Открытый клип поверх всего окна.
     clip: Option<clips::Watch>,
@@ -1682,16 +1672,10 @@ struct App {
     lyrics_told: bool,
     lyrics_loading: Option<String>,
     lyrics_line: Option<usize>,
-    /// Текст только что открыт: на звучащую строку встаём сразу, без перемотки сверху.
-    lyrics_fresh: bool,
-    /// Где фокус: номер строки, дробный посреди перехода. До первой строки это -1.
-    lyrics_shown: f32,
-    lyrics_target: f32,
-    /// Где текст стоит сейчас, от 0 до 1.
-    lyrics_view: f32,
-    /// Насколько текст ушёл от звучащей строки, и как далеко прошёл возврат, от 0 до 1.
-    lyrics_gap: f32,
-    lyrics_back: f32,
+    /// Время следующей сверки с часами плеера, только при открытом тексте.
+    lyrics_due: Option<Instant>,
+    /// Позиция клика до завершения фонового seek.
+    lyrics_jump: Option<(Instant, f32)>,
     /// Место в треке после перезапуска: действует, пока трек не запустили.
     resume: Option<Duration>,
     /// Чей это `resume`: после смены очереди на том же месте стоит другой трек.
@@ -1841,8 +1825,6 @@ enum Message {
     LikesMore,
     LikesPage(usize, Result<Vec<Track>, String>),
     Scrolled(f32),
-    LyricsScrolled(f32, f32),
-    LyricGeometry(String, Vec<f32>),
     Retry,
     ListReload,
     AlbumOpen(String, String),
@@ -1884,7 +1866,7 @@ enum Message {
     ManualLyrics(u64, manual_lyrics::Action),
     LyricsRhythm(String, rhythm::Action),
     LyricsPulse,
-    LyricsSeek(f32),
+    LyricsSeek(String, f32),
     /// Зёрна волны и подпись, откуда она запущена.
     WaveStartSeeds(Vec<String>, Option<String>),
     WaveStarted(u64, bool, Vec<String>, Option<String>, Result<(Vec<String>, Wave), String>),
@@ -1946,6 +1928,7 @@ enum Message {
     /// Колесо над кнопкой скорости: на сколько щелчков.
     SpeedWheel(f32),
     VolumeStepSet(u8),
+    TrackStyleSet(settings::TrackStyle),
     VolumeStepText(String),
     SpeedStepText(String),
     SpeedText(String),
@@ -2404,6 +2387,7 @@ impl App {
             keyboard_prefs: keylight::load(),
             volume_wheel: saved.volume_wheel,
             volume_step: saved.volume_step,
+            track_style: saved.track_style,
             speed_control: saved.speed_control,
             speed_step: saved.speed_step,
             pitch: saved.pitch,
@@ -2420,8 +2404,6 @@ impl App {
             // Экран загрузки, пока не пришёл аккаунт. У предпросмотров его нет: им нужна страница.
             splash: (token_known && matches!(preview, None | Some(Preview::Splash))).then(|| (Instant::now(), None)),
             lyrics_closing: None,
-            lyrics_hold: None,
-            lyrics_set: 0.0,
             wheel_rest: 0.0,
             volume_step_text: saved.volume_step.to_string(),
             speed_step_text: speed_label(saved.speed_step),
@@ -2501,7 +2483,6 @@ impl App {
             dialog_fade: Fade::new(DIALOG_OPEN, DIALOG_CLOSE),
             player_full: false,
             full_lyrics: false,
-            lyric_offsets: Vec::new(),
             full_fade: Fade::new(FULL_OPEN, FULL_CLOSE),
             clip: None,
             clip_ticket: 0,
@@ -2535,12 +2516,8 @@ impl App {
             lyrics_told: false,
             lyrics_loading: None,
             lyrics_line: None,
-            lyrics_fresh: true,
-            lyrics_shown: -1.0,
-            lyrics_target: -1.0,
-            lyrics_view: 0.0,
-            lyrics_gap: 0.0,
-            lyrics_back: 1.0,
+            lyrics_due: None,
+            lyrics_jump: None,
             resume: None,
             resume_for: None,
             resume_seek: None,
@@ -2586,7 +2563,7 @@ impl App {
         if !caption::visible() {
             return false;
         }
-        self.splash.is_some() || self.pin_fade.busy() || self.drag.is_some() || self.queue_scroll.is_some() || (self.lyrics_visible() && self.lyrics_back < 1.0) || self.page_veil > 0.0 || self.area_veil > 0.0 || self.track_veil > 0.0 || self.bar_top != self.bar_top_target() || (self.lyrics_visible() && self.lyrics_shown != self.lyrics_target) || !self.cover_fades.is_empty() || self.menu_fade.busy() || self.eq_fade.busy() || self.devices_fade.busy() || self.chips_shown < 1.0 || self.lyrics_closing.is_some() || self.lyrics_dots() || (self.lyrics_visible() && self.lyrics_hold.is_some()) || self.page_menu_fade.busy() || self.dialog_fade.busy() || self.full_fade.busy() || self.vibe_moving() || (self.full_fade.item.is_some() && !same_color(self.full_tint, self.full_target())) || self.notice_fade.busy() || self.wheel_turn != self.wheel_target || self.wheel_reveal != if self.wheel_open { 1.0 } else { 0.0 }
+        self.splash.is_some() || self.pin_fade.busy() || self.drag.is_some() || self.queue_scroll.is_some() || self.page_veil > 0.0 || self.area_veil > 0.0 || self.track_veil > 0.0 || self.bar_top != self.bar_top_target() || !self.cover_fades.is_empty() || self.menu_fade.busy() || self.eq_fade.busy() || self.devices_fade.busy() || self.chips_shown < 1.0 || self.lyrics_closing.is_some() || self.page_menu_fade.busy() || self.dialog_fade.busy() || self.full_fade.busy() || self.vibe_moving() || (self.full_fade.item.is_some() && !same_color(self.full_tint, self.full_target())) || self.notice_fade.busy() || self.wheel_turn != self.wheel_target || self.wheel_reveal != if self.wheel_open { 1.0 } else { 0.0 }
             || (self.wheel_ready() && self.wheel_arrow < 1.0)
             || self.word_now() != self.word_for
             || (self.word_for.is_some() && self.word_level < 1.0)
@@ -2729,7 +2706,7 @@ impl App {
     fn sync_player_analysis(&self) {
         if let Some(p) = &self.player {
             let visible = caption::visible();
-            let levels = visible && !self.lite && (self.full_fade.item.is_some() || (self.skin == Skin::NightOfKnights && self.themes.knights.reactive));
+            let levels = visible && !self.lite && (self.full_shader() || (self.skin == Skin::NightOfKnights && self.themes.knights.reactive));
             let kb_preview = visible && self.section == Section::Settings && self.settings_tab == SettingsTab::Keyboard;
             let spectrum = self.keyboard_prefs.enabled || kb_preview;
             p.set_analysis(levels, spectrum);
@@ -2883,7 +2860,7 @@ impl App {
     }
 
     fn save_settings(&self) {
-        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, pure:self.studio.pure, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
+        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, pure:self.studio.pure, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, track_style: self.track_style, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
     }
 
     /// Куда идти дальше кнопкой или по концу трека. В волне повтора нет: она бесконечна.
@@ -4279,8 +4256,13 @@ impl App {
 
     /// Цвет обложки играющего трека: по крупной, а пока её нет — по уже загруженной мелкой.
     /// Живой фон плеера на весь экран просит кадры, пока играет музыка или он ещё замирает.
+    fn full_shader(&self) -> bool {
+        self.full_fade.item.is_some() && !self.lite &&
+            !matches!(self.skin, Skin::Akane | Skin::Sakura | Skin::Eclipse | Skin::Winter)
+    }
+
     fn vibe_moving(&self) -> bool {
-        caption::visible() && self.full_fade.item.is_some() && !self.lite && (self.is_playing() || self.vibe_speed > 0.0)
+        caption::visible() && self.full_shader() && (self.is_playing() || self.vibe_speed > 0.0)
     }
 
     fn vibe_step(&mut self, elapsed: f32) {
@@ -5408,9 +5390,7 @@ impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         // Локальные часы подсветки не запускают сетевые задачи обычного Tick.
         if matches!(message, Message::LyricsPulse) {
-            if self.lyrics_rhythm.is_some() {
-                self.lyrics_follow();
-            }
+            self.lyrics_follow();
             return Task::none();
         }
         if matches!(message, Message::Account(_)) {
@@ -5513,29 +5493,6 @@ impl App {
                 self.full_tint = if same_color(self.full_tint, target) { target } else { iced::Color::from_rgb(mix(self.full_tint.r, target.r), mix(self.full_tint.g, target.g), mix(self.full_tint.b, target.b)) };
             }
             self.notice_fade.step(elapsed);
-            if self.lyrics_hold.is_some_and(|until| Instant::now() >= until) {
-                self.lyrics_release();
-            }
-            let held = self.lyrics_hold.is_some();
-            if self.lyrics_visible() && held {
-                // Пока текст листают руками, строка всё равно подсвечивается, но он не едет.
-                self.lyrics_shown += (self.lyrics_target - self.lyrics_shown) * (elapsed * LYRICS_SPEED).min(1.0);
-                if (self.lyrics_target - self.lyrics_shown).abs() < 0.002 {
-                    self.lyrics_shown = self.lyrics_target;
-                }
-            }
-            let lyrics = if self.lyrics_visible() && !held && (self.lyrics_shown != self.lyrics_target || self.lyrics_back < 1.0 || self.page_veil > 0.0) {
-                self.lyrics_shown += (self.lyrics_target - self.lyrics_shown) * (elapsed * LYRICS_SPEED).min(1.0);
-                if (self.lyrics_target - self.lyrics_shown).abs() < 0.002 {
-                    self.lyrics_shown = self.lyrics_target;
-                }
-                self.lyrics_back = (self.lyrics_back + elapsed / LYRICS_RETURN).min(1.0);
-                let y = (self.lyrics_place() + self.lyrics_gap * (1.0 - smooth_step(self.lyrics_back))).clamp(0.0, 1.0);
-                self.lyrics_set = y;
-                operation::snap_to(Id::new(LYRIC_LIST), scrollable::RelativeOffset { x: 0.0, y })
-            } else {
-                Task::none()
-            };
             let queue = self.queue_scroll_step(elapsed);
             let edge = self.drag_scroll(elapsed);
             let clip = self.clip_step();
@@ -5548,7 +5505,7 @@ impl App {
                 }
             }
             self.last_frame = Some(now).filter(|_| self.animating());
-            return Task::batch([lyrics, queue, edge, self.visible_covers(), clip]);
+            return Task::batch([queue, edge, self.visible_covers(), clip]);
         }
         let place = self.list_place();
         let offset = self.list_offset;
@@ -5595,11 +5552,7 @@ impl App {
             self.filter_reset();
             self.chip_restore = self.chips_place().filter(|_| travel).and_then(|key| Some((key.clone(), self.chip_places.get(&key)?.clone())));
             self.page_veil = 1.0;
-            self.lyrics_shown = -1.0;
-            self.lyrics_target = -1.0;
-            self.lyrics_back = 1.0;
             self.lyrics_line = None;
-            self.lyrics_fresh = true;
             let down = back || (self.section as u8) < rank;
             self.page_shift = (0.0, if down { -PAGE_SHIFT } else { PAGE_SHIFT });
             self.lyrics_closing = None;
@@ -6948,31 +6901,6 @@ impl App {
             }
             Message::LikesMore => return self.likes_more(),
             Message::Scrolled(offset) => self.list_offset = offset,
-            Message::LyricGeometry(id, offsets) => {
-                if self.lyrics_visible() && self.current_track().is_some_and(|track| track.id == id) {
-                    self.lyric_offsets = offsets;
-                    if self.lyrics_hold.is_none() && !self.manual.editing() {
-                        let y = self.lyrics_place();
-                        self.lyrics_set = y;
-                        self.lyrics_view = y;
-                        self.lyrics_back = 1.0;
-                        return operation::snap_to(Id::new(LYRIC_LIST), scrollable::RelativeOffset { x: 0.0, y });
-                    }
-                }
-            }
-            Message::LyricsScrolled(offset, place) => {
-                if !self.lyrics_visible() { return Task::none(); }
-                if !self.player_full { self.list_offset = offset; }
-                self.lyrics_view = place;
-                // Обычный текст остаётся там, куда его прокрутили вручную.
-                if self.lyrics_rhythm.is_none() && !self.lyrics.as_ref().and_then(|(_, words)| words.as_ref()).is_some_and(api::Lyrics::synced) {
-                    return Task::none();
-                }
-                // Прокрутили руками: текст стоит, пока его листают, и ещё немного после.
-                if (place - self.lyrics_set).abs() > 0.002 && self.page_veil == 0.0 {
-                    self.lyrics_hold = Some(Instant::now() + LYRICS_HOLD);
-                }
-            }
             Message::Retry => {
                 if let Some(message) = self.retry.take() {
                     self.error = None;
@@ -7255,8 +7183,6 @@ impl App {
             Message::LyricsToggle => {
                 if self.player_full {
                     self.full_lyrics = !self.full_lyrics;
-                    self.lyrics_hold = None;
-                    self.lyrics_fresh = true;
                     return Task::none();
                 }
                 // Как у Tune Client: текст сперва уходит вниз и тает, потом закрывается.
@@ -7278,16 +7204,17 @@ impl App {
                     return Task::none();
                 }
                 self.lyrics_rhythm = None;
-                self.lyrics_hold = None;
                 self.lyrics_line = None;
-                self.lyrics_shown = -1.0;
-                self.lyrics_target = -1.0;
-                self.lyrics_fresh = true;
+                self.lyrics_jump = None;
                 self.lyrics_seen = 0;
                 self.lyrics_told = false;
                 return match result {
                     Ok(found) => {
                         self.manual.saved = found.raw;
+                        if let Some(words) = found.lyrics.as_ref().filter(|l| l.synced() && l.lines.iter().any(|(t, _)| t.is_none())) {
+                            let duration = self.current_track().map_or(0.0, |t| t.duration.as_secs_f32());
+                            self.lyrics_rhythm = rhythm::Guide::from_sync(words, duration);
+                        }
                         self.lyrics = Some((id, found.lyrics));
                         self.keyboard_lyrics = None;
                         self.keyboard_last_sync = None;
@@ -7326,23 +7253,37 @@ impl App {
                             guide.shift(matches!(action, Action::Later));
                         }
                     }
+                    Action::Mark(index) => {
+                        let time = self.player.as_ref().filter(|_| self.active)
+                            .map_or(self.position, Player::position).as_secs_f32();
+                        let duration = track.duration.as_secs_f32();
+                        let accepted = if let Some(guide) = self.lyrics_rhythm.as_mut() {
+                            guide.mark(index, time)
+                        } else if let Some(mut guide) = rhythm::Guide::from_sync(lyrics, duration) {
+                            let ok = guide.mark(index, time);
+                            if ok { self.lyrics_rhythm = Some(guide); }
+                            ok
+                        } else { false };
+                        if !accepted {
+                            return self.notify_quick("Проверьте порядок строк и время метки".into());
+                        }
+                        self.lyrics_jump = None;
+                        return self.notify_quick(format!("Строка привязана к {:.1} с", time));
+                    }
                     Action::Stop => self.lyrics_rhythm = None,
                 }
-                self.lyrics_hold = None;
                 self.lyrics_line = None;
-                self.lyrics_shown = -1.0;
-                self.lyrics_target = -1.0;
-                self.lyrics_fresh = true;
-                self.lyrics_follow();
-                let y = if self.lyrics_rhythm.is_some() { self.lyrics_place() } else { 0.0 };
-                self.lyrics_set = y;
-                self.lyrics_view = y;
-                return operation::snap_to(Id::new(LYRIC_LIST), scrollable::RelativeOffset { x: 0.0, y });
+                self.lyrics_jump = None;
+                return Task::none();
             }
-            Message::LyricsSeek(time) => {
-                self.lyrics_release();
+            Message::LyricsSeek(id, time) => {
+                if !self.lyrics_visible() || self.current_track().is_none_or(|t| t.id != id)
+                    || self.manual.editing() || !time.is_finite() || !(0.0..86400.0).contains(&time) {
+                    return Task::none();
+                }
+                self.lyrics_jump = Some((Instant::now() + Duration::from_millis(350), time));
                 self.seeking = Some(time);
-                return self.update(Message::SeekDone);
+                return self.handle(Message::SeekDone);
             }
             Message::WheelLoaded(key, result) => {
                 if self.wheel_key.as_ref() != Some(&key) {
@@ -9051,8 +8992,6 @@ impl App {
             Message::FullToggle => {
                 self.player_full = !self.player_full && self.current_track().is_some();
                 self.full_lyrics = self.section == Section::Lyrics;
-                self.lyrics_hold = None;
-                self.lyrics_fresh = true;
                 // Плеер выезжает уже в цвете обложки, без перехода от серого.
                 if self.player_full && self.full_fade.item.is_none() {
                     self.full_tint = self.full_target();
@@ -9673,6 +9612,10 @@ impl App {
                 self.volume_wheel = !self.volume_wheel;
                 self.save_settings();
             }
+            Message::TrackStyleSet(style) => {
+                self.track_style = style;
+                self.save_settings();
+            }
             Message::VolumeStepSet(step) => {
                 self.volume_step = step;
                 self.volume_step_text = step.to_string();
@@ -9751,15 +9694,10 @@ impl App {
         };
         let look = if self.look == Look::System && visible { time::every(SYSTEM_LOOK_CHECK).map(|_| Message::SystemLookCheck) } else { Subscription::none() };
         let updates = if self.upd.auto && self.preview.is_none() { time::every(UPDATE_EVERY).map(|_| Message::UpdateCheck(false)) } else { Subscription::none() };
-        let pulse = if visible && self.lyrics_visible() && self.lyrics_rhythm.is_some() && self.active && self.is_playing() {
-            time::every(Duration::from_millis(100)).map(|_| Message::LyricsPulse)
-        } else {
-            Subscription::none()
-        };
         let references = if self.studio.unlocked() && (self.studio.online.busy() || self.player.as_ref().is_some_and(Player::reference_playing)) {
             time::every(Duration::from_millis(500)).map(|_|Message::Studio(studio::Action::RefreshStatus))
         } else { Subscription::none() };
-        Subscription::batch([ticks, frames, online, look, sync, updates, pulse, references]).pipe_media()
+        Subscription::batch([ticks, frames, online, look, sync, updates, references]).pipe_media()
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -10453,7 +10391,7 @@ impl App {
         };
         responsive(move |area| {
             let Some(art) = lyric_pane::page_art(area.width, area.height) else {
-                return self.lyric_panel(track, false);
+                return self.lyric_panel(track, LyricHeader::Track);
             };
             let picture: Element<'_, Message> = match self.covers.get(&format!("{WAVE_BIG}{}", track.id)).or_else(|| self.covers.get(&track.id)) {
                 Some(handle) => image(handle.clone()).opacity(self.cover_alpha(handle))
@@ -10461,27 +10399,31 @@ impl App {
                 None => container(ui::brand(art * 0.32)).center(art).style(ui::tile).into(),
             };
             let sleeve = column![
-                hint(button(picture).padding(0).style(ui::ghost).on_press(Message::FullToggle), "Развернуть плеер"),
+                hint(button(picture).padding(0).style(ui::ghost).on_press(Message::FullToggle), OPEN_PLAYER_HINT),
                 Space::new().height(14),
                 fit(&track.title).size(23).font(ui::font_headline()).lines(2).color(ui::c().strong),
                 fit(&track.artists).size(16).font(ui::font_medium()).color(ui::c().muted),
             ].width(art).align_x(Alignment::Center);
-            row![sleeve, self.lyric_panel(track, true)].align_y(Alignment::Center)
+            row![sleeve, self.lyric_panel(track, LyricHeader::WithCover)].align_y(Alignment::Center)
                 .spacing((area.width * 0.045).clamp(24.0, 60.0)).height(Length::Fill).into()
         }).into()
     }
 
-    fn lyric_panel<'a>(&'a self, track: &'a Track, has_cover: bool) -> Element<'a, Message> {
+    fn lyric_panel<'a>(&'a self, track: &'a Track, layout: LyricHeader) -> Element<'a, Message> {
         let close = hint(glow(button(ui::icon(ui::CLOSE, 19.0, ui::c().text))
             .padding(7).style(ui::ghost).on_press(Message::LyricsToggle), 17.0), "Закрыть текст");
-        let label: Element<'a, Message> = if has_cover {
-            text("Текст песни").size(21).font(ui::font_headline()).color(ui::c().strong).into()
+        let header = if matches!(layout, LyricHeader::FullPlayer) {
+            row![Space::new().width(Length::Fill), close]
         } else {
-            column![fit(&track.title).size(19).font(ui::font_headline()).color(ui::c().strong),
-                fit(&track.artists).size(14).color(ui::c().muted)].align_x(Alignment::Center).into()
+            let label: Element<'a, Message> = if matches!(layout, LyricHeader::WithCover) {
+                text("Текст песни").size(21).font(ui::font_headline()).color(ui::c().strong).into()
+            } else {
+                column![fit(&track.title).size(19).font(ui::font_headline()).color(ui::c().strong),
+                    fit(&track.artists).size(14).color(ui::c().muted)].align_x(Alignment::Center).into()
+            };
+            row![container(ui::icon(ui::LYRICS, 20.0, ui::c().accent)).center(33),
+                container(label).center_x(Length::Fill).clip(true), close].spacing(8).align_y(Alignment::Center)
         };
-        let header = row![container(ui::icon(ui::LYRICS, 20.0, ui::c().accent)).center(33),
-            container(label).center_x(Length::Fill).clip(true), close].spacing(8).align_y(Alignment::Center);
         if let Some(editor) = self.manual.editor() {
             return column![header, editor].spacing(12).height(Length::Fill).into();
         }
@@ -10508,7 +10450,7 @@ impl App {
                     text(guide.label()).size(14).color(ui::c().text),
                     control("−", Action::Earlier, "Показывать на полсекунды раньше"),
                     control("+", Action::Later, "Показывать на полсекунды позже"),
-                    control("Отключить", Action::Stop, "Вернуться к обычному тексту"),
+                    control("Сбросить", Action::Stop, "Вернуться к исходному тексту и времени"),
                 ]
             } else {
                 row![
@@ -10518,42 +10460,36 @@ impl App {
             };
             page = page.push(container(controls.spacing(8).align_y(Alignment::Center).wrap()).center_x(Length::Fill));
         }
-        page.push(responsive(move |area| self.lyric_lines(track, lyrics, area.height)))
-            .height(Length::Fill).width(Length::Fill).into()
+        let body = if guide.is_some() || lyrics.synced() {
+            if !matches!(layout, LyricHeader::FullPlayer) {
+                page = page.push(container(hint(
+                    text("Правая кнопка по строке ставит метку").size(13).color(ui::c().muted),
+                    "Нажмите в начале фразы. Вторая метка уточнит темп. Метки действуют до смены трека.",
+                )).center_x(Length::Fill));
+            }
+            lyric_pane::synced(self, &track.id, lyrics)
+        } else {
+            self.plain_lyrics(lyrics)
+        };
+        page = page.push(body);
+        if matches!(layout, LyricHeader::FullPlayer) && (lyrics.synced() || guide.is_some()) {
+            // Balance the caption, player header and close row in the two-column layout.
+            let (w,h) = *WINDOW.lock().unwrap();
+            if w >= 740.0 && h >= 580.0 {
+                let footer = if h < 670.0 || w < 820.0 { 20.0 } else { 40.0 };
+                let header = 33.0 + if guide.is_some() { 44.0 } else { 0.0 };
+                page = page.push(Space::new().height(header + caption::HEIGHT + 8.0 + 44.0 - footer));
+            }
+        }
+        page.height(Length::Fill).width(Length::Fill).into()
     }
 
-    fn lyric_lines<'a>(&'a self, track: &'a Track, lyrics: &'a api::Lyrics, height: f32) -> Element<'a, Message> {
-        let guide = self.lyrics_rhythm.as_ref();
-        let room = if lyrics.synced() || guide.is_some() { height * 0.5 } else { 0.0 };
-        let mut lines = column![Space::new().height(room)].spacing(14).width(Length::Fill).align_x(Alignment::Center);
-        let size = f32::from(self.lyrics_size);
-        for (index, (time, words)) in lyrics.lines.iter().enumerate() {
-            // Пауза без слов: три точки, которые пульсируют, пока она звучит.
-            if words.is_empty() {
-                let now = self.lyrics_line == Some(index);
-                lines = lines.push(container(self.lyrics_gap_dots(now, size)).width(Length::Fill).center_x(Length::Fill).height(size * 1.6).center_y(size * 1.6));
-                continue;
-            }
-            let line = text(words).size(size).font(ui::font_headline()).width(Length::Fill).align_x(Alignment::Center);
-            let line: Element<'_, Message> = match time.or_else(|| guide.and_then(|g| g.seek(index))) {
-                Some(time) => {
-                    // Всё считается от дробного положения фокуса, поэтому переход идёт сам.
-                    let distance = (index as f32 - self.lyrics_shown).abs();
-                    let focus = (1.0 - distance).clamp(0.0, 1.0);
-                    let dim = (LYRICS_DIM_NEAR - LYRICS_DIM_STEP * (distance - 1.0).max(0.0)).max(LYRICS_DIM_FAR);
-                    let base = ui::c().strong;
-                    let lit = ui::c().accent;
-                    let blend = |a: f32, b: f32| a + (b - a) * focus;
-                    let color = iced::Color::from_rgba(
-                        blend(base.r, lit.r), blend(base.g, lit.g), blend(base.b, lit.b), blend(dim, 1.0),
-                    );
-                    // Реагирует только область самой строки.
-                    let line = hover_line(container(line.width(Length::Shrink)).padding([2, 4]), color, ui::c().strong.scale_alpha(color.a.max(LYRICS_HOVER)), Message::LyricsSeek(time));
-                    container(reveal(line).scale(1.0 + LYRICS_GROW * focus, 0.5, 0.5)).width(Length::Fill).center_x(Length::Fill).padding([0, 20]).into()
-                }
-                None => container(line.color(ui::c().text)).padding([0, 24]).into(),
-            };
-            lines = lines.push(line);
+    fn plain_lyrics<'a>(&'a self, lyrics: &'a api::Lyrics) -> Element<'a, Message> {
+        let mut lines = column![].spacing(14).width(Length::Fill).align_x(Alignment::Center);
+        for (_, words) in &lyrics.lines {
+            let line = text(words).size(f32::from(self.lyrics_size)).font(ui::font_headline())
+                .width(Length::Fill).align_x(Alignment::Center).color(ui::c().text);
+            lines = lines.push(container(line).padding([0, 24]));
         }
         if !lyrics.authors.is_empty() {
             lines = lines.push(container(text(format!("Авторы: {}", lyrics.authors.join(", "))).size(14).color(ui::c().muted).width(Length::Fill).align_x(Alignment::Center)).padding([0, 24]));
@@ -10561,24 +10497,8 @@ impl App {
         if lyrics.source != "Яндекс Музыка" {
             lines = lines.push(container(text(format!("Текст: {}", lyrics.source)).size(13).color(ui::c().muted.scale_alpha(0.7)).width(Length::Fill).align_x(Alignment::Center)).padding([0, 24]));
         }
-        lines = lines.push(Space::new().height(room));
         let hidden = scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(0).scroller_width(0));
-        let rows = if room > 0.0 {
-            lyric_pane::measure(lines.into(), &track.id, lyrics.lines.len(), height)
-        } else {
-            lines.into()
-        };
-        ui::scroll(rows).id(LYRIC_LIST).direction(hidden)
-            .on_scroll(|v| Message::LyricsScrolled(v.absolute_offset().y, v.relative_offset().y))
-            .height(Length::Fill).width(Length::Fill).into()
-    }
-
-    /// Конец паузы после прокрутки руками: текст плавно едет к звучащей строке.
-    fn lyrics_release(&mut self) {
-        if self.lyrics_hold.take().is_some() {
-            self.lyrics_gap = self.lyrics_view - self.lyrics_place();
-            self.lyrics_back = 0.0;
-        }
+        ui::scroll(lines).direction(hidden).width(Length::Fill).height(Length::Fill).into()
     }
 
     /// Для песни можно вставить свой текст даже при отключённых внешних источниках.
@@ -10588,33 +10508,6 @@ impl App {
 
     fn lyrics_visible(&self) -> bool {
         if self.player_full { self.full_lyrics } else { self.section == Section::Lyrics }
-    }
-
-    /// Звучит пауза без слов: её точки пульсируют, им нужны кадры.
-    fn lyrics_dots(&self) -> bool {
-        self.lyrics_visible()
-            && self.is_playing()
-            && self.lyrics.as_ref().and_then(|(_, lyrics)| lyrics.as_ref()).zip(self.lyrics_line).is_some_and(|(lyrics, index)| lyrics.lines.get(index).is_some_and(|(_, words)| words.is_empty()))
-    }
-
-    /// Три точки паузы, как у Tune Client: у звучащей они по очереди подпрыгивают и светлеют.
-    fn lyrics_gap_dots(&self, now: bool, size: f32) -> Element<'_, Message> {
-        let dot = (size * 0.45).round();
-        // По часам, а не по месту в треке: оно обновляется редко, и точки дёргались бы.
-        let seconds = clock_seconds();
-        (0..3)
-            .fold(row![].spacing(dot * 0.8).align_y(Alignment::Center), |dots, index| {
-                // Полпериода — 0,6 с, у каждой следующей точки задержка 0,2 с.
-                let phase = if now { ((seconds - 0.2 * index as f32) / 0.6).rem_euclid(2.0) } else { 0.0 };
-                let swing = if phase < 1.0 { phase } else { 2.0 - phase };
-                let alpha = if now { 0.1 + 0.4 * swing } else { 0.1 };
-                let scale = if now { 1.0 + 0.3 * (1.0 - (2.0 * swing - 1.0).abs()) } else { 1.0 };
-                let lift = if now { dot * (0.5 - swing) } else { 0.0 };
-                let color = ui::c().strong.scale_alpha(alpha);
-                let body = container(Space::new()).width(dot).height(dot).style(move |_| container::Style::default().background(color).border(iced::border::rounded(dot / 2.0)));
-                dots.push(reveal(body).shift(0.0, lift).scale(scale, 0.5, 0.5))
-            })
-            .into()
     }
 
     /// Запрашивает текст, когда открыта его страница или включена подсветка по тексту, и сменился трек.
@@ -10647,24 +10540,40 @@ impl App {
             move |result| Message::LyricsLoaded(wanted.clone(), sources, revision, result))
     }
 
-    /// Относительное положение прокрутки, при котором текущая строка по центру.
-    fn lyrics_place(&self) -> f32 {
-        let count = self.lyrics.as_ref().and_then(|(_, lyrics)| lyrics.as_ref()).map_or(1, |lyrics| lyrics.lines.len().max(1));
-        lyric_pane::position(&self.lyric_offsets, count, self.lyrics_shown)
-    }
-
     fn lyrics_follow(&mut self) {
+        self.lyrics_due = None;
         if !self.lyrics_visible() || self.manual.editing() {
             return;
         }
         let Some((id, Some(lyrics))) = self.lyrics.as_ref().filter(|(id, _)| self.current_track().is_some_and(|t| t.id == *id)) else { return };
-        let line = if let Some(guide) = self.lyrics_rhythm.as_mut() {
-            let position = self.player.as_ref().filter(|_| self.active).map_or(self.position, Player::position).as_secs_f32();
+        // Показания трекбара обновляются каждые 500 мс. Читаем часы звука
+        // непосредственно и назначаем перерисовку на ближайшую метку.
+        let now = Instant::now();
+        let audio = self.player.as_ref().filter(|_| self.active)
+            .map_or(self.position, Player::position).as_secs_f32();
+        let position = if let Some((until, time)) = self.lyrics_jump {
+            if now < until && (audio < time || audio > time + 0.8) {
+                self.lyrics_due = Some(until);
+                time
+            } else {
+                self.lyrics_jump = None;
+                audio
+            }
+        } else { audio };
+        let (line, next) = if let Some(guide) = self.lyrics_rhythm.as_mut() {
             guide.use_profile(id, position);
-            guide.line_at(position)
+            let line = guide.line_at(position);
+            (line, guide.seek(line.map_or(0, |i| i + 1)))
         } else {
-            lyrics.line_at(self.position.as_secs_f32())
+            let line = lyrics.line_at(position);
+            let next = lyrics.lines[line.map_or(0, |i| i + 1)..].iter()
+                .find_map(|(t, _)| t.filter(|v| v.is_finite() && *v > position));
+            (line, next)
         };
+        if self.lyrics_due.is_none() && self.active && self.is_playing() {
+            let speed = self.current_track().map_or(1.0, |track| self.speed_for(track));
+            self.lyrics_due = lyric_pane::wake_up(now, position, next, speed);
+        }
         // Отчёт о просмотре, как в оригинале: обычный текст — сразу, синхронный — когда
         // на глазах сменились две строки. Один раз на трек.
         if line != self.lyrics_line && line.is_some() {
@@ -10679,20 +10588,7 @@ impl App {
                 });
             }
         }
-        if line != self.lyrics_line {
-            self.lyrics_target = line.map_or(-1.0, |index| index as f32);
-            self.lyrics_line = line;
-            // Текст могли прокрутить: возвращаемся к строке от того места, где он стоит.
-            if self.lyrics_hold.is_none() {
-                self.lyrics_gap = self.lyrics_view - self.lyrics_place();
-                self.lyrics_back = 0.0;
-            }
-        }
-        if self.lyrics_fresh {
-            self.lyrics_shown = self.lyrics_target;
-            self.lyrics_back = 1.0;
-            self.lyrics_fresh = false;
-        }
+        self.lyrics_line = line;
     }
 
     fn view_menu<'a>(&'a self, track: &'a Track, x: f32, y: f32, artists: bool, lists: bool) -> Element<'a, Message> {
@@ -10773,7 +10669,7 @@ impl App {
             }
         }
         // Страница текста показывает только играющий трек.
-        if self.has_lyrics(track) && !self.lyrics_visible() && self.current_track().is_some_and(|current| current.id == track.id) {
+        if !self.player_full && self.has_lyrics(track) && !self.lyrics_visible() && self.current_track().is_some_and(|current| current.id == track.id) {
             items = items.push(item(ui::LYRICS, "Текст песни", Message::MenuLyrics));
             count += 1.0;
         }
@@ -11003,7 +10899,6 @@ impl App {
         container(bands).padding([0, 8]).into()
     }
 
-    /// Качество и очередь: кнопки рядом с громкостью.
     /// Кнопка скорости: у книг и подкастов всегда, у музыки — с кнопкой скорости в настройках.
     fn speed_tool<'a>(&self, size: f32) -> Option<Element<'a, Message>> {
         if !self.current_track().is_some_and(|track| track.remember || self.speed_control) {
@@ -11026,25 +10921,15 @@ impl App {
         Some(hint(control, "Скорость: клик — быстрее, колесо — по шагу, правый клик — 1×"))
     }
 
-    fn view_tools<'a>(&self, size: f32, quality: bool, in_bar: bool) -> Element<'a, Message> {
+    fn bar_tools<'a>(&self, size: f32, has_lyrics: bool) -> Element<'a, Message> {
         let tool = |icon, on: bool, message, label| hint(glow(button(ui::icon(icon, size, if on { ui::c().accent } else { ui::c().muted })).padding(4).style(ui::ghost).on_press(message), 20.0), label);
         let mut tools = row![].spacing(6).align_y(Alignment::Center);
-        if quality {
-            if let Some(devices) = self.devices_tool(size) {
-                tools = tools.push(devices);
-            }
-            // Качество и эквалайзер — одна кнопка, как в оригинале.
-            tools = tools.push(tool(ui::TUNE, matches!(self.playback_quality(), Quality::Lossless | Quality::PreferFlac | Quality::OnlyFlac) || self.eq.enabled, Message::EqOpen, "Настройки звука"));
+        tools = tools.push(tool(ui::TUNE, matches!(self.playback_quality(), Quality::Lossless | Quality::PreferFlac | Quality::OnlyFlac) || self.eq.enabled, Message::EqOpen, "Настройки звука"));
+        if has_lyrics {
+            let open = self.section == Section::Lyrics;
+            tools = tools.push(tool(ui::LYRICS, open, Message::LyricsToggle, if open { "Закрыть текст песни" } else { "Показать текст песни" }));
         }
-        if quality && !in_bar {
-            if let Some(speed) = self.speed_tool(size) {
-                tools = tools.push(speed);
-            }
-        }
-        if self.current_track().is_some_and(|track| self.has_lyrics(track)) {
-            tools = tools.push(tool(ui::LYRICS, self.section == Section::Lyrics, Message::LyricsToggle, "Показать текст песни"));
-        }
-        tools.push(tool(ui::QUEUE, self.section == Section::Queue, Message::QueueToggle, "Открыть очередь")).into()
+        tools.push(tool(ui::FULLSCREEN, false, Message::FullToggle, "Показать «Сейчас играет» · W / Ц")).into()
     }
 
     fn more_button<'a>(&self, track: &Track, size: f32) -> Element<'a, Message> {
@@ -11437,10 +11322,7 @@ impl App {
             )
         };
         let private = PRESENTATION.load(Ordering::Relaxed);
-        let mut account = column![fit(self.profile.as_ref().map_or("", |p| p.name.as_str())).size(14).font(ui::font_medium()).color(ui::c().text)].clip(true).width(Length::Fill);
-        if self.profile.as_ref().is_some_and(|p| p.plus) {
-            account = account.push(container(text("Плюс").size(12).font(ui::font_medium())).padding([1, 8]).style(ui::plus));
-        }
+        let account = column![fit(self.profile.as_ref().map_or("", |p| p.name.as_str())).size(14).font(ui::font_medium()).color(ui::c().text)].clip(true).width(Length::Fill);
         let who = glow(button(row![self.avatar(AVATAR_SIZE, 18.0), account].spacing(10).align_y(Alignment::Center)).width(Length::Fill).padding(4).style(ui::row).on_press(Message::DialogOpen(Dialog::Account)), 8.0);
         let gear = if self.section == Section::Settings { ui::c().text } else { ui::c().muted };
         let settings = hint(glow(button(ui::icon(ui::SETTINGS, 18.0, gear)).padding(6).style(ui::ghost).on_press(Message::Open(Section::Settings)), 20.0), "Настройки");
@@ -11577,7 +11459,7 @@ impl App {
                     .opacity(fade * self.cover_alpha(handle)).into(),
                 None => container(ui::brand(side * 0.4)).center(side).style(ui::tile).into()
             };
-            let cover = button(art).padding(0).style(ui::bare).on_press(Message::FullToggle);
+            let cover = hint(button(art).padding(0).style(ui::bare).on_press(Message::FullToggle), OPEN_PLAYER_HINT);
             stage = stage.push(container(cover).width(stage_width).height(stage_height)
                 .align_x(Alignment::Center).align_y(Alignment::Center));
             let size = (room / (track.artists.chars().count().max(1) as f32 * 0.79))
@@ -11795,10 +11677,10 @@ impl App {
         if self.full_lyrics && wide {
             let mut deck = column![].width(line).align_x(Alignment::Center).spacing(20);
             if sleeve.is_some() { deck = deck.push(cover); }
-            let pane = container(self.lyric_panel(track, true)).width(pane_width).height(pane_height).clip(true);
+            let pane = container(self.lyric_panel(track, LyricHeader::FullPlayer)).width(pane_width).height(pane_height).clip(true);
             row![deck.push(controls), pane].spacing(gap).align_y(Alignment::Center).into()
         } else if self.full_lyrics {
-            let pane = container(self.lyric_panel(track, true)).width(line).height((pane_height - 350.0).max(260.0));
+            let pane = container(self.lyric_panel(track, LyricHeader::FullPlayer)).width(line).height((pane_height - 350.0).max(260.0));
             column![pane, controls].spacing(gap).align_x(Alignment::Center).into()
         } else if wide {
             row![cover, controls].spacing(gap).align_y(Alignment::Center).into()
@@ -11831,7 +11713,7 @@ impl App {
         } else {
             self.queue_title.as_deref().filter(|s| !s.is_empty()).unwrap_or("Сейчас играет")
         };
-        let collapse = hint(glow(button(ui::icon(ui::COLLAPSE, 30.0, ui::c().text)).padding(7).style(ui::ghost).on_press(Message::FullToggle), 22.0), "Свернуть");
+        let collapse = hint(glow(button(ui::icon(ui::COLLAPSE, 30.0, ui::c().text)).padding(7).style(ui::ghost).on_press(Message::FullToggle), 22.0), "Свернуть плеер · W / Ц");
         let label = fit(source).size(16).font(ui::font_medium()).color(ui::c().text);
         let mut context = row![label].spacing(8).align_y(Alignment::Center);
         if track.explicit {
@@ -11882,7 +11764,7 @@ impl App {
             ..container::Style::default()
         };
         let page = container(page).width(Length::Fill).height(Length::Fill).style(back);
-        let page: Element<'_, Message> = if illustrated || lite {
+        let page: Element<'_, Message> = if !self.full_shader() {
             page.into()
         } else {
             let vibe = vibe::Vibe { color: tint, time: self.vibe_time, levels: self.vibe_levels };
@@ -12017,8 +11899,8 @@ impl App {
                 column![
                     column![
                         title("Оформление"),
-                        text("Цвета, темы и их настройки — в разделе «Кастомизация»").color(ui::c().muted),
-                        row![link("Открыть кастомизацию", Message::Open(Section::Customize))],
+                        text("Темы, цвета и шкала трека").color(ui::c().muted),
+                        row![link("Открыть оформление", Message::Open(Section::Customize))],
                     ]
                     .spacing(12),
                     column![toggle("Включить lite-версию", "Визуальные эффекты и анимации будут загружаться в облегчённом формате", Some(self.lite), Some(Message::LiteToggle))].spacing(12),
@@ -12112,6 +11994,7 @@ impl App {
                 });
                 lyrics = lyrics.push(container(column![text("Размер текста").color(ui::c().text), sizes.wrap().vertical_spacing(8)].spacing(10)).padding(8));
                 column![
+                    self.track_style_picker(),
                     lyrics,
                     {
                         let steps = settings::SPEED_STEPS.iter().enumerate().fold(row![].spacing(8), |line, (index, step)| {
@@ -12284,7 +12167,23 @@ impl App {
         block.push(actions.wrap().vertical_spacing(8)).push(auto).into()
     }
 
-    /// «Кастомизация»: темы карточками с превью, настройки выбранной темы и Liquid Glass.
+    fn track_style_picker(&self) -> Element<'static, Message> {
+        let choices = settings::TrackStyle::ALL.into_iter().fold(row![].spacing(8), |line, style| {
+            let selected = style == self.track_style;
+            let button = button(text(style.label()).size(14).font(ui::font_medium()))
+                .padding([8, 14]).style(if selected { ui::accent } else { ui::secondary })
+                .on_press(Message::TrackStyleSet(style));
+            line.push(shine(button, 18.0))
+        });
+        let preview = seek::Preview { style: self.track_style, animate: !self.lite };
+        column![
+            text("Шкала трека").size(20).font(ui::font_medium()).color(ui::c().text),
+            canvas(preview).width(Length::Fill).height(32.0),
+            choices.wrap().vertical_spacing(8),
+        ].spacing(10).width(Length::Fill).into()
+    }
+
+    /// Темы карточками с превью, настройки выбранной темы и Liquid Glass.
     fn view_customize(&self) -> Element<'_, Message> {
         let title = |label| text(label).size(20).font(ui::font_medium()).color(ui::c().text);
         let toggle = |label: &'static str, about: &'static str, on: bool, press: Option<Message>| -> Element<'_, Message> {
@@ -12341,12 +12240,13 @@ impl App {
             settings = settings.push(glass);
         }
         let body = column![
+            container(self.track_style_picker()).max_width(760),
             column![title("Темы"), cards.wrap().vertical_spacing(16)].spacing(12).width(Length::Fill),
             container(settings).max_width(760),
         ]
         .spacing(28)
         .width(Length::Fill);
-        let head = text("Кастомизация").size(36).font(ui::font_headline()).color(ui::c().text);
+        let head = text("Оформление").size(36).font(ui::font_headline()).color(ui::c().text);
         let scroll = ui::scroll(container(body).width(Length::Fill).padding(Padding::ZERO.right(20))).id(LIST).on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y)).width(Length::Fill).height(Length::Fill);
         column![head, scroll].spacing(24).height(Length::Fill).into()
     }
@@ -13827,6 +13727,7 @@ impl App {
         let playing = visible && !self.lite && !self.starting && self.is_playing();
         let bar = seek::TrackSeek {
             slider: seek::Seek { value: shown, total, on_change: Message::Seek, on_done: Some(Message::SeekDone) },
+            style: self.track_style,
             id: track.id.clone(),
             expanded,
             speed: if playing { self.speed_for(track) } else { 0.0 },
@@ -13901,7 +13802,7 @@ impl App {
         };
         // Насколько название и громкость уже переехали в верхнюю строку: всё движется вместе с ней.
         let shown = anim::ease_out(self.bar_top);
-        let cover = hint(button(self.cover(track, BAR_COVER)).padding(0).style(ui::ghost).on_press(Message::FullToggle), "Плеер на весь экран");
+        let cover = hint(button(self.cover(track, BAR_COVER)).padding(0).style(ui::ghost).on_press(Message::FullToggle), OPEN_PLAYER_HINT);
         let mut about = row![cover].spacing(12).align_y(Alignment::Center);
         if shown < 1.0 {
             // Пока строка сверху выезжает, название внизу сужается и гаснет, а не исчезает разом.
@@ -13933,11 +13834,12 @@ impl App {
             buttons = buttons.push(mode(icon, self.repeat != Repeat::Off, Message::RepeatNext, repeat_hint(self.repeat)));
         }
 
-        let lyrics = if self.has_lyrics(track) { BAR_TOOL + 6.0 } else { 0.0 };
-        let speed = if track.remember || self.speed_control { SPEED_TOOL + 6.0 } else { 0.0 };
-        let tools = lyrics + speed + 3.0 * BAR_TOOL + 12.0;
+        let has_lyrics = self.has_lyrics(track);
+        let lyrics = if has_lyrics { BAR_TOOL + 6.0 } else { 0.0 };
+        let speed = if track.remember || self.speed_control { SPEED_TOOL + 8.0 } else { 0.0 };
+        let tools = lyrics + speed + 2.0 * BAR_TOOL + 6.0;
         let slider_room = (zone - tools - BAR_VOLUME_ICON - 14.0).clamp(BAR_SLIDER_MIN, BAR_SLIDER_MAX);
-        let mut right = row![self.view_tools(22.0, true, true)].spacing(8).align_y(Alignment::Center);
+        let mut right = row![self.bar_tools(22.0, has_lyrics)].spacing(8).align_y(Alignment::Center);
         // В узком окне скорость и громкость уезжают наверх вместе с названием: внизу им не
         // хватает места.
         if shown < 1.0 {
@@ -14679,7 +14581,9 @@ impl PipeMedia for Subscription<Message> {
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Tab), modifiers, .. }) => Some(Message::FocusMove(!modifiers.shift())),
             // Enter вне поля подтверждает открытое окно.
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Enter), .. }) if status == event::Status::Ignored => Some(Message::Enter),
-            Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, .. }) if status == event::Status::Ignored => hotkey(&key, physical_key, modifiers),
+            // Text fields and editors capture their own keystrokes first.
+            Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, repeat, .. }) if status == event::Status::Ignored =>
+                hotkey(&key, physical_key, modifiers, repeat),
             _ => None,
         });
         Subscription::batch([self, back, Subscription::run(media::events).map(Message::Media), Subscription::run(pipe::links).map(Message::LinkFromOutside), Subscription::run(tray::events).map(Message::Tray), Subscription::run(caption::events).map(|()| Message::CaptionRefresh), Subscription::run(ynison::events).map(|()| Message::YnisonTick)])
@@ -14726,7 +14630,7 @@ fn decoded(bytes: &[u8]) -> Option<image::Handle> {
 
 /// Клавиши как в официальном клиенте. Буквы берутся по месту на клавиатуре,
 /// поэтому работают и в русской раскладке.
-fn hotkey(key: &keyboard::Key, physical: keyboard::key::Physical, modifiers: keyboard::Modifiers) -> Option<Message> {
+fn hotkey(key: &keyboard::Key, physical: keyboard::key::Physical, modifiers: keyboard::Modifiers, repeat: bool) -> Option<Message> {
     use keyboard::key::{Code, Named, Physical};
     if modifiers.control() || modifiers.alt() || modifiers.logo() {
         return None;
@@ -14754,7 +14658,7 @@ fn hotkey(key: &keyboard::Key, physical: keyboard::key::Physical, modifiers: key
         Code::KeyD => Message::DislikeCurrent,
         Code::KeyR => Message::RepeatNext,
         Code::KeyS => Message::ShuffleToggle,
-        Code::KeyW => Message::FullToggle,
+        Code::KeyW if !repeat => Message::FullToggle,
         _ => return None,
     })
 }
@@ -14773,6 +14677,7 @@ const HOTKEYS: [(&str, &[(&str, &[&str])]); 4] = [
     ("Громкость", &[("Громче", &["↑"]), ("Тише", &["↓"]), ("Выключить или включить звук", &["M"])]),
     ("Оценки", &[("Лайк играющему треку", &["F"]), ("Дизлайк играющему треку", &["D"])]),
     ("Окна и страницы", &[
+        ("Развернуть или свернуть плеер", &["W", "Ц"]),
         ("Предыдущая страница", &["Мышь: боковая «назад»"]),
         ("Следующая страница", &["Мышь: боковая «вперёд»"]),
         ("Закрыть меню, окно, текст песни или очередь", &["Esc"]),
@@ -15216,6 +15121,21 @@ mod lyrics_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn player_toggle_follows_physical_w_and_ignores_repeat_and_modifiers() {
+        use super::{Message, hotkey};
+        use iced::keyboard::{Key, Modifiers, key::{Code, Physical}};
+        let w = Physical::Code(Code::KeyW);
+        for letter in ["w", "ц", "Ц"] {
+            let key = Key::Character(letter.into());
+            assert!(matches!(hotkey(&key, w, Modifiers::NONE, false), Some(Message::FullToggle)));
+            assert!(hotkey(&key, w, Modifiers::NONE, true).is_none());
+            for modifier in [Modifiers::CTRL, Modifiers::ALT, Modifiers::LOGO] {
+                assert!(hotkey(&key, w, modifier, false).is_none());
+            }
+        }
+    }
+
     #[test]
     fn quality_changes_follow_pending_start_and_intended_pause() {
         use super::quality_restart;

@@ -7,7 +7,7 @@ use iced::mouse;
 use iced::widget::canvas::{self, Action, Event, Frame, Geometry, LineCap, LineJoin, Path, Stroke};
 use iced::{window, Color, Point, Rectangle, Renderer, Size, Theme};
 
-use crate::{ui, Message};
+use crate::{settings::TrackStyle, ui, Message};
 
 const THIN: f32 = 3.0;
 const THICK: f32 = 5.0;
@@ -74,18 +74,24 @@ impl canvas::Program<Message> for Seek {
     }
 
     fn draw(&self, state: &State, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+        if bounds.width < 1.0 || bounds.height < 1.0 {
+            return vec![];
+        }
         let mut frame = Frame::new(renderer, bounds.size());
-        let thick = THIN + (THICK - THIN) * state.level;
+        let thick = (THIN + (THICK - THIN) * state.level).min(bounds.height);
         let top = (bounds.height - thick) / 2.0;
         let bar = |frame: &mut Frame, width: f32, color: Color| {
-            frame.fill(&Path::rounded_rectangle(Point::new(0.0, top), Size::new(width, thick), (thick / 2.0).into()), color);
+            if width > 0.0 {
+                frame.fill(&Path::rounded_rectangle(Point::new(0.0, top), Size::new(width, thick), (width.min(thick) / 2.0).into()), color);
+            }
         };
         bar(&mut frame, bounds.width, ui::c().control_pressed);
         let to = (self.value / self.total.max(0.001)).clamp(0.0, 1.0) * bounds.width;
-        bar(&mut frame, to, if state.level > 0.0 { ui::c().accent } else { ui::c().strong });
+        bar(&mut frame, to, ui::c().accent);
         if state.level > 0.0 {
-            let center = Point::new(to.clamp(KNOB, (bounds.width - KNOB).max(KNOB)), bounds.height / 2.0);
-            frame.fill(&Path::circle(center, KNOB * state.level), ui::c().strong);
+            let r = KNOB.min(bounds.width.min(bounds.height) / 2.0);
+            let center = Point::new(to.clamp(r, bounds.width - r), bounds.height / 2.0);
+            frame.fill(&Path::circle(center, r * state.level), ui::c().accent);
         }
         vec![frame.into_geometry()]
     }
@@ -102,6 +108,7 @@ impl canvas::Program<Message> for Seek {
 /// Обе шкалы используют одни координаты для рисования, клика и перетаскивания.
 pub struct TrackSeek {
     pub slider: Seek,
+    pub style: TrackStyle,
     pub id: String,
     pub expanded: bool,
     pub speed: f32,
@@ -135,6 +142,160 @@ fn comet_offset(t: f32, length: f32, phase: f32, height: f32) -> f32 {
     (TAU * (1.0 - t) * 1.4 - phase).sin() * amplitude * envelope
 }
 
+fn envelope(x: f32, length: f32, ramp: f32) -> f32 {
+    let t = (x.min(length - x) / ramp).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn pen(width: f32, color: Color) -> Stroke<'static> {
+    Stroke::default().with_width(width).with_color(color).with_line_cap(LineCap::Round).with_line_join(LineJoin::Round)
+}
+
+// Равномерная сетка на всей шкале. При смене позиции первые точки не сдвигаются.
+fn marks(rail: f32, length: f32, spacing: f32, limit: usize) -> impl Iterator<Item = (f32, f32)> {
+    let columns = (rail / spacing).floor().clamp(1.0, limit as f32);
+    let step = rail / columns;
+    let shown = ((length / step).floor() as usize).min(columns as usize);
+    (0..shown).map(move |i| (i as f32, (i as f32 + 0.5) * step))
+}
+
+/// Одна отрисовка для обоих размеров плеера и образца в настройках.
+/// Фигуры группируем в контуры, число шагов ограничиваем для широких окон.
+fn played(frame: &mut Frame, style: TrackStyle, phase: f32, start: Point, length: f32, width: f32, radius: f32) {
+    if length <= 0.0 {
+        return;
+    }
+    let accent = ui::c().accent;
+    let at = |x, y| Point::new(start.x + x, start.y + y);
+    let end = at(length, 0.0);
+    let line = || Path::line(start, end);
+    let rail = (frame.width() - 2.0 * start.x).max(length);
+    let height = (start.y - width).clamp(0.0, 8.0);
+    let style = if length < 8.0 || height < 1.0 { TrackStyle::Classic } else { style };
+    match style {
+        TrackStyle::Classic => frame.stroke(&line(), pen(width, accent)),
+        TrackStyle::Comet => {
+            let tail = (length - radius).clamp(0.0, 38.0);
+            let curve = Path::new(|p| {
+                p.move_to(start);
+                let offset = length - radius - tail;
+                if offset > 0.0 {
+                    p.line_to(at(offset, 0.0));
+                }
+                if tail > 1.0 {
+                    for step in 1..=40 {
+                        let t = step as f32 / 40.0;
+                        p.line_to(at(offset + t * tail, comet_offset(t, tail, phase, height)));
+                    }
+                }
+                p.line_to(end);
+            });
+            frame.stroke(&curve, pen(width, accent));
+        }
+        TrackStyle::Equalizer => {
+            let bars = Path::new(|p| {
+                for (t, x) in marks(rail, length, 4.5, 320) {
+                    let level = 0.52 + 0.30 * (2.31 * t + phase * 2.0).sin() + 0.18 * (0.32 * t - phase).cos();
+                    let h = width * 0.5 + height * envelope(x, length, 14.0) * level;
+                    p.move_to(at(x, -h));
+                    p.line_to(at(x, h));
+                }
+            });
+            frame.stroke(&bars, pen(1.9, accent.scale_alpha(0.52)));
+            frame.stroke(&line(), pen(width, accent));
+        }
+        TrackStyle::Ribbon => {
+            let count = (length / 2.0).clamp(12.0, 640.0) as usize;
+            for back in [true, false] {
+                let ribbon = Path::new(|p| {
+                    p.move_to(start);
+                    for i in 1..count {
+                        let x = length * i as f32 / count as f32;
+                        let swell = 0.7 + 0.3 * (0.035 * x - phase).cos();
+                        let wave = if back { -(0.10 * x - phase).sin() } else { (0.11 * x - 2.0 * phase).sin() };
+                        p.line_to(at(x, wave * swell * height * 0.8 * envelope(x, length, 16.0)));
+                    }
+                    p.line_to(end);
+                });
+                frame.stroke(&ribbon, if back { pen(width * 0.5, accent.scale_alpha(0.45)) } else { pen(width * 0.78, accent) });
+            }
+        }
+        TrackStyle::Orbits => {
+            frame.stroke(&line(), pen(width * 0.65, accent));
+            let spacing = 62.0;
+            let mut x = phase / TAU * spacing;
+            while x < length {
+                let r = height * 0.82 * envelope(x, length, 15.0);
+                if r > 1.5 {
+                    frame.stroke(&Path::circle(at(x, 0.0), r), pen(1.3, accent.scale_alpha(0.56)));
+                    let (dy, dx) = (phase * 2.0 + x * 0.065).sin_cos();
+                    for sign in [1.0, -1.0] {
+                        frame.fill(&Path::circle(at(x + dx * sign * r, dy * sign * r), r.min(1.9)), accent);
+                    }
+                }
+                x += spacing;
+            }
+        }
+        TrackStyle::Metronome => {
+            frame.stroke(&line(), pen(width * 0.45, accent.scale_alpha(0.52)));
+            let dots = Path::new(|p| {
+                for (i, x) in marks(rail, length, 8.0, 240) {
+                    let beat = 0.5 + 0.5 * (phase - i * 0.56).cos();
+                    let r = (width * 0.38 + 1.96 * beat.powi(3) * envelope(x, length, 9.0)).min(3.9);
+                    p.circle(at(x, 0.0), r);
+                }
+            });
+            frame.fill(&dots, accent);
+        }
+    }
+}
+
+/// Короткая демонстрация при каждом выборе, без таймера на весь сеанс.
+pub struct Preview {
+    pub style: TrackStyle,
+    pub animate: bool,
+}
+
+impl canvas::Program<Message> for Preview {
+    type State = (Option<TrackStyle>, Option<Instant>, f32);
+
+    fn update(&self, state: &mut Self::State, event: &Event, _: Rectangle, _: mouse::Cursor) -> Option<Action<Message>> {
+        let Event::Window(window::Event::RedrawRequested(now)) = event else { return None };
+        if !self.animate || self.style == TrackStyle::Classic || !crate::caption::visible() {
+            *state = Default::default();
+            return None;
+        }
+        if state.0 != Some(self.style) {
+            *state = (Some(self.style), Some(*now), 0.0);
+        }
+        let elapsed = now.saturating_duration_since(state.1?).as_secs_f32();
+        if elapsed >= 2.56 {
+            state.1 = None;
+            state.2 = 0.0;
+            return None;
+        }
+        state.2 = (elapsed * TAU / 1.28) % TAU;
+        Some(Action::request_redraw_at(*now + Duration::from_millis(33)))
+    }
+
+    fn draw(&self, state: &Self::State, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+        if bounds.width < 24.0 || bounds.height < 18.0 {
+            return vec![];
+        }
+        let mut frame = Frame::new(renderer, bounds.size());
+        let rail = track_path(bounds);
+        let start = Point::new(rail.x - bounds.x, bounds.height * 0.5);
+        let distance = rail.width * 0.67;
+        let thumb = Point::new(start.x + distance, start.y);
+        let end = Point::new(start.x + rail.width, start.y);
+        frame.stroke(&Path::line(thumb, end), pen(4.0, ui::c().control_pressed));
+        played(&mut frame, self.style, state.2, start, distance, 4.0, 6.0);
+        frame.fill(&Path::circle(thumb, 8.0), ui::c().accent.scale_alpha(0.14));
+        frame.fill(&Path::circle(thumb, 6.0), ui::c().accent);
+        vec![frame.into_geometry()]
+    }
+}
+
 impl TrackState {
     /// Smooth the 500 ms player ticks without sending synthetic seek events to
     /// the audio engine. Limit extrapolation if the decoder or network stalls.
@@ -158,7 +319,7 @@ impl TrackState {
         self.sample = value;
         self.shown = self.shown.clamp(0.0, bar.slider.total);
         let animate = moving && self.shown < bar.slider.total && self.shown < value + 0.65 * bar.speed;
-        if animate && bar.expanded && !changed {
+        if animate && bar.style != TrackStyle::Classic && !changed {
             self.phase = (self.phase + dt.min(0.08) * TAU / 1.28) % TAU;
         }
         self.last = animate.then_some(now);
@@ -177,12 +338,13 @@ impl canvas::Program<Message> for TrackSeek {
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             let visible = crate::caption::visible() && bounds.width > 1.0 && bounds.height > 1.0;
             if state.advance(self, *now, visible) && action.is_none() {
-                // На нижней панели нет волны. Частоту привязываем к скорости
-                // движения по экрану, чтобы не будить окно 60 раз в секунду.
-                let millis = if self.expanded {
+                // Для прямой линии частота зависит только от скорости бегунка.
+                let millis = if self.style == TrackStyle::Classic {
+                    (250.0 * self.slider.total / (bounds.width * self.speed)).clamp(33.0, 100.0) as u64
+                } else if self.expanded {
                     16
                 } else {
-                    (250.0 * self.slider.total / (bounds.width * self.speed)).clamp(33.0, 100.0) as u64
+                    33
                 };
                 return Some(Action::request_redraw_at(*now + Duration::from_millis(millis)));
             }
@@ -220,27 +382,9 @@ impl canvas::Program<Message> for TrackSeek {
             let ahead = Path::line(center, Point::new(x0 + rail.width, mid));
             frame.stroke(&ahead, stroke(width).with_color(colors.control_pressed));
         }
-        if distance > 0.0 {
-            // Единый контур исключает утолщение в начале волны. При ручной
-            // перемотке оставляем прямую шкалу для точного позиционирования.
-            let tail = if self.expanded && !dragging { (distance - radius).clamp(0.0, 38.0) } else { 0.0 };
-            let played = Path::new(|p| {
-                p.move_to(Point::new(x0, mid));
-                if tail > 1.0 {
-                    let start = (center.x - radius - tail).max(x0);
-                    if start > x0 {
-                        p.line_to(Point::new(start, mid));
-                    }
-                    for step in 1..=40 {
-                        let t = step as f32 / 40.0;
-                        let dy = comet_offset(t, tail, state.phase, mid - width);
-                        p.line_to(Point::new(start + t * tail, mid + dy));
-                    }
-                }
-                p.line_to(center);
-            });
-            frame.stroke(&played, stroke(width).with_color(accent));
-        }
+        // При ручной перемотке прямая линия для точного позиционирования.
+        let style = if dragging { TrackStyle::Classic } else { self.style };
+        played(&mut frame, style, state.phase, Point::new(x0, mid), distance, width, radius);
         // Метка под курсором не сдвигает позицию воспроизведения до клика.
         if !dragging && hover > 0.0 {
             if let Some(pos) = cursor.position_in(bounds) {
@@ -314,11 +458,50 @@ mod tests {
     }
 
     #[test]
-    fn tick_smoothing_stops_on_pause_seek_hidden_and_mini_keeps_a_straight_line() {
+    fn ornaments_taper_and_cover_wide_rails_without_reflow() {
+        for width in [24.0, 390.0, 900.5, 1920.0, 3840.0] {
+            for (step, limit) in [(4.5, 320), (8.0, 240)] {
+                let full: Vec<_> = marks(width, width, step, limit).collect();
+                assert!(full.len() <= limit);
+                assert!(full.last().unwrap().1 > width * 0.8);
+                for length in [0.0, 0.1, width * 0.67, width] {
+                    let partial: Vec<_> = marks(width, length, step, limit).collect();
+                    assert!(partial.iter().all(|&(_, x)| x >= 0.0 && x < length));
+                    assert!(full.starts_with(&partial));
+                    assert_eq!(envelope(0.0, length, 9.0), 0.0);
+                    assert_eq!(envelope(length, length, 9.0), 0.0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_players_animate_only_the_selected_motion_styles() {
+        let now = Instant::now();
+        for style in TrackStyle::ALL {
+            for expanded in [false, true] {
+                let mut state = TrackState::default();
+                let bar = TrackSeek {
+                    slider: Seek { value: 5.0, total: 60.0, on_change: Message::Seek, on_done: Some(Message::SeekDone) },
+                    id: "14".into(), style, expanded, speed: 1.0, seeking: false,
+                };
+                assert!(state.advance(&bar, now, true));
+                assert!(state.advance(&bar, now + Duration::from_millis(32), true));
+                assert_eq!(state.phase > 0.0, style != TrackStyle::Classic);
+                let phase = state.phase;
+                state.slider.dragging = true;
+                assert!(!state.advance(&bar, now + Duration::from_millis(50), true));
+                assert_eq!(state.phase, phase);
+            }
+        }
+    }
+
+    #[test]
+    fn tick_smoothing_stops_on_pause_seek_hidden_and_classic_keeps_a_straight_line() {
         let mut state = TrackState::default();
         let mut bar = TrackSeek {
             slider: Seek { value: 10.0, total: 60.0, on_change: Message::Seek, on_done: Some(Message::SeekDone) },
-            id: "14".into(), expanded: true, speed: 1.0, seeking: false,
+            id: "14".into(), style: TrackStyle::Comet, expanded: true, speed: 1.0, seeking: false,
         };
         let at = Instant::now();
         assert!(state.advance(&bar, at, true));
@@ -337,6 +520,7 @@ mod tests {
         bar.seeking = false;
         assert!(!state.advance(&bar, at + Duration::from_secs(2), false));
         bar.expanded = false;
+        bar.style = TrackStyle::Classic;
         assert!(state.advance(&bar, at + Duration::from_secs(3), true));
         assert!(state.advance(&bar, at + Duration::from_millis(3250), true));
         assert_eq!((state.phase, state.shown), (phase, 2.25));
