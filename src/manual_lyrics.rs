@@ -8,11 +8,11 @@ use std::path::{Path, PathBuf};
 
 const SOURCE: &str = "Мой текст";
 const EDITOR: &str = "local-lyrics-editor";
-const MAX_BYTES: usize = 96 * 1024;
+pub(crate) const MAX_BYTES: usize = 96 * 1024;
 const LIMIT: &str = "Слишком длинный текст. Оставьте до 1 500 строк и 96 КБ.";
 const MISSING: &str = "В буфере нет текста. Можно ввести слова вручную или нажать Ctrl+V.";
 
-fn storage(root: &Path, uid: &str, track: &str) -> PathBuf {
+pub(crate) fn storage(root: &Path, uid: &str, track: &str) -> PathBuf {
     let name = |s: &str| Sha256::digest(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
     root.join("lyrics-local").join(name(uid)).join(format!("{}.txt", name(track)))
 }
@@ -21,7 +21,7 @@ fn path(uid: &str, track: &str) -> PathBuf {
     storage(&api::data_dir(), uid, track)
 }
 
-fn normalize(raw: &str) -> Result<String, &'static str> {
+pub(crate) fn normalize(raw: &str) -> Result<String, &'static str> {
     if raw.len() > MAX_BYTES { return Err(LIMIT); }
     let raw = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
     if raw.lines().count() > 1500 || raw.lines().any(|line| line.len() > 4096) { return Err(LIMIT); }
@@ -31,7 +31,7 @@ fn normalize(raw: &str) -> Result<String, &'static str> {
     Ok(raw)
 }
 
-fn parse(raw: &str) -> Result<api::Lyrics, &'static str> {
+pub(crate) fn parse(raw: &str) -> Result<api::Lyrics, &'static str> {
     let mut lines = api::parse_lrc(raw);
     if !lines.iter().any(|(_, words)| !words.is_empty()) {
         return Err("Введите хотя бы одну строку.");
@@ -40,16 +40,19 @@ fn parse(raw: &str) -> Result<api::Lyrics, &'static str> {
     for (time, _) in &mut lines {
         if time.is_some_and(|s| !s.is_finite() || !(0.0..86400.0).contains(&s)) { *time = None; }
     }
-    Ok(api::Lyrics { lines, source: SOURCE, authors: Vec::new(), view: None })
+    let lyrics = api::Lyrics { lines, source: SOURCE, authors: Vec::new(), view: None };
+    // Keep an author's free-form line breaks and the editable file untouched.
+    // Imported word-timed LRC is grouped only in the display copy.
+    Ok(if lyrics.synced() { crate::lyrics::phrases(lyrics) } else { lyrics })
 }
 
-fn read(path: &Path) -> Option<String> {
+pub(crate) fn read(path: &Path) -> Option<String> {
     let mut raw = String::new();
     std::fs::File::open(path).ok()?.take((MAX_BYTES + 1) as u64).read_to_string(&mut raw).ok()?;
     normalize(&raw).ok()
 }
 
-fn write(path: &Path, raw: &str) -> io::Result<()> {
+pub(crate) fn write(path: &Path, raw: &str) -> io::Result<()> {
     std::fs::create_dir_all(path.parent().unwrap())?;
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
@@ -60,7 +63,7 @@ fn write(path: &Path, raw: &str) -> io::Result<()> {
     result
 }
 
-fn remove(path: &Path) -> io::Result<()> {
+pub(crate) fn remove(path: &Path) -> io::Result<()> {
     match std::fs::remove_file(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -88,7 +91,7 @@ fn find_at(custom: Option<&Path>, auto: impl FnOnce() -> Result<Option<api::Lyri
             return Ok(Found { lyrics: Some(lyrics), raw: Some(raw) });
         }
     }
-    let lyrics = auto()?.filter(|l| l.lines.iter().any(|(_, words)| !words.trim().is_empty()));
+    let lyrics = auto()?.map(crate::lyrics::phrases).filter(|l| l.lines.iter().any(|(_, words)| !words.trim().is_empty()));
     Ok(Found { lyrics, raw: None })
 }
 
@@ -137,6 +140,7 @@ pub struct State {
     track: Option<String>,
     revision: u64,
     pub saved: Option<String>,
+    pub failed: bool,
     draft: Option<Draft>,
     removing: bool,
 }
@@ -155,6 +159,7 @@ impl State {
     pub fn invalidate(&mut self) {
         self.cancel();
         self.saved = None;
+        self.failed = false;
     }
 
     pub fn revision(&self) -> u64 { self.revision }
@@ -180,6 +185,7 @@ impl State {
 
 #[derive(Clone)]
 pub enum Action {
+    Retry,
     Open,
     Clipboard(Option<String>),
     Edit(text_editor::Action),
@@ -233,6 +239,11 @@ impl App {
             return Task::none();
         };
         match action {
+            Action::Retry if words.is_none() && self.manual.draft.is_none() => {
+                self.manual.invalidate();
+                self.clear_lyric_cache();
+                return self.lyrics_sync();
+            }
             Action::Open if self.manual.draft.is_none() && (words.is_none() || self.manual.saved.is_some()) => {
                 self.manual.cancel();
                 let rev = self.manual.revision;
@@ -299,13 +310,21 @@ impl State {
             .on_press(self.message(action)).into()
     }
 
-    pub fn missing(&self) -> Element<'_, Message> {
+    pub fn missing(&self, lrclib: bool, local: bool, uploaded: bool) -> Element<'_, Message> {
+        let title = if self.failed { "Не удалось загрузить текст" } else { "Текст не найден" };
+        let note = if local { "Добавьте слова в редакторе песни или вставьте их здесь." }
+            else if uploaded { "Для личных загрузок ASIS не отправляет название песни в сторонние сервисы." }
+            else if !lrclib { "LRCLIB выключен. Откройте «Настройки» → «Плеер» → «Текст песен» и включите поиск в LRCLIB по названию и исполнителю." }
+            else if self.failed { "Не все источники ответили. Проверьте подключение и повторите поиск." }
+            else { "Можно добавить слова или текст LRC с отметками времени." };
         let mut info = column![
-            text("Текст не найден").size(23).font(ui::font_headline()).color(ui::c().text),
-            text("Можно добавить слова или текст LRC с отметками времени.").size(15).color(ui::c().muted),
+            text(title).size(23).font(ui::font_headline()).color(ui::c().text),
+            text(note).size(15).color(ui::c().muted).align_x(Alignment::Center),
         ].align_x(Alignment::Center).spacing(13);
         if self.can_edit() {
-            info = info.push(self.button("Вставить текст", Action::Open, true))
+            let mut actions = row![].spacing(8);
+            if !local { actions = actions.push(self.button("Повторить поиск", Action::Retry, true)); }
+            info = info.push(actions.push(self.button("Вставить текст", Action::Open, local)).wrap().vertical_spacing(6))
                 .push(text("Текст из буфера обмена можно проверить и изменить перед сохранением.")
                     .size(13).color(ui::c().muted).align_x(Alignment::Center));
         } else {
@@ -369,6 +388,19 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn raw_manual_breaks_are_not_modified_but_auto_words_are_grouped() {
+        let raw = "Утро\nДождь\nВесна";
+        assert_eq!(parse(raw).unwrap().lines.len(), 3);
+        let automatic = find_at(None, || Ok(Some(parse(raw).unwrap()))).unwrap();
+        assert_eq!(automatic.lyrics.unwrap().lines[0].1, "Утро Дождь Весна");
+        let mut state = State::default();
+        state.bind(Some("user".into()), Some("song".into()));
+        state.failed = true;
+        let old = state.revision();
+        state.invalidate();
+        assert!(!state.failed && !state.accept(old, Some("user"), Some("song")));
+    }
 
     #[test]
     fn isolates_records_and_accounts_and_restores_auto() {

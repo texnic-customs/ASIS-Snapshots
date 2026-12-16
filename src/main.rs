@@ -35,10 +35,17 @@ mod login;
 mod lyrics;
 mod lyric_pane;
 mod manual_lyrics;
+mod personal_song;
+mod song_editor;
+mod bridge;
+mod smart_wave;
 mod rhythm;
 mod media;
 mod heaac;
 mod player;
+mod speech;
+mod dj;
+mod monitor;
 mod seek;
 mod queue_order;
 mod track_menu;
@@ -859,6 +866,7 @@ struct UcPick {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Dialog {
+    Songs,
     Spoof,
     UcPick,
     Create,
@@ -1428,6 +1436,9 @@ struct App {
     eq: equalizer::EqSettings,
     /// Плавные переходы между треками.
     crossfade: bool,
+    dj: bool,
+    dj_learning: dj::Learning,
+    dj_prepared: Option<String>,
     /// Выравнивать громкость треков по R128.
     normalize: bool,
     /// Облегчённая версия: плеер на весь экран без живого фона.
@@ -1672,8 +1683,11 @@ struct App {
     wave_base: Vec<String>,
     /// Текст: для какого трека он загружен, что загружается, куда прокручена страница.
     manual: manual_lyrics::State,
+    songs: song_editor::State,
+    bridge: bridge::State,
     lyrics: Option<(String, Option<api::Lyrics>)>,
     lyrics_rhythm: Option<rhythm::Guide>,
+    speech: speech::State,
     /// Сколько строк синхронного текста сменилось на глазах и ушёл ли отчёт о просмотре.
     lyrics_seen: u32,
     lyrics_told: bool,
@@ -1719,6 +1733,9 @@ struct App {
 
 #[derive(Clone, Debug)]
 enum Message {
+    Song(Box<song_editor::Action>),
+    Bridge(bridge::Action),
+    SmartWave(bool),
     Studio(studio::Action),
     SaveFlac(Track),
     LoginOpen,
@@ -1876,6 +1893,7 @@ enum Message {
     LyricsLoaded(String, lyrics::Sources, u64, Result<manual_lyrics::Found, String>),
     ManualLyrics(u64, manual_lyrics::Action),
     LyricsRhythm(String, rhythm::Action),
+    Speech(speech::Action),
     LyricsPulse,
     LyricsSeek(String, f32),
     /// Зёрна волны и подпись, откуда она запущена.
@@ -2054,6 +2072,7 @@ enum Message {
     DragEnd,
     TrackMoved(Result<(), String>),
     CrossfadeToggle,
+    DjToggle,
     NormalizeToggle,
     LiteToggle,
     WordsToggle,
@@ -2465,6 +2484,9 @@ impl App {
             quality: saved.quality,
             eq: saved.eq,
             crossfade: saved.crossfade,
+            dj: dj::enabled(),
+            dj_learning: dj::Learning::load(),
+            dj_prepared: None,
             normalize: saved.normalize,
             lite: saved.lite,
             vibe_time: 0.0,
@@ -2528,8 +2550,11 @@ impl App {
             wave_tuning: saved.wave,
             wave_base: vec![api::MY_WAVE.to_string()],
             manual: manual_lyrics::State::default(),
+            songs: song_editor::State::default(),
+            bridge: bridge::State::default(),
             lyrics: None,
             lyrics_rhythm: None,
+            speech: speech::State::load(),
             lyrics_seen: 0,
             lyrics_told: false,
             lyrics_loading: None,
@@ -2737,7 +2762,7 @@ impl App {
             } else {
                 self.seek_spectrum.clear();
             }
-            let spectrum = self.keyboard_prefs.enabled || kb_preview || live;
+            let spectrum = self.keyboard_prefs.enabled || kb_preview || live || (visible && self.monitor_visible());
             p.set_analysis(levels, spectrum);
         } else {
             self.seek_spectrum.clear();
@@ -3151,6 +3176,9 @@ impl App {
         self.pending = None;
         self.sound = None;
         self.uid = None;
+        self.songs = Default::default();
+        self.bridge.reset();
+        smart_wave::bind(None);
         self.wave = None;
         self.wave_pending = None;
         self.queue_title = None;
@@ -3263,6 +3291,10 @@ impl App {
             self.found = Found::default();
             return Task::none();
         }
+        if self.offline && matches!(self.search_tab, SearchTab::All | SearchTab::Tracks) {
+            self.searching = false;
+            return self.search_show(Found::default());
+        }
         let ver = uncensor::version();
         if ver != self.catalog_version {
             self.catalog_version = ver;
@@ -3286,6 +3318,7 @@ impl App {
         if matches!(self.search_tab, SearchTab::All | SearchTab::Tracks) {
             let restored = self.restored_matches(self.query.trim(), &found.tracks);
             found.tracks.splice(0..0, restored);
+            self.songs.merge_results(self.query.trim(), &mut found.tracks);
         }
         self.results = found.tracks.clone();
         self.found = found;
@@ -3474,7 +3507,7 @@ impl App {
             return Task::none();
         }
         let Some(token) = self.token() else { return Task::none() };
-        let ids: Vec<String> = self.queue.iter().skip(from).take(WORDS_AHEAD).filter(|track| !track.ugc && !self.words_asked.contains(&track.id)).map(|track| track.id.clone()).collect();
+        let ids: Vec<String> = self.queue.iter().skip(from).take(WORDS_AHEAD).filter(|track| !track.ugc && !personal_song::is_local(&track.id) && !self.words_asked.contains(&track.id)).map(|track| track.id.clone()).collect();
         if ids.is_empty() {
             return Task::none();
         }
@@ -3570,12 +3603,15 @@ impl App {
         let (tx, rx) = mpsc::unbounded();
         let jobs = Arc::new(Mutex::new(jobs));
         for _ in 0..COVER_WORKERS {
+            let uid = self.uid.clone();
             let (tx, jobs) = (tx.clone(), jobs.clone());
             std::thread::spawn(move || loop {
                 let Some((id, uri)) = jobs.lock().unwrap().pop() else { break };
                 // Скачанный трек берёт обложку с диска; закреплённое и аватарка — из сети, а без
                 // неё с диска, куда сохраняются при каждой загрузке.
-                let bytes = if offline::is_track(&id) {
+                let bytes = if personal_song::is_local(&uri) {
+                    uid.as_deref().and_then(|owner| personal_song::cover(owner, &uri))
+                } else if offline::is_track(&id) {
                     offline::cover(&id).or_else(|| api::cover(&uri, size))
                 } else {
                     let kept = id.starts_with(PIN_COVER_PREFIX) || id == AVATAR_COVER;
@@ -3643,6 +3679,8 @@ impl App {
     /// Волне важно знать, что с треком стало. Ошибка здесь музыке не мешает.
     /// Без сети отзыв откладывается на диск и уходит пачкой, когда связь вернётся.
     fn feedback(&self, kind: &'static str, track: Option<&Track>, played: Option<f32>) {
+        if let Some(t)=track { smart_wave::react(t,kind,played); }
+        if track.is_some_and(|t| personal_song::is_local(&t.id)) { return; }
         // Реакции меняют локальный профиль вкуса по трекам, ID и именам артистов (и вне волны тоже).
         if let Some(track) = track {
             let artists: Vec<String> = track
@@ -3776,6 +3814,7 @@ impl App {
             Section::Artist => {
                 let Some(artist) = &self.artist else { return Vec::new() };
                 let mut items = link_and_pin(PinRef::Artist(artist.id.clone()), format!("https://music.yandex.ru/artist/{}", artist.id));
+                items.insert(0,(ui::PLUS, "Добавить свою песню".into(), song_editor::new(Some((artist.name.clone(), artist.id.clone()))), false));
                 let disliked = self.disliked_artists.iter().any(|c| c.id == artist.id);
                 items.push((ui::DISLIKE, if disliked { "Убрать дизлайк" } else { "Не нравится" }.to_string(), Message::ArtistDislike, false));
                 items.push((ui::EDIT, "Подменить…".to_string(), Message::SpoofOpen(Box::new(SpoofForm::artist(artist))), false));
@@ -3793,6 +3832,7 @@ impl App {
                         items.push((ui::CHECK, label.to_string(), Message::AlbumFinished(!album.finished), false));
                     }
                     items.extend(self.download_item());
+                    items.extend(self.archive_item());
                     items.extend(self.uc_item());
                     if let Some(album) = &self.album {
                         items.push((ui::EDIT, "Подменить…".to_string(), Message::SpoofOpen(Box::new(SpoofForm::album(album))), false));
@@ -3802,6 +3842,7 @@ impl App {
                 let mut items = link_and_pin(PinRef::Playlist(list.owner.clone(), list.kind.clone()), format!("https://music.yandex.ru/users/{}/playlists/{}", list.owner, list.kind));
                 items.push((ui::LINK, "HTML-код".to_string(), Message::DialogOpen(Dialog::Embed(Embed::playlist(&list.owner, &list.kind, &list.title))), false));
                 items.extend(self.download_item());
+                items.extend(self.archive_item());
                 items.extend(self.uc_item());
                 if self.is_own(list) {
                     items.push((ui::EDIT, "Переименовать".to_string(), Message::DialogOpen(Dialog::Rename(list.clone())), false));
@@ -4348,8 +4389,12 @@ impl App {
 
     /// Возвращает очередь прошлого запуска. Музыка не включается сама.
     fn restore(&mut self, saved: session::Saved) -> Task<Message> {
-        let ids: Vec<String> = saved.tracks.iter().map(|track| track.id.clone()).collect();
-        let check = match self.token() {
+        if saved.tracks.iter().any(|t| personal_song::is_local(&t.id)) &&
+            self.uid.as_deref().map(song_editor::queue_owner).as_deref() != saved.from["localOwner"].as_str() {
+            return Task::none();
+        }
+        let ids: Vec<String> = saved.tracks.iter().filter(|t| !personal_song::is_local(&t.id)).map(|track| track.id.clone()).collect();
+        let check = match self.token().filter(|_| !ids.is_empty()) {
             Some(token) => Task::perform(background(move || api::availability(&ids, &token)), Message::Availability),
             None => Task::none(),
         };
@@ -4383,7 +4428,7 @@ impl App {
         // Прежнюю сессию продолжаем, как оригинал; если Яндекс её уже забыл — начинаем новую.
         let Some(token) = self.token() else { return Task::none() };
         let asked = self.wave_asked(&seeds);
-        let played: Vec<String> = self.queue.iter().map(Track::full_id).collect();
+        let played: Vec<String> = self.queue.iter().filter(|t| !personal_song::is_local(&t.id)).map(Track::full_id).collect();
         let played = played[played.len().saturating_sub(WAVE_CLONE_QUEUE)..].to_vec();
         let old = saved.wave_session;
         let base = seeds.clone();
@@ -4413,6 +4458,10 @@ impl App {
         if wait || self.session_key != Some(key) {
             self.session_key = Some(key);
             let mut from = self.queue_from_value();
+            if self.queue.iter().any(|t| personal_song::is_local(&t.id)) {
+                let Some(uid) = self.uid.as_deref() else { return };
+                from["localOwner"] = serde_json::Value::String(song_editor::queue_owner(uid));
+            }
             if let Some(ranks) = self.queue_order.ranks() {
                 from["shuffleOrder"] = serde_json::json!(ranks);
             }
@@ -4431,9 +4480,9 @@ impl App {
             };
         }
         // Без сети звучит только скачанное: остальное в очереди пропускается.
-        if self.offline && self.queue.get(index).is_some_and(|track| !self.download_ids.contains(&track.id)
+        if self.offline && self.queue.get(index).is_some_and(|track| !personal_song::is_local(&track.id) && !self.download_ids.contains(&track.id)
             && !uncensor::file(&track.id).is_some_and(|(url, _)| url.starts_with(uncensor::LOCAL))) {
-            let saved = (index + 1..self.queue.len()).chain(0..index).find(|&i| self.download_ids.contains(&self.queue[i].id));
+            let saved = (index + 1..self.queue.len()).chain(0..index).find(|&i| self.download_ids.contains(&self.queue[i].id) || personal_song::is_local(&self.queue[i].id));
             return match saved {
                 Some(next) => {
                     let note = self.notify("Без интернета играет только скачанное".to_string());
@@ -4476,6 +4525,8 @@ impl App {
             }
         }
         let plan = self.cross_plan.take().filter(|_| !self.studio.pure && restart.is_none() && resume.is_none());
+        let adaptive = self.dj && !self.muted && !(self.wave_queue && is_mix(&self.wave_base));
+        self.dj_learning.begin(self.current.and_then(|i| self.queue.get(i)), &track, plan.filter(|_| adaptive));
         // В волне-сете обычный старт (без перехода) начинается с начала сведения, как в оригинале.
         if !self.studio.pure && plan.is_none() && self.wave_queue && is_mix(&self.wave_base) && restart.is_none() && resume.is_none() {
             let mix_start = track.mix_fade.or(track.fade).map(|fade| fade.in_start).filter(|&start| start >= 0.08);
@@ -4489,7 +4540,7 @@ impl App {
             let mut listen = self.listen_new(&track);
             listen.restored = resume.is_some();
             listen.repeated = again;
-            self.listen = Some(listen);
+            self.listen = (!personal_song::is_local(&track.id)).then_some(listen);
             self.listen_next = LISTEN_REPORT;
         }
         self.retry = None;
@@ -4523,9 +4574,13 @@ impl App {
         let local = self.downloads.iter()
             .find(|saved| saved.track.id == track.id && !preview && (self.offline || (!self.download_replace.contains(&saved.track.id) && !Self::is_downloaded_audio_stale(saved))))
             .map(|saved| (saved.path(), saved.codec.clone(), saved.sound(), saved.original));
+        let local_owner = self.uid.clone();
         let offline_mode = self.offline;
         let start = Task::perform(
             background(move || {
+                if personal_song::is_local(&id) {
+                    return song_editor::play_local(&player, generation, &track, local_owner.as_deref(), quality);
+                }
                 let local = local.filter(|(path, _, _, _)| path.exists());
                 let flac_mode = hires::requested(quality.code());
                 if let Some((path, codec, mut sound, original)) = local.clone().filter(|(_, codec, _, _)| !flac_mode || offline_mode || hires::flac(codec)) {
@@ -4571,7 +4626,7 @@ impl App {
 
     fn cross_plan_between(&self, current: &Track, next: &Track) -> Option<crossfade::FadeWindow> {
         let mix = self.wave_queue && is_mix(&self.wave_base);
-        crossfade::plan(
+        let base = crossfade::plan(
             current.duration.as_secs_f32(),
             current.fade.map(fade_marks),
             current.mix_fade.map(fade_marks),
@@ -4581,12 +4636,15 @@ impl App {
             next.mix_fade.map(fade_marks),
             next.remember || next.smart_preview,
             mix,
-        )
+        )?;
+        if !self.dj || mix { return Some(base); }
+        let album = !self.wave_queue && !self.shuffle && current.album.is_some() && current.album == next.album;
+        Some(dj::plan(current, next, base, album, &self.dj_learning))
     }
 
     /// Пора начинать переход к следующему треку: оба допускают сведение, трек играет и дошёл до окна затухания.
     fn cross_next(&self) -> Option<(usize, crossfade::FadeWindow)> {
-        if self.studio.pure || !self.crossfade || (self.repeat == Repeat::One && !self.wave_queue) || self.starting || self.seeking.is_some() || self.resume_seek.is_some() {
+        if self.studio.pure || (!self.crossfade && !self.dj) || (self.repeat == Repeat::One && !self.wave_queue) || self.starting || self.seeking.is_some() || self.resume_seek.is_some() {
             return None;
         }
         if self.player.as_ref().is_none_or(Player::is_paused) {
@@ -4604,7 +4662,7 @@ impl App {
     }
 
     fn tick_interval(&self) -> Duration {
-        if self.crossfade && !self.studio.pure
+        if (self.crossfade || self.dj) && !self.studio.pure
             && self.active
             && !(self.repeat == Repeat::One && !self.wave_queue)
             && !self.starting
@@ -4627,24 +4685,39 @@ impl App {
     /// Как только трек заиграл, начинает качать следующий: переключение на него и переход
     /// тогда без ожидания. Ошибка не важна: при запуске файл просто запросится обычным путём.
     fn preload_next(&mut self) {
-        let (Some(player), Some(token)) = (self.player.clone(), self.token()) else { return };
+        let Some(player) = self.player.clone() else { return };
         if !self.active || self.starting || (self.repeat == Repeat::One && !self.wave_queue) {
             return;
         }
         let Some(next) = self.next_index().and_then(|i| self.queue.get(i)) else { return };
-        // Скачанный следующий трек и так на диске, а отрывок трейлера короткий.
-        if self.download_ids.contains(&next.id) || next.smart_preview {
-            return;
-        }
+        if next.smart_preview { return; }
         let (id, quality) = (next.id.clone(), self.playback_quality());
         let key = preload_key(&id, quality);
+        let local = personal_song::is_local(&id) || self.download_ids.contains(&id);
+        let analyze = self.dj && !self.studio.pure && !next.remember
+            && self.dj_prepared.as_ref() != Some(&key) && audio_profile::get(&id).is_none();
+        if analyze && (local || self.preloaded.as_ref() == Some(&key)) {
+            let uid = self.uid.clone();
+            let saved = self.downloads.iter().find(|s| s.track.id == id).map(|s| (s.path(), s.codec.clone()));
+            self.dj_prepared = Some(key.clone());
+            std::thread::spawn(move || {
+                let file = if personal_song::is_local(&id) {
+                    uid.and_then(|uid| personal_song::playback(&uid, &id)).map(|(p, c, _)| (p,c))
+                } else { saved };
+                player.profile_next(&id, &key, file);
+            });
+            return;
+        }
+        if local || self.offline { return; }
+        let Some(token) = self.token() else { return };
         if self.preloaded.as_ref() == Some(&key) {
             return;
         }
         self.preloaded = Some(key.clone());
+        if analyze { self.dj_prepared = Some(key.clone()); }
         std::thread::spawn(move || {
             if let Ok(info) = api::file_info(&id, quality.code(), &token) {
-                let _ = player.preload(&key, &info);
+                if player.preload(&key, &info).is_ok() && analyze { player.profile_next(&id, &key, None); }
             }
         });
     }
@@ -4933,7 +5006,7 @@ impl App {
         }
         self.wave_fetching = true;
         let start = self.queue.len().saturating_sub(WAVE_HISTORY);
-        let shown: Vec<String> = self.queue[start..].iter().map(Track::full_id).collect();
+        let shown: Vec<String> = self.queue[start..].iter().filter(|t| !personal_song::is_local(&t.id)).map(Track::full_id).collect();
         let requested = session.clone();
         let seeds = self.wave_base.clone();
         Task::perform(background(move || {
@@ -5139,6 +5212,7 @@ impl App {
     fn go(&mut self, place: Place) -> Task<Message> {
         self.section = place.section;
         self.artist = place.artist;
+        self.songs.attach_artist(&mut self.artist);
         self.block = place.block;
         self.landing = place.landing;
         if place.concert.is_some() {
@@ -5324,6 +5398,7 @@ impl App {
 
     /// Фильтры для списка, как в оригинале: по жанрам и настроениям его треков.
     fn chips_load(&mut self, key: String, ids: Vec<String>) -> Task<Message> {
+        let ids: Vec<_> = ids.into_iter().filter(|id| !personal_song::is_local(id)).collect();
         let Some(token) = self.token() else { return Task::none() };
         if (key == self.chips_key && !self.chips.is_empty()) || ids.len() < CHIP_TRACKS * 2 {
             return Task::none();
@@ -5679,7 +5754,7 @@ impl App {
         if self.ynison.is_some() {
             let _ = self.ynison_push();
         }
-        Task::batch([task, snap, more, covers, lyrics])
+        Task::batch([task, snap, more, covers, lyrics, self.speech_task()])
     }
 
     /// Открытые меню и окна: каждое появляется само и дорисовывает исчезновение после закрытия.
@@ -5843,6 +5918,12 @@ impl App {
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
+        if !self.dj || self.studio.pure || self.muted {
+            self.dj_learning.confirm(false);
+        }
+        if matches!(&message, Message::MenuClose) && self.dialog == Some(Dialog::Songs) {
+            return self.close_song_form();
+        }
         let save_flac=matches!(&message,Message::SaveFlac(_));
         if matches!(&message, Message::Toggle | Message::Seek(_) | Message::SeekDone | Message::Previous |
             Message::RepeatNext | Message::ShuffleToggle | Message::QueueRemove(_) | Message::PlayNext(_) | Message::PlayLast(_)) {
@@ -5871,6 +5952,13 @@ impl App {
             }
         }
         match message {
+            Message::Song(action) => return self.song_action(*action),
+            Message::Bridge(action) => return self.bridge_action(action),
+            Message::SmartWave(reset) => {
+                smart_wave::toggle(reset);
+                if reset {return self.notify("История эксперимента очищена".into())}
+                return self.notify("Настройка применится к следующим подборкам Моей волны".into());
+            }
             Message::Studio(action) => return self.studio_action(action),
             Message::YnisonTick => return self.ynison_tick(),
             message @ (Message::YnisonQueue(..) | Message::DevicesOpen | Message::DeviceSelect(_)) => return self.ynison_handle(message),
@@ -5935,7 +6023,10 @@ impl App {
                     offline::flush_plays(token);
                 }
                 self.disliked = disliked.into_iter().collect();
+                if self.uid.as_ref() != Some(&profile.uid) { self.bridge.reset(); }
                 self.uid = Some(profile.uid.clone());
+                smart_wave::bind(self.uid.as_deref());
+                let songs = self.load_songs(profile.uid.clone());
                 ui::HAS_PLUS.store(profile.plus, Ordering::Relaxed);
                 self.profile = Some(profile);
                 self.liked_set = ids.iter().cloned().collect();
@@ -6178,7 +6269,7 @@ impl App {
                     (Some(token), Some(link)) => self.link_open(link, token),
                     _ => Task::none(),
                 };
-                return Task::batch([pins, page, reload, link]);
+                return Task::batch([pins, page, reload, link, songs]);
             }
             Message::PinsLoaded(Ok(pins)) => {
                 if self.pin_saving > 0 {
@@ -6850,8 +6941,7 @@ impl App {
                 return Task::perform(background(move || pick::mp3(owner)), move |paths| Message::PersonalChosen(uid.clone(), paths));
             }
             Message::PersonalChosen(uid, paths) => {
-                if paths.is_empty() || self.uid.as_ref() != Some(&uid) { return Task::none(); }
-                return self.handle(Message::DialogOpen(Dialog::PersonalUpload(uid, paths)));
+                return self.confirm_personal_upload(uid, paths);
             }
             Message::PersonalDone(uid, count, result) => {
                 if self.uid.as_ref() != Some(&uid) {
@@ -6984,7 +7074,12 @@ impl App {
                         }
                         return covers;
                     }
-                    Err(e) => return self.fail_retry(e, Message::Search),
+                    Err(e) => {
+                        if self.songs.matches(&self.query) && matches!(tab, SearchTab::All | SearchTab::Tracks) {
+                            return self.search_show(Found::default());
+                        }
+                        return self.fail_retry(e, Message::Search);
+                    }
                 }
             }
             Message::LikesMore => return self.likes_more(),
@@ -7101,6 +7196,7 @@ impl App {
                             self.dialog = Some(Dialog::Unsafe(format!("artist:{}", artist.id), "К артисту", modal));
                         }
                         self.artist = Some(artist);
+                        self.songs.attach_artist(&mut self.artist);
                         let covers = Task::batch([self.fetch_cover_jobs(jobs, "300x300"), self.artist_familiar_covers(), self.artist_extra_covers(), clip_covers]);
                         return match self.preview.clone() {
                             Some(Preview::Discography(_)) => {
@@ -7224,6 +7320,7 @@ impl App {
                 }
             }
             Message::Like(track) => {
+                if personal_song::is_local(&track.id) { return self.notify("Для этой команды откройте загруженную копию в Яндекс Музыке".into()); }
                 self.menu = None;
                 let (Some(uid), Some(token)) = (self.uid.clone(), self.token()) else { return Task::none() };
                 let liked = !self.liked_set.contains(&track.id);
@@ -7231,6 +7328,7 @@ impl App {
                 if self.wave.is_some() && self.queue.iter().any(|t| t.id == track.id) {
                     self.feedback(if liked { "like" } else { "unlike" }, Some(&track), None);
                 } else {
+                    smart_wave::react(&track,if liked {"like"}else{"unlike"},None);
                     let artists: Vec<String> = track.artist_list.iter().map(|(_, id)| id.clone()).filter(|id| !id.is_empty() && !uncensor::is_synthetic_artist_id(id)).collect();
                     let artist_names: Vec<String> = track.artist_list.iter().map(|(name, _)| name.clone()).filter(|n| !n.is_empty()).collect();
                     taste::react_track(if liked { "like" } else { "unlike" }, &track.id, &artists, &artist_names, None, track.duration.as_secs_f32());
@@ -7291,6 +7389,7 @@ impl App {
                     return Task::none();
                 }
                 self.lyrics_rhythm = None;
+                self.speech.reset();
                 self.lyrics_line = None;
                 self.lyrics_jump = None;
                 self.lyrics_seen = 0;
@@ -7298,6 +7397,7 @@ impl App {
                 return match result {
                     Ok(found) => {
                         self.manual.saved = found.raw;
+                        self.manual.failed = false;
                         if let Some(words) = found.lyrics.as_ref().filter(|l| l.synced() && l.lines.iter().any(|(t, _)| t.is_none())) {
                             let duration = self.current_track().map_or(0.0, |t| t.duration.as_secs_f32());
                             self.lyrics_rhythm = rhythm::Guide::from_sync(words, duration);
@@ -7314,6 +7414,7 @@ impl App {
                     // Текст не главное: хватит надписи, что его нет. Важен только истёкший вход.
                     Err(e) => {
                         self.lyrics = Some((id, None));
+                        self.manual.failed = true;
                         if e == api::NEED_LOGIN {
                             self.fail(e)
                         } else {
@@ -7323,6 +7424,7 @@ impl App {
                 };
             }
             Message::LyricsPulse => return Task::none(),
+            Message::Speech(action) => return self.speech_action(action),
             Message::LyricsRhythm(id, action) => {
                 use rhythm::Action;
                 let Some(track) = self.current_track().filter(|track| track.id == id && self.lyrics_visible()) else {
@@ -7357,7 +7459,10 @@ impl App {
                         self.lyrics_jump = None;
                         return self.notify_quick(format!("Строка привязана к {:.1} с", time));
                     }
-                    Action::Stop => self.lyrics_rhythm = None,
+                    Action::Stop => {
+                        self.speech.stop();
+                        self.lyrics_rhythm = None;
+                    }
                 }
                 self.lyrics_line = None;
                 self.lyrics_jump = None;
@@ -7803,6 +7908,7 @@ impl App {
                         self.wave_base = resolved;
                         self.queue = wave.tracks;
                         if self.wave_base == [api::MY_WAVE] {
+                            smart_wave::sort(&mut self.queue,&self.liked_set,None);
                             taste::mark_played(&self.wave_base, self.queue.iter().filter(|t| t.ugc));
                         }
                         self.wave_queue = true;
@@ -7851,6 +7957,7 @@ impl App {
                         // Удалённый трек по вкусу, иначе иногда — свой.
                         let extra = self.restored_pick(&fresh).or_else(|| self.own_wave_pick(&fresh));
                         let personal = self.wave_base == [api::MY_WAVE];
+                        if personal {smart_wave::sort(&mut fresh,&self.liked_set,self.queue.last());}
                         taste::mark_played(&self.wave_base, extra.iter().chain(fresh.iter().filter(|t| personal && t.ugc)));
                         if let Some(track) = extra {
                             fresh.insert(0, track);
@@ -7945,6 +8052,7 @@ impl App {
                 match result {
                     Ok(tracks) => {
                         self.playlist_tracks = tracks;
+                        self.songs.attach_all(&self.playlist, &mut self.playlist_tracks);
                         if let Some(playlist) = &mut self.playlist {
                             playlist.count = self.playlist_tracks.len() as u64;
                         }
@@ -7989,7 +8097,7 @@ impl App {
             }
             Message::FocusMove(forward) => return if forward { operation::focus_next() } else { operation::focus_previous() },
             Message::Enter => {
-                let confirmable = !matches!(self.dialog, None | Some(Dialog::WaveTune | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::TrackReport(_) | Dialog::ShareTitle(_) | Dialog::PersonalUpload(..)));
+                let confirmable = !matches!(self.dialog, None | Some(Dialog::WaveTune | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::TrackReport(_) | Dialog::ShareTitle(_) | Dialog::Songs | Dialog::PersonalUpload(..)));
                 if confirmable {
                     return self.handle(Message::DialogConfirm);
                 }
@@ -8083,7 +8191,7 @@ impl App {
                         move || api::track_details(&id, &token)
                     }), move |r| Message::TrackInfoLoaded(id.clone(), r));
                 }
-                let focus = !matches!(dialog, Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_) | Dialog::PersonalUpload(..));
+                let focus = !matches!(dialog, Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_) | Dialog::Songs | Dialog::PersonalUpload(..));
                 self.dialog = Some(dialog);
                 if focus {
                     return operation::focus(Id::new(DIALOG_INPUT));
@@ -8126,6 +8234,7 @@ impl App {
                 }
                 self.dialog = None;
                 return match dialog {
+                    Dialog::Songs => Task::none(),
                     Dialog::PersonalUpload(owner, paths) => {
                         if uid != owner || self.offline || self.uploading > 0 || paths.is_empty() {
                             return self.notify("Проверьте аккаунт и подключение, затем выберите файлы заново".into());
@@ -8540,6 +8649,7 @@ impl App {
                 }
             }
             Message::Dislike(track) => {
+                if personal_song::is_local(&track.id) { return self.notify("Для этой команды откройте загруженную копию в Яндекс Музыке".into()); }
                 self.menu = None;
                 let (Some(uid), Some(token)) = (self.uid.clone(), self.token()) else { return Task::none() };
                 let disliked = !self.disliked.contains(&track.id);
@@ -8589,6 +8699,7 @@ impl App {
                 return self.notify_quick(text);
             }
             Message::TrackWave(track) => {
+                if personal_song::is_local(&track.id) { return self.notify("Для этой команды откройте загруженную копию в Яндекс Музыке".into()); }
                 self.menu = None;
                 let seed = format!("track:{}", track.id);
                 let title = wave_label(&seed, &track.title);
@@ -8736,6 +8847,13 @@ impl App {
                 self.crossfade = !self.crossfade;
                 self.save_settings();
             }
+            Message::DjToggle => {
+                if self.studio.pure { return Task::none(); }
+                if !dj::save(!self.dj) { return self.notify_quick("Не удалось сохранить режим DJ".into()); }
+                self.dj = !self.dj;
+                self.dj_prepared = None;
+                self.preload_next();
+            }
             Message::WordsToggle => {
                 self.words_on = !self.words_on;
                 self.save_settings();
@@ -8756,7 +8874,7 @@ impl App {
                 self.menu = None;
                 let fresh: Vec<Track> = tracks
                     .into_iter()
-                    .filter(|track| !track.unavailable && !self.download_ids.contains(&track.id) && self.download_now.as_deref() != Some(track.id.as_str()) && !self.download_queue.iter().any(|queued| queued.id == track.id))
+                    .filter(|track| !personal_song::is_local(&track.id) && !track.unavailable && !self.download_ids.contains(&track.id) && self.download_now.as_deref() != Some(track.id.as_str()) && !self.download_queue.iter().any(|queued| queued.id == track.id))
                     .collect();
                 if fresh.is_empty() {
                     return self.notify("Уже скачано".to_string());
@@ -9555,6 +9673,7 @@ impl App {
                 self.starting = false;
                 match result {
                     Ok(mut sound) => {
+                        self.dj_learning.confirm(self.player.as_ref().is_some_and(Player::fading));
                         if let Some(label)=self.player.as_ref().and_then(|p| p.checked_label(generation)) {
                             sound=api::FileInfo{original:false,url:String::new(),key:None,codec:"flac".into(),quality:"lossless".into(),bitrate:0}.sound();
                             sound.label=label;
@@ -9622,6 +9741,11 @@ impl App {
                 self.save_session();
             }
             Message::Next => {
+                if self.active && self.dj && !self.studio.pure && !self.muted {
+                    if let Some(player) = self.player.as_ref().filter(|p| !p.is_paused()) {
+                        self.dj_learning.react(player.position().as_secs_f32(), true);
+                    }
+                }
                 if let Some(next) = self.next_index() {
                     self.skip_feedback();
                     self.change_reason = Some("skip");
@@ -9658,6 +9782,9 @@ impl App {
                 }
                 if let (true, Some(p)) = (self.active, &self.player) {
                     self.position = p.position();
+                    if self.dj && !self.studio.pure && !self.muted && !p.is_paused() {
+                        self.dj_learning.react(self.position.as_secs_f32(), false);
+                    }
                     if self.session_at.is_none_or(|at| at.elapsed() >= SESSION_SAVE) {
                         self.save_session();
                     }
@@ -9692,7 +9819,10 @@ impl App {
                 }
                 return dl_sync;
             }
-            Message::Seek(value) => self.seeking = Some(value),
+            Message::Seek(value) => {
+                self.dj_learning.interrupt();
+                self.seeking = Some(value);
+            }
             // Трек после перезапуска ещё не запущен: перемотка только запоминает место.
             Message::SeekDone if self.resume.is_some() => {
                 if let Some(value) = self.seeking.take() {
@@ -9704,6 +9834,7 @@ impl App {
             }
             Message::SeekDone => {
                 if let (Some(value), Some(p)) = (self.seeking.take(), self.player.clone()) {
+                    self.dj_learning.interrupt();
                     let position = Duration::from_secs_f32(value.max(0.0));
                     self.position = position;
                     // Перемотка к месту прошлого запуска — не перемотка пользователя.
@@ -9837,7 +9968,7 @@ impl App {
         let references = if self.studio.unlocked() && (self.studio.online.busy() || self.player.as_ref().is_some_and(Player::reference_playing)) {
             time::every(Duration::from_millis(500)).map(|_|Message::Studio(studio::Action::RefreshStatus))
         } else { Subscription::none() };
-        Subscription::batch([ticks, frames, online, look, sync, updates, references]).pipe_media()
+        Subscription::batch([ticks, frames, online, look, sync, updates, references, self.song_drops()]).pipe_media()
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -10149,6 +10280,7 @@ impl App {
     /// Контекстное меню трека: те же пункты и названия, что в оригинале.
     fn view_dialog<'a>(&'a self, dialog: &'a Dialog) -> Element<'a, Message> {
         let (title, confirm, danger): (String, &str, bool) = match dialog {
+            Dialog::Songs => return self.view_songs(),
             Dialog::WaveTune => return self.view_wave_tune(),
             Dialog::Wizard => return self.view_wizard(),
             Dialog::TrackInfo(track) => return self.view_track_info(track),
@@ -10548,6 +10680,8 @@ impl App {
     fn view_wave_tune(&self) -> Element<'_, Message> {
         let alpha = self.dialog_fade.shown();
         let mut body = column![text("Настроить волну").size(20).font(ui::font_medium()).color(ui::c().text.scale_alpha(alpha))].spacing(16);
+        body=body.push(button(row![text("Умный подбор · эксперимент").width(Length::Fill),view_switch(Some(smart_wave::enabled()))].align_y(Alignment::Center))
+            .padding(8).style(ui::row).on_press(Message::SmartWave(false)));
         for (group, (title, options)) in settings::WAVE_GROUPS.iter().enumerate() {
             let chips = options.iter().enumerate().fold(row![].spacing(8), |chips, (choice, (name, _))| {
                 let active = self.wave_tuning[group] == choice;
@@ -10610,7 +10744,8 @@ impl App {
         }
         let found = self.lyrics.as_ref().filter(|(id, _)| *id == track.id);
         let Some(lyrics) = found.and_then(|(_, lyrics)| lyrics.as_ref()) else {
-            let empty = if found.is_some() { self.manual.missing() } else { placeholder("Загружаем текст…", None) };
+            let lrclib = self.lyrics_sources.enabled && self.lyrics_sources.lrclib;
+            let empty = if found.is_some() { self.manual.missing(lrclib, personal_song::is_local(&track.id), track.ugc) } else { placeholder("Загружаем текст…", None) };
             return column![header, empty].spacing(12).height(Length::Fill).into();
         };
         let guide = self.lyrics_rhythm.as_ref();
@@ -10638,6 +10773,10 @@ impl App {
                     text("Примерная подсветка").size(14).color(ui::c().muted),
                     control("По ритму", Action::Start, "Оценить время строк на этом компьютере"),
                 ]
+            };
+            let controls = match self.speech.control().filter(|_| !lyrics.synced()) {
+                Some(voice) => controls.push(voice),
+                None => controls,
             };
             page = page.push(container(controls.spacing(8).align_y(Alignment::Center).wrap()).center_x(Length::Fill));
         }
@@ -10707,7 +10846,7 @@ impl App {
         if self.lyrics.as_ref().is_some_and(|(known, _)| *known == track.id) || self.lyrics_loading.as_ref() == Some(&track.id) {
             return Task::none();
         }
-        let Some(token) = self.token() else { return Task::none() };
+        let token = if self.offline { None } else { self.token() };
         let track = track.clone();
         let id = track.id.clone();
         self.lyrics_loading = Some(id.clone());
@@ -10717,7 +10856,11 @@ impl App {
         let sources = self.lyrics_sources;
         let uid = self.uid.clone();
         let revision = self.manual.revision();
-        Task::perform(background(move || manual_lyrics::find(uid.as_deref(), &track.id, || lyrics::find(&track, sources, &token))),
+        Task::perform(background(move || manual_lyrics::find(uid.as_deref(), &track.id, || {
+            if personal_song::is_local(&track.id) { return Ok(None); }
+            let token = token.as_deref().ok_or("Нет подключения к сервису текстов")?;
+            lyrics::find(&track, sources, token)
+        })),
             move |result| Message::LyricsLoaded(wanted.clone(), sources, revision, result))
     }
 
@@ -10883,6 +11026,13 @@ impl App {
         if public {
             let theme = if ui::is_light() { "white" } else { "black" };
             actions.push((A::Complaint, ui::INFO, "Пожаловаться в Яндекс", Message::OpenUrl(format!("{YANDEX}/complaint?contentId={}&theme={theme}&lang=ru", track.id))));
+        }
+        if personal_song::is_local(&track.id) {
+            actions.retain(|(kind, ..)| matches!(kind, A::Next | A::Last | A::Artist | A::Lyrics | A::RemoveQueue));
+            actions.push((A::Edit, ui::EDIT, "Изменить песню", song_editor::edit(&track.id)));
+            if !self.offline && self.uploading == 0 && self.songs.mp3(&track.id) {
+                actions.push((A::Upload, ui::UPLOAD, "Загрузить MP3 в Яндекс", song_editor::upload(&track.id)));
+            }
         }
         actions.sort_unstable_by_key(|(action, ..)| self.menu_usage.key(*action));
         let extent = actions.len() as f32 * MENU_ITEM;
@@ -11102,6 +11252,7 @@ impl App {
     /// Отправляет трек в Discord, только когда меняется что-то видное там: трек, пауза
     /// или место в треке (перемотка), — а не на каждый кадр.
     fn discord_sync(&mut self, track: Option<&Track>, playing: bool, position: Duration) {
+        let track = track.filter(|t| !personal_song::is_local(&t.id));
         let Some(handle) = &self.discord else { return };
         let id = track.map_or_else(String::new, |track| track.id.clone());
         let at = position.as_secs_f64();
@@ -11776,10 +11927,12 @@ impl App {
             hint(glow(button(ui::icon(icon, if small { 21.0 } else { 24.0 }, color)).padding(6).style(ui::ghost).on_press(message), 20.0), label)
         };
         let disliked = self.disliked.contains(&track.id);
-        let reactions = row![
+        let reactions = if personal_song::is_local(&track.id) {
+            row![self.like_button(track, 25.0)]
+        } else { row![
             mode(ui::DISLIKE, disliked, Message::Dislike(track.clone()), if disliked { "Убрать дизлайк" } else { "Не нравится" }),
             self.like_button(track, if small { 26.0 } else { 29.0 }),
-        ].spacing(if small { 7 } else { 12 }).align_y(Alignment::Center);
+        ].spacing(if small { 7 } else { 12 }).align_y(Alignment::Center) };
         let info = row![about, reactions].spacing(12).align_y(Alignment::Center).width(line);
 
         let side = |icon, message, label| {
@@ -12067,6 +12220,9 @@ impl App {
                     ]
                     .spacing(12),
                     column![toggle("Включить lite-версию", "Визуальные эффекты и анимации будут загружаться в облегчённом формате", Some(self.lite), Some(Message::LiteToggle))].spacing(12),
+                    self.bridge_settings(),
+                    column![toggle("Умный подбор · эксперимент", "Только для Моей волны. На этом ПК учитываются реакции, время дня, близкие артисты, жанры и звучание.", Some(smart_wave::enabled()), self.uid.is_some().then_some(Message::SmartWave(false))),
+                        link("Сбросить обучение эксперимента",Message::SmartWave(true))].spacing(8),
                     group("Боковая панель", vec![
                         toggle("Книги и подкасты", "Пункт «Книги и подкасты» в боковой панели: аудиокниги, подкасты и выпуски", Some(self.books_tab), Some(Message::BooksToggle)),
                         toggle("Детский раздел", "Пункт «Детям» в боковой панели: сказки, песни и аудиокниги для детей", Some(self.kids), Some(Message::KidsToggle)),
@@ -12246,6 +12402,7 @@ impl App {
                         sound = sound.push(text("Качество текущей записи ниже выбранного.").size(13).color(ui::c().muted));
                     }
                 }
+                if let Some(monitor) = self.audio_monitor() { sound = sound.push(monitor); }
                 column![
                     sound,
                     group("Громкость", vec![
@@ -12263,7 +12420,15 @@ impl App {
                     self.studio_sound(),
                     self.view_equalizer(),
                     group("Воспроизведение", vec![
-                        toggle("Плавные переходы между треками", "Конец трека перетекает в начало следующего — у любых треков: свои, скачанные и без цензуры тоже", Some(self.crossfade), Some(Message::CrossfadeToggle)),
+                        toggle("Умный DJ",
+                            if self.studio.pure { "Для переходов выключите Pure Audio." }
+                            else { "Подбирает длину сведения по темпу, тембру и вокалу. Учитывает ранние пропуски и дослушивания на этом ПК. В альбоме играет без наложения." },
+                            Some(self.dj && !self.studio.pure), (!self.studio.pure).then_some(Message::DjToggle)),
+                        toggle("Плавные переходы между треками",
+                            if self.studio.pure { "В режиме Pure Audio переходы отключены." }
+                            else if self.dj { "Сейчас переходами управляет умный DJ." }
+                            else { "Начало следующего трека плавно накладывается на конец текущего." },
+                            Some(self.crossfade && !self.dj && !self.studio.pure), (!self.dj && !self.studio.pure).then_some(Message::CrossfadeToggle)),
                     ]),
                 ]
                 .spacing(28)
@@ -12818,7 +12983,8 @@ impl App {
             let face = button(text(label).size(14).font(ui::font_medium())).padding([7, 14])
                 .style(ui::chip(self.playlist_filter == filter)).on_press(Message::FilterPlaylists(filter));
             shine(face, 20.0)
-        })).push(shine(upload, 20.0)).spacing(8).wrap().vertical_spacing(8).into()
+        })).push(self.add_song_button()).push(self.folder_button()).extend(self.songs_button()).push(shine(upload, 20.0))
+            .spacing(8).wrap().vertical_spacing(8).into()
     }
 
     fn view_collection(&self) -> Element<'_, Message> {
@@ -13091,6 +13257,7 @@ impl App {
             container(name).width(Length::Fill).clip(true),
             self.view_likes_pin(),
             self.view_likes_download(),
+            self.likes_archive_button(),
             self.view_likes_uncensored(),
             self.view_filter(),
         ]
@@ -13877,6 +14044,10 @@ impl App {
     }
 
     fn like_button<'a>(&self, track: &Track, size: f32) -> Element<'a, Message> {
+        if personal_song::is_local(&track.id) {
+            return hint(glow(button(container(ui::icon(ui::EDIT, size, ui::c().text)).center(LIKE)).padding(0)
+                .style(ui::ghost).on_press(song_editor::edit(&track.id)), 20.0), "Изменить песню");
+        }
         let liked = self.liked_set.contains(&track.id);
         let icon = if liked { ui::icon(ui::HEART, size, ui::c().accent) } else { ui::icon(ui::HEART_OUTLINE, size, ui::c().muted) };
         hint(glow(button(container(icon).center(LIKE)).padding(0).style(ui::ghost).on_press(Message::Like(track.clone())), 20.0), "Нравится")

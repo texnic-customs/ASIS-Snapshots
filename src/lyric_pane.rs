@@ -19,9 +19,10 @@ pub(super) fn full_art(line: f32, height: f32) -> Option<f32> {
     (edge >= 86.0).then_some(edge)
 }
 
-// Обычная смена строки занимает около половины секунды. В быстрых фразах
-// оставляем время прочитать строку в центре до следующей метки.
+// Прокрутка и подсветка идут независимо. Как только аудиочасы дошли до
+// метки, новая строка уже ярче прежней, даже если она длится один кадр.
 const TRANSITION: f32 = 0.48;
+const TINT_BLEND: f32 = 0.12;
 const HOLD: Duration = Duration::from_secs(5);
 
 pub(super) fn wake_up(now: Instant, position: f32, next: Option<f32>, speed: f32) -> Option<Instant> {
@@ -147,6 +148,13 @@ struct State {
 }
 
 impl State {
+    fn accent_mix(&self, now: Instant) -> f32 {
+        self.changed.map_or(1.0, |at| {
+            let phase = (now.saturating_duration_since(at).as_secs_f32() / TINT_BLEND).min(1.0);
+            0.72 + 0.28 * crate::smooth_step(phase)
+        })
+    }
+
     fn center(&self, active: Option<usize>) -> f32 {
         self.rows.get(active.unwrap_or(0)).map_or(0.0, |row| row.center)
     }
@@ -189,15 +197,17 @@ impl State {
             self.changed = Some(now);
             self.active = active;
             if self.scroll.hold.is_none() {
+                // На плотных куплетах оставляем две трети текущей строки
+                // неподвижной в центре. Таймер next уже учитывает скорость.
                 let duration = next.map_or(TRANSITION, |at|
-                    (at.saturating_duration_since(now).as_secs_f32() * 0.6).clamp(0.06, TRANSITION));
+                    (at.saturating_duration_since(now).as_secs_f32() / 3.0).clamp(0.016, TRANSITION));
                 self.scroll.start(now, self.center(active), duration);
             }
         }
         if self.drag.is_none() && self.scroll.hold.is_some_and(|until| now >= until) {
             self.scroll.start(now, self.center(active), 0.55);
         }
-        if self.changed.is_some_and(|at| now.saturating_duration_since(at).as_secs_f32() >= 0.20) {
+        if self.changed.is_some_and(|at| now.saturating_duration_since(at).as_secs_f32() >= TINT_BLEND) {
             self.changed = None;
             self.previous = None;
         }
@@ -250,6 +260,9 @@ impl Widget<Message, Theme, Renderer> for Pane<'_> {
                 if let Some(at) = due {
                     if now >= at {
                         shell.publish(Message::LyricsPulse);
+                        // Pulse обновляет активную строку в App после этого
+                        // события. Не ждём следующего общего тика плеера.
+                        shell.request_redraw();
                     } else {
                         shell.request_redraw_at(at);
                     }
@@ -339,7 +352,7 @@ impl Widget<Message, Theme, Renderer> for Pane<'_> {
         let bounds = layout.bounds();
         let Some(clip) = bounds.intersection(viewport) else { return };
         let palette = ui::c();
-        let mix = state.changed.map_or(1.0, |at| crate::smooth_step((at.elapsed().as_secs_f32() / 0.20).min(1.0)));
+        let mix = state.accent_mix(Instant::now());
         renderer.with_layer(clip, |renderer| {
             for i in state.visible(bounds.height) {
                 let row = &state.rows[i];
@@ -473,6 +486,31 @@ mod tests {
         assert_eq!(s.scroll.y, actual);
         s.advance(now + Duration::from_millis(150), Some(6), None);
         assert_eq!(s.scroll.y, s.center(Some(6)));
+    }
+
+    #[test]
+    fn active_color_switches_at_the_audio_cue_even_in_a_fast_passage() {
+        let start = Instant::now();
+        let mut s = geometry(&[32.0; 6]);
+        let lyrics = Lyrics {
+            lines: (0..6).map(|i| (Some(i as f32 * 0.09), format!("Ряд {i}"))).collect(),
+            authors: vec![], source: "Тест", view: None,
+        };
+        for i in 0..6 {
+            let now = start + Duration::from_millis(i as u64 * 90);
+            let next = now + Duration::from_millis(90);
+            let position = i as f32 * 0.09;
+            assert_eq!(lyrics.line_at(position - 0.001), s.active);
+            s.advance(now, lyrics.line_at(position), Some(next));
+            assert_eq!(s.active, Some(i));
+            assert!(s.accent_mix(now) > 0.5);
+            s.advance(now + Duration::from_millis(32), Some(i), Some(next));
+            assert_eq!(s.scroll.y, s.center(Some(i)));
+        }
+        let now = start + Duration::from_millis(590);
+        s.advance(now, Some(5), None);
+        assert_eq!(s.accent_mix(now), 1.0);
+        assert!(s.previous.is_none());
     }
 
     #[test]

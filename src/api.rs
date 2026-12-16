@@ -4710,9 +4710,13 @@ pub fn lyrics(id: &str, token: &str) -> Result<Option<Lyrics>, String> {
     if crate::uncensor::is_synthetic_track_id(id) {
         return Ok(None);
     }
-    match lyrics_in(id, "LRC", token)? {
-        Some(found) => Ok(Some(found)),
-        None => lyrics_in(id, "TEXT", token),
+    match lyrics_in(id, "LRC", token) {
+        Ok(Some(found)) => Ok(Some(found)),
+        Err(e) if e == NEED_LOGIN => Err(e),
+        first => match lyrics_in(id, "TEXT", token)? {
+            Some(found) => Ok(Some(found)),
+            None => first,
+        },
     }
 }
 
@@ -5014,6 +5018,7 @@ const PLUS_PAGE: &str = "https://plus.yandex.ru/";
 
 /// Обложка нужного размера, например 100x100. Нет сети — останется заглушка.
 pub fn cover(uri: &str, size: &str) -> Option<Vec<u8>> {
+    if crate::personal_song::is_local(uri) { return None; }
     // Своя обложка из окна подмены лежит на диске.
     if let Some(path) = uri.strip_prefix(crate::uncensor::LOCAL) {
         return std::fs::read(path).ok();

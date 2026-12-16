@@ -57,10 +57,21 @@ fn convert(event: MediaControlEvent) -> Option<Event> {
 pub struct Media {
     hwnd: isize,
     controls: Option<MediaControls>,
-    track: Option<String>,
+    track: Option<(String, String, String)>,
     playing: bool,
     position: Duration,
     sent: Instant,
+}
+
+// SMTC may fetch this URI itself. A local song's cover is an account-scoped
+// key, never a hostname, even when a cached queue still contains it.
+fn cover_url(track: &Track) -> Option<String> {
+    let uri = track.cover.as_deref()?.trim_start_matches("https://");
+    if uri.is_empty() || uri.starts_with(crate::uncensor::LOCAL)
+        || crate::personal_song::is_local(&track.id) || crate::personal_song::is_local(uri) {
+        return None;
+    }
+    Some(format!("https://{}", uri.replace("%%", "400x400")))
 }
 
 impl Media {
@@ -94,9 +105,12 @@ impl Media {
             self.track = None;
         }
         let Some(controls) = self.controls.as_mut() else { return };
-        let changed = self.track.as_deref() != Some(track.id.as_str());
+        // Editing a song keeps the ID. Refresh its credit without restarting playback.
+        let changed = self.track.as_ref().is_none_or(|(id, title, artist)| {
+            id != &track.id || title != &track.title || artist != &track.artists
+        });
         if changed {
-            let cover = track.cover.as_ref().filter(|uri| !uri.starts_with(crate::uncensor::LOCAL)).map(|uri| format!("https://{}", uri.trim_start_matches("https://").replace("%%", "400x400")));
+            let cover = cover_url(track);
             let _ = controls.set_metadata(MediaMetadata {
                 title: Some(&track.title),
                 artist: Some(&track.artists),
@@ -104,7 +118,7 @@ impl Media {
                 cover_url: cover.as_deref(),
                 duration: Some(track.duration),
             });
-            self.track = Some(track.id.clone());
+            self.track = Some((track.id.clone(), track.title.clone(), track.artists.clone()));
         }
         let expected = if self.playing { self.position + self.sent.elapsed() } else { self.position };
         let drift = expected.abs_diff(position);
@@ -115,5 +129,23 @@ impl Media {
             self.position = position;
             self.sent = Instant::now();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_artwork_never_treats_private_keys_as_network_hosts() {
+        let mut track = Track { id: "123".into(), ..Default::default() };
+        for uri in ["local:cover.jpg", "asis-local-abc", "https://asis-local-abc"] {
+            track.cover = Some(uri.to_owned());
+            assert!(cover_url(&track).is_none());
+        }
+        track.cover = Some("https://avatars.yandex.net/get-music-content/123/key/%%".into());
+        assert_eq!(cover_url(&track).as_deref(), Some("https://avatars.yandex.net/get-music-content/123/key/400x400"));
+        track.id = "asis-local-abc".into();
+        assert!(cover_url(&track).is_none());
     }
 }

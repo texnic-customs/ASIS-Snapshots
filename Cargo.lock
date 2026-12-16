@@ -148,14 +148,17 @@ dependencies = [
 
 [[package]]
 name = "asis-windows"
-version = "1.1.11"
+version = "1.1.13"
 dependencies = [
  "aes",
  "base64 0.23.1",
+ "crc32fast",
  "ctr",
+ "flate2",
  "hmac",
  "iced",
  "image",
+ "libloading",
  "raw-window-handle",
  "ring",
  "rodio",

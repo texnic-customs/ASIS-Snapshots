@@ -16,6 +16,7 @@ pub struct Guide {
     starts: Vec<f32>,
     base: Vec<f32>,
     marks: Vec<(usize, f32)>,
+    voice: usize,
     duration: f32,
     offset: f32,
     next_profile_check: Option<f32>,
@@ -97,16 +98,26 @@ impl Guide {
         }
         let weights: Vec<_> = lyrics.lines.iter().map(|(_, line)| weight(line)).collect();
         let edge = (duration as f64 * 0.065).min(9.0);
-        let unit = (duration as f64 - 1.8 * edge) / weights.iter().sum::<f64>();
+        // Вступление уже заложено в edge. Если перед первой строкой стоят
+        // [Интро] или [Куплет 1], они занимают это вступление, иначе каждая
+        // такая подпись добавляла к нему ещё одну паузу.
+        let intro = lyrics.lines.iter().take_while(|(_, line)| heading(line)).count();
+        let unit = (duration as f64 - 1.8 * edge) / weights[intro..].iter().sum::<f64>();
         let mut cursor = edge;
         let mut starts = Vec::with_capacity(weights.len());
         for (i, w) in weights.into_iter().enumerate() {
             let earliest = starts.last().copied().unwrap_or(-0.001_f32) + 0.001;
             let latest = duration - 0.001 * (lyrics.lines.len() - i) as f32;
-            starts.push((cursor as f32).max(earliest).min(latest));
-            cursor += w * unit;
+            let start = if i < intro {
+                edge * i as f64 / intro as f64
+            } else {
+                let at = cursor;
+                cursor += w * unit;
+                at
+            };
+            starts.push((start as f32).max(earliest).min(latest));
         }
-        let mut guide = Self { starts, duration, offset: 0.0, next_profile_check: Some(0.0), base: vec![], marks: vec![] };
+        let mut guide = Self { starts, duration, offset: 0.0, next_profile_check: Some(0.0), base: vec![], marks: vec![], voice: 0 };
         if let Some(bpm) = bpm {
             guide.align(bpm, -1.0);
         }
@@ -129,6 +140,23 @@ impl Guide {
         guide.starts = remap(&guide.starts, &real, duration)?;
         guide.next_profile_check = None;
         Some(guide)
+    }
+
+    // Voice recognition only refines estimated timings. A calibration made
+    // during the background pass retains its original anchors and offset.
+    pub fn use_voice(&mut self, points: &[(usize, f32)]) -> bool {
+        let estimate = if self.base.is_empty() { &self.starts } else { &self.base };
+        let Some(aligned) = remap(estimate, points, self.duration) else { return false };
+        if self.marks.is_empty() {
+            self.starts = aligned;
+        } else {
+            let Some(calibrated) = remap(&aligned, &self.marks, self.duration) else { return false };
+            self.base = aligned;
+            self.starts = calibrated;
+        }
+        self.voice = points.len();
+        self.next_profile_check = None;
+        true
     }
 
     pub fn mark(&mut self, index: usize, time: f32) -> bool {
@@ -189,7 +217,9 @@ impl Guide {
     }
 
     pub fn label(&self) -> String {
-        let title = if self.marks.is_empty() { "Примерно".to_string() } else { format!("Меток {}", self.marks.len()) };
+        let title = if !self.marks.is_empty() { format!("Меток {}", self.marks.len()) }
+            else if self.voice > 0 { format!("По голосу · {}", self.voice) }
+            else { "Примерно".to_string() };
         if self.offset == 0.0 {
             title
         } else {
@@ -221,6 +251,18 @@ mod tests {
     }
 
     #[test]
+    fn background_speech_respects_manual_calibration_during_analysis() {
+        let mut guide = Guide::new(&plain(&["один", "два", "три", "четыре"]), 32., None).unwrap();
+        assert!(guide.mark(1, 9.0));
+        guide.shift(true);
+        assert!(guide.use_voice(&[(0, 1.0), (1, 8.0), (3, 24.0)]));
+        assert_eq!(guide.seek(1), Some(9.5));
+        assert!(guide.seek(2).unwrap() > 9.5);
+        assert!(!guide.use_voice(&[(1, 9.0), (2, 8.0)]));
+        assert_eq!(guide.seek(1), Some(9.5));
+    }
+
+    #[test]
     fn rejects_lrc_mixed_text_and_missing_input() {
         let mut source = plain(&["Первая", "Вторая"]);
         source.lines[1].0 = Some(1.0);
@@ -244,6 +286,30 @@ mod tests {
         assert_eq!(guide.seek(2), Some(7.0));
         assert_eq!(guide.seek(3), Some(21.0));
         assert_eq!(words.lines[1].0, None);
+    }
+
+    #[test]
+    fn leading_section_titles_do_not_delay_the_first_verse_or_later_phrases() {
+        let lyrics = plain(&["[Интро]", "[Куплет 1]", "Весна", "Пришла", "Пора"]);
+        let mut guide = Guide::new(&lyrics, 105.0, None).unwrap();
+        let plain_guide = Guide::new(&plain(&["Весна", "Пришла", "Пора"]), 105.0, None).unwrap();
+        assert_eq!(&guide.starts[2..], plain_guide.starts.as_slice());
+        assert!(guide.starts.windows(2).all(|p| p[0] < p[1]));
+        assert!(guide.mark(2, 1.3));
+        assert_eq!(guide.line_at(1.3), Some(2));
+        assert_eq!(guide.seek(2), Some(1.3));
+    }
+
+    #[test]
+    fn genuine_markers_take_priority_over_estimated_intro() {
+        let mut lyrics = plain(&["[Вступление]", "Первая", "Вторая", "Третья"]);
+        lyrics.lines[1].0 = Some(2.0);
+        lyrics.lines[3].0 = Some(8.0);
+        let guide = Guide::from_sync(&lyrics, 120.0).unwrap();
+        assert_eq!(guide.seek(1), Some(2.0));
+        assert_eq!(guide.seek(3), Some(8.0));
+        assert_ne!(guide.line_at(1.99), Some(1));
+        assert_eq!(guide.line_at(2.0), Some(1));
     }
 
     #[test]

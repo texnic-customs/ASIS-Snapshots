@@ -273,6 +273,37 @@ impl PlaybackLevels {
 }
 
 /// Устройство вывода и плеер. Клонируется в фоновые задачи.
+// A second independent reader follows the same progressive download. It cannot
+// seek, pause or otherwise disturb the playback decoder.
+#[derive(Clone)]
+pub struct Recording {
+    path: PathBuf,
+    progress: Arc<Progress>,
+    generation: u64,
+    player_generation: Arc<AtomicU64>,
+    pub len: u64,
+    pub codec: String,
+    pub channels: u16,
+    pub rate: u32,
+    pub verified: Option<String>,
+}
+
+impl Recording {
+    pub fn current(&self) -> bool {
+        self.generation == self.player_generation.load(Ordering::Acquire)
+            && !self.progress.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn complete(&self) -> bool {
+        self.progress.written.load(Ordering::Acquire) >= self.len
+    }
+
+    pub fn open(&self) -> Result<Box<dyn Source + Send>, String> {
+        if !self.current() { return Err("Трек изменился".into()); }
+        open_analysis(&self.path, self.progress.clone(), self.len, &self.codec)
+    }
+}
+
 #[derive(Clone)]
 pub struct Player {
     /// Два вывода: на переходе старый трек доигрывает на одном, новый начинается на другом.
@@ -302,6 +333,8 @@ pub struct Player {
     strict: Arc<AtomicBool>,
     reference: Arc<rodio::Player>,
     checked: Arc<Mutex<Option<(u64,String)>>>,
+    recording: Arc<Mutex<Option<Recording>>>,
+    ending: Arc<Mutex<Option<crate::dj::End>>>,
     clock: Arc<Mutex<Option<Clock>>>,
     _device: Arc<Mutex<Option<SendDevice>>>,
     /// Сигнал, что устройство пропало и его надо открыть заново.
@@ -757,9 +790,9 @@ pub fn analyze_file_info(info: &FileInfo) -> Result<crate::audio_profile::AudioP
     analyze_local_file(&temp, progress, written, &info.codec)
 }
 
-fn analyze_local_file(path: &Path, progress: Arc<Progress>, len: u64, codec: &str) -> Result<crate::audio_profile::AudioProfile, String> {
+fn open_analysis(path: &Path, progress: Arc<Progress>, len: u64, codec: &str) -> Result<Box<dyn Source + Send>, String> {
     let reader = Reader { file: File::open(path).map_err(|e| e.to_string())?, pos: 0, len, progress };
-    let mut decoder: Box<dyn Source + Send> = if codec.starts_with("he-aac") {
+    let decoder: Box<dyn Source + Send> = if codec.starts_with("he-aac") {
         Box::new(crate::heaac::HeAac::new(reader, len)?)
     } else {
         Box::new(
@@ -772,6 +805,11 @@ fn analyze_local_file(path: &Path, progress: Arc<Progress>, len: u64, codec: &st
                 .map_err(|e| format!("Не удалось разобрать аудио для анализа: {e}"))?,
         )
     };
+    Ok(decoder)
+}
+
+fn analyze_local_file(path: &Path, progress: Arc<Progress>, len: u64, codec: &str) -> Result<crate::audio_profile::AudioProfile, String> {
+    let mut decoder = open_analysis(path, progress, len, codec)?;
     let channels = decoder.channels().get();
     let rate = decoder.sample_rate().get();
     let mut analyzer = crate::audio_profile::StreamingAnalyzer::new(channels, rate);
@@ -817,6 +855,8 @@ impl Player {
             reverb: crate::reverb::Amount::default(),
             eight_d: crate::spatial::Shared::default(),
             pan: Arc::default(), strict: Arc::default(), checked: Arc::default(),
+            recording: Arc::default(),
+            ending: Arc::default(),
             reference: Arc::new(rodio::Player::connect_new(&mixer)),
             clock: Arc::default(),
             _device: slot,
@@ -855,6 +895,9 @@ impl Player {
     pub fn set_strict(&self, strict: bool) { self.strict.store(strict, Ordering::Release); }
     pub fn checked_label(&self,generation:u64)->Option<String>{
         self.checked.lock().unwrap().as_ref().filter(|(g,_)| *g==generation).map(|(_,s)|s.clone())
+    }
+    pub fn recording(&self) -> Option<Recording> {
+        self.recording.lock().ok()?.as_ref().filter(|r| r.current()).cloned()
     }
     pub fn reference_playing(&self)->bool { !self.reference.empty() }
     pub fn end_reference(&self) {
@@ -953,6 +996,28 @@ impl Player {
         Ok(())
     }
 
+    // Reuse the preloaded bytes, including streamed and personal files. No
+    // second network request, no reading or decoding on the UI thread.
+    pub fn profile_next(&self, id: &str, key: &str, local: Option<(PathBuf, String)>) {
+        static ANALYZE: Mutex<()> = Mutex::new(());
+        let Ok(_guard) = ANALYZE.try_lock() else { return };
+        if crate::audio_profile::get(id).is_some() { return; }
+        let (path, codec, len, progress) = if let Some((path, codec)) = local {
+            let Ok(meta) = path.metadata() else { return };
+            let progress = Arc::new(Progress::default());
+            progress.written.store(meta.len(), Ordering::Release);
+            progress.finished.store(true, Ordering::Release);
+            (path, codec, meta.len(), progress)
+        } else {
+            let slot = self.prepared.lock().unwrap();
+            let Some(song) = slot.as_ref().filter(|s| s.key == key) else { return };
+            (song.path.clone(), song.codec.clone(), song.len, song.progress.clone())
+        };
+        if let Ok(profile) = analyze_local_file(&path, progress.clone(), len, &codec) {
+            if !progress.cancelled.load(Ordering::Acquire) { crate::audio_profile::put(id, profile); }
+        }
+    }
+
     /// Запускает подготовленный файл. `None` — такого нет, файл надо запросить обычным путём.
     pub fn play_prepared(&self, generation: u64, key: &str) -> Option<Result<crate::api::Sound, String>> {
         self.play_prepared_for(generation, None, key)
@@ -1004,6 +1069,16 @@ impl Player {
             }
             return Ok(());
         }
+        {
+            let mut slot = self.recording.lock().unwrap();
+            if self.generation.load(Ordering::Acquire) != generation { return Ok(()); }
+            *slot = Some(Recording {
+                path: path.to_owned(), progress: progress.clone(), generation,
+                player_generation: self.generation.clone(), len, codec: codec.to_owned(),
+                channels: decoder.channels().get(), rate: decoder.sample_rate().get(),
+                verified: verified.as_ref().map(|s| s.label.clone()),
+            });
+        }
         *self.checked.lock().unwrap() = verified.map(|s|(generation,s.label));
         let fade_in = self.fade_in.lock().unwrap().take();
         let fade_out = FadeOut::default();
@@ -1026,7 +1101,11 @@ impl Player {
         };
         let stretched = Stretched::new(Faded::new(Equalized::new(tapped, self.eq.clone()), fade_in, fade_out), self.speed.clone(), clock);
         let spatial = crate::spatial::Spatial::new(stretched, self.eight_d.clone());
-        output.append(crate::sq::Pan::new(crate::reverb::Reverb::new(spatial, self.reverb.clone()), self.pan.clone()));
+        let album_join = fade_in == Some((0.0, 0.0));
+        let end = crate::dj::End::default();
+        let previous = self.ending.lock().unwrap().replace(end.clone()).filter(|_| album_join);
+        let rendered = crate::sq::Pan::new(crate::reverb::Reverb::new(spatial, self.reverb.clone()), self.pan.clone());
+        output.append(crate::dj::Joined::new(rendered, previous, end));
         // Если переход начинается не с нуля, новый трек сразу встаёт на свою точку.
         if let Some((start, _)) = fade_in.filter(|(start, _)| *start >= 0.08) {
             let _ = output.try_seek(Duration::from_secs_f32(start));
@@ -1035,7 +1114,7 @@ impl Player {
             let mut slot = self.pending_fade_out.lock().unwrap();
             if slot.as_ref().is_some_and(|(gen, _, _, _)| *gen == generation) { slot.take() } else { None }
         };
-        if let Some((_, old_fade, old_clock, out)) = pending_out {
+        if let Some((_, old_fade, old_clock, out)) = pending_out.filter(|_| !album_join) {
             let live = old_clock.as_ref().map_or(out.0, |c| c.get().as_secs_f32());
             let anchored = crate::crossfade::anchor_out(out, live);
             old_fade.arm(anchored.0, anchored.1);
