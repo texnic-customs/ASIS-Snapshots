@@ -14,10 +14,10 @@ class DjSweepTest {
         val plain = fadeWindow(a,b,160_000,djFadeSetting(-1,false,false),false)!!
         val mixed = fadeWindow(a,b,160_000,djFadeSetting(-1,true,false),false)!!
         assertEquals(400L, plain.end - plain.start)
-        assertEquals(15_000L, mixed.end - mixed.start)
+        assertEquals(40_000L, mixed.end - mixed.start)
         assertEquals(600L, mixed.incomingStart)
         assertEquals(159_000L, mixed.end)
-        assertEquals(15_000L, mixed.incomingEnd - mixed.incomingStart)
+        assertEquals(40_000L, mixed.incomingEnd - mixed.incomingStart)
         assertEquals(3, djFadeSetting(3,true,false))
         assertEquals(0, djFadeSetting(0,true,false))
         assertEquals(0, djFadeSetting(-1,true,true))

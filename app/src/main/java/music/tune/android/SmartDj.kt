@@ -9,7 +9,7 @@ import kotlin.math.roundToInt
 // points rather than limits on the duration of a DJ mix.
 internal fun djFadeSetting(setting: Int, dj: Boolean, pure: Boolean): Int = when {
     pure || setting == 0 -> 0
-    dj && setting < 0 -> 15
+    dj && setting < 0 -> DJ_AUTO_SECONDS
     else -> setting
 }
 
@@ -51,7 +51,8 @@ internal fun MusicStore.adaptiveFade(a: Track, b: Track, base: FadeWindow): Fade
     val cues = djCues(base,tail,head) ?: return null
     val from = tail?.profile ?: audioProfiles.get(a.id)
     val to = head?.profile ?: audioProfiles.get(b.id)
-    val planned = smartDjWindow(a,b,cues,from,to)
+    val raw = smartDjWindow(a,b,cues,from,to)
+    val planned = timeDjMix(raw,tail,head)
     val uid = profile.value?.uid ?: return planned
     if (!learningEnabled()) return planned
     val tempo = from?.tempo?.takeIf { from.pulse >= .15f } ?: a.waveBpm ?: return planned
@@ -59,7 +60,8 @@ internal fun MusicStore.adaptiveFade(a: Track, b: Track, base: FadeWindow): Fade
     val voices = (from?.vocal ?: 0f) > .6f && (to?.vocal ?: 0f) > .6f
     val group = (if (distance > .055f) 2 else 0) + (if (voices) 1 else 0)
     val memory = DjFeedback.read(preferences.getInt(djKey(uid, group), 0))
-    return memory.shorten(planned, tempo).copy(djGroup = group)
+    val learned = memory.shorten(raw, tempo)
+    return (if (learned == raw) planned else timeDjMix(learned,tail,head)).copy(djGroup = group)
 }
 
 /** Never move a cue outside the selected fade or stretch either recording. */
@@ -97,7 +99,7 @@ internal fun smartDjWindow(a: Track, b: Track, base: FadeWindow, from: AudioProf
 
 internal fun SettingsGroup.mixOptions(prefs: SharedPreferences, store: MusicStore) {
     toggle("Умный DJ", prefs.getBoolean("smartDj", false) && prefs.getInt("crossfade",-1) != 0,
-        "Сравнивает концовку и вступление. Плавно убирает бас и раскрывает верх новой песни. В «Авто» сводит до 15 секунд. Анализ может расходовать дополнительный трафик.") {
+        "В «Авто» сводит по ритму до 40 секунд. Может слегка менять темп уходящего трека. Анализ расходует дополнительный трафик.") {
         val edit = prefs.edit().putBoolean("smartDj", it)
         if (it && prefs.getInt("crossfade",-1) == 0) edit.putInt("crossfade", -1)
         edit.apply()

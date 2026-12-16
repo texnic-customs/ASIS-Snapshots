@@ -1,0 +1,166 @@
+package music.tune.android
+
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.round
+import kotlin.math.roundToLong
+import kotlin.math.sin
+import kotlin.math.sqrt
+
+internal const val DJ_AUTO_SECONDS = 40
+internal const val DJ_SCAN_SECONDS = 45L
+
+// Do not turn timestamp jitter around a half-beat into an abrupt tempo jump.
+internal fun slewDjRate(previous: Float, target: Float) = target.coerceIn(previous - .005f, previous + .005f)
+
+internal fun readyForHandoff(main: Long, shadow: Long, buffered: Long, end: Long) =
+    abs(main - shadow) <= 45L && end - main >= 350L &&
+        buffered >= minOf(2500L, (end - shadow - 100).coerceAtLeast(0))
+
+internal fun djProgress(played: Long, remaining: Long, rate: Float, previous: Float, playing: Boolean): Float {
+    if (!playing || played <= 0L) return previous
+    val left = remaining / rate.coerceIn(.97f,1.03f)
+    return (played / (left + played).coerceAtLeast(1f)).coerceIn(previous, 1f)
+}
+
+internal data class DjGrid(val beatMs: Double, val phaseMs: Double, val confidence: Double) {
+    val bpm: Float get() = (60_000.0 / beatMs).toFloat()
+}
+
+// Find periodic transients across the whole edge. Comparing adjacent frames alone
+// resolves 119 and 120 BPM to the same lag at 40 fps. Accumulate both quadratures
+// with a rotating unit vector so we get a fractional period and an absolute phase.
+internal fun detectDjGrid(rms: FloatArray, bass: FloatArray?, stepMs: Double, originMs: Double): DjGrid? {
+    if (rms.size < 400 || stepMs !in 20.0..30.0) return null
+    val flux = DoubleArray(rms.size)
+    val floor = maxOf(.0005f, (rms.maxOrNull() ?: 0f) * .018f)
+    var total = 0.0
+    for (i in 1 until rms.size) {
+        val kick = if (bass != null) (bass[i] - bass[i-1]).coerceAtLeast(0f) else 0f
+        val attack = (rms[i] - rms[i-1]).coerceAtLeast(0f) + 1.2f * kick - floor
+        if (attack > 0) {
+            flux[i] = attack.toDouble()
+            total += flux[i]
+        }
+    }
+    if (total <= 0 || flux.count { it > 0 } < 12) return null
+    var bestScore = 0.0
+    var bestPeriod = 0.0
+    var bestPhase = 0.0
+    val half = flux.size / 2
+    val first = (0 until half).sumOf { flux[it] }
+    val second = total - first
+    if (minOf(first, second) < total * .15) return null
+
+    fun probe(bpm: Double) {
+        val period = 60_000.0 / bpm
+        val angle = 2 * PI * stepMs / period
+        val ca = cos(angle)
+        val sa = sin(angle)
+        var c = 1.0
+        var s = 0.0
+        var xc = 0.0
+        var xs = 0.0
+        var frontC = 0.0
+        var frontS = 0.0
+        for (i in flux.indices) {
+            if (i == half) { frontC = xc; frontS = xs }
+            xc += flux[i] * c
+            xs += flux[i] * s
+            val next = c * ca - s * sa
+            s = s * ca + c * sa
+            c = next
+        }
+        val x = xc - frontC
+        val y = xs - frontS
+        val consistent = minOf(sqrt(frontC*frontC + frontS*frontS)/first, sqrt(x*x+y*y)/second)
+        val strength = sqrt(xc*xc + xs*xs) / total
+        // Discourage harmonics without forcing a tempo on unmetered material.
+        val score = (.65 * strength + .35 * consistent) * (1.0 - .0018 * abs(bpm - 118.0))
+        if (score > bestScore) {
+            bestScore = score
+            bestPeriod = period
+            bestPhase = originMs + atan2(xs,xc) * period / (2 * PI)
+        }
+    }
+    for (i in 260..760) probe(i * .25)
+    if (bestScore < .19) return null
+    val coarse = 60_000.0 / bestPeriod
+    for (i in -12..12) probe(coarse + i * .02)
+    return DjGrid(bestPeriod, bestPhase, bestScore)
+}
+
+internal data class DjPlan(
+    val sourceBeat: Double,
+    val targetBeat: Double,
+    val sourcePhase: Double,
+    val targetPhase: Double,
+    val peakOut: Float,
+    val peakIn: Float,
+    val tailEffect: Boolean,
+) {
+    val speed: Float get() = (sourceBeat / targetBeat).toFloat()
+
+    // Positive means the departing recording needs to advance. Never seek an
+    // audible stream. Use a small pitch-preserving correction after buffering.
+    fun phaseError(outMs: Long, inMs: Long): Double {
+        val delta = (inMs-targetPhase)/targetBeat - (outMs-sourcePhase)/sourceBeat
+        return (delta - round(delta)) * sourceBeat
+    }
+
+    // Retain equal power when there is measured headroom. For hotter sources
+    // reserve a margin for the filters and never boost either deck.
+    fun mixScale(out: Float, incoming: Float): Float =
+        crossfadeScale(out * (peakOut * 1.12f).coerceIn(.1f, 1f),
+                       incoming * (peakIn * 1.12f).coerceIn(.1f, 1f))
+
+    fun rateAt(outMs: Long, inMs: Long, progress: Float): Float {
+        if (progress >= .60f) return speed
+        val error = phaseError(outMs, inMs)
+        if (abs(error) < 18) return speed
+        val correction = (error / 3600).coerceIn(-.018,.018)
+        return (speed + correction).toFloat().coerceIn(.97f,1.03f)
+    }
+}
+
+private fun FadeWindow.limitMix(ms: Long): FadeWindow {
+    val span = minOf(ms, end - start, incomingEnd - incomingStart)
+    return copy(start = end - span, incomingEnd = incomingStart + span)
+}
+
+internal fun timeDjMix(base: FadeWindow, tail: DjEdge?, head: DjEdge?): FadeWindow {
+    val limit = base.end - base.start
+    if (limit <= 15_000L) return base
+    if (tail == null || head == null) return base.limitMix(12_000)
+    val a = tail.grid
+    val b = head.grid
+    val voice = maxOf(tail.profile?.vocal ?: 0f, head.profile?.vocal ?: 0f)
+    val crowded = (tail.profile?.vocal ?: 0f) > .5f && (head.profile?.vocal ?: 0f) > .5f
+    if (crowded) return base.limitMix(7_500)
+    val usable = minOf(limit, tail.audibleMs, head.audibleMs)
+    if (a == null || b == null) return base.limitMix(minOf(usable, if (voice < .5f) 18_000L else 10_000L))
+    val targetBeat = listOf(.5, 1.0, 2.0).map { it * b.beatMs }.minBy { abs(it - a.beatMs) }
+    val drift = abs(a.beatMs / targetBeat - 1)
+    if (drift > .02) return base.limitMix(if (drift > .06) 6_000 else 9_000)
+    val confidence = minOf(a.confidence,b.confidence)
+    val maxSpan = minOf(usable, when {
+        confidence < .24 || voice >= .75f -> 16_000L
+        confidence < .30 || voice >= .52f || abs(tail.rmsDb-head.rmsDb) > 6f -> 24_000L
+        else -> DJ_AUTO_SECONDS * 1000L
+    })
+    val plan = DjPlan(a.beatMs,targetBeat,a.phaseMs,b.phaseMs,tail.peak,head.peak,
+        voice < .50f && confidence >= .30)
+    // Reserve the same number of beats on both decks, in groups of four bars.
+    // Offset the start by at most half a beat to line up the transients.
+    for (beats in intArrayOf(64, 48, 32, 16)) {
+        val candidate = base.end - (beats * a.beatMs).roundToLong()
+        val outStart = candidate + plan.phaseError(candidate,base.incomingStart).roundToLong()
+        val outSpan = base.end - outStart
+        val inSpan = (outSpan / plan.speed).roundToLong()
+        if (maxOf(outSpan,inSpan) > maxSpan || minOf(outSpan,inSpan) < 6000L) continue
+        return base.copy(start=outStart, incomingEnd=base.incomingStart + inSpan, mixPlan=plan)
+    }
+    return base.limitMix(minOf(usable,10_000L))
+}

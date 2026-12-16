@@ -23,9 +23,11 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.ShuffleOrder
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
@@ -263,6 +265,11 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             }
         crossfade = Crossfade(player, scope, create = {
             ExoPlayer.Builder(this, soundRenderers(enableHaptics = false)).setMediaSourceFactory(mediaSources)
+                // Keep the remaining audio buffered on the second deck, even
+                // while the first player is fetching the next track.
+                .setLoadControl(DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(15_000, 50_000, 3_000, 4_000)
+                    .setPrioritizeTimeOverSizeThresholds(true).build())
                 .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), false)
                 .build()
         }, setting = { djFadeSetting(store.preferences.getInt("crossfade", -1),
@@ -979,7 +986,18 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             }
             val baseSink = DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(false)
-                .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                // Keep extra decoded PCM ready for the second decoder's startup.
+                // This reservoir is independent of the compressed network buffer.
+                .apply {
+                    if (!BuildConfig.IS_WATCH) setAudioTrackBufferSizeProvider(
+                        DefaultAudioTrackBufferSizeProvider.Builder()
+                            .setMinPcmBufferDurationUs(520_000)
+                            .setMaxPcmBufferDurationUs(800_000).build()
+                    )
+                }
+                // Continuous changes on the muted deck used to flush Sonic with
+                // partial pitch periods. API 26+ can change rate on AudioTrack.
+                .setEnableAudioTrackPlaybackParams(!enableHaptics || enableAudioTrackPlaybackParams)
                 .setAudioProcessors(arrayOf(
                     AudioProfileProcessor(store.audioProfiles, store.scope) { if (enableHaptics) activeTrackId else null },
                     processor,

@@ -25,7 +25,8 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 internal data class FadeWindow(val start: Long, val end: Long, val incomingStart: Long, val incomingEnd: Long,
-                               val djGroup: Int? = null, val dj: Boolean = false)
+                               val djGroup: Int? = null, val dj: Boolean = false,
+                               val mixPlan: DjPlan? = null)
 
 // Unequal intro and outro lengths can put both tracks near full scale at
 // once. Preserve their ratio and never amplify a quiet part of a transition.
@@ -44,13 +45,14 @@ internal fun fadeWindow(current: Track, next: Track, duration: Long, setting: In
     if (setting == 0 || listOf(current.mediaType, next.mediaType, current.album?.releaseType, next.album?.releaseType)
             .any { it in setOf("podcast", "audiobook", "podcast_episode", "audiobook_chapter") }) return null
     val currentLength = (duration.takeIf { it > 0 } ?: current.duration) / 1000.0
-    val minLength = if (setting == 15) 16.0 else 30.0
+    val extended = setting == DJ_AUTO_SECONDS || setting == 15
+    val minLength = if (extended) 16.0 else 30.0
     if (currentLength < minLength) return null
     val nextLength = next.duration / 1000.0
     if (nextLength > 0.0 && nextLength < minLength) return null
 
     if (setting > 0) {
-        val span = if (setting == 15) minOf(15.0, currentLength / 3.0,
+        val span = if (extended) minOf(setting.toDouble(), currentLength / 3.0,
             if (nextLength > 0) nextLength / 3.0 else 15.0) else setting.coerceIn(1, 12).toDouble()
         val outEnd = current.fade?.outStop?.takeIf {
             it >= currentLength * 0.5 && it <= currentLength && currentLength - it <= 15.0
@@ -167,7 +169,7 @@ internal class Crossfade(
                     // They are independent workers. Never hold the playback thread or
                     // wait past the time needed to prepare the second player.
                     val available = (window.start - main.currentPosition - 5_000) / main.playbackParameters.speed
-                    withTimeoutOrNull(available.toLong().coerceIn(0L, 9_500L)) { tail.join(); head.join() }
+                    withTimeoutOrNull(available.toLong().coerceIn(0L, 15_500L)) { tail.join(); head.join() }
                     if (!stillOn(from,to,nextIndex) || sleepAtEnd()) return@launch
                 }
                 window = refine(current, next, window) ?: return@launch
@@ -177,7 +179,7 @@ internal class Crossfade(
                     warmFrom = prepare(from,null)
                     warmTo = prepare(to,null)
                 }
-                val prepareAt = window.start - if (window.dj) 8_000 else 5_000
+                val prepareAt = window.start - if (window.dj) 12_000 else 6_000
                 while (isActive && stillOn(from, to, nextIndex) && main.currentPosition < prepareAt) {
                     val waitMs = ((prepareAt - main.currentPosition) / main.playbackParameters.speed)
                         .toLong().coerceIn(50L, 1_000L)
@@ -192,12 +194,12 @@ internal class Crossfade(
                 val outgoing = create().also { auxiliary = it }
                 outgoing.volume = 0f
                 outgoing.playbackParameters = main.playbackParameters
-                val preRollAt = (window.start - 1_500L).coerceAtLeast(main.currentPosition + 500L).coerceAtMost(window.end - 400L)
+                val preRollAt = (window.start - 2_500L).coerceAtLeast(main.currentPosition + 500L).coerceAtMost(window.end - 400L)
                 outgoing.setMediaItem(from, preRollAt)
                 outgoing.prepare()
                 while (isActive && stillOn(from, to, nextIndex) && !sleepAtEnd() && main.currentPosition < window.end - 300) {
                     if (outgoing.playerError != null) return@launch
-                    if (outgoing.playbackState == Player.STATE_READY && main.currentPosition >= preRollAt - 150L) break
+                    if (outgoing.playbackState == Player.STATE_READY && main.currentPosition >= preRollAt - 45L) break
                     delay(if (preRollAt - main.currentPosition <= 250L) 15L else 40L)
                 }
                 if (!stillOn(from, to, nextIndex) || sleepAtEnd() ||
@@ -214,14 +216,16 @@ internal class Crossfade(
                 while (isActive && stillOn(from, to, nextIndex) && !sleepAtEnd() && main.currentPosition < window.start) {
                     if (outgoing.playerError != null || outgoing.playbackState == Player.STATE_ENDED) return@launch
                     val drift = main.currentPosition - outgoing.currentPosition
-                    if (abs(drift) > 350L) {
+                    if (abs(drift) > 350L && window.start - main.currentPosition > 750L) {
                         outgoing.playbackParameters = main.playbackParameters
                         outgoing.seekTo((main.currentPosition + 120L).coerceAtMost(window.end - 350L))
-                        delay(80L)
-                    } else if (abs(drift) > 20L) {
-                        val factor = 1f + (drift / 400f).coerceIn(-0.08f, 0.08f)
-                        outgoing.playbackParameters = PlaybackParameters(main.playbackParameters.speed * factor, main.playbackParameters.pitch)
-                        delay(25L)
+                        delay(180L)
+                    } else if (abs(drift) > 9L && window.start - main.currentPosition > 120L) {
+                        val factor = 1f + (drift / 480f).coerceIn(-0.065f, 0.065f)
+                        val target = main.playbackParameters.speed * factor
+                        if (abs(target - outgoing.playbackParameters.speed) > .005f)
+                            outgoing.playbackParameters = PlaybackParameters(target, main.playbackParameters.pitch)
+                        delay(90L)
                     } else {
                         if (outgoing.playbackParameters != main.playbackParameters) {
                             outgoing.playbackParameters = main.playbackParameters
@@ -232,18 +236,33 @@ internal class Crossfade(
                 outgoing.playbackParameters = main.playbackParameters
                 if (!stillOn(from, to, nextIndex) || sleepAtEnd() || !outgoing.isPlaying ||
                     main.currentPosition >= window.end - 300) return@launch
+                // Never replace an audible source with a late, unsynchronised
+                // copy. If the network fell behind, let the original finish.
+                if (!readyForHandoff(main.currentPosition, outgoing.currentPosition,
+                        outgoing.totalBufferedDuration, window.end)) return@launch
                 mixing = true
                 activeTarget = to
                 handingOff = true
                 transitioning = true
-                for (step in 1..3) {
-                    val frac = step / 3f
+                for (step in 1..8) {
+                    if (!outgoing.isPlaying || outgoing.playerError != null) return@launch
+                    val frac = easeIn(step / 8f)
                     outgoing.volume = outGain * frac
                     main.volume = outGain * (1f - frac)
-                    if (step < 3) delay(12L)
+                    if (step < 8) delay(6L)
                 }
                 if (!stillOn(from, to, nextIndex) || sleepAtEnd()) return@launch
                 val outBase = outgoing.currentPosition.coerceIn(window.start, window.end - 250L)
+                val timing = window.mixPlan
+                val master = main.playbackParameters
+                var nextAdjustment = 0L
+                var lastRatio = 1f
+                fun setRate(ratio: Float) {
+                    if (abs(ratio - lastRatio) < .001f) return
+                    outgoing.playbackParameters = PlaybackParameters(master.speed * ratio, master.pitch)
+                    lastRatio = ratio
+                }
+                if (timing != null) setRate(slewDjRate(lastRatio, timing.speed))
                 val fadeStart = SystemClock.elapsedRealtime()
                 val fadeSpan = (window.end - outBase).coerceAtLeast(300L)
                 val inSpan = (window.incomingEnd - window.incomingStart).coerceAtLeast(300L)
@@ -255,12 +274,14 @@ internal class Crossfade(
                 var inDone = false
                 var inStartedAt: Long? = null
                 var inGain = 1f
+                var lastProgress = 0f
                 while (isActive && main.currentMediaItem == to && main.playWhenReady) {
                     if (main.playerError != null) break
                     val elapsed = ((SystemClock.elapsedRealtime() - fadeStart) * main.playbackParameters.speed).toLong().coerceAtLeast(0L)
                     val outPos = if (outgoing.currentPosition >= outBase) outgoing.currentPosition - outBase else elapsed
+                    val sourceElapsed = if (timing != null) outPos else maxOf(outPos, elapsed)
                     val outPart = if (outDone || outgoing.playbackState == Player.STATE_ENDED || outgoing.playerError != null) 1f
-                    else (maxOf(outPos, elapsed).toFloat() / fadeSpan).coerceIn(0f, 1f)
+                    else (sourceElapsed.toFloat() / fadeSpan).coerceIn(0f, 1f)
                     if (!outDone && outPart >= 1f) {
                         outDone = true
                         outgoing.volume = 0f
@@ -273,13 +294,26 @@ internal class Crossfade(
                     }
                     val inPos = inStartedAt?.let { started ->
                         val inElapsed = ((SystemClock.elapsedRealtime() - started) * main.playbackParameters.speed).toLong().coerceAtLeast(0L)
-                        maxOf((main.currentPosition - window.incomingStart).coerceAtLeast(0L), inElapsed)
+                        val mediaMs = (main.currentPosition - window.incomingStart).coerceAtLeast(0L)
+                        if (window.dj) mediaMs else maxOf(mediaMs, inElapsed)
                     } ?: 0L
-                    val inPart = if (inDone) 1f else if (window.dj) djOverlap(inPos, elapsed, fadeSpan)
-                        else (inPos.toFloat() / inSpan).coerceIn(0f, 1f)
-                    val outVolume = if (outDone) 0f else outGain * if (window.dj) sqrt(easeOut(inPart)) else easeOut(outPart)
-                    val inVolume = inGain * if (window.dj) sqrt(easeIn(inPart)) else easeIn(inPart)
-                    val scale = crossfadeScale(outVolume, inVolume)
+                    if (timing != null && !outDone && main.isPlaying && inPos >= nextAdjustment && inPos > 200L) {
+                        val target = timing.rateAt(outgoing.currentPosition, main.currentPosition, outPart)
+                        setRate(slewDjRate(lastRatio, target))
+                        nextAdjustment = inPos + 600L
+                    }
+                    val inPart = when {
+                        inDone || outDone && window.dj -> 1f
+                        window.dj -> djProgress(inPos, (fadeSpan - sourceElapsed).coerceAtLeast(0),
+                            lastRatio, lastProgress, main.isPlaying)
+                        else -> (inPos.toFloat() / inSpan).coerceIn(0f, 1f)
+                    }
+                    lastProgress = inPart
+                    val phase = if (timing == null) inPart else inPart * inPart * (3f - 2f * inPart)
+                    val outVolume = if (outDone) 0f else outGain * if (window.dj) sqrt(easeOut(phase)) else easeOut(outPart)
+                    val inVolume = inGain * if (window.dj) sqrt(easeIn(phase)) else easeIn(inPart)
+                    val scale = if (timing == null) crossfadeScale(outVolume, inVolume)
+                        else timing.mixScale(outVolume, inVolume)
                     if (!outDone) outgoing.volume = outVolume * scale
                     main.volume = inVolume * scale
                     if (inPart >= 1f) inDone = true

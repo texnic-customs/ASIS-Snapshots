@@ -8,10 +8,14 @@ import kotlin.math.log10
 internal data class DjEdge(
     val profile: AudioProfile?, val trimMs: Long, val activeRatio: Float,
     val rmsDb: Float, val durationMs: Long,
+    val grid: DjGrid? = null, val peak: Float = 1f,
+    val audibleMs: Long = DJ_AUTO_SECONDS * 1000L,
 )
 
 // One frame spans 25 ms. Require sustained music rather than one click in the silence.
-internal fun measureDjEdge(rms: FloatArray, head: Boolean, durationMs: Long, profile: AudioProfile?): DjEdge? {
+internal fun measureDjEdge(rms: FloatArray, head: Boolean, durationMs: Long, profile: AudioProfile?,
+                           bass: FloatArray? = null, stepMs: Double = 25.0, peak: Float = 1f,
+                           partialFrameMs: Double = 0.0): DjEdge? {
     if (rms.size < 80) return null
     val threshold = maxOf(.0025f, (rms.maxOrNull() ?: 0f) * .024f)
     val span = rms.indices.firstOrNull { offset ->
@@ -21,14 +25,24 @@ internal fun measureDjEdge(rms: FloatArray, head: Boolean, durationMs: Long, pro
     } ?: return DjEdge(null, 0, 0f, -100f, durationMs)
     var active = 0
     var energy = 0.0
-    val size = minOf(rms.size - span, 600)
-    repeat(size) { i ->
+    // Do not extend through a long breakdown just because music returns later.
+    var size = 0
+    var quiet = 0
+    for (i in 0 until minOf(rms.size - span, DJ_AUTO_SECONDS * 40)) {
         val value = rms[if (head) span + i else rms.lastIndex - span - i]
-        if (value >= threshold) active++
+        if (value >= threshold) {
+            active++
+            size = i + 1
+            quiet = 0
+        } else if (++quiet >= 60) break
         energy += value * value
     }
-    return DjEdge(profile, ((span - 2) * 25L).coerceAtLeast(0L), active / 600f,
-        (10 * log10(maxOf(1e-10,energy/size))).toFloat(), durationMs)
+    val origin = if (head) 0.0 else durationMs - rms.size * stepMs - partialFrameMs
+    val grid = detectDjGrid(rms, bass, stepMs, origin)
+    val measured = if (grid == null) profile else profile?.copy(tempo=grid.bpm, pulse=grid.confidence.toFloat())
+    return DjEdge(measured, ((span - 2) * stepMs).toLong().coerceAtLeast(0L), active.toFloat() / size,
+        (10 * log10(maxOf(1e-10,energy/size))).toFloat(), durationMs, grid, peak,
+        (size * stepMs).toLong().coerceAtLeast(1000L))
 }
 
 private data class EdgeKey(val uid: String, val id: String, val edition: String, val head: Boolean)
@@ -50,7 +64,7 @@ internal fun MusicStore.scanDjEdge(uid: String, track: Track, uri: Uri, head: Bo
     if (uri.scheme != "file" && (uri.scheme != "https" || offline)) return
     if (synchronized(cache) { key in cache } || !decoders.tryAcquire()) return
     try {
-        val deadline = System.nanoTime() + 10_000_000_000L
+        val deadline = System.nanoTime() + 16_000_000_000L
         fun valid() = keep() && System.nanoTime() < deadline && profile.value?.uid == uid &&
             (uri.scheme == "file" || !offline)
         if (!valid()) return
@@ -94,7 +108,8 @@ internal fun djCues(base: FadeWindow, tail: DjEdge?, head: DjEdge?): FadeWindow?
     if (listOfNotNull(tail,head).any { it.activeRatio < .14f }) return null
     val end = tail?.let { it.durationMs - it.trimMs } ?: base.end
     val start = head?.trimMs ?: base.incomingStart
-    var span = minOf(base.end-base.start, end/3, ((head?.durationMs ?: 180_000L)-start)/3)
+    var span = minOf(base.end-base.start, end/3, ((head?.durationMs ?: 180_000L)-start)/3,
+        tail?.audibleMs ?: Long.MAX_VALUE, head?.audibleMs ?: Long.MAX_VALUE)
     if (listOfNotNull(tail,head).any { it.activeRatio < .6f }) span = minOf(span,5_000L)
     if (tail != null && head != null && abs(tail.rmsDb-head.rmsDb) > 10f) span = minOf(span,8_000L)
     if (span < 1_000L) return null

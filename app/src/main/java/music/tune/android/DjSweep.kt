@@ -16,6 +16,47 @@ internal class DjBus {
     @Volatile var incomingArmed = false
 }
 
+/** Half-beat echo and a fractional-delay slowdown on the outgoing deck only.
+ * By the final beat this deck is already very quiet. The delay grows smoothly
+ * to avoid discrete pitch changes, and nothing carries over into the new track. */
+internal class DjTail(rate: Int, private val channels: Int, beatMs: Double, spanMs: Long) {
+    private val echoFrames = (rate * beatMs / 2000).roundToInt().coerceIn(2,rate / 2)
+    private val ring = FloatArray((echoFrames+2) * channels)
+    private val rampFrames = minOf(4 * echoFrames * 2, (rate * spanMs / 6000L).toInt()).coerceAtLeast(1)
+    private val spanFrames = rate * spanMs / 1000f
+    private var frame = 0
+    private var remaining = 0f
+    private var echo = 0f
+    private var delay = 0
+    private var frac = 0f
+
+    fun tune(phase: Float) {
+        remaining = (1f - phase) * spanFrames
+        val x = ((phase - .64f) / .30f).coerceIn(0f,1f)
+        echo = .12f * x * x * (3f - 2f * x)
+    }
+
+    fun sample(channel: Int, input: Float): Float {
+        if (channel == 0) {
+            val x = (1f - remaining / rampFrames).coerceIn(0f,1f)
+            // Integral of a 0..4% linear decrease in speed.
+            val back = .02f * x * x * rampFrames
+            delay = back.toInt()
+            frac = back - delay
+            remaining -= 1f
+        }
+        val index = frame * channels + channel
+        ring[index] = input
+        val hi = (index - delay * channels).let { if (it < 0) it + ring.size else it }
+        val lo = if (hi < channels) hi + ring.size - channels else hi - channels
+        val dry = ring[hi] + (ring[lo] - ring[hi]) * frac
+        val past = (index - echoFrames * channels).let { if (it < 0) it + ring.size else it }
+        val value = dry + (ring[past] - dry) * echo
+        if (channel == channels - 1 && ++frame == echoFrames + 2) frame = 0
+        return value
+    }
+}
+
 /** State is kept separately for each channel. Only the fading portion is wet. */
 internal class DjSweep(private val rate: Int, channels: Int, private val incoming: Boolean) {
     private val low = FloatArray(channels)
@@ -56,6 +97,7 @@ internal class DjTransitionProcessor(
     private val clockUs: () -> Long,
 ) : BaseAudioProcessor() {
     private var filter: DjSweep? = null
+    private var tail: DjTail? = null
     private var last: FadeWindow? = null
     private var positionUs = -1L
     private var hint = -1L
@@ -70,6 +112,7 @@ internal class DjTransitionProcessor(
         hint = -1L
         last = null
         filter = null
+        tail = null
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -80,6 +123,7 @@ internal class DjTransitionProcessor(
         // intro's time range while the outgoing copy is being prepared.
         if (window == null || incoming && !bus.incomingArmed) {
             last = null
+            tail = null
             output.put(inputBuffer).flip()
             return
         }
@@ -87,6 +131,9 @@ internal class DjTransitionProcessor(
         val channels = inputAudioFormat.channelCount
         if (last !== window) {
             filter = DjSweep(rate, channels, incoming)
+            tail = window.mixPlan?.takeIf { !incoming && it.tailEffect }?.let {
+                DjTail(rate,channels,it.sourceBeat,window.end-window.start)
+            }
             last = window
             positionUs = -1
             hint = -1
@@ -110,12 +157,19 @@ internal class DjTransitionProcessor(
         while (frame < frames) {
             val time = first + frame * 1_000_000L / rate
             val count = minOf(32, frames - frame)
-            dsp.tune((time - start).toFloat() / (end - start))
+            val phase = (time - start).toFloat() / (end - start)
+            dsp.tune(phase)
+            val exit = tail
+            exit?.tune(phase)
             repeat(count) {
                 for (ch in 0 until channels) {
                     val x = inputBuffer.short
-                    output.putShort(if (time < start || time >= end) x else
-                        dsp.sample(ch, x.toFloat()).roundToInt().coerceIn(-32768,32767).toShort())
+                    if (time < start || time >= end) output.putShort(x)
+                    else {
+                        val filtered = dsp.sample(ch, x.toFloat())
+                        val result = exit?.sample(ch, filtered) ?: filtered
+                        output.putShort(result.roundToInt().coerceIn(-32768,32767).toShort())
+                    }
                 }
             }
             frame += count

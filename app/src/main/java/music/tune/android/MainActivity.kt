@@ -5691,7 +5691,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
             })
             add(settingsGroupView("Воспроизведение",
-                "С DJ режим «Авто» сводит до 15 секунд с учётом звучания. Без DJ используются точки перехода Яндекса или 4 секунды для песен без разметки.") {
+                "С DJ режим «Авто» подбирает переход до 40 секунд по ритму и вокалу. Без DJ используются точки перехода Яндекса или 4 секунды для песен без разметки.") {
                 val stored = prefs.getInt("crossfade", -1)
                 settingsPicker("Плавный переход", stored.takeIf { value -> transitionOptions.any { it.first == value } } ?: -1,
                     transitionOptions) { prefs.edit().putInt("crossfade", it).apply(); settings(loadAi = false, force = true) }

@@ -2,13 +2,13 @@
   <a href="docs/asis.svg"><img src="docs/asis.png" width="116" alt="Знак ASIS"></a>
   <h1>ASIS</h1>
   <p><strong>Своя версия музыки. Одна очередь для любимых треков и личных записей.</strong></p>
-  <p>1.1.14 &nbsp;·&nbsp; Телефон 129 · Часы 129 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Galaxy Watch &nbsp;·&nbsp; Media3</p>
+  <p>1.1.15 &nbsp;·&nbsp; Телефон 130 · Часы 130 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Galaxy Watch &nbsp;·&nbsp; Media3</p>
   <p><a href="https://github.com/texnic-customs/ASIS">Канал обновлений</a> &nbsp;·&nbsp; <a href="https://github.com/texnic-customs/ASIS/blob/main/docs/guide.pdf">Руководство</a> &nbsp;·&nbsp; <a href="PRIVACY.md">Приватность</a> &nbsp;·&nbsp; <a href="LICENSE">GPLv3</a></p>
 </div>
 
-Сборка 129 включает два APK. Установите `ASIS-1.1.14.apk` на телефон и `ASIS-Watch-1.1.14.apk` на часы. Начиная с 1.1.9 часы могут получать опубликованные обновления с GitHub самостоятельно. [Установка, вход и проверка Galaxy Watch](watch/README.md).
+Сборка 130 включает два APK. Установите `ASIS-1.1.15.apk` на телефон и `ASIS-Watch-1.1.15.apk` на часы. Начиная с 1.1.9 часы могут получать опубликованные обновления с GitHub самостоятельно. [Установка, вход и проверка Galaxy Watch](watch/README.md).
 
-В 1.1.14 «Умный DJ» в режиме «Авто» сводит до 15 секунд концовки с началом следующей песни. «Умная волна» настраивается отдельно. Спектр синхронизирован с воспроизведением. В настройках телефона и часов появился раздел «Что нового».
+В 1.1.15 «Умный DJ» сопоставляет положение ударов в концовке и вступлении. На телефоне включите «Плавный переход → Авто» для сведения до 40 секунд. При включённом чистом звуке эффекты отключены. Параметры скорости следующего трека сохраняются.
 
 Если у Яндекса нет синхронных строк, плеер по умолчанию проверяет LRCLIB по названию трека и исполнителям. При необходимости отключите автопоиск отдельно на каждом устройстве.
 
@@ -47,9 +47,9 @@
 
 ASIS объединяет «Мою волну» Яндекс Музыки, личные аудиофайлы и альтернативные версии треков. Это неофициальный Android-клиент на основе Tune. Он работает самостоятельно, без изменения официального приложения, отдельного патчера или домашнего сервера.
 
-[Android и Galaxy Watch, сборка 129](https://github.com/texnic-customs/ASIS-Snapshots/tree/v1.1.14)
+[Android и Galaxy Watch, сборка 130](https://github.com/texnic-customs/ASIS-Snapshots/tree/v1.1.15)
 
-Снимок соответствует [выпуску для Android и часов](https://github.com/texnic-customs/ASIS/releases/tag/v1.1.14). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
+Снимок соответствует [выпуску для Android и часов](https://github.com/texnic-customs/ASIS/releases/tag/v1.1.15). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
 
 <p align="center">
   <a href="https://github.com/texnic-customs/ASIS#screenshots"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/home.jpg" width="32%" alt="Моя волна на Samsung Galaxy S23 Ultra"></a>

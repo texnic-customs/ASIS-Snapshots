@@ -241,9 +241,11 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int) {
     private var vocalSq = 0f
     private var zcrCount = 0
     private val frames = ArrayList<FrameStat>(1800)
+    private var peak = 0f
 
     fun pushSample(sample: Float) {
         if (frames.size >= MAX_FRAMES) return
+        peak = maxOf(peak, abs(sample))
         chAccum += sample
         chIdx++
         if (chIdx < chCount) return
@@ -320,7 +322,9 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int) {
     val hasMinimum: Boolean get() = frames.size >= MIN_FINALIZE_FRAMES
 
     fun edge(head: Boolean, durationMs: Long) =
-        measureDjEdge(FloatArray(frames.size) { frames[it].rms }, head, durationMs, finalizeProfile())
+        measureDjEdge(FloatArray(frames.size) { frames[it].rms }, head, durationMs, finalizeProfile(),
+            FloatArray(frames.size) { frames[it].bassRms }, 1000.0 * frameSamples / rate, peak,
+            1000.0 * curCount / rate)
 
     private fun finalizeTimbre(): FloatArray? {
         if (timbreBlocks < 8) return null
@@ -442,7 +446,7 @@ internal class AudioProfileStore(
     private val file = File(context.filesDir, "audio-profiles.json")
     private val lock = Any()
     private var loaded = false
-    private val profiles = mutableMapOf<String, AudioProfile>()
+    private val profiles = java.util.concurrent.ConcurrentHashMap<String, AudioProfile>()
     private val failed = mutableSetOf<String>()
     private val busy = AtomicBoolean(false)
 
@@ -458,6 +462,9 @@ internal class AudioProfileStore(
             }
         }
     }
+
+    // The render thread must never parse a profile file or wait for a disk write.
+    fun inMemory(trackId: String) = profiles.containsKey(trackId)
 
     fun get(trackId: String): AudioProfile? {
         val cached = synchronized(lock) {
@@ -481,7 +488,7 @@ internal class AudioProfileStore(
         if (ids.isEmpty() || busy.get()) return
         val need = synchronized(lock) {
             ensureLoadedLocked()
-            ids.filter { it !in profiles && it !in failed && catalogProfile(it) == null }.take(4)
+            ids.filter { !profiles.containsKey(it) && it !in failed && catalogProfile(it) == null }.take(4)
         }
         if (need.isEmpty() || !busy.compareAndSet(false, true)) return
         scope.launch(Dispatchers.IO) {
@@ -520,7 +527,7 @@ internal class AudioProfileStore(
             val mime = format.getString(MediaFormat.KEY_MIME) ?: return null
             val durationMs = if (format.containsKey(MediaFormat.KEY_DURATION))
                 (format.getLong(MediaFormat.KEY_DURATION)/1000L).takeIf { it > 0L } ?: knownMs else knownMs
-            val startMs = if (head == false) (durationMs - 22_000L).coerceAtLeast(0L) else 0L
+            val startMs = if (head == false) (durationMs - DJ_SCAN_SECONDS * 1000L).coerceAtLeast(0L) else 0L
             if (head != null && (!keep() || durationMs <= 0L)) return null
             if (startMs > 0L) {
                 extractor.seekTo(startMs * 1000, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
@@ -537,7 +544,7 @@ internal class AudioProfileStore(
             var inputDone = false
             var outputDone = false
             var pushedSamples = 0L
-            val seconds = if (head == null) 60L else if (head) 22L else 25L
+            val seconds = if (head == null) 60L else if (head) DJ_SCAN_SECONDS else DJ_SCAN_SECONDS + 3L
             var maxSamples = rate.toLong() * channels.coerceAtLeast(1) * seconds
 
             while (!outputDone && pushedSamples < maxSamples && keep()) {
@@ -612,9 +619,15 @@ internal class AudioProfileProcessor(
         val current = analyzer ?: return
         if (saved) return
         if (current.ready || (force && current.hasMinimum)) {
-            val profile = current.finalizeProfile() ?: return
+            // Detach the completed analyzer before dispatching it. Spectral
+            // statistics and persistence can take longer than an audio buffer.
             saved = true
-            scope.launch(Dispatchers.IO) { optional { store.put(id, profile) } }
+            analyzer = null
+            scope.launch(Dispatchers.IO) {
+                optional {
+                    if (store.get(id) == null) current.finalizeProfile()?.let { store.put(id, it) }
+                }
+            }
         }
     }
 
@@ -623,7 +636,7 @@ internal class AudioProfileProcessor(
             flushAnalyzer(force = true)
             val id = currentTrackId()
             activeId = id
-            saved = id != null && store.get(id) != null
+            saved = id != null && store.inMemory(id)
             analyzer = if (id != null && !saved && inputAudioFormat.channelCount > 0 && inputAudioFormat.sampleRate > 0) {
                 StreamingAudioAnalyzer(inputAudioFormat.channelCount, inputAudioFormat.sampleRate)
             } else null
@@ -644,7 +657,7 @@ internal class AudioProfileProcessor(
             if (cur != activeId) {
                 flushAnalyzer(force = true)
                 activeId = cur
-                saved = cur != null && store.get(cur) != null
+                saved = cur != null && store.inMemory(cur)
                 analyzer = if (cur != null && !saved && inputAudioFormat.channelCount > 0 && inputAudioFormat.sampleRate > 0) {
                     StreamingAudioAnalyzer(inputAudioFormat.channelCount, inputAudioFormat.sampleRate)
                 } else null
