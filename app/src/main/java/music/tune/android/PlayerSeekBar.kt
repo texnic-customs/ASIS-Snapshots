@@ -15,7 +15,9 @@ import android.view.View
 import android.view.animation.DecelerateInterpolator
 import android.widget.SeekBar
 import androidx.core.graphics.ColorUtils
+import androidx.media3.common.Player
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
@@ -32,7 +34,9 @@ internal enum class TrackScale(val id: String, val title: String, val animated: 
     }
 }
 
-internal val trackScaleOptions = TrackScale.entries.map { it.id to it.title }
+internal val trackScaleOptions = TrackScale.entries
+    .filterNot { BuildConfig.IS_WATCH && it == TrackScale.EQUALIZER }
+    .map { it.id to it.title }
 
 /** Smoothly taper ornaments at both ends of the played interval. */
 internal fun scaleEnvelope(x: Float, distance: Float, ramp: Float): Float {
@@ -48,7 +52,7 @@ internal fun seekCenter(width: Int, inset: Int, tick: Int, limit: Int, rtl: Bool
     return edge + (width - 2 * edge) * (if (rtl) 1f - fraction else fraction)
 }
 
-/** All decorations stay on the played side and never sample audio. */
+/** All decorations stay on the played side. Only the equalizer uses live PCM levels. */
 private class PositionWave(private val host: View) :
     View.OnAttachStateChangeListener {
     private val unit = host.resources.displayMetrics.density
@@ -66,6 +70,19 @@ private class PositionWave(private val host: View) :
         strokeJoin = Paint.Join.ROUND
     }
     private val bars = FloatArray(MAX_BARS * 4)
+    private val spectrumToken = Any()
+    private val measured = FloatArray(SpectrumCapture.BANDS)
+    private val levels = FloatArray(SpectrumCapture.BANDS)
+    private var spectrumPlayer: Player? = null
+    private val spectrumListener = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) {
+            if (events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION) || events.contains(Player.EVENT_POSITION_DISCONTINUITY)) {
+                levels.fill(0f)
+            }
+            if (!player.isPlaying) hold()
+            host.invalidate()
+        }
+    }
     private var phaseMs = 0L
     private var lastTime = 0L
     private var posted = false
@@ -93,8 +110,18 @@ private class PositionWave(private val host: View) :
 
     private fun readStyle() {
         scale = TrackScale.from(preferences?.getString(STYLE, null))
+        if (BuildConfig.IS_WATCH && scale == TrackScale.EQUALIZER) scale = TrackScale.CLASSIC
+        if (scale != TrackScale.EQUALIZER) unbindSpectrum()
         if (!scale.animated) hold()
         host.invalidate()
+    }
+
+    private fun unbindSpectrum() {
+        if (spectrumPlayer == null) return
+        spectrumPlayer?.removeListener(spectrumListener)
+        spectrumPlayer = null
+        PlayedSpectrum.release(spectrumToken)
+        levels.fill(0f)
     }
 
     override fun onViewAttachedToWindow(v: View) {
@@ -104,10 +131,12 @@ private class PositionWave(private val host: View) :
 
     override fun onViewDetachedFromWindow(v: View) {
         preferences?.unregisterOnSharedPreferenceChangeListener(styleListener)
+        unbindSpectrum()
         hold()
     }
 
     private fun hold() {
+        if (spectrumPlayer != null) PlayedSpectrum.release(spectrumToken)
         lastTime = 0L
         if (posted) {
             host.removeCallbacks(tick)
@@ -116,13 +145,37 @@ private class PositionWave(private val host: View) :
     }
 
     private fun advance() {
-        val delayMs = motion.progressDelayMs
+        var delayMs = motion.progressDelayMs
         if (!playing || covered || delayMs == 0L || !host.isShown || host.windowVisibility != View.VISIBLE ||
             host.display?.state != Display.STATE_ON || !host.getLocalVisibleRect(bounds)) {
             hold()
             return
         }
         val now = SystemClock.uptimeMillis()
+        if (scale == TrackScale.EQUALIZER) {
+            // The settings preview follows actual playback too, including pause/resume.
+            val player = (host.context as? MainActivity)?.controller
+            if (spectrumPlayer !== player) {
+                unbindSpectrum()
+                spectrumPlayer = player
+                player?.addListener(spectrumListener)
+            }
+            if (player == null || !player.isPlaying) {
+                hold()
+                return
+            }
+            val saving = !motion.enabled
+            if (saving) delayMs = 92L
+            val capture = PlayedSpectrum.request(spectrumToken, saving)
+            val elapsed = if (lastTime == 0L) 40L else (now - lastTime).coerceIn(0L, 120L)
+            val decay = exp(-elapsed / 85f)
+            val positionMs = AudioClockSink.audibleOutputMs(now) ?: player.currentPosition
+            if (!capture.read(positionMs, measured)) measured.fill(0f)
+            for (i in levels.indices) {
+                val value = measured[i]
+                levels[i] = if (value >= levels[i]) value else value + (levels[i] - value) * decay
+            }
+        }
         if (lastTime != 0L) phaseMs += (now - lastTime).coerceIn(0L, 80L)
         lastTime = now
         // Never queue multiple ticks when the player also sends progress events.
@@ -148,7 +201,7 @@ private class PositionWave(private val host: View) :
         canvas.scale(direction, 1f)
         canvas.clipRect(-stroke * .5f, -center, distance, center)
         val effect = if (visible) scale else TrackScale.CLASSIC
-        if (effect == TrackScale.EQUALIZER) drawBars(canvas, width, distance, accent, center)
+        if (effect == TrackScale.EQUALIZER) drawBars(canvas, distance, accent, center)
         brush.strokeWidth = stroke
         brush.color = accent
         when (effect) {
@@ -252,29 +305,25 @@ private class PositionWave(private val host: View) :
         canvas.drawPath(path, brush)
     }
 
-    private fun drawBars(canvas: Canvas, width: Float, distance: Float, accent: Int, center: Float) {
-        brush.strokeWidth = unit * 1.7f
-        val low = unit * 1.55f
-        val high = minOf(center - brush.strokeWidth * .5f - .5f, unit * 9.2f)
-        if (high <= low) return
-        val count = (width / (unit * 4f)).roundToInt().coerceIn(1, MAX_BARS)
-        val step = width / count
-        val slow = (phaseMs / 9L).toInt()
-        val fast = (phaseMs / 4L).toInt()
+    private fun drawBars(canvas: Canvas, distance: Float, accent: Int, center: Float) {
+        brush.strokeWidth = unit * 2.1f
+        val high = minOf(center - brush.strokeWidth * .5f - .5f, unit * 11.5f)
+        val available = distance - unit * 5f
+        if (high <= 0f || available < unit * 2f) return
+        // Spread the whole spectrum over the played interval, even near the start.
+        val count = (available / (unit * 4.2f)).roundToInt().coerceIn(1, MAX_BARS)
+        val step = available / count
         var size = 0
         for (i in 0 until count) {
             val x = (i + .5f) * step
-            if (x >= distance) break
-            val level = (.6f * shape[i] + .4f * pulse(fast + 79 * i)) * (.55f + .45f * pulse(slow - 13 * i))
-            val edge = minOf(1f, (i + 1) / 4f, (count - i) / 4f)
-            val thumb = (((distance - x) / unit - 2f) / 7f).coerceIn(0f, 1f)
-            val half = low + (high - low) * (.1f + .9f * level) * edge * thumb
+            val half = high * spectrumBar(levels, i, count)
+            if (half <= .65f * unit) continue
             bars[size++] = x
             bars[size++] = -half
             bars[size++] = x
             bars[size++] = half
         }
-        brush.color = ColorUtils.setAlphaComponent(accent, 96)
+        brush.color = ColorUtils.setAlphaComponent(accent, 196)
         if (size > 0) canvas.drawLines(bars, 0, size, brush)
     }
 
@@ -283,7 +332,6 @@ private class PositionWave(private val host: View) :
         const val MAX_BARS = 180
         val cycle = FloatArray(256) { (.5 + .5 * sin(it * Math.PI / 128)).toFloat() }
         fun pulse(phase: Int) = cycle[phase and 255]
-        val shape = FloatArray(MAX_BARS) { i -> .19f + .81f * pulse(i * 95 + (71 * pulse(i * 31 + 34)).toInt()) }
     }
 }
 

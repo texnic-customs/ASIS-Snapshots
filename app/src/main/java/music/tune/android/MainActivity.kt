@@ -409,7 +409,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         // Drop the incoming extras, including styled spans or attachments, after extraction.
         setIntent(Intent(this, MainActivity::class.java))
         if (intent.action == Intent.ACTION_SEND && text != null) {
-            SHARED_LINK.find(text)?.value?.takeIf { it.length <= 2048 }?.let {
+            (AsisLinks.extract(text) ?: SHARED_LINK.find(text)?.value)?.takeIf { it.length <= 2048 }?.let {
                 pendingLink = Uri.parse(it)
                 applyPendingLink()
                 return
@@ -1057,6 +1057,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun openLink(uri: Uri) {
+        if (uri.scheme == "asis" || uri.host == AsisLinks.HOST) {
+            val link = AsisLinks.canonical(uri.toString())
+            if (link == null) toast("Не удалось распознать ссылку ASIS")
+            else openLink(Uri.parse(link))
+            return
+        }
         val segments = uri.pathSegments.toMutableList()
         when (uri.scheme) {
             "tune", "yandexmusic", "music-application" -> {
@@ -1719,7 +1725,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             syncActions()
             val value = editable.toString()
             val query = value.trim()
-            val link = SHARED_LINK.find(query)?.value ?: TUNE_LINK.find(query)?.value
+            val link = AsisLinks.extract(query) ?: SHARED_LINK.find(query)?.value ?: TUNE_LINK.find(query)?.value
             if (link != null) {
                 searchDraft = ""
                 searchText = ""
@@ -1934,7 +1940,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
         }) {
             val uri = Uri.parse(query)
-            if (uri.scheme in setOf("https", "tune", "music-application", "yandexmusic") && !append) {
+            if (uri.scheme in setOf("https", "asis", "tune", "music-application", "yandexmusic") && !append) {
                 rows(listOf(shortcut(Symbol.LINK, query) { openLink(uri) }))
                 return@action
             }
@@ -5457,7 +5463,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     internal fun shareTrack(track: Track) {
-        val link = track.publicLink()
+        val link = AsisLinks.share(track)
         if (link != null) return share(link)
         val caption = track.shareCaption()
         if (caption.isBlank()) return toast("У трека нет публичной ссылки или названия")

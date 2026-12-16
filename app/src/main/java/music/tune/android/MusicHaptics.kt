@@ -17,6 +17,7 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
@@ -117,10 +118,8 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
 
     private val fftRing = FloatArray(FFT_SIZE)
     private var fftRingPos = 0
-    private val hannWindow = FloatArray(FFT_SIZE)
-    private val bitRev = IntArray(FFT_SIZE)
-    private val cosTable = FloatArray(FFT_HALF)
-    private val sinTable = FloatArray(FFT_HALF)
+    private val hannWindow = PcmFft.hannWindow
+    private val bitRev = PcmFft.bitRev
     private val fftRe = FloatArray(FFT_SIZE)
     private val fftIm = FloatArray(FFT_SIZE)
 
@@ -207,21 +206,6 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
     private val peakRefDecay = exp(-1f / (HOP_RATE_HZ * 2.6f))
 
     init {
-        for (i in 0 until FFT_SIZE) {
-            hannWindow[i] = (0.5 * (1.0 - cos(2.0 * PI * i / FFT_SIZE))).toFloat()
-            var r = 0
-            var x = i
-            for (b in 0 until FFT_LOG2) {
-                r = (r shl 1) or (x and 1)
-                x = x ushr 1
-            }
-            bitRev[i] = r
-        }
-        for (k in 0 until FFT_HALF) {
-            val angle = -2.0 * PI * k / FFT_SIZE
-            cosTable[k] = cos(angle).toFloat()
-            sinTable[k] = sin(angle).toFloat()
-        }
         val binHz = rateFloat / FFT_SIZE
         for (b in 0 until NUM_BANDS) {
             val lo = (BAND_EDGES[b] / binHz).roundToInt().coerceIn(1, FFT_HALF - 1)
@@ -344,33 +328,7 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
             fftRe[rev] = fftRing[srcIdx] * hannWindow[i]
             fftIm[rev] = 0f
         }
-        var size = 2
-        while (size <= FFT_SIZE) {
-            val half = size ushr 1
-            val step = FFT_SIZE / size
-            var start = 0
-            while (start < FFT_SIZE) {
-                for (k in 0 until half) {
-                    val twIdx = k * step
-                    val wr = cosTable[twIdx]
-                    val wi = sinTable[twIdx]
-                    val idx1 = start + k
-                    val idx2 = idx1 + half
-                    val ur = fftRe[idx1]
-                    val ui = fftIm[idx1]
-                    val vr = fftRe[idx2]
-                    val vi = fftIm[idx2]
-                    val tr = wr * vr - wi * vi
-                    val ti = wr * vi + wi * vr
-                    fftRe[idx1] = ur + tr
-                    fftIm[idx1] = ui + ti
-                    fftRe[idx2] = ur - tr
-                    fftIm[idx2] = ui - ti
-                }
-                start += size
-            }
-            size = size shl 1
-        }
+        PcmFft.transform(fftRe, fftIm)
     }
 
     private fun processHop(
@@ -861,10 +819,9 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
         const val HOP_RATE_HZ = 100
         const val TEXTURE_EMIT_HOPS = 2
         const val H_WIN = 13
-        const val FFT_SIZE = 1024
+        const val FFT_SIZE = PcmFft.SIZE
         const val FFT_MASK = FFT_SIZE - 1
         const val FFT_HALF = FFT_SIZE / 2
-        const val FFT_LOG2 = 10
         const val ONSET_HISTORY_LEN = 300
         const val MIN_TEMPO_HOPS = 120
         const val TEMPO_UPDATE_HOPS = 25
@@ -883,11 +840,27 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
 
 @OptIn(UnstableApi::class)
 internal class AudioClockSink(delegate: AudioSink) : ForwardingAudioSink(delegate) {
+    companion object {
+        @Volatile private var output: WeakReference<AudioClockSink>? = null
+
+        /** Same timeline as the PCM input stamps, including offsets at gapless transitions. */
+        fun audibleOutputMs(nowMs: Long): Long? {
+            val sink = output?.get() ?: return null
+            if (nowMs - sink.audibleUptimeMs !in 0L..250L) return null
+            val stamp = sink.audibleNowUs(nowMs)
+            return if (stamp >= 0L) stamp / 1000L else null
+        }
+    }
+
     @Volatile var lastInputPresentationUs: Long = C.TIME_UNSET
         private set
     @Volatile private var audiblePositionUs: Long = AudioSink.CURRENT_POSITION_NOT_SET
     @Volatile private var audibleUptimeMs: Long = 0L
     @Volatile private var playbackSpeed: Float = 1f
+
+    init {
+        if (!BuildConfig.IS_WATCH) output = WeakReference(this)
+    }
 
     override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
         if (presentationTimeUs != C.TIME_UNSET) {

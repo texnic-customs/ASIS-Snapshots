@@ -15,6 +15,37 @@ class TrackSharingTest {
 
     private val single = Track("140429031", "Гектор", listOf(Card(Kind.ARTIST, "11307507", "ICEGERGERT")),
         album = Card(Kind.ALBUM, "37161748", "Гектор"), duration = 82000)
+    @Test fun asisLinksPreserveTrackAndReleaseAndLeaveReportsCanonical() {
+        val url = "https://texnic-customs.github.io/asis/?track=140429031&album=37161748"
+        assertEquals(url, AsisLinks.share(single.copy(alternate = true)))
+        assertEquals(single.publicLink(), AsisLinks.canonical(url))
+        assertEquals(single.publicLink(), AsisLinks.extract("Послушай\n$url."))
+        assertEquals(single.publicLink(), AsisLinks.canonical("asis://track/140429031?album=37161748"))
+        val track = single.copy(album = null)
+        assertEquals(url.substringBefore('&'), AsisLinks.share(track))
+        assertEquals(track.publicLink(), AsisLinks.canonical("asis://track/140429031"))
+        assertEquals(track.publicLink(), AsisLinks.canonical(url.substringBefore('&')))
+        assertEquals(url.substringBefore('&'), AsisLinks.share(single.copy(album = single.album!!.copy(id = "900000011"))))
+        assertNull(AsisLinks.share(single.copy(uploaded = true)))
+        assertNull(AsisLinks.share(single.copy(id = "9123456789")))
+        assertNull(AsisLinks.share(single.copy(id = "content://private/test")))
+    }
+
+    @Test fun rejectUntrustedOrAmbiguousSharedLinks() {
+        val root = "https://texnic-customs.github.io/asis/?track="
+        for (link in listOf(
+            root + "001", root + "0", root + "33&album=1&album=2", root + "10&track=31",
+            root + "42&album=9000000000", root + "41&album=912345678", root + "1#x",
+            root + "11%26album=72", root + "12/", "asis://track/21?redirect=13",
+            "asis://track/9123456789", "asis://track/01", "asis://track/user", "asis://artist/123",
+            "https://texnic-customs.github.io.other.org/asis/?track=1",
+            "https://example.org/?next=" + root + "1"
+        )) {
+            assertNull(link, AsisLinks.canonical(link))
+            assertNull(link, AsisLinks.extract(link))
+        }
+    }
+
     @Test fun sharePreservesEditionEvenWithReplacement() {
         assertEquals("https://music.yandex.ru/album/37161748/track/140429031", single.copy(alternate = true).publicLink())
         assertEquals("https://music.yandex.ru/track/140429031",single.copy(album=null).publicLink())

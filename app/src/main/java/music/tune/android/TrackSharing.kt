@@ -6,11 +6,40 @@ import org.json.JSONObject
 
 private val publicNumber = Regex("[1-9][0-9]{0,9}")
 
+private fun String.isPublicAlbum() = matches(publicNumber) && toLong() <= 900_000_000L
+
 internal fun Track.publicLink(): String? {
     if (uploaded || !id.matches(publicNumber) || AlternateVersions.isSyntheticTrackId(id)) return null
-    val release = album?.id?.takeIf { it.matches(publicNumber) && !AlternateVersions.isSyntheticAlbumId(it) }
+    val release = album?.id?.takeIf { it.isPublicAlbum() }
     return if (release == null) "https://music.yandex.ru/track/$id"
         else "https://music.yandex.ru/album/$release/track/$id"
+}
+
+// Keep issue reports and catalogue URLs canonical. Only the share sheet uses App Links.
+internal object AsisLinks {
+    const val HOST = "texnic-customs.github.io"
+    private const val PREFIX = "https://$HOST/asis/?track="
+    private val web = Regex(Regex.escape(PREFIX) + """([1-9][0-9]{0,9})(?:&album=([1-9][0-9]{0,9}))?""")
+    private val native = Regex("""asis://track/([1-9][0-9]{0,9})(?:\?album=([1-9][0-9]{0,9}))?""")
+    private val shared = Regex("""(?<!\S)(?:https://texnic-customs\.github\.io/asis/|asis://track/)[^\s<>"»]+""")
+
+    fun share(track: Track): String? {
+        if (track.publicLink() == null) return null
+        val album = track.album?.id?.takeIf { it.isPublicAlbum() }
+        return PREFIX + track.id + (album?.let { "&album=$it" } ?: "")
+    }
+
+    fun canonical(url: String): String? {
+        val match = web.matchEntire(url) ?: native.matchEntire(url) ?: return null
+        val (track, album) = match.destructured
+        if (AlternateVersions.isSyntheticTrackId(track)) return null
+        if (album.isEmpty()) return "https://music.yandex.ru/track/$track"
+        if (!album.isPublicAlbum()) return null
+        return "https://music.yandex.ru/album/$album/track/$track"
+    }
+
+    fun extract(text: String): String? = shared.find(text)?.value
+        ?.trimEnd('.', ',', ')', '!', '…')?.let(::canonical)
 }
 
 // Only short, single-line metadata goes to the share sheet. A local recording can

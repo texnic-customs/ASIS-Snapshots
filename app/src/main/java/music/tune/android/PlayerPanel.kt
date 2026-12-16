@@ -934,6 +934,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             }
             lyricRows = lines.map { line ->
                 ui.text(line.text.ifEmpty { "♪" }, geometry.typeSize, Color.WHITE, bold = true).apply {
+                    typeface = ui.lyrics
                     if (line.words.isNotEmpty() || (plan != null && line.text.isNotEmpty())) {
                         setText(line.text, TextView.BufferType.SPANNABLE)
                     }
@@ -942,7 +943,6 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                     pivotX = 0f
                     scaleX = if (timedLyrics) .97f else 1f
                     scaleY = if (timedLyrics) .97f else 1f
-                    // Inherit the app's display font for both plain and timed lyrics.
                     hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
                     setLineSpacing(ui.dp(2).toFloat(), 1f)
                     setPadding(ui.dp(4), ui.dp(6), ui.dp(4), ui.dp(6))

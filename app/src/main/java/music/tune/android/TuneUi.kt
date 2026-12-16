@@ -48,6 +48,7 @@ internal val Palette = TuneColors(false)
 
 internal class TuneUi(val context: Context, val palette: TuneColors = Palette) {
     val display by lazy { context.resources.getFont(R.font.display) }
+    val lyrics by lazy { context.resources.getFont(R.font.lyrics) }
     val strong by lazy { context.resources.getFont(R.font.strong) }
     val regular by lazy { context.resources.getFont(R.font.text) }
     fun dp(value: Int): Int = (value * context.resources.displayMetrics.density + .5f).toInt()

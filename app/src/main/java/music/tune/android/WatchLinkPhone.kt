@@ -331,7 +331,7 @@ internal fun MainActivity.showWatchLink() {
             panel.section("ASIS Watch " + BuildConfig.VERSION_NAME)
             val download = ui.button("Установить APK на часы", true) {}
             panel.list.addView(download,ui.full())
-            val hint = panel.note("Сохраните APK из GitHub в «Загрузки». Затем выберите его в VRPlay и отправьте на часы. Не устанавливайте этот файл на телефон.")
+            val hint = panel.note("Сохраните APK из GitHub в «Загрузки». Затем выберите его в WearPlay и отправьте на часы. Устанавливайте этот файл только на часы.")
             val original = hint.text
             download.setOnClickListener {
                 if (!visible() || downloadJob?.isActive == true) return@setOnClickListener

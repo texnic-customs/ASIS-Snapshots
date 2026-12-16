@@ -24,15 +24,15 @@ def make(source,weight,name,stretch,slope):
   f['name'].setName(text,key,1,0,0)
  f['OS/2'].usWeightClass=weight
  table=f['glyf']
- if slope:
+ if slope or stretch != 1:
   glyphs=f.getGlyphSet()
   fixed={}
   for k in f.getGlyphOrder():
    pen=TTGlyphPen(None)
    r=DecomposingRecordingPen(glyphs)
    glyphs[k].draw(r)
-   t=TransformPen(pen,(stretch,0,slope,1,-29,0))
-   if k in ['period','periodcentered','hyphen','bullet']:
+   t=TransformPen(pen,(stretch,0,slope,1,-29 if slope else 0,0))
+   if slope and k in ['period','periodcentered','hyphen','bullet']:
     glyph=table[k]; glyph.recalcBounds(table)
     x,y=(glyph.xMin+glyph.xMax)/2,(glyph.yMin+glyph.yMax)/2
     a,b=(glyph.xMax-glyph.xMin)/2,(glyph.yMax-glyph.yMin)/2
@@ -55,14 +55,15 @@ def make(source,weight,name,stretch,slope):
    f['hmtx'][k]=round(stretch*width),getattr(g,'xMin',0)
   for tag in ['prep','fpgm','cvt ','gasp','STAT']:
    if tag in f: del f[tag]
-  f['post'].italicAngle=-5.0
-  f['hhea'].caretSlopeRun=92
+  f['post'].italicAngle=-5.0 if slope else 0
+  f['hhea'].caretSlopeRun=round(slope*1000)
   f['hhea'].caretSlopeRise=1000
  f.save(out/(name.lower()+'.ttf'))
  assert all(ord(c) in f.getBestCmap() for c in 'Моя волна АБВГДёйЖЛЮЯNEWLIGHTCHILD')
  shutil.copyfile(base/(source+'-OFL.txt'),notices/(source+'-OFL.txt'))
  print(name,(out/(name.lower()+'.ttf')).stat().st_size)
 make('Unbounded',800,'Display',.835,.092)
+make('Unbounded',800,'Lyrics',.835,0)
 make('Onest',720,'Strong',1,0)
 make('Onest',490,'Text',1,0)
 

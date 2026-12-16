@@ -16,8 +16,8 @@ android {
         minSdk = 26
         targetSdk = 35
         buildConfigField("boolean", "IS_WATCH", "false")
-        versionCode = 123
-        versionName = "1.1.9"
+        versionCode = 124
+        versionName = "1.1.10"
         for (field in listOf("ASIS_ADMIN_VERIFIER", "ASIS_HQ_VERIFIER")) {
             val verifier = providers.environmentVariable(field).orElse("").get()
             require(verifier.isEmpty() || verifier.matches(Regex("[a-f0-9]{32}:[a-f0-9]{64}")))

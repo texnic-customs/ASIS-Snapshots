@@ -128,6 +128,7 @@ internal class SoundProcessor(
         if (inputTimestampUs != null) {
             BeatClock.flush()
             LocalWordClock.flush()
+            if (!BuildConfig.IS_WATCH) PlayedSpectrum.flush()
         }
         val size = outputAudioFormat.channelCount.coerceAtLeast(0)
         frame = FloatArray(size)
@@ -184,6 +185,9 @@ internal class SoundProcessor(
         output.flip()
         val channels = outputAudioFormat.channelCount
         AudioMeter.sample(output, channels)
+        if (!BuildConfig.IS_WATCH && inputTimestampUs != null) {
+            PlayedSpectrum.sample(output, inputAudioFormat.sampleRate, channels, inputTimestampUs)
+        }
         val beatSink = onHapticBeat
         val textureSink = onHapticTexture
         val rate = inputAudioFormat.sampleRate
