@@ -34,6 +34,10 @@ internal fun privateLyrics(text: String): LyricsText {
 internal suspend fun MusicStore.importLyrics(track: Track, uri: Uri, inPlayer: Boolean) = withContext(Dispatchers.IO) {
     val uid = requireUser().uid
     val recording = files.lyricsRecording(uid, track.id, inPlayer)
+    savePrivateLyrics(track, uid, recording, readLyricDocument(uri))
+}
+
+internal suspend fun MusicStore.readLyricDocument(uri: Uri): String = withContext(Dispatchers.IO) {
     if (uri.scheme != "content") throw MusicError("Выберите файл на телефоне")
     val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { reader ->
         val content = StringBuilder()
@@ -46,8 +50,11 @@ internal suspend fun MusicStore.importLyrics(track: Track, uri: Uri, inPlayer: B
         }
         content.toString()
     } ?: throw MusicError("Не удалось прочитать текст")
-    savePrivateLyrics(track, uid, recording, text)
+    privateLyrics(text)
+    text
 }
+
+internal fun MusicStore.deleteLyricDocument(track: Track, uid: String) = ownFile(track, uid).delete()
 
 internal fun lyricDocument(text: String, key: String): String {
     val original = text.removePrefix("\ufeff").replace("\r\n","\n").replace('\r','\n')

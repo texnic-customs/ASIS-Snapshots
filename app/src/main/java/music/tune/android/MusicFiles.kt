@@ -123,6 +123,20 @@ internal class MusicFiles(private val store: MusicStore) {
     private fun local(uid: String, id: String) = existing(directory(uid), key(id, "local"))
     private fun downloaded(uid: String, id: String) = existing(directory(uid), key(id))
 
+    /** The upload action only resolves an explicitly imported local copy. No stream, cache or bundled fallback. */
+    fun personalUploadFile(uid: String, trackId: String): File {
+        if (store.requireUser().uid != uid) throw MusicError("Аккаунт сменился. Выберите трек заново")
+        return local(uid, trackId) ?: throw MusicError("Локальный файл больше не найден")
+    }
+
+    internal fun checkPersonalUploadFile(uid: String, file: File) {
+        if (store.requireUser().uid != uid || !file.isFile ||
+            file.canonicalFile.parentFile != accountFolder(uid).canonicalFile ||
+            file.canonicalFile.name != file.name || !file.name.matches(Regex("[0-9a-f]{64}[.]mp3"))) {
+            throw MusicError("Выберите сохранённый MP3 текущего аккаунта")
+        }
+    }
+
     private fun artwork(uid: String, cover: String) = File(accountFolder(uid), "covers/${digest(cover)}.jpg")
     private fun words(uid: String, trackId: String) = AtomicFile(File(accountFolder(uid), "lyrics/${digest(trackId)}.json"))
 
@@ -744,8 +758,9 @@ internal class MusicFiles(private val store: MusicStore) {
         _revision.value++
     }
 
-    suspend fun replace(track: Track, uri: Uri) {
+    suspend fun replace(track: Track, uri: Uri, expectedUid: String? = null) {
         val uid = store.requireUser().uid
+        if (expectedUid != null && expectedUid != uid) throw MusicError("Аккаунт сменился")
         withContext(Dispatchers.IO) {
             if (uri.scheme != "content") throw MusicError("Выберите файл на телефоне")
             install(directory(uid), key(track.id, "local")) { out ->
@@ -766,8 +781,8 @@ internal class MusicFiles(private val store: MusicStore) {
         _revision.value++
     }
 
-    suspend fun removeReplacement(track: Track) {
-        val uid = store.requireUser().uid
+    suspend fun removeReplacement(track: Track, forUid: String? = null) {
+        val uid = forUid ?: store.requireUser().uid
         withContext(Dispatchers.IO) {
             local(uid, track.id)?.let {
                 if (!it.delete()) throw MusicError("Не удалось удалить подмену")

@@ -15,6 +15,13 @@ $watchVersions = [regex]::Matches($watchGradle, $versionPattern)
 if ($watchVersions.Count -ne 1 -or $watchVersions[0].Groups[1].Value -cne $version) {
     throw "Expected watch/build.gradle.kts to declare versionName $version."
 }
+$codePattern = '(?m)^[ \t]*versionCode[ \t]*=[ \t]*([1-9]\d*)[ \t]*\r?$'
+$codes = [regex]::Matches($gradle, $codePattern)
+$watchCodes = [regex]::Matches($watchGradle, $codePattern)
+if ($codes.Count -ne 1 -or $watchCodes.Count -ne 1 -or $codes[0].Groups[1].Value -cne $watchCodes[0].Groups[1].Value) {
+    throw 'Expected the same single versionCode in app and watch.'
+}
+$buildCode = $codes[0].Groups[1].Value
 $releaseUrl = 'https://github.com/texnic-customs/ASIS/releases'
 $downloadUrl = "$releaseUrl/download/v$version"
 $downloads = @("$downloadUrl/ASIS-$version.apk", "$downloadUrl/ASIS-Watch-$version.apk",
@@ -75,6 +82,28 @@ function Test-AsisDocument([string]$Name, [string]$Text) {
     if ($visible -cnotmatch ('(?<![\d.])' + [regex]::Escape($version) + '(?!\d|\.\d)')) {
         throw "$Name does not mention ASIS $version."
     }
+    if ($Name -ceq 'CHANGELOG.md') {
+        # A previous release elsewhere in the history must not satisfy the current checks.
+        $entries = [regex]::Split($visible, '(?m)(?=^##[ \t]+\d+\.\d+\.\d+\b)')
+        if ($entries.Count -lt 2 -or $entries[1] -cnotmatch ('^##[ \t]+' + [regex]::Escape($version) + '\b')) {
+            throw "Expected ASIS $version at the top of CHANGELOG.md."
+        }
+        foreach ($target in (@("$releaseUrl/tag/v$version") + $snapshots)) {
+            if (!$entries[1].Contains("]($target)")) { throw "Missing latest CHANGELOG link to $target" }
+        }
+        $current = $entries[1]
+    } else {
+        $current = $visible
+        if (!$visible.Contains('https://asis-music.pages.dev/t/')) {
+            throw "Missing the current ASIS track URL in $Name."
+        }
+    }
+    if (!$current.Contains("Android и Galaxy Watch, сборка $buildCode]($snapshotUrl/v$version)")) {
+        throw "Expected the Android and Galaxy Watch source link for build $buildCode in $Name."
+    }
+    if ($Name -ceq 'PRIVACY.md' -and !$current.Contains("Телефон $buildCode · Galaxy Watch $buildCode · Windows x64 $version")) {
+        throw "Unexpected platform versions in $Name."
+    }
     $found = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $hasRelease = $false
     # Markdown inline destinations, reference definitions, HTML links/images and GitHub autolinks.
@@ -103,11 +132,13 @@ function Test-AsisDocument([string]$Name, [string]$Text) {
         if ($target -cnotin $allowed) { throw "Broken or unexpected link in $Name -> $url" }
         [void]$found.Add($target)
     }
-    if ($Name -ceq 'README.md') {
-        foreach ($target in ($media + 'PRIVACY.md' + 'CHANGELOG.md' + $downloads + $snapshots)) {
-            if (!$found.Contains($target)) { throw "Missing README link to $target" }
+    if ($Name -cne 'CHANGELOG.md') {
+        $required = $downloads + $snapshots
+        if ($Name -ceq 'README.md') { $required += $media + 'PRIVACY.md' + 'CHANGELOG.md' }
+        foreach ($target in $required) {
+            if (!$found.Contains($target)) { throw "Missing $Name link to $target" }
         }
-        if (!$hasRelease) { throw "README must link to $releaseUrl" }
+        if (!$hasRelease) { throw "$Name must link to $releaseUrl" }
     }
 }
 
@@ -146,4 +177,4 @@ foreach ($name in $files.Keys) {
         Test-AsisMedia $files[$name]
     }
 }
-Write-Host "ASIS $version | $($files.Count) public files | local page checks passed."
+Write-Host "ASIS $version | build $buildCode | $($files.Count) public files | local page checks passed."

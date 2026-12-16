@@ -81,8 +81,13 @@ internal class LocalArtistIndex {
         }
     }
 
-    fun assign(track: Track): Track {
+    fun assign(track: Track, selected: Card? = null): Track {
+        if (selected != null) {
+            require(selected.kind == Kind.ARTIST && selected.id.isNotBlank() && selected.title.isNotBlank())
+            include(track.copy(artists = listOf(selected), album = null))
+        }
         val artists = track.artists.map { card ->
+            if (selected != null) return@map selected
             val name = card.title.ifBlank { "Неизвестный исполнитель" }
             val id = resolve(name).ifBlank { reserve(800_000_000L, 100_000_000L, creditKey(name)) }
             card.copy(id = id, title = name)

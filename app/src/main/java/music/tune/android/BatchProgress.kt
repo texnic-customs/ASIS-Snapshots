@@ -10,6 +10,7 @@ import kotlinx.coroutines.launch
 
 /** Retain progress across screen changes without holding a reference to the Activity. */
 internal class BatchProgress : ViewModel() {
+    var pickerOwner: String? = null
     data class State(val count: Int, val total: Int, val summary: String? = null)
     val state = MutableStateFlow<State?>(null)
     private var job: Job? = null

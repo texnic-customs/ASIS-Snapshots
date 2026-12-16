@@ -36,6 +36,16 @@ internal fun lyricsQuery(track: Track): LyricsQuery? {
 internal fun geniusSearchUrl(track: Track): String? =
     lyricsQuery(track)?.let { "https://genius.com/search?q=" + encode(it.words) }
 
+// Explicit request from the import form only. Do not opt private tracks into automatic lookups.
+internal fun personalTextQuery(artist: String, title: String): LyricsQuery? {
+    val parts = listOf(artist.trim(), title.trim())
+    if (parts.any { s -> s.length !in 1..160 || s.any { it.isISOControl() || it == '/' || it == '\\' } ||
+            s.contains("://") || SearchAliases.privateQuery(s) }) return null
+    return LyricsQuery(parts[0], parts[1])
+}
+
+internal fun LyricsQuery.geniusPage() = "https://genius.com/search?q=" + encode(words)
+
 // Back off without sleeping in the player's lookup coroutine. Never retry
 // automatically, and keep a mirror's cooldown separate from lrclib.net.
 internal fun lrclibRetryAt(header: String?, now: Long): Long {
@@ -88,6 +98,16 @@ internal class ExternalLyrics(private val store: MusicStore) {
             if (!preferNetEase && netEase) add(fromNetEase)
         }
         return selectLyrics(sources, always)
+    }
+
+    fun personalDraft(query: LyricsQuery, duration: Long, uid: String): String? {
+        fun allowed() = !store.offline && store.profile.value?.uid == uid
+        val result = get(listOf("https://lrclib.net"), query.lrclibPath, allowed = ::allowed) as? JSONArray ?: return null
+        if (!allowed()) return null
+        val track = Track("", query.title, listOf(Card(Kind.ARTIST, "", query.artist)), duration = duration)
+        val lines = matchLrclib(track, result)
+        if (lines.isEmpty()) return null
+        return editableLyrics(LyricsText(lines, source = LyricsSource.LOCAL).toCache("local"))
     }
 
     fun searchByLine(query: String): List<LyricsHit> =

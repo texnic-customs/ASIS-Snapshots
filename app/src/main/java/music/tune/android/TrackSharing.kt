@@ -1,7 +1,13 @@
 package music.tune.android
 
+import java.util.Base64
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.json.JSONArray
 import org.json.JSONObject
 
 private val publicNumber = Regex("[1-9][0-9]{0,9}")
@@ -16,21 +22,97 @@ internal fun Track.publicLink(): String? {
 }
 
 // Keep issue reports and catalogue URLs canonical. Only the share sheet uses App Links.
-internal object AsisLinks {
-    const val HOST = "texnic-customs.github.io"
-    private const val PREFIX = "https://$HOST/asis/?track="
-    private val web = Regex(Regex.escape(PREFIX) + """([1-9][0-9]{0,9})(?:&album=([1-9][0-9]{0,9}))?""")
-    private val native = Regex("""asis://track/([1-9][0-9]{0,9})(?:\?album=([1-9][0-9]{0,9}))?""")
-    private val shared = Regex("""(?<!\S)(?:https://texnic-customs\.github\.io/asis/|asis://track/)[^\s<>"»]+""")
+internal val asisLinks = TrackLinks(BuildConfig.ASIS_PAGES_HOST)
 
-    fun share(track: Track): String? {
+private const val PREVIEW_LIMIT = 2048
+private val coverTemplate = Regex(
+    """(?:https://|//)?(?:music-avatars\.music\.yandex\.net|avatars(?:\.mds)?\.yandex\.net)/get-music-content/""" +
+    """([1-9][0-9]{0,11})/([A-Za-z0-9_-]{1,64}\.a\.([1-9][0-9]{0,8})-[0-9]{1,6})/m?(?:%%|([1-9][0-9]{1,3})x\4)"""
+)
+private val unsafeCaption = Regex(
+    """(?i)[<>\p{Cc}\p{Cf}\p{Cs}\u2028\u2029\ufffd\\]|://|www\.|(?:javascript|data|file|mailto|intent):|(?:^|\s)/(?=\S)|[a-z]:/"""
+)
+private val spaces = Regex("""\p{Zs}+""")
+
+private fun String.previewLabel(): String? {
+    if (length > 512 || unsafeCaption.containsMatchIn(this)) return null
+    return spaces.replace(trim(), " ").takeIf { it.length in 1..160 }
+}
+
+// Only an unmodified response from /tracks is eligible. A cached queue entry can
+// still contain a private title even after the corresponding override was reset.
+private fun JSONObject.previewCard(track: String, album: String): String? {
+    if (text("id") != track || opt("available") != true || text("trackSource").equals("UGC", ignoreCase = true) ||
+        text("type") !in setOf(null, "music", "track")) return null
+    val release = arr("albums").objects().singleOrNull { it.text("id") == album } ?: return null
+    if (release.text("type") == "podcast") return null
+    val image = release.text("coverUri") ?: text("coverUri") ?: return null
+    val (folder, stem, imageAlbum) = coverTemplate.matchEntire(image)?.destructured ?: return null
+    if (album != imageAlbum) return null
+    val title = (opt("title") as? String)?.previewLabel() ?: return null
+    val artists = arr("artists").items()
+    if (artists.isEmpty()) return null
+    val names = artists.map { artist ->
+        ((artist as? JSONObject)?.opt("name") as? String)?.previewLabel() ?: return null
+    }
+    val artist = names.joinToString(", ").previewLabel() ?: return null
+    val json = JSONArray().put(1).put(title).put(artist).put(folder).put(stem).toString()
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(json.toByteArray(Charsets.UTF_8))
+        .takeIf { it.length <= PREVIEW_LIMIT }
+}
+
+internal class TrackLinks(private val pagesHost: String) {
+    private val legacyHost = "texnic-customs.github.io"
+    private val legacy = "https://$legacyHost/asis/"
+    private val prefix = legacy + "?track="
+    private val short = pagesHost.takeIf { it.isNotEmpty() }?.let { "https://$it/t/" }
+    // The preview is opaque. Never decode it, show it in the player or derive a destination from it.
+    private val compact = short?.let { Regex(Regex.escape(it) +
+        """([1-9][0-9]{0,9})(?:/([1-9][0-9]{0,8})(?:\?m=[A-Za-z0-9_-]{1,$PREVIEW_LIMIT})?)?""") }
+    private val web = Regex(Regex.escape(prefix) + """([1-9][0-9]{0,9})(?:&album=([1-9][0-9]{0,9}))?""")
+    private val native = Regex("""asis://track/([1-9][0-9]{0,9})(?:\?album=([1-9][0-9]{0,9}))?""")
+    private val prefixes = listOfNotNull(legacy, short, "asis://track/").joinToString("|") { Regex.escape(it) }
+    private val shared = Regex("""(?<!\S)(?:$prefixes)[^\s<>"»]+""")
+
+    fun owns(host: String?) = host == legacyHost || (short != null && host == pagesHost)
+
+    fun share(track: Track, catalogue: JSONObject? = null): String? {
         if (track.publicLink() == null) return null
         val album = track.album?.id?.takeIf { it.isPublicAlbum() }
-        return PREFIX + track.id + (album?.let { "&album=$it" } ?: "")
+        if (short == null) return prefix + track.id + (album?.let { "&album=$it" } ?: "")
+        if (album == null) return short + track.id
+        val base = short + track.id + "/" + album
+        if (track.unavailable || track.originalAvailable == false || track.isPodcastEpisode) return base
+        val card = catalogue?.previewCard(track.id, album) ?: return base
+        return "$base?m=$card"
+    }
+
+    suspend fun verifiedShare(track: Track, store: MusicStore): String? {
+        val base = share(track) ?: return null
+        val album = track.album?.id?.takeIf { it.isPublicAlbum() } ?: return base
+        if (short == null || track.unavailable ||
+            track.originalAvailable == false || track.isPodcastEpisode || store.offline) return base
+        val uid = store.profile.value?.uid ?: return base
+        // The API is blocking. Bound the wait for the share sheet independently of its socket timeout.
+        val lookup = store.scope.async(Dispatchers.IO) {
+            runInterruptible {
+                optional {
+                    fun edited(kind: String, id: String) = store.overrides.read(uid, kind, id) != MetadataOverride()
+                    if (store.offline || store.profile.value?.uid != uid || store.files.hasReplacement(track) ||
+                        store.personal.hasBundled(track.id) || edited("track", track.id) ||
+                        edited("album", album) || track.artists.any { edited("artist", it.id) }) return@optional null
+                    val raw = store.api().rawTracks(listOf(track.id)).singleOrNull() ?: return@optional null
+                    share(track, raw)
+                }
+            }
+        }
+        val link = try { withTimeoutOrNull(1500L) { lookup.await() } } finally { lookup.cancel() }
+        if (store.profile.value?.uid != uid) return null
+        return link ?: base
     }
 
     fun canonical(url: String): String? {
-        val match = web.matchEntire(url) ?: native.matchEntire(url) ?: return null
+        val match = compact?.matchEntire(url) ?: web.matchEntire(url) ?: native.matchEntire(url) ?: return null
         val (track, album) = match.destructured
         if (AlternateVersions.isSyntheticTrackId(track)) return null
         if (album.isEmpty()) return "https://music.yandex.ru/track/$track"

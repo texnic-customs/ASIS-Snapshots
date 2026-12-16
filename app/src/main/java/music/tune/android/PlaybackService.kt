@@ -27,6 +27,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.ShuffleOrder
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.session.MediaSession
@@ -66,6 +67,8 @@ internal object QueueItems {
     const val DISLIKE = "tune.track.dislike"
     private const val TRACK = "tune.track"
     private const val CONTEXT = "tune.context"
+    private const val NEXT = "tune.next.token"
+    private val nextOrder = PlayNextOrder()
     private val trackCache = object : LinkedHashMap<String, Track>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Track>?) = size > 16
     }
@@ -73,8 +76,32 @@ internal object QueueItems {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PlayContext>?) = size > 16
     }
 
-    fun make(track: Track, source: PlayContext, uid: String? = null): MediaItem {
+    fun nextItem(track: Track) = make(track, PlayContext(name = "Очередь"), nextToken = UUID.randomUUID().toString())
+    fun nextToken(item: MediaItem?) = item?.mediaMetadata?.extras?.getString(NEXT)
+
+    fun nextInsertion(player: Player): Int =
+        nextOrder.insertionIndex(player.currentMediaItemIndex, player.mediaItemCount) { nextToken(player.getMediaItemAt(it)) }
+
+    fun nextSnapshot(index: Int, queue: List<MediaItem>): List<String?> {
+        val tokens = queue.map(::nextToken)
+        nextOrder.reconcile(index, tokens)
+        return tokens.map(nextOrder::stored)
+    }
+
+    // A manual insertion has its own playback context. At the end of a wave or
+    // album resume its source, without reporting the inserted song as a recommendation.
+    fun continuation(player: Player): PlayContext {
+        var index = player.currentMediaItemIndex
+        var item = player.currentMediaItem
+        while (item != null && index > 0 && nextToken(item) != null) {
+            item = player.getMediaItemAt(--index)
+        }
+        return context(item)
+    }
+
+    fun make(track: Track, source: PlayContext, uid: String? = null, nextToken: String? = null): MediaItem {
         val data = Bundle().apply {
+            if (nextToken != null) putString(NEXT, nextToken)
             putString(TRACK, track.stored().toString())
             putString(CONTEXT, JSONObject().put("kind", source.kind).put("name", source.name)
                 .put("item", source.item).put("wave", source.wave).put("color", source.color).toString())
@@ -236,6 +263,13 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         // Only controller Next commands count. Queue edits, remote sync,
         // switching stations and automatic crossfades also cause Media3 seeks.
         val controls = object : ForwardingPlayer(player) {
+            override fun addMediaItems(index: Int, mediaItems: List<MediaItem>) {
+                // Controller snapshots can lag during rapid taps and automatic transitions.
+                // Resolve the final position against the service's authoritative queue.
+                val at = if (QueueItems.nextToken(mediaItems.firstOrNull()) != null)
+                    QueueItems.nextInsertion(this) else index
+                super.addMediaItems(at, mediaItems)
+            }
             override fun getAvailableCommands(): Player.Commands {
                 val commands = super.getAvailableCommands()
                 if (albumSeed(manual = true) == null) return commands
@@ -469,7 +503,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         ): ListenableFuture<List<MediaItem>> {
             val uid = activeUser
             val items = if (uid == null || !inApp(controller)) emptyList() else mediaItems.mapNotNull { item ->
-                QueueItems.track(item)?.let { QueueItems.make(it, QueueItems.context(item), uid) }
+                QueueItems.track(item)?.let { QueueItems.make(it, QueueItems.context(item), uid, QueueItems.nextToken(item)) }
             }
             return Futures.immediateFuture(items)
         }
@@ -511,7 +545,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                     setSleep(minutes, args.getBoolean(SleepTimer.FINISH_ITEM))
                 }
                 QueueItems.EXTEND_WAVE -> {
-                    if (QueueItems.context(player.currentMediaItem).kind == "album") continueAlbum(manual = true)
+                    if (QueueItems.continuation(player).kind == "album") continueAlbum(manual = true)
                     else extendWave(play = true, manual = nextTap())
                 }
                 QueueItems.RELOAD_VERSION -> {
@@ -689,7 +723,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) flacSkips = 0
         cancelAlbumRequest()
-        cancelWaveExtension(unlessSession = QueueItems.context(mediaItem).wave)
+        cancelWaveExtension(unlessSession = QueueItems.continuation(player).wave)
         // A seek during prefetch already satisfied a pending skip.
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) extension?.playNext = false
         activeTrackId = mediaItem?.mediaId
@@ -762,7 +796,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
         if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
             cancelAlbumRequest()
-            cancelWaveExtension(unlessSession = QueueItems.context(player.currentMediaItem).wave)
+            cancelWaveExtension(unlessSession = QueueItems.continuation(player).wave)
             persist()
         }
     }
@@ -784,7 +818,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         finishListen(true)
         if (sleepArmed || sleepDue()) {
             sleepNow()
-        } else if (player.playWhenReady && QueueItems.context(player.currentMediaItem).wave != null) {
+        } else if (player.playWhenReady && QueueItems.continuation(player).wave != null) {
             if (player.hasNextMediaItem()) {
                 player.seekToNextMediaItem()
                 player.play()
@@ -855,20 +889,19 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     private fun restoreOnlineWave() {
         if (store.offline || resumeWave?.isActive == true) return
         val pending = player.currentMediaItem ?: return
-        val source = QueueItems.context(pending)
+        val source = QueueItems.continuation(player)
         if (source.kind != "radio" || source.wave != null || !player.playWhenReady) return
         val tokens = source.item.orEmpty().split(',').filter(String::isNotBlank)
         val uid = activeUser ?: return
         val settings = if (tokens == listOf("user:onyourwave")) store.preferences.getStringSet("waveSettings", emptySet()).orEmpty() else emptySet()
         resumeWave = scope.launch {
             val live = optional { store.online { startWave(tokens + settings) } } ?: return@launch
-            if (activeUser != uid || store.offline || QueueItems.context(player.currentMediaItem) != source || !player.playWhenReady) return@launch
+            if (activeUser != uid || store.offline || QueueItems.continuation(player) != source || !player.playWhenReady) return@launch
             val onlineSource = source.copy(wave = live.session)
             val tracks = store.withPersonalWave(onlineSource, live.tracks.filterNot { it.id == player.currentMediaItem?.mediaId })
             if (tracks.isEmpty() || activeUser != uid || store.offline ||
                 player.currentMediaItem != pending || !player.playWhenReady) return@launch
-            val current = player.currentMediaItemIndex
-            player.replaceMediaItems(current + 1, player.mediaItemCount,
+            player.replaceMediaItems(QueueItems.nextInsertion(player), player.mediaItemCount,
                 tracks.map { QueueItems.make(it, onlineSource, uid) })
             scope.launch { optional { store.online { waveFeedback(live.session, "radioStarted") } } }
         }
@@ -880,6 +913,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
     override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
         cancelAlbumRequest()
+        if (shuffleModeEnabled) pinPendingNext()
         store.preferences.edit().putBoolean("shuffle", shuffleModeEnabled).apply()
     }
     override fun onPlaybackParametersChanged(parameters: androidx.media3.common.PlaybackParameters) {
@@ -893,6 +927,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             val processor = if (enableHaptics) {
                 SoundProcessor(
                     inputTimestampUs = { clockSink?.lastInputPresentationUs ?: C.TIME_UNSET },
+                    lyricTimestampUs = { clockSink?.trackInputUs ?: C.TIME_UNSET },
                     onHapticBeat = musicHaptics::onBeat,
                     onHapticTexture = musicHaptics::onTexture,
                     onHapticsFlush = musicHaptics::flush,
@@ -966,7 +1001,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
 
     private fun albumSeed(manual: Boolean): String? {
         val item = player.currentMediaItem ?: return null
-        val source = QueueItems.context(item)
+        val source = QueueItems.continuation(player)
         if (source.kind != "album") return null
         return AlbumContinuation.seed(source, player.hasNextMediaItem(), player.repeatMode, manual,
             store.offline, sleepArmed || sleepDue(), QueueItems.track(item)?.isPodcastEpisode != false)
@@ -983,7 +1018,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         if (albumRequest != null) return true
         val uid = activeUser ?: return false
         val last = player.currentMediaItem ?: return false
-        val source = QueueItems.context(last)
+        val source = QueueItems.continuation(player)
         lateinit var job: Job
         job = scope.launch(start = CoroutineStart.LAZY) {
             fun current() = isActive && albumRequest === job && activeUser == uid && store.profile.value?.uid == uid &&
@@ -1026,7 +1061,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     private fun extendWave(play: Boolean = false, manual: WaveProgress.Next? = null) {
-        val context = QueueItems.context(player.currentMediaItem)
+        val context = QueueItems.continuation(player)
         cancelWaveExtension(unlessSession = context.wave)
         val wave = context.wave ?: return
         extension?.let { request ->
@@ -1037,17 +1072,21 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             return
         }
         val uid = activeUser ?: return
-        val queue = (0 until player.mediaItemCount).mapNotNull { QueueItems.track(player.getMediaItemAt(it)) }
+        val stationTracks = ArrayList<Track>()
+        val queue = (0 until player.mediaItemCount).mapNotNull { i ->
+            val item = player.getMediaItemAt(i)
+            QueueItems.track(item)?.also { if (QueueItems.nextToken(item) == null) stationTracks.add(it) }
+        }
         val index = player.currentMediaItemIndex
         val request = WaveExtension(wave, play, manual)
         // Install the owner before running on Main.immediate. A cancelled A must never
         // consume a later Next or clear its replacement, even after A -> B -> A.
         request.job = scope.launch(start = CoroutineStart.LAZY) {
             fun current() = isActive && extension === request && activeUser == uid &&
-                QueueItems.context(player.currentMediaItem).wave == wave
+                QueueItems.continuation(player).wave == wave
             try {
                 val seen = queue.takeLast(50).mapTo(mutableSetOf()) { it.id }
-                var candidates = queue.takeLast(50)
+                var candidates = stationTracks.takeLast(50)
                 var more = emptyList<Track>()
                 for (attempt in 1..2) {
                     val incoming = store.online { waveMore(wave, PersonalWave.remoteQueue(candidates)) }
@@ -1062,7 +1101,12 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 if (more.isNotEmpty()) {
                     player.addMediaItems(more.map { QueueItems.make(it, context, uid) })
                     if (!current()) return@launch
-                    if (index > 50 && player.currentMediaItemIndex > 50) player.removeMediaItems(0, player.currentMediaItemIndex - 30)
+                    if (index > 50 && player.currentMediaItemIndex > 50) {
+                        // Do not trim away the station origin of a long manual block.
+                        var keep = player.currentMediaItemIndex - 30
+                        while (keep > 0 && QueueItems.nextToken(player.getMediaItemAt(keep)) != null) keep--
+                        if (keep > 0) player.removeMediaItems(0, keep)
+                    }
                     if (!current()) return@launch
                     if (request.playNext || player.playbackState == Player.STATE_ENDED && player.playWhenReady) {
                         forwardCommand(request.manual) { player.seekToNextMediaItem() }
@@ -1154,22 +1198,43 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             .putLong("queuePosition:$uid", position).apply()
     }
 
+    private fun pinPendingNext() {
+        if (!player.shuffleModeEnabled) return
+        val index = player.currentMediaItemIndex
+        val end = QueueItems.nextInsertion(player)
+        if (end <= index + 1) return
+        val timeline = player.currentTimeline
+        val order = IntArray(timeline.windowCount)
+        var cursor = timeline.getFirstWindowIndex(true)
+        for (i in order.indices) {
+            if (cursor !in order.indices) return
+            order[i] = cursor
+            cursor = timeline.getNextWindowIndex(cursor, Player.REPEAT_MODE_OFF, true)
+        }
+        val pinned = pinNextInShuffle(order, index, end) ?: return
+        player.setShuffleOrder(ShuffleOrder.DefaultShuffleOrder(pinned, System.nanoTime()))
+    }
+
     private fun persist() {
         val uid = activeUser ?: return
         snapshot?.cancel()
         val queue = List(player.mediaItemCount) { player.getMediaItemAt(it) }
+        val pending = QueueItems.nextSnapshot(player.currentMediaItemIndex, queue)
+        pinPendingNext()
         val previews = queue.mapNotNull { it.mediaId.takeIf(OpenAudio::temporary) }.toSet()
         if (previews.isNotEmpty()) {
             scope.launch(Dispatchers.IO) { OpenAudio.trim(this@PlaybackService, uid, previews) }
             if (previews.size == queue.size) return
         }
-        val entries = queue.filterNot { it.mediaId in previews }.map { it.mediaMetadata.extras }
         savePosition()
         snapshot = scope.launch {
             val serialized = withContext(Dispatchers.Default) {
-                JSONArray(entries.mapNotNull { data ->
-                    val track = data?.getString("tune.track") ?: return@mapNotNull null
+                JSONArray(queue.mapIndexedNotNull { i, item ->
+                    if (item.mediaId in previews) return@mapIndexedNotNull null
+                    val data = item.mediaMetadata.extras ?: return@mapIndexedNotNull null
+                    val track = data.getString("tune.track") ?: return@mapIndexedNotNull null
                     JSONObject().put("track", track).put("context", data.getString("tune.context"))
+                        .put("playNext", pending[i])
                 }).toString()
             }
             store.preferences.edit().putString("queue:$uid", serialized).apply()
@@ -1183,7 +1248,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 val track = Track.parse(JSONObject(entry.getString("track"))) ?: return@mapNotNull null
                 val source = JSONObject(entry.getString("context"))
                 QueueItems.make(track, PlayContext(source.text("kind") ?: "various", source.text("item"),
-                    source.text("name").orEmpty(), source.text("wave"), source.text("color")), uid)
+                    source.text("name").orEmpty(), source.text("wave"), source.text("color")), uid,
+                    if (entry.has("playNext")) entry.getString("playNext") else null)
             }
         }.orEmpty()
         if (items.isEmpty()) return

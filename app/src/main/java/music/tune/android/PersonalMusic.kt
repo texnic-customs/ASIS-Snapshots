@@ -184,22 +184,39 @@ internal class PersonalMusic(private val store: MusicStore) {
         if (store.profile.value?.uid != uid) throw MusicError("Аккаунт сменился")
     }
 
-    suspend fun add(track: Track, uri: Uri) {
-        val uid = store.requireUser().uid
+    suspend fun add(track: Track, uri: Uri, uid: String = store.requireUser().uid, artist: Card? = null,
+                    artwork: ByteArray? = null, lyrics: String? = null): Track {
         if (uri.scheme != "content") throw MusicError("Выберите аудиофайл на телефоне")
         check(PersonalSongs.imported(track.id))
-        updates.withLock {
+        return updates.withLock {
             withContext(Dispatchers.IO) {
                 checkUser(uid)
                 val previous = read(uid).tracks
-                val enriched = knownArtists(previous).assign(track)
+                if (previous.any { it.id == track.id }) throw MusicError("Эта запись уже добавлена")
+                val enriched = knownArtists(previous).assign(track, artist)
+                if (!lyrics.isNullOrBlank()) privateLyrics(lyrics)
                 val size = context.contentResolver.openFileDescriptor(uri, "r")?.use { it.statSize }
                     ?: throw MusicError("Не удалось открыть аудиофайл")
                 if (!ImportLimits.canCopy(context.filesDir.usableSpace, size)) throw MusicError("Не хватает места для аудио")
                 withContext(NonCancellable) {
                     checkUser(uid)
-                    store.files.replace(enriched, uri)
-                    persist(uid, listOf(enriched) + previous.filterNot { it.id == enriched.id })
+                    val cover = artwork?.let(store.overrides::storeImage)
+                    val saved = if (cover == null) enriched else enriched.copy(cover = cover,
+                        album = enriched.album?.copy(cover = cover))
+                    try {
+                        store.files.replace(saved, uri, uid)
+                        if (!lyrics.isNullOrBlank()) {
+                            store.savePrivateLyrics(saved, uid, store.files.lyricsRecording(uid, saved.id, false), lyrics)
+                        }
+                        checkUser(uid)
+                        persist(uid, listOf(saved) + previous)
+                        saved
+                    } catch (error: Exception) {
+                        MetadataOverrides.image(context, cover)?.delete()
+                        store.deleteLyricDocument(saved, uid)
+                        runCatching { store.files.removeReplacement(saved, uid) }
+                        throw error
+                    }
                 }
             }
         }
@@ -279,8 +296,12 @@ internal class PersonalMusic(private val store: MusicStore) {
         updates.withLock {
             withContext(Dispatchers.IO + NonCancellable) {
                 checkUser(uid)
-                val keep = read(uid).tracks.filterNot { it.id == track.id }
-                store.files.removeReplacement(track)
+                val existing = read(uid).tracks
+                val keep = existing.filterNot { it.id == track.id }
+                val cover = existing.firstOrNull { it.id == track.id }?.cover
+                store.files.removeReplacement(track, uid)
+                store.deleteLyricDocument(track, uid)
+                if (cover != null && keep.none { it.cover == cover }) MetadataOverrides.image(context, cover)?.delete()
                 persist(uid, keep)
             }
         }

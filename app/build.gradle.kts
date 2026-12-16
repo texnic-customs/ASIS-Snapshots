@@ -4,6 +4,9 @@ plugins {
 }
 
 val updateFeedUrl = "https://api.github.com/repos/texnic-customs/ASIS/releases/latest"
+// Enable short links only after deploying and verifying our own Pages project.
+val pagesHost = providers.environmentVariable("ASIS_PAGES_HOST").orElse("asis-music.pages.dev").get()
+require(pagesHost.isEmpty() || pagesHost.matches(Regex("""[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.pages\.dev""")))
 
 android {
     namespace = "music.tune.android"
@@ -16,14 +19,22 @@ android {
         minSdk = 26
         targetSdk = 35
         buildConfigField("boolean", "IS_WATCH", "false")
-        versionCode = 124
-        versionName = "1.1.10"
+        versionCode = 125
+        versionName = "1.1.11"
         for (field in listOf("ASIS_ADMIN_VERIFIER", "ASIS_HQ_VERIFIER")) {
             val verifier = providers.environmentVariable(field).orElse("").get()
             require(verifier.isEmpty() || verifier.matches(Regex("[a-f0-9]{32}:[a-f0-9]{64}")))
             buildConfigField("String", field, "\"$verifier\"")
         }
         buildConfigField("String", "UPDATE_FEED_URL", "\"$updateFeedUrl\"")
+        buildConfigField("String", "ASIS_PAGES_HOST", "\"$pagesHost\"")
+        if (pagesHost.isNotEmpty()) manifestPlaceholders["asisPagesHost"] = pagesHost
+    }
+
+    if (pagesHost.isNotEmpty()) {
+        for (variant in listOf("debug", "release")) {
+            sourceSets.getByName(variant).manifest.srcFile("src/pages/AndroidManifest.xml")
+        }
     }
 
     compileOptions {

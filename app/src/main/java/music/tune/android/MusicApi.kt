@@ -486,6 +486,13 @@ internal class MusicApi(
         Card.playlist(post("users/${segment(uid)}/playlists/create", "title" to name, "visibility" to "private").objectValue(), uid)
             ?: throw MusicError("Не удалось создать плейлист")
 
+    // Cloud uploads must check the live owner and visibility, without local playlist overrides.
+    internal fun personalUploadPlaylists(uid: String): List<JSONObject> =
+        get("users/${segment(uid)}/playlists/list").playlistItems()
+
+    internal fun personalUploadDetails(card: Card): JSONObject =
+        get(playlistPath(card), "rich-tracks" to "true").objectValue()
+
     fun renamePlaylist(card: Card, name: String) {
         post("${playlistPath(card)}/name", "value" to name)
     }

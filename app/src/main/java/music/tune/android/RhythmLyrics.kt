@@ -20,6 +20,37 @@ internal class RhythmLyrics private constructor(
     val canUndo get() = history.isNotEmpty()
     fun canAnchor(index: Int) = rows.getOrNull(index)?.tokens?.isNotEmpty() == true
 
+    /**
+     * A view onto the original rows. Keep this independent of the beat grid and
+     * the marks so a new match can't split the phrase under the listener's finger.
+     */
+    fun phrases(visualLines: (Int) -> Int, fits: (Int, Int) -> Boolean): List<IntRange> {
+        val result = ArrayList<IntRange>(rows.size)
+        while (result.size < rows.size) {
+            val first = result.size
+            if (!canAnchor(first)) {
+                result.add(IntRange.EMPTY)
+                continue
+            }
+            var last = first
+            var lines = visualLines(first).coerceAtLeast(1)
+            var words = rows[first].tokens.size
+            while (lines < 3 && words < 10 && canAnchor(last + 1)) {
+                if (rows[last].tokens.size > 5 || plain[last].text.trimEnd().last() in ".?!…") break
+                val next = last + 1
+                val nextWords = rows[next].tokens.size
+                val nextLines = visualLines(next).coerceAtLeast(1)
+                if (nextWords > 5 || words + nextWords > 10 || lines + nextLines > 3 || !fits(first, next)) break
+                lines += nextLines
+                words += nextWords
+                last = next
+            }
+            val phrase = first..last
+            repeat(last - first + 1) { result.add(phrase) }
+        }
+        return result
+    }
+
     fun anchor(index: Int, at: Long): Boolean {
         if (!canAnchor(index)) return false
         val left = anchors.lowerEntry(index)
@@ -70,7 +101,7 @@ internal class RhythmLyrics private constructor(
      * can move towards a subdivision, never across its neighbours. Explicit punctuation
      * and section headings reserve silent time instead of stretching the last word.
      */
-    fun timeline(bpm: Int = 0, beatAtMs: Long? = null): List<LyricsLine> {
+    fun timeline(bpm: Int = 0, beatAtMs: Long? = null, includeWords: Boolean = true): List<LyricsLine> {
         val total = rows.sumOf { it.weight }
         val edge = (duration * .065).coerceAtMost(9_000.0)
         val unit = (duration - edge * 1.8) / total
@@ -108,6 +139,7 @@ internal class RhythmLyrics private constructor(
         for ((i, at) in marks) segment(i, base[i], at)
         val tailRate = (duration - targetStart) / (duration - sourceStart)
         segment(rows.size, duration.toDouble(), duration)
+        if (!includeWords) return plain.mapIndexed { i, line -> LyricsLine(times[i], line.text) }
         // Preserve the tail in proportion to any stretch after the last mark.
         times[rows.size] = (duration - (duration - base.last()) * tailRate).roundToLong()
             .coerceIn(times[rows.lastIndex] + 1, duration)

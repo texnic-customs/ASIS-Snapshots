@@ -13,7 +13,7 @@ import android.widget.PopupWindow
 import android.widget.ScrollView
 
 internal data class MenuAction(val title: String, val icon: Symbol, val destructive: Boolean = false,
-    val artist: Card? = null, val run: () -> Unit)
+    val artist: Card? = null, val usage: TrackAction = TrackAction.OTHER, val run: () -> Unit)
 
 private fun TuneUi.actionRow(action: MenuAction, sheet: Boolean, click: () -> Unit) = row().apply {
     minimumHeight = dp(if (sheet) 49 else 45)

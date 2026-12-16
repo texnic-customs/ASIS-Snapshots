@@ -340,6 +340,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         override fun createIntent(context:Context,input:Array<String>) =
             super.createIntent(context,input).putExtra(Intent.EXTRA_LOCAL_ONLY,true)
     }) { uris ->
+        val owner = batch.pickerOwner ?: return@registerForActivityResult
+        batch.pickerOwner = null
+        if (owner != userId || store.profile.value?.uid != owner) return@registerForActivityResult
         if (uris.size > 1) {
             batch.run(store,uris)
             return@registerForActivityResult
@@ -347,14 +350,45 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val uri = uris.singleOrNull()
         if (uri != null) action {
             val sample = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { store.personal.preview(uri) }
-            tuneTrackEditor(sample) { title, artist ->
-                action {
-                    val track = sample.copy(title = title.take(160),artists = listOf(Card(Kind.ARTIST,"",artist.trim().take(160).ifBlank { "Неизвестный исполнитель" })))
-                    store.personal.add(track,uri)
-                    searchPages.clear()
-                    toast("Песня добавлена в поиск и «Мою волну»")
-                    if (route.screen == Screen.SETTINGS) settings(loadAi=false,force=true)
-                    if (route.screen == Screen.SEARCH) loadSearch()
+            if (owner == userId) personalForm.open(sample = sample, uri = uri)
+        }
+    }
+
+    private val personalForm = PersonalSongForm(this)
+
+    internal fun openPersonalEditor(artist: Card? = null) = personalForm.open(artist)
+
+    internal fun personalAdded(track: Track, cloud: Boolean, uid: String) {
+        if (userId != uid || store.profile.value?.uid != uid) return
+        searchPages.clear()
+        when (route.screen) {
+            Screen.SETTINGS -> settings(loadAi = false, force = true)
+            Screen.SEARCH -> loadSearch()
+            else -> route.card?.takeIf { it.kind == Kind.ARTIST }?.let { loadDetails(it) }
+        }
+        toast("Песня добавлена на телефон")
+        if (cloud) confirmPersonalUpload(track, uid)
+    }
+
+    private fun confirmPersonalUpload(track: Track, uid: String) {
+        if (uid != userId || store.profile.value?.uid != uid) return
+        tuneConfirm("Загрузить MP3 в Яндекс?", "Загрузить",
+            "Яндекс Музыка получит исходный MP3 со встроенными тегами, имя исполнителя и название песни. " +
+            "Файл попадёт в закрытый плейлист «${PersonalUpload.TITLE}». " +
+            "Отдельно выбранные обложка и текст останутся на этом устройстве.") {
+            if (uid != userId || store.profile.value?.uid != uid) return@tuneConfirm
+            toast("Загружаем MP3 в Яндекс Музыку")
+            action(onError = { if (uid == userId) toast("На телефоне песня сохранена. $it") }) {
+                val file = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    store.files.personalUploadFile(uid, track.id)
+                }
+                val result = store.uploads.uploadPersonalMp3(uid, file, track.artistText, track.title)
+                if (uid == userId && store.profile.value?.uid == uid) {
+                    tuneConfirm(if (result.duplicate) "Уже в плейлисте" else "Яндекс принял MP3", "Открыть",
+                        "После обработки запись появится в плейлисте «${PersonalUpload.TITLE}». " +
+                        "Поставьте лайк этой записи, чтобы добавить её в «Мне нравится».", negative = "Готово") {
+                        if (uid == userId) { closePlayer(); openCard(result.playlist) }
+                    }
                 }
             }
         }
@@ -409,7 +443,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         // Drop the incoming extras, including styled spans or attachments, after extraction.
         setIntent(Intent(this, MainActivity::class.java))
         if (intent.action == Intent.ACTION_SEND && text != null) {
-            (AsisLinks.extract(text) ?: SHARED_LINK.find(text)?.value)?.takeIf { it.length <= 2048 }?.let {
+            (asisLinks.extract(text) ?: SHARED_LINK.find(text)?.value)?.takeIf { it.length <= 2048 }?.let {
                 pendingLink = Uri.parse(it)
                 applyPendingLink()
                 return
@@ -672,6 +706,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
                 launch { store.messages.collect(::toast) }
                 launch { observeImport() }
+                launch { personalForm.observe() }
                 launch { store.likes.collect { refreshCollection(); updatePlaying() } }
                 launch { store.dislikes.collect { refreshCollection(); playerPanel?.update() } }
                 launch { store.savedCards.collect { refreshCollection() } }
@@ -1057,8 +1092,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun openLink(uri: Uri) {
-        if (uri.scheme == "asis" || uri.host == AsisLinks.HOST) {
-            val link = AsisLinks.canonical(uri.toString())
+        if (uri.scheme == "asis" || asisLinks.owns(uri.host)) {
+            val link = asisLinks.canonical(uri.toString())
             if (link == null) toast("Не удалось распознать ссылку ASIS")
             else openLink(Uri.parse(link))
             return
@@ -1725,7 +1760,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             syncActions()
             val value = editable.toString()
             val query = value.trim()
-            val link = AsisLinks.extract(query) ?: SHARED_LINK.find(query)?.value ?: TUNE_LINK.find(query)?.value
+            val link = asisLinks.extract(query) ?: SHARED_LINK.find(query)?.value ?: TUNE_LINK.find(query)?.value
             if (link != null) {
                 searchDraft = ""
                 searchText = ""
@@ -4996,6 +5031,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         fun item(title: String, icon: Symbol, destructive: Boolean = false, run: () -> Unit) {
             options += MenuAction(title, icon, destructive, run = run)
         }
+        if (card.kind == Kind.ARTIST) item("Добавить свою песню", Symbol.ADD) { openPersonalEditor(card) }
         if (card.kind != Kind.ARTIST) item("Сортировка и фильтры", Symbol.SORT) { trackListMenu(page, anchor) }
         if (card.kind == Kind.ALBUM && !card.isPodcast) item("Волна по альбому", Symbol.WAVE) {
             startWave(listOf("album:${card.id}"), "Волна по альбому «${card.title}»")
@@ -5082,7 +5118,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun uploadTo(card: Card?) {
-        confirm("Загрузить на сервер Яндекса?", "Выбрать файлы", "Выбранные файлы получит Яндекс Музыка. Чтобы сохранить их только в этом приложении, откройте «Настройки» и нажмите «Добавить с телефона».") {
+        confirm("Загрузить на сервер Яндекса?", "Выбрать файлы", "Выбранные файлы получит Яндекс Музыка. Чтобы сохранить их только в этом приложении, откройте «Настройки» и нажмите «Добавить песню».") {
             mediaPickerPlaylist = card
             uploadTrackDocuments.launch(arrayOf("audio/*"))
         }
@@ -5091,6 +5127,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun cardMenu(card: Card, anchor: View) {
         val items = buildList {
             add(MenuAction("Открыть", Symbol.LIBRARY) { openCard(card) })
+            if (card.kind == Kind.ARTIST) add(MenuAction("Добавить свою песню", Symbol.ADD) { openPersonalEditor(card) })
             if (card.kind == Kind.ALBUM && !card.isPodcast) {
                 add(MenuAction("Волна по альбому", Symbol.WAVE) {
                     startWave(listOf("album:${card.id}"), "Волна по альбому «${card.title}»")
@@ -5117,11 +5154,32 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     internal fun trackMenu(track: Track, playlist: Card? = null, anchor: View? = null) {
         val options = mutableListOf<MenuAction>()
-        fun item(title: String, icon: Symbol, destructive: Boolean = false, run: () -> Unit) {
-            options += MenuAction(title, icon, destructive, run = run)
+        fun item(title: String, icon: Symbol, destructive: Boolean = false, usage: TrackAction = when (icon) {
+            Symbol.WAVE -> TrackAction.RADIO
+            Symbol.LIBRARY -> TrackAction.ALBUM
+            Symbol.DOWNLOAD -> TrackAction.DOWNLOAD
+            Symbol.DOWNLOAD_CIRCLE -> TrackAction.LOSSLESS
+            Symbol.QUEUE_NEXT -> TrackAction.NEXT
+            Symbol.QUEUE_LAST -> TrackAction.LAST
+            Symbol.BALLOON -> TrackAction.REPORT
+            Symbol.FILE -> TrackAction.FILE
+            Symbol.PLAYLIST_ADD -> TrackAction.PLAYLIST
+            Symbol.SHARE -> TrackAction.SHARE
+            Symbol.SPEAKER -> TrackAction.DEVICES
+            Symbol.HEART_SLASH, Symbol.HEART -> TrackAction.LIKE
+            Symbol.THUMB_DOWN -> TrackAction.DISLIKE
+            Symbol.SEARCH -> TrackAction.RECORDING
+            Symbol.NOTE -> TrackAction.LOCAL
+            Symbol.LYRICS -> TrackAction.LYRICS
+            else -> TrackAction.OTHER
+        }, run: () -> Unit) {
+            options += MenuAction(title, icon, destructive, usage = usage, run = run)
         }
         val liked = track.id in store.likes.value
         val disliked = track.id in store.dislikes.value
+        userId?.takeIf { PersonalSongs.imported(track.id) && store.files.hasReplacement(track) }?.let { uid ->
+            item("Загрузить MP3 в Яндекс", Symbol.ARROW_UP, usage = TrackAction.CLOUD) { confirmPersonalUpload(track, uid) }
+        }
         fun otherEditions() {
             item("Найти другую запись", Symbol.SEARCH) {
                 findRecording(track, { attachRecording(track) }) { replacement ->
@@ -5136,7 +5194,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         item(if (disliked) "Снять дизлайк" else "Не нравится", Symbol.THUMB_DOWN) { rate(track, true) }
         if (currentTrack()?.id == track.id && (userId?.let { store.allowsPluginAudio(it, track.id) && store.versions.hasAudio(track.id) } == true ||
                 store.files.hasReplacement(track) || store.personal.hasBundled(track.id))) {
-            item("Версия трека", Symbol.WAVE) { chooseVersion(track) }
+            item("Версия трека", Symbol.WAVE, usage = TrackAction.VERSION) { chooseVersion(track) }
         }
         if (!track.isPodcastEpisode) item("Сообщить об ошибке", Symbol.BALLOON) {
             reportTrack(track, playerPanel != null)
@@ -5159,13 +5217,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
             item(label, Symbol.FILE) { downloadFile(track) }
             if (!track.isPodcastEpisode) item("Сохранить .flac", Symbol.DOWNLOAD_CIRCLE) { downloadFile(track, true) }
         }
-        if (anchor != null && (controller?.mediaItemCount ?: 0) > 0) {
+        if (store.canPlay(track) && (controller?.mediaItemCount ?: 0) > 0) {
             item("Играть следующим", Symbol.QUEUE_NEXT) { enqueue(track, next = true) }
             item("В конец очереди", Symbol.QUEUE_LAST) { enqueue(track, next = false) }
         }
         if (track.album != null) item("Перейти к альбому", Symbol.LIBRARY) { openTrackAlbum(track) }
         track.artists.filter { it.id.isNotBlank() }.take(3).forEach { artist ->
-            options += MenuAction(artist.title, Symbol.MIC_MUSIC, artist = artist) { openCard(artist) }
+            options += MenuAction(artist.title, Symbol.MIC_MUSIC, artist = artist, usage = TrackAction.ARTIST) { openCard(artist) }
         }
         if (QueueItems.context(controller?.currentMediaItem).kind == "radio") track.artists.firstOrNull { it.id.isNotBlank() }?.let { artist ->
             item("Не рекомендовать исполнителя", Symbol.PERSON_MINUS) {
@@ -5232,7 +5290,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (playlist != null) item("Убрать из плейлиста", Symbol.MINUS_CIRCLE, true) {
             action { store.editPlaylistTracks(playlist, listOf(track), remove = true); loadDetails(playlist) }
         }
-        if (anchor == null) trackActionsSheet(track, options) else actionMenu(anchor, options)
+        val ranked = rankTrackActions(store.preferences, userId, options)
+        if (anchor == null) trackActionsSheet(track, ranked) else actionMenu(anchor, ranked)
     }
 
     private fun editUploadedTrack(track: Track) {
@@ -5248,7 +5307,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     for (index in 0 until player.mediaItemCount) {
                         val item = player.getMediaItemAt(index)
                         val queued = QueueItems.track(item) ?: continue
-                        if (queued.id == track.id) player.replaceMediaItem(index, QueueItems.make(update(queued), QueueItems.context(item)))
+                        if (queued.id == track.id) player.replaceMediaItem(index,
+                            QueueItems.make(update(queued), QueueItems.context(item), nextToken = QueueItems.nextToken(item)))
                     }
                 }
                 home = home?.let { it.copy(recent = it.recent.map(::update)) }
@@ -5463,8 +5523,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     internal fun shareTrack(track: Track) {
-        val link = AsisLinks.share(track)
-        if (link != null) return share(link)
+        if (track.publicLink() != null) {
+            action { asisLinks.verifiedShare(track, store)?.let(::share) }
+            return
+        }
         val caption = track.shareCaption()
         if (caption.isBlank()) return toast("У трека нет публичной ссылки или названия")
         tuneConfirm("Отправить название?", "Отправить",
@@ -5552,7 +5614,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
             })
             add(settingsGroupView("Медиатека", "За раз можно добавить до 300 файлов. В онлайн-волне каждая личная песня появляется не чаще раза в неделю. Через поиск её можно включить в любой момент. Для замены звука выберите «Подменить аудиофайл» в меню песни.") {
-                line("Добавить с телефона",icon = Symbol.ADD,chevron = true) { importPersonal.launch(arrayOf("audio/*")) }
+                line("Добавить песню",icon = Symbol.ADD,chevron = true) { openPersonalEditor() }
+                line("Добавить несколько файлов",icon = Symbol.FILE,chevron = true) {
+                    batch.pickerOwner = userId
+                    importPersonal.launch(arrayOf("audio/*"))
+                }
                 toggle("Добавленные песни в волне",prefs.getBoolean("personalWave",true)) {
                     prefs.edit().putBoolean("personalWave",it).apply()
                 }
@@ -6073,7 +6139,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }, keepScroll = true)
     }
 
-    private suspend fun imageJpeg(uri: Uri): ByteArray = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+    internal suspend fun imageJpeg(uri: Uri): ByteArray = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
         val options = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
         contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, options) }
         if (options.outWidth <= 0 || options.outHeight <= 0) throw MusicError("Не удалось прочитать изображение")
@@ -6424,11 +6490,28 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun enqueue(tracks: List<Track>, next: Boolean) {
         val available = tracks.filter { store.canPlay(it) }
         if (available.isEmpty()) { toast("Нет доступных треков"); return }
+        val beforeConnect = if (controller == null) pendingPlayback else null
         withPlayer {
-            if (mediaItemCount == 0) playTracks(available, 0, PlayContext(name = "Очередь"))
-            else {
-                val items = available.map { QueueItems.make(it, PlayContext(name = "Очередь")) }
-                if (next) addMediaItems(currentMediaItemIndex + 1, items) else addMediaItems(items)
+            beforeConnect?.invoke()
+            val source = PlayContext(name = "Очередь")
+            if (mediaItemCount == 0) {
+                if (!next || available.size == 1) playTracks(available, 0, source)
+                else {
+                    cancelWaveRequest()
+                    setMediaItems(available.mapIndexed { i, track ->
+                        if (i == 0) QueueItems.make(track, source) else QueueItems.nextItem(track)
+                    }, 0, 0L)
+                    prepare()
+                    play()
+                    toast("Следом в очереди · ${trackCount(available.size - 1)}")
+                }
+            } else if (next) {
+                val at = QueueItems.nextInsertion(this)
+                val pending = at - currentMediaItemIndex - 1 + available.size
+                addMediaItems(at, available.map(QueueItems::nextItem))
+                toast("Следом в очереди · ${trackCount(pending)}")
+            } else {
+                addMediaItems(available.map { QueueItems.make(it, source) })
                 toast("В очередь добавлено: ${trackCount(available.size)}")
             }
         }
@@ -6463,7 +6546,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         controller?.let { player ->
             root.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
             if (player.hasNextMediaItem()) player.seekToNextMediaItem()
-            else if (QueueItems.context(player.currentMediaItem).let { it.wave != null || it.kind == "album" }) {
+            else if (QueueItems.continuation(player).let { it.wave != null || it.kind == "album" }) {
                 player.sendCustomCommand(androidx.media3.session.SessionCommand(QueueItems.EXTEND_WAVE, Bundle.EMPTY), Bundle.EMPTY)
             }
         }
@@ -6685,6 +6768,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     override fun onDestroy() {
+        personalForm.detach()
         store.preferences.unregisterOnSharedPreferenceChangeListener(widgetStyleObserver)
         if (explicitFlac && !isChangingConfigurations) store.files.cancelFlacExport()
         referencePlayer?.release()

@@ -105,6 +105,7 @@ internal object AudioMeter {
 @OptIn(UnstableApi::class)
 internal class SoundProcessor(
     private val inputTimestampUs: (() -> Long)? = null,
+    private val lyricTimestampUs: (() -> Long)? = null,
     private val onHapticBeat: ((Long, Float, Float, Boolean) -> Unit)? = null,
     private val onHapticTexture: ((Long, Float, Float) -> Unit)? = null,
     private val onHapticsFlush: (() -> Unit)? = null,
@@ -156,7 +157,9 @@ internal class SoundProcessor(
         if (!inputBuffer.hasRemaining()) return
         if (inputTimestampUs != null) {
             BeatClock.sample(inputBuffer, inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
-            LocalWordClock.sample(inputBuffer, inputAudioFormat.sampleRate, inputAudioFormat.channelCount, inputTimestampUs)
+            if (lyricTimestampUs != null) {
+                LocalWordClock.sample(inputBuffer, inputAudioFormat.sampleRate, inputAudioFormat.channelCount, lyricTimestampUs)
+            }
         }
         val mono = inputAudioFormat.channelCount == 1
         val output = replaceOutputBuffer(if (mono) inputBuffer.remaining() * 2 else inputBuffer.remaining())

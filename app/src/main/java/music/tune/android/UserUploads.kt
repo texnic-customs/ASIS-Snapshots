@@ -1,5 +1,7 @@
 package music.tune.android
 
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.net.Uri
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +19,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 internal class UserUploads(private val store: MusicStore) {
@@ -26,6 +30,115 @@ internal class UserUploads(private val store: MusicStore) {
     private var worker: Job? = null
     private var workerUid: String? = null
     private val uploadLock = Mutex()
+
+    private val personalClient by lazy { client.newBuilder().retryOnConnectionFailure(false).build() }
+
+    /** Only the explicit per-track cloud action enters here. Local import and likes never trigger it. */
+    suspend fun uploadPersonalMp3(uid: String, file: File, artist: String, title: String): PersonalUploadResult =
+        uploadLock.withLock {
+            val result = withContext(Dispatchers.IO) {
+                val context = currentCoroutineContext()
+                fun checkAccount() {
+                    context.ensureActive()
+                    if (store.offline) throw MusicError("Включён офлайн-режим")
+                    if (store.profile.value?.uid != uid) throw MusicError("Аккаунт сменился. Выберите трек заново")
+                }
+                checkAccount()
+                val api = store.api()
+                try {
+                    store.files.checkPersonalUploadFile(uid, file)
+                    FileInputStream(file).use { input ->
+                        val sha = PersonalUpload.fingerprint(input, ::checkAccount)
+                        checkMp3(input)
+                        input.channel.position(0)
+                        // Verify that this exact API session belongs to the account that selected the file.
+                        checkAccount()
+                        if (api.profile().uid != uid) throw MusicError("Войдите в выбранный аккаунт заново")
+                        checkAccount()
+                        val playlistKey = "personal-upload-playlist:" + digest(uid)
+                        val remembered = store.preferences.getString(playlistKey, null)
+                        val (playlist, page) = PersonalUpload.destination(
+                            uid, api.personalUploadPlaylists(uid), remembered,
+                            create = { checkAccount(); api.createPlaylist(uid, PersonalUpload.TITLE) },
+                            inspect = { checkAccount(); api.personalUploadDetails(it) },
+                        )
+                        checkAccount()
+                        store.preferences.edit().putString(playlistKey, playlist.id).apply()
+                        val receiptKey = PersonalUpload.receiptKey(uid, playlist.id, sha)
+                        val previous = PersonalUpload.priorId(store.preferences.getString(receiptKey, null),
+                            page, System.currentTimeMillis())
+                        if (previous != null) return@use PersonalUploadResult(playlist, previous, duplicate = true)
+                        val name = PersonalUpload.fileName(artist, title)
+                        val (target, id) = api.uploadTarget(playlist, name)
+                        checkAccount()
+                        val request = PersonalUpload.request(target, id, name, input, ::checkAccount)
+                        if (PersonalUpload.contains(page, id)) return@use PersonalUploadResult(playlist, id, duplicate = true)
+                        personalClient.newCall(request).execute().use { response ->
+                            val body = if (response.isSuccessful) {
+                                val bytes = response.peekBody(PersonalUpload.MAX_RESPONSE + 1).bytes()
+                                if (bytes.size > PersonalUpload.MAX_RESPONSE) throw MusicError("Проверьте загрузку в плейлисте")
+                                bytes.toString(Charsets.UTF_8).trim()
+                            } else ""
+                            PersonalUpload.accepted(response.code, body)
+                        }
+                        store.preferences.edit().putString(receiptKey, "${id}:${System.currentTimeMillis()}").apply()
+                        checkAccount()
+                        updatePersonalMetadata(api, uid, id, artist, title)
+                        PersonalUploadResult(playlist, id, duplicate = false)
+                    }
+                } catch (error: MusicError) {
+                    throw error
+                } catch (_: IOException) {
+                    checkAccount()
+                    throw MusicError("Не удалось завершить загрузку. Проверьте связь и плейлист перед повтором")
+                } catch (_: java.net.URISyntaxException) {
+                    throw MusicError("Яндекс вернул неверный адрес загрузки")
+                } catch (_: org.json.JSONException) {
+                    throw MusicError("Не удалось прочитать ответ Яндекса")
+                }
+            }
+            store.changeLocalPlaylist(result.playlist)
+            result
+        }
+
+    private fun checkMp3(input: FileInputStream) {
+        val extractor = MediaExtractor()
+        val valid = try {
+            extractor.setDataSource(input.fd)
+            extractor.trackCount == 1 &&
+                extractor.getTrackFormat(0).getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_AUDIO_MPEG
+        } catch (_: IOException) {
+            false
+        } catch (_: RuntimeException) {
+            false
+        } finally {
+            extractor.release()
+        }
+        if (!valid) throw MusicError("В Яндекс Музыку можно отправить только выбранный MP3")
+    }
+
+    // Processing is asynchronous. Editing metadata must not re-upload the file or change any likes.
+    private fun updatePersonalMetadata(api: MusicApi, uid: String, id: String, artist: String, title: String) {
+        val safeTitle = PersonalUpload.label(title)
+        val safeArtist = PersonalUpload.label(artist)
+        if (safeTitle.isEmpty() || safeArtist.isEmpty()) return
+        store.scope.launch(Dispatchers.IO) {
+            repeat(20) {
+                delay(2500L)
+                if (store.profile.value?.uid != uid || store.offline) return@launch
+                try {
+                    if (id !in api.readyUploads(listOf(id))) return@repeat
+                    if (store.profile.value?.uid != uid || store.offline) return@launch
+                    api.changeUploadedTrack(id, safeTitle, safeArtist)
+                    return@launch
+                } catch (_: IOException) {
+                    return@launch
+                } catch (_: org.json.JSONException) {
+                    return@launch
+                }
+            }
+        }
+    }
 
     suspend fun upload(uris: List<Uri>, destination: Card?) = uploadLock.withLock {
         if (uris.isEmpty()) return@withLock

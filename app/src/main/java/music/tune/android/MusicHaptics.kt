@@ -838,6 +838,9 @@ internal class HapticBeatAnalyzer(sampleRate: Int) {
     }
 }
 
+internal fun trackTimestampUs(stamp: Long, offset: Long): Long =
+    if (stamp == C.TIME_UNSET || offset == C.TIME_UNSET) C.TIME_UNSET else (stamp - offset).coerceAtLeast(0L)
+
 @OptIn(UnstableApi::class)
 internal class AudioClockSink(delegate: AudioSink) : ForwardingAudioSink(delegate) {
     companion object {
@@ -854,6 +857,17 @@ internal class AudioClockSink(delegate: AudioSink) : ForwardingAudioSink(delegat
 
     @Volatile var lastInputPresentationUs: Long = C.TIME_UNSET
         private set
+    // Keep the renderer clock for haptics and spectrum, but pass song time to ASR.
+    private var streamOffsetUs = C.TIME_UNSET
+    val trackInputUs: Long get() = trackTimestampUs(lastInputPresentationUs, streamOffsetUs)
+
+    override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
+        if (streamOffsetUs != outputStreamOffsetUs) {
+            streamOffsetUs = outputStreamOffsetUs
+            LocalWordClock.flush()
+        }
+        super.setOutputStreamOffsetUs(outputStreamOffsetUs)
+    }
     @Volatile private var audiblePositionUs: Long = AudioSink.CURRENT_POSITION_NOT_SET
     @Volatile private var audibleUptimeMs: Long = 0L
     @Volatile private var playbackSpeed: Float = 1f
@@ -890,6 +904,7 @@ internal class AudioClockSink(delegate: AudioSink) : ForwardingAudioSink(delegat
     }
 
     override fun reset() {
+        streamOffsetUs = C.TIME_UNSET
         lastInputPresentationUs = C.TIME_UNSET
         audiblePositionUs = AudioSink.CURRENT_POSITION_NOT_SET
         super.reset()

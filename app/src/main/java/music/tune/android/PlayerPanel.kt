@@ -165,6 +165,10 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     private var lyricBinding: LyricsRecording? = null
     private var lyricMediaLength = 0L
     private var rhythm: RhythmLyrics? = null
+    private var phrases: List<IntRange>? = null
+    private var activePhrase = IntRange.EMPTY
+    private var phraseFade: ValueAnimator? = null
+    private var fadingRows = emptySet<Int>()
     private var rhythmShift = 0L
     private var rhythmBpm = 0
     private var rhythmBeatAt: Long? = null
@@ -175,6 +179,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     private var activeWord = -1
     private var wordInk = ForegroundColorSpan(Palette.accent)
     private var lastAnchor = -1
+    private var lastAnchorEnd = -1
     private var recenterLyrics = false
     private var queueAdapter: BaseAdapter? = null
     private var currentId: String? = null
@@ -379,12 +384,20 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     }
 
     init {
+        lyricBody.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            // Insets and centring padding can settle a layout pass after a resize.
+            if (rhythm != null && bottom - top != oldBottom - oldTop) {
+                lastAnchor = -1
+                lyricScroll.post(::progress)
+            }
+        }
         lyricScroll.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             // Resizing a Fold pane can reflow the lyrics without changing the viewport height.
             if (bottom - top != oldBottom - oldTop || right - left != oldRight - oldLeft) {
                 lyricScroll.setFadingEdgeLength((lyricScroll.height * .16f).toInt())
                 if (lyricRows.isNotEmpty()) {
                     padLyrics()
+                    phrases = null
                     lastAnchor = -1
                     lyricScroll.post(::progress)
                 }
@@ -672,12 +685,18 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                     // Lock one grid per song so small BPM variations cannot make words jump.
                     rhythmBpm = bpm
                     rhythmBeatAt = player.currentPosition - (ago * player.playbackParameters.speed).toLong()
-                    lyrics = plan.timeline(bpm, rhythmBeatAt)
+                    lyrics = plan.timeline(bpm, rhythmBeatAt, includeWords = false)
                     updateRhythmLabel()
                 }
             }
         }
         val index = lyrics.lineAt(now)
+        rhythm?.let { plan ->
+            // Recognition, seeking and long presses always use the precise source row.
+            activeLine = index
+            followPhrase(plan, index)
+            return
+        }
         if (index != activeLine) {
             lyricRows.getOrNull(activeLine)?.let {
                 (it.text as? Spannable)?.removeSpan(wordInk)
@@ -699,12 +718,74 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             }
         }
         val anchor = index.coerceAtLeast(0)
+        centerLyrics(anchor, anchor)
+    }
+
+    private fun followPhrase(plan: RhythmLyrics, index: Int) {
+        if (lyricScroll.height <= 0 || lyricRows.firstOrNull()?.height == 0) return
+        val blocks = phrases ?: plan.phrases(
+            visualLines = { lyricRows[it].lineCount },
+            fits = { first, last ->
+                lyricRows[last].bottom - lyricRows[first].top <= lyricScroll.height * .82f
+            }
+        ).also { groups ->
+            phrases = groups
+            // Close the gap inside a phrase without merging touch targets or shifting its centre.
+            val gap = ui.dp(if (geometry.short) 4 else 9)
+            groups.forEachIndexed { i, group ->
+                lyricRows[i].translationY = if (group.isEmpty()) 0f else
+                    ((group.first + group.last) * .5f - i) * gap
+            }
+        }
+        val current = blocks.getOrNull(index) ?: IntRange.EMPTY
+        if (current != activePhrase) fadePhrase(current)
+        if (!current.isEmpty()) {
+            centerLyrics(current.first, current.last)
+        } else if (index < 0 || lastAnchor < 0 || recenterLyrics) {
+            val anchor = index.coerceAtLeast(0)
+            centerLyrics(anchor, anchor)
+        }
+    }
+
+    private fun fadePhrase(next: IntRange) {
+        phraseFade?.cancel()
+        val rows = (fadingRows + activePhrase + next).toList()
+        fadingRows = rows.toSet()
+        activePhrase = next
+        // Continue from the visible colour on a seek or a new recognition result.
+        val from = FloatArray(rows.size) { ((lyricRows[rows[it]].alpha - .57f) / .43f).coerceIn(0f, 1f) }
+        fun draw(fraction: Float) {
+            for (i in rows.indices) {
+                val target = if (rows[i] in next) 1f else 0f
+                val amount = from[i] + (target - from[i]) * fraction
+                val row = lyricRows[rows[i]]
+                row.alpha = .57f + .43f * amount
+                row.scaleX = .97f + .03f * amount
+                row.scaleY = row.scaleX
+                row.setTextColor(ColorUtils.blendARGB(Color.WHITE, Palette.accent, amount))
+            }
+            if (fraction >= 1f) fadingRows = emptySet()
+        }
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            draw(1f)
+            return
+        }
+        phraseFade = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 480
+            addUpdateListener { draw(it.animatedFraction) }
+            start()
+        }
+    }
+
+    private fun centerLyrics(anchor: Int, end: Int) {
         if ((anchor != lastAnchor || recenterLyrics) && !lyricScroll.isManuallyScrolling && lyricScroll.height > 0) {
             val row = lyricRows[anchor]
             if (row.height == 0) return
             val maxScroll = (lyricBody.height - lyricScroll.height).coerceAtLeast(0)
-            val y = (row.top - (lyricScroll.height - row.height) / 2).coerceIn(0, maxScroll)
-            if (lastAnchor < 0 || abs(anchor - lastAnchor) > 1 || !ValueAnimator.areAnimatorsEnabled()) {
+            val height = lyricRows[end].bottom - row.top
+            val y = (row.top - (lyricScroll.height - height) / 2).coerceIn(0, maxScroll)
+            val jumped = anchor > lastAnchorEnd + 1 || end < lastAnchor - 1
+            if (lastAnchor < 0 || jumped || !ValueAnimator.areAnimatorsEnabled()) {
                 scrollAnimator?.cancel()
                 scrollTargetY = y
                 lyricScroll.scrollTo(0, y)
@@ -712,17 +793,18 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                 animateLyricsScroll(y)
             }
             lastAnchor = anchor
+            lastAnchorEnd = end
             recenterLyrics = false
         }
     }
 
     private fun animateLyricsScroll(targetY: Int) {
-        if (lyricScroll.scrollY == targetY) return
         if (scrollAnimator?.isRunning == true && scrollTargetY == targetY) return
         scrollAnimator?.cancel()
+        if (lyricScroll.scrollY == targetY) return
         scrollTargetY = targetY
         scrollAnimator = ValueAnimator.ofInt(lyricScroll.scrollY, targetY).apply {
-            duration = 360
+            duration = if (rhythm != null) 620L else 360L
             interpolator = PathInterpolator(0.25f, 0.1f, 0.25f, 1f)
             addUpdateListener { lyricScroll.scrollTo(0, it.animatedValue as Int) }
             start()
@@ -935,7 +1017,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             lyricRows = lines.map { line ->
                 ui.text(line.text.ifEmpty { "♪" }, geometry.typeSize, Color.WHITE, bold = true).apply {
                     typeface = ui.lyrics
-                    if (line.words.isNotEmpty() || (plan != null && line.text.isNotEmpty())) {
+                    if (line.words.isNotEmpty()) {
                         setText(line.text, TextView.BufferType.SPANNABLE)
                     }
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
@@ -987,12 +1069,12 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         listening = recognize
         rhythm = plan
         BeatClock.setEnabled(id)
-        lyrics = plan.timeline()
+        lyrics = plan.timeline(includeWords = false)
         timedLyrics = true
-        wordLyrics = true
+        wordLyrics = false
         prompt.visibility = View.GONE
         lyricScroll.resetManualScroll()
-        val hint = ui.text("Удерживайте строку в начале фразы", 12, subdued).apply {
+        val hint = ui.text("Удерживайте строку, когда она звучит", 12, subdued).apply {
             gravity = Gravity.CENTER
         }
         val edits = ui.row().apply { gravity = Gravity.CENTER_VERTICAL }
@@ -1003,9 +1085,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             background = ui.touch()
         }
         fun applyMarks() {
-            lyrics = plan.timeline(rhythmBpm, rhythmBeatAt)
-            (lyricRows.getOrNull(activeLine)?.text as? Spannable)?.removeSpan(wordInk)
-            activeWord = -1
+            lyrics = plan.timeline(rhythmBpm, rhythmBeatAt, includeWords = false)
             hint.visibility = if (plan.anchorCount == 0) View.VISIBLE else View.GONE
             edits.visibility = if (plan.anchorCount == 0) View.GONE else View.VISIBLE
             count.text = "Меток · " + plan.anchorCount
@@ -1021,9 +1101,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                     PhoneWordSync.follow(activity, plan, { activeLine }) { line, time ->
                         if (showingLyrics && rhythm === plan && activity.currentTrack()?.id == id &&
                             plan.detected(line,time - rhythmShift)) {
-                            lyrics = plan.timeline(rhythmBpm,rhythmBeatAt)
-                            (lyricRows.getOrNull(activeLine)?.text as? Spannable)?.removeSpan(wordInk)
-                            activeWord = -1
+                            lyrics = plan.timeline(rhythmBpm, rhythmBeatAt, includeWords = false)
                             updateRhythmLabel()
                             progress()
                         }
@@ -1055,6 +1133,8 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         })
         lyricRows.forEachIndexed { index, row ->
             row.alpha = .57f
+            row.scaleX = .97f
+            row.scaleY = .97f
             if (plan.canAnchor(index)) row.setOnLongClickListener {
                 val current = player
                 if (current != null && rhythm === plan && showingLyrics && activity.currentTrack()?.id == id) {
@@ -1128,7 +1208,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     private fun updateRhythmLabel() {
         val shift = String.format(Locale.forLanguageTag("ru"), "%+.1f с", rhythmShift / 1000.0)
         val bpm = if (rhythmBpm > 0) " · $rhythmBpm BPM" else ""
-        val title = if (listening) "По словам · ${rhythm?.detectedCount ?: 0}" else "Примерно"
+        val title = if (listening) "Строк · ${rhythm?.detectedCount ?: 0}" else "По ритму"
         rhythmLabel?.text = "$title\n$shift$bpm"
     }
 
@@ -1140,6 +1220,11 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         BeatClock.setEnabled(null)
         plan.reset()
         rhythm = null
+        phraseFade?.cancel()
+        phraseFade = null
+        fadingRows = emptySet()
+        phrases = null
+        activePhrase = IntRange.EMPTY
         rhythmBpm = 0
         rhythmBeatAt = null
         rhythmShift = 0L
@@ -1156,7 +1241,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         lyricScroll.resetManualScroll()
         lyricRows.forEach { row ->
             row.animate().cancel()
-            (row.text as? Spannable)?.removeSpan(wordInk)
+            row.translationY = 0f
             row.setTextColor(Color.WHITE)
             row.alpha = 1f
             row.scaleX = 1f
