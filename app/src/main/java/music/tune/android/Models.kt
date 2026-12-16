@@ -68,6 +68,8 @@ internal data class Track(
         .put("markedAi", markedAi)
         .put("year", year)
         .put("language", language)
+        .put("waveBpm", waveBpm?.takeIf { it in 35f..240f })
+        .put("waveEnergy", waveEnergy?.takeIf { it in 0f..1f })
         .put("similarArtists", if (similarArtists.isNotEmpty()) JSONArray(similarArtists) else null)
         .put("artists", JSONArray(artists.map { it.stored() }))
         .put("albums", JSONArray(listOfNotNull(album?.stored())))
@@ -114,6 +116,8 @@ internal data class Track(
                 year = year,
                 language = language,
                 similarArtists = similarArtists,
+                waveBpm = data.optDouble("waveBpm").toFloat().takeIf { it in 35f..240f },
+                waveEnergy = data.optDouble("waveEnergy").toFloat().takeIf { it in 0f..1f },
                 markedAi = WaveTuning.isMarked(data),
             )
         }

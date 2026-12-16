@@ -15,10 +15,55 @@ internal class RhythmLyrics private constructor(
     private val anchors = java.util.TreeMap<Int, Long>()
     private val heard = java.util.TreeMap<Int, Long>()
     val detectedCount get() = heard.size
+    internal fun confirmedVocals() = heard.entries.take(500).joinToString("\n") { it.key.toString() + " " + it.value }
     private val history = ArrayDeque<Pair<Int, Long?>>()
     val anchorCount get() = anchors.size
     val canUndo get() = history.isNotEmpty()
     fun canAnchor(index: Int) = rows.getOrNull(index)?.tokens?.isNotEmpty() == true
+
+    // The fast path is deliberately separate from both the seek table and the undo stack.
+    // Its timestamp is the media position of the recognizer block, not a word onset.
+    private var hint: Pair<Int, Long>? = null
+    private var previousPosition = -1L
+    private var displayed = -1
+
+    fun preview(index: Int, blockMs: Long) {
+        if (!canAnchor(index) || index in anchors || index in heard || blockMs !in 0L until duration) return
+        hint = index to blockMs
+    }
+
+    fun clearPreview() {
+        hint = null
+        previousPosition = -1L
+        displayed = -1
+    }
+
+    fun liveLine(lines: List<LyricsLine>, index: Int, now: Long, playing: Boolean): Int {
+        if (previousPosition >= 0 && (now < previousPosition - 80 || now > previousPosition + 1_000 ||
+                (!playing && now != previousPosition && kotlin.math.abs(now - previousPosition) > 160))) clearPreview()
+        if (!playing && previousPosition >= 0 && displayed > index) return displayed
+        previousPosition = now
+        displayed = displayLine(lines, index, now, playing)
+        return displayed
+    }
+
+    private fun displayLine(lines: List<LyricsLine>, index: Int, now: Long, playing: Boolean): Int {
+        // Start the fade a little before the estimated onset. Never anticipate a
+        // manual mark, cross a section break early, or advance while paused.
+        val next = index + 1
+        val nextAt = lines.getOrNull(next)?.position
+        val fading = if (playing && nextAt != null && nextAt - now in 1..140L &&
+            next !in anchors && canAnchor(next) && canAnchor(index)) next else index
+        val (row, block) = hint ?: return fading
+        if (row <= index || now - block > 4_000L || block - now > 2_500L) {
+            hint = null
+            return fading
+        }
+        if (!playing || row <= fading || row - index > 3 || now < block - 200L) return fading
+        // Never skip over a correction or a known later onset.
+        if ((next..row).any { it in anchors || it in heard }) return fading
+        return row
+    }
 
     /**
      * A view onto the original rows. Keep this independent of the beat grid and
@@ -59,6 +104,7 @@ internal class RhythmLyrics private constructor(
         val earliest = left?.let { it.value + (index - it.key) } ?: index.toLong()
         val latest = right?.let { it.value - (it.key - index) } ?: duration - (rows.size - index)
         if (at !in earliest..latest) return false
+        clearPreview()
         if (anchors[index] != at) {
             // Explicit corrections take precedence over a recognition hypothesis.
             heard.entries.removeAll { (i, t) ->
@@ -72,11 +118,13 @@ internal class RhythmLyrics private constructor(
 
     fun undo() {
         val (index, previous) = history.removeLastOrNull() ?: return
+        clearPreview()
         heard.clear()
         if (previous == null) anchors.remove(index) else anchors[index] = previous
     }
 
     fun reset() {
+        clearPreview()
         heard.clear()
         anchors.clear()
         history.clear()
@@ -93,6 +141,7 @@ internal class RhythmLyrics private constructor(
             if (upper != null && upper.value - at < 180L * (upper.key - index)) return false
         }
         heard[index] = at
+        if (hint?.first == index) hint = null
         return true
     }
 
@@ -137,6 +186,32 @@ internal class RhythmLyrics private constructor(
         }
         val marks = if (heard.isEmpty()) anchors else java.util.TreeMap(heard).apply { putAll(anchors) }
         for ((i, at) in marks) segment(i, base[i], at)
+        // An instrumental outro or a long break can stretch an entire fast verse.
+        // Estimate only the next couple of rows from recent, confirmed local pace.
+        // Leave the rest of the track, section boundaries and all marks in place.
+        val last = first - 1
+        val prev = heard.lowerEntry(last)
+        if (prev != null && first < rows.size && last in heard) {
+            val span = last - prev.key
+            val elapsed = targetStart - prev.value
+            if (span in 1..3 && elapsed / span in 400L..6_000L &&
+                (prev.key..last).all(::canAnchor) && anchors.subMap(prev.key, last).isEmpty()) {
+                val pace = elapsed / (base[last] - base[prev.key])
+                val remaining = (duration - targetStart) / (duration - sourceStart)
+                // Only shorten slow estimates. Ignore isolated impossibly fast matches.
+                if (pace < remaining) {
+                    for (i in first..minOf(first + 1, rows.lastIndex)) {
+                        if (!canAnchor(i)) break
+                        val projected = ((base[i] - sourceStart) * pace).roundToLong()
+                        if (projected !in 350L..6_000L) break
+                        val at = targetStart + projected
+                        if (at >= duration - (rows.size - i)) break
+                        segment(i, base[i], stamp(at.toDouble(), beat, projected.toDouble())
+                            .coerceIn(targetStart + 180L, duration - (rows.size - i)))
+                    }
+                }
+            }
+        }
         val tailRate = (duration - targetStart) / (duration - sourceStart)
         segment(rows.size, duration.toDouble(), duration)
         if (!includeWords) return plain.mapIndexed { i, line -> LyricsLine(times[i], line.text) }

@@ -88,8 +88,8 @@ internal class PersonalMusic(private val store: MusicStore) {
         return Snapshot(uid, raw, tracks).also { latest = it }
     }
     fun mine(): List<Track> = store.profile.value?.uid?.let { optional { read(it).tracks } }.orEmpty()
-    fun all() = included() + mine()
-    fun waveTracks() = included().filter { it.id == PersonalSongs.NOW } + mine()
+    fun all() = included() + store.visiblePersonal(mine())
+    fun waveTracks() = included().filter { it.id == PersonalSongs.NOW } + store.visiblePersonal(mine())
     fun search(text: String) = SearchAliases.personal(all(), text)
 
     fun cards() = mine().asSequence().flatMap { it.artists + listOfNotNull(it.album) }
@@ -102,7 +102,7 @@ internal class PersonalMusic(private val store: MusicStore) {
     }
     fun localPage(card: Card): MusicPage? {
         val tracks = when {
-            card.kind == Kind.ALBUM && PersonalSongs.privateAlbum(card.id) -> mine().filter { it.album?.id == card.id }
+            card.kind == Kind.ALBUM && PersonalSongs.privateAlbum(card.id) -> store.visiblePersonal(mine()).filter { it.album?.id == card.id }
             card.kind == Kind.ARTIST && PersonalSongs.privateArtist(card.id) -> byArtist(card.id)
             else -> return null
         }
@@ -289,6 +289,33 @@ internal class PersonalMusic(private val store: MusicStore) {
             }
         }
     }
+
+    suspend fun mergeFromDesktop(uid:String, original:Track, title:String, artist: Card, artwork:ByteArray?, words:String?) =
+        updates.withLock {
+            withContext(Dispatchers.IO) {
+                checkUser(uid)
+                val previous = read(uid).tracks
+                val old = previous.firstOrNull { it.id==original.id && PersonalSongs.imported(it.id) }
+                    ?: throw MusicError("Песня изменена во время обмена")
+                val candidate = old.copy(title=title, artists=listOf(artist))
+                val revised = knownArtists(previous).assign(candidate,artist.takeIf{it.id.isNotBlank()})
+                    .copy(id=old.id)
+                if (!words.isNullOrBlank()) {
+                    privateLyrics(words)
+                    store.savePrivateLyrics(old,uid,store.files.lyricsRecording(uid,old.id,false),words)
+                }
+                checkUser(uid)
+                val cover = artwork?.let(store.overrides::storeImage) ?: old.cover
+                val value = revised.copy(cover=cover,album=revised.album?.copy(cover=cover))
+                val before = store.overrides.read(uid,"track",old.id)
+                if (before.title.isNotBlank() || before.artist.isNotBlank() || (artwork!=null && before.cover.isNotBlank()))
+                    store.overrides.write(uid,"track",old.id,before.copy(title="",artist="",cover=if(artwork!=null) "" else before.cover))
+                persist(uid,previous.map { if(it.id==old.id) value else it })
+                if(old.cover!=cover && previous.none { it.id!=old.id && it.cover==old.cover })
+                    MetadataOverrides.image(context,old.cover)?.delete()
+                Unit
+            }
+        }
 
     suspend fun remove(track: Track) {
         val uid = store.requireUser().uid

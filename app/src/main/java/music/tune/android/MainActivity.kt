@@ -336,6 +336,20 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
     private val batch by lazy { androidx.lifecycle.ViewModelProvider(this)[BatchProgress::class.java] }
+    private val personalFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        val owner=batch.pickerOwner ?: return@registerForActivityResult
+        batch.pickerOwner=null
+        if(tree!=null && owner==userId) action {
+            val rows=contentResolver.songsUnder(tree)
+            if(owner!=userId)return@action
+            if(rows.isEmpty())return@action toast("В этой папке нет музыки")
+            val note=if(rows.size>ImportLimits.batch) "Добавим первые 300 записей. Для остальных выберите вложенную папку."
+                else "Найдено записей вместе с вложенными папками · "+rows.size
+            confirm("Добавить музыку с телефона?", "Добавить", note) {
+                if(store.profile.value?.uid==owner) batch.run(store, rows.take(ImportLimits.batch))
+            }
+        }
+    }
     private val importPersonal = registerForActivityResult(object: ActivityResultContracts.OpenMultipleDocuments() {
         override fun createIntent(context:Context,input:Array<String>) =
             super.createIntent(context,input).putExtra(Intent.EXTRA_LOCAL_ONLY,true)
@@ -5615,6 +5629,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
             })
             add(settingsGroupView("Медиатека", "За раз можно добавить до 300 файлов. В онлайн-волне каждая личная песня появляется не чаще раза в неделю. Через поиск её можно включить в любой момент. Для замены звука выберите «Подменить аудиофайл» в меню песни.") {
                 line("Добавить песню",icon = Symbol.ADD,chevron = true) { openPersonalEditor() }
+                line("Добавить из папки",icon = Symbol.FILE,chevron = true) {
+                    batch.pickerOwner=userId
+                    personalFolder.launch(null)
+                }
+                line("Дубли песен",icon = Symbol.NOTE,chevron = true) { manageCopies() }
                 line("Добавить несколько файлов",icon = Symbol.FILE,chevron = true) {
                     batch.pickerOwner = userId
                     importPersonal.launch(arrayOf("audio/*"))
@@ -5672,11 +5691,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 val stored = prefs.getInt("crossfade", -1)
                 settingsPicker("Плавный переход", stored.takeIf { value -> transitionOptions.any { it.first == value } } ?: -1,
                     transitionOptions) { prefs.edit().putInt("crossfade", it).apply(); settings(loadAi = false, force = true) }
+                mixOptions(prefs)
                 normalization(prefs)
             })
             add(settingsGroupView {
                 line("Устройства Яндекс Музыки", icon = Symbol.OUTPUT, chevron = true, click = ::openDevices)
                 line("Часы Galaxy Watch", icon = Symbol.CLOCK, chevron = true) { showWatchLink() }
+                line("Обмен с ПК", icon = Symbol.OUTPUT, chevron = true) { libraryExchange() }
             })
             add(settingsGroupView("Моя волна") {
                 toggle("Подборки на главной", prefs.getBoolean("waveWheel", true), "По настроению, жанрам и артистам") {

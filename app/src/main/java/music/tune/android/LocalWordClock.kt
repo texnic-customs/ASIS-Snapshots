@@ -10,7 +10,7 @@ import kotlin.math.abs
  * One explicitly opened lyric session, fed only by the primary player's PCM processor.
  * The decoder runs elsewhere. No file, network, microphone or recognizer in the audio callback.
  */
-internal class LocalWordClock(lines: List<LyricsLine>) : AutoCloseable {
+internal class LocalWordClock(lines: List<LyricsLine>, private val detached: Boolean = false) : AutoCloseable {
     data class Chunk(val pcm: ByteArray, val positionMs: Long, val generation: Int)
 
     companion object {
@@ -42,18 +42,25 @@ internal class LocalWordClock(lines: List<LyricsLine>) : AutoCloseable {
     @Synchronized fun start() {
         val next = Session()
         session.set(next)
-        current.set(next)
+        if (!detached) current.set(next)
     }
 
     @Synchronized override fun close() {
         session.getAndSet(null)?.let { current.compareAndSet(it, null) }
     }
 
-    private fun activeStream(): Stream? = session.get()?.takeIf { it === current.get() }?.stream
+    private fun activeStream(): Stream? = session.get()?.takeIf { detached || it === current.get() }?.stream
+    fun fileSamples(pcm: ByteBuffer, rate: Int, channels: Int, hintUs: Long) {
+        check(detached)
+        require(rate in 8_000..384_000 && channels in 1..8)
+        activeStream()?.consume(pcm, rate, channels, hintUs)
+    }
     val generation: Int get() = activeStream()?.queue?.generation ?: -1
     fun poll(): Chunk? = activeStream()?.queue?.poll()?.takeIf { it.generation == generation }
     fun match(words: List<Pair<String, Long>>, expectedLine: Int): Pair<Int, Long>? =
         matches.find(words, expectedLine)
+    fun preview(partial: String, expectedLine: Int): Int? =
+        matches.preview(partial, expectedLine)
 
     /** Single producer and single consumer. Abandon the entire old epoch on overrun. */
     private class Queue {
@@ -167,6 +174,37 @@ private class PhraseIndex(lines: List<LyricsLine>) {
     }
 
     private fun normalize(value: String) = value.lowercase().replace('ё', 'е')
+
+    /**
+     * The decoder's best path is available well before its timestamped lattice.
+     * Treat only the newest exact suffix as a display hint for the next few rows.
+     * Require two distinctive words and reject ambiguous refrain openings. The
+     * end of the preceding line can disambiguate the first word of the next one.
+     */
+    fun preview(partial: String, expected: Int): Int? {
+        val tail = normalize(partial.takeLast(320)).substringAfterLast("[unk]")
+        val words = tokens.findAll(tail).map { it.value }.toList().takeLast(7)
+        if (words.size < 2) return null
+        for (i in words.indices.reversed()) {
+            val candidates = starts[words[i]] ?: continue
+            var found = -1
+            for ((line, start) in candidates) {
+                if (start + words.size - i > text.size ||
+                    (i + 1 until words.size).any { text[start + it - i] != words[it] }) continue
+                var from = i
+                while (from > 0 && i - from < minOf(2, start) &&
+                    text[start + from - i - 1] == words[from - 1]) from--
+                if (i == words.lastIndex && (i - from < 2 || words[i].length < 3)) continue
+                val evidence = words.subList(from, words.size)
+                if (evidence.sumOf { it.length } < 10 ||
+                    evidence.filter { it.length >= 3 }.distinct().size < 2) continue
+                if (found >= 0) return null
+                found = line
+            }
+            if (found >= 0) return found.takeIf { it > expected && it - expected <= 3 }
+        }
+        return null
+    }
 
     fun find(words: List<Pair<String, Long>>, expected: Int): Pair<Int, Long>? {
         if (words.size < 3) return null

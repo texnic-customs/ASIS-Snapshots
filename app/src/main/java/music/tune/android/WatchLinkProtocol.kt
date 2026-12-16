@@ -39,7 +39,8 @@ internal object WatchWire {
     const val REPLY = "/asis/watch/v1/reply"
     const val WINDOW_MS = 120_000L
     private val idPattern = Regex("[0-9a-f]{32}")
-    private val controls = setOf("state", "toggle", "next", "previous", "wave", "like", "volumeUp", "volumeDown", "seek")
+    private val controls = setOf("state", "toggle", "next", "previous", "wave", "like", "volumeUp", "volumeDown", "seek",
+        "moveRead","movePlay","movePause")
     private val trackPattern = Regex("[0-9a-f]{64}")
     // Bind a scrub gesture to the song displayed on the watch. A pending seek
     // must not jump the next song after a queue change or reconnect.

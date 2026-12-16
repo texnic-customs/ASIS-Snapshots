@@ -83,6 +83,16 @@ internal class SoundSheet(private val activity: MainActivity) {
         rows.removeAllViews()
         addEqualizer()
         addQuality()
+        rows.addView(SettingsGroup(ui, "Переходы", "Длительность задаётся в настройках воспроизведения. В режиме чистого звука DJ отключён.").apply {
+            mixOptions(prefs)
+        }.view, ui.full())
+        if (!BuildConfig.IS_WATCH) rows.addView(SettingsGroup(ui, "Тексты песен",
+            "Сначала включите «Распознавать слова» на треке без синхронизации. Анализ использует батарею. Звук остаётся на телефоне.").apply {
+            toggle("Подготовить синхронизацию в фоне", prefs.getBoolean("backgroundWords", false),
+                "Запоминает время строк для сохранённых текстов. Скачанные песни анализирует заранее, остальные по ходу воспроизведения.") {
+                prefs.edit().putBoolean("backgroundWords", it).apply()
+            }
+        }.view, ui.full())
         addSpatialEffects()
         addPlayback()
         addReset()
@@ -97,6 +107,11 @@ internal class SoundSheet(private val activity: MainActivity) {
             "Lossless зависит от доступной версии трека. Уже скачанные файлы сохраняют своё качество.").apply {
             qualityRow("При прослушивании", store.streamQuality) { store.streamQuality = it }
             qualityRow("При скачивании", store.downloadQuality) { store.downloadQuality = it }
+            if (!BuildConfig.IS_WATCH && activity.currentTrack() != null) {
+                line("Спектр и формат", icon = Symbol.STATS, chevron = true) {
+                    activity.currentTrack()?.let { activity.showRecordingDetails(it) }
+                }
+            }
         }.view, ui.full())
     }
 

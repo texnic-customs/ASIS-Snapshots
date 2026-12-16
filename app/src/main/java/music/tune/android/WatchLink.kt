@@ -188,6 +188,21 @@ internal class WatchLink(private val host: ComponentActivity) {
         }
     }
 
+    suspend fun move(action:String, queue:QueueHandoff?=null, expected:String?=null):QueueHandoff? {
+        require(action in listOf("moveRead","movePause","movePlay"))
+        val peer=binding.get()?.takeIf{paired()} ?: throw MusicError("Свяжите часы с телефоном",401)
+        val reply=withTimeout(14000L){
+            nearby(peer.node)
+            if(!foreground()||binding.get()!=peer||!paired()) throw MusicError("Связь прервана",401)
+            ask(peer.node,JSONObject().put("id",WatchWire.id()).put("action",action).put("link",peer.link)
+                .put("queue",queue?.pack()).put("expected",expected))
+        }
+        if(binding.get()!=peer||!paired()) throw MusicError("Связь прервана",401)
+        if(reply.optString("status")!="handoff") throw MusicError("Нужен доступный трек каталога",404)
+        return if(action=="movePlay") null else QueueHandoff.parse(reply.optJSONObject("queue"))
+            ?: throw MusicError("Очередь недоступна",404)
+    }
+
     suspend fun command(action: String = "state", positionMs: Long? = null, trackId: String? = null): WatchPhoneState {
         if (!WatchWire.action(action)) throw MusicError("Команда не поддерживается")
         val peer = binding.get()?.takeIf { paired() } ?: throw MusicError("Свяжите часы с телефоном")

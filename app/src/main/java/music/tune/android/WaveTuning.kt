@@ -16,16 +16,18 @@ internal data class WavePreferences(
     val enabled: Boolean = true,
     val learn: Boolean = true,
     val freshReleases: Boolean = false,
+    val smart: Boolean = false,
 ) {
     fun encode(): String = JSONObject().put("spacing",spacing).put("skipAi",skipAi).put("enabled",enabled)
-        .put("learn",learn).put("freshReleases",freshReleases)
+        .put("learn",learn).put("freshReleases",freshReleases).put("smart",smart)
         .put("songs",JSONArray(examples.take(WAVE_HINTS).map(Track::stored))).toString()
     companion object {
         fun read(json: String): WavePreferences {
             val data = JSONObject(json)
             return WavePreferences(data.arr("songs").objects().mapNotNull { Track.parse(it) }
                 .distinctBy { it.id }.take(WAVE_HINTS),data.optBoolean("spacing",true),data.optBoolean("skipAi",true),
-                data.optBoolean("enabled",true),data.optBoolean("learn",true), data.optBoolean("freshReleases",false))
+                data.optBoolean("enabled",true),data.optBoolean("learn",true), data.optBoolean("freshReleases",false),
+                data.optBoolean("smart",false))
         }
     }
 }
@@ -53,8 +55,13 @@ internal suspend fun MusicStore.tuneWave(batch: List<Track>, recent: List<Track>
         val (avoid,avoidGenres) = waveTaste.sessionRepelled()
         val favorites = (waveTaste.likedArtists().take(32) + savedCards.value.filter { it.startsWith("ARTIST::") }
             .map { it.removePrefix("ARTIST::") }).toSet()
+        val adaptive = if (settings.smart) SmartWave(
+            settings.examples, recent.takeLast(8), likes.value, dislikes.value,
+            if (settings.learn) learning.acousticHistory() else emptyList(), audioProfiles::get
+        ) else null
         WaveTuning.rank(batch,recent,settings,likes.value,dislikes.value,played,favorites,avoid,avoidGenres,
-            diversity.contains("settingDiversity:discover"),diversity.contains("settingDiversity:favorite"),learning.skipped,learning::score)
+            diversity.contains("settingDiversity:discover"),diversity.contains("settingDiversity:favorite"),learning.skipped,learning::score,
+            acoustic = { adaptive?.score(it) ?: 0.0 })
     }
     if (uid != profile.value?.uid) throw MusicError("Аккаунт сменился")
     return tuned
@@ -86,6 +93,7 @@ internal object WaveTuning {
         discover: Boolean = false, familiar: Boolean = false,
         skipped: Set<String> = emptySet(), affinity: (Track) -> Double = { 0.0 },
         year: Int = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR),
+        acoustic: (Track) -> Double = { 0.0 },
     ): List<Track> {
         val eligible = batch.filterNot {
             it.unavailable || it.id in dislikes || (it.markedAi && prefs.skipAi) ||
@@ -106,6 +114,7 @@ internal object WaveTuning {
             val artists = artistKeys(t)
             var score = -index * .42
             if (prefs.learn) score += affinity(t).coerceIn(-6.0, 6.0)
+            if (prefs.smart) score += acoustic(t).takeIf(Double::isFinite)?.coerceIn(-3.5, 3.5) ?: 0.0
             if (prefs.freshReleases && t.year != null && t.year in 1900..year) {
                 score += when (year - t.year) {
                     0, 1 -> 3.0

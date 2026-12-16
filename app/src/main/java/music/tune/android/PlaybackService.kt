@@ -172,6 +172,24 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     private lateinit var musicHaptics: MusicHaptics
     private val pureAudio get() = store.preferences.getBoolean("pureAudio", false)
     private var flacSkips = 0
+    private var vocalPreparation: Job? = null
+
+    private fun prepareVocals() {
+        vocalPreparation?.cancel()
+        vocalPreparation = null
+        if (BuildConfig.IS_WATCH || !player.isPlaying ||
+            !store.preferences.getBoolean("backgroundWords", false) ||
+            !store.preferences.getBoolean("syncWords", false)) return
+        val uid = activeUser ?: return
+        val track = QueueItems.track(player.currentMediaItem)?.takeUnless { it.isPodcastEpisode } ?: return
+        vocalPreparation = scope.launch {
+            try {
+                optional { VocalSync.prepare(store, uid, track, player.duration) { player.currentPosition } }
+            } catch (_: LinkageError) {
+                // Missing native support only disables preparation, never audio playback.
+            }
+        }
+    }
 
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == "pureAudio" || key == "waveFlac" && QueueItems.context(player.currentMediaItem).kind == "radio") {
@@ -200,8 +218,9 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 musicHaptics.update(updated)
             }
             key == "normalize" -> volume(QueueItems.track(player.currentMediaItem))
+            key == "backgroundWords" || key == "syncWords" -> prepareVocals()
             key == "pitchWithSpeed" || key == "speed" -> speed()
-            key == "crossfade" -> crossfade?.settingsChanged()
+            key == "crossfade" || key == "smartDj" || key == "gaplessAlbums" -> crossfade?.settingsChanged()
             key?.startsWith("tuning:") == true && !store.learningEnabled() -> listen?.progress?.invalidate()
             key == "offline" && !store.offline -> restoreOnlineWave()
         }
@@ -252,6 +271,19 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 val uid = activeUser
                 val track = QueueItems.track(item)
                 if (uid != null && track != null) resolveAudio(uid, track.id, QueueItems.context(item).kind)
+            },
+            refine = { a, b, w ->
+                when {
+                    store.preferences.getBoolean("gaplessAlbums", false) &&
+                        !a.album?.id.isNullOrBlank() && a.album?.id == b.album?.id -> null
+                    store.preferences.getBoolean("smartDj", false) -> withContext(Dispatchers.IO) {
+                        store.adaptiveFade(a, b, w)
+                    }
+                    else -> w
+                }
+            },
+            blended = { track, group ->
+                listen?.takeIf { it.track.id == track.id && !it.seek }?.djGroup = group
             },
             sleepAtEnd = {
                 SleepTimer.blockFade(store.sleepTimer.value, SystemClock.elapsedRealtime(),
@@ -727,6 +759,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         // A seek during prefetch already satisfied a pending skip.
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) extension?.playNext = false
         activeTrackId = mediaItem?.mediaId
+        prepareVocals()
         val automatic = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
             reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT ||
             crossfade?.transitioning == true
@@ -781,6 +814,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
+        prepareVocals()
         if (isPlaying) flacSkips = 0
         activeTrackId = player.currentMediaItem?.mediaId
         musicHaptics.setPlaying(isPlaying)
@@ -1169,7 +1203,11 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         last.uid?.let { uid ->
             val progress = last.progress
             progress?.result(finished, manual)?.let { signal ->
-                store.recordWaveSignal(uid, last.track, signal, progress.generation)
+                val group = last.djGroup?.takeIf {
+                    !pureAudio && store.preferences.getBoolean("smartDj", false) &&
+                        (signal == WaveSignal.COMPLETED || (manual?.heardMs ?: Double.MAX_VALUE) <= 20_000.0)
+                }
+                store.recordWaveSignal(uid, last.track, signal, progress.generation, group)
             }
             store.scope.launch { optional { store.listening.add(uid, last.track, last.played, last.source.kind == "radio") } }
         }
@@ -1288,6 +1326,7 @@ private class Listen(
     private val start = MusicApi.now()
     private val added = "${SystemClock.elapsedRealtime()}-${System.currentTimeMillis() / 1000}"
     var played = 0L
+    var djGroup: Int? = null
     var seek = false
     var pause = false
 

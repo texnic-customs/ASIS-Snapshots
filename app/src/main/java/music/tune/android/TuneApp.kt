@@ -1177,11 +1177,13 @@ internal class MusicStore(val context: Context) {
                            recording: String? = null, durationMs: Long = 0): CachedLyrics? = synchronized(lyricsFiles) {
         optional {
             val raw = file.readFully().toString(Charsets.UTF_8)
-            LyricsText.fromCache(raw, externalLyrics.cacheKey, anySource, recording, durationMs)?.let { CachedLyrics(it, raw) }
+            LyricsText.fromCache(raw, externalLyrics.cacheKey, anySource, recording, durationMs)
+                ?.usableLyrics()?.takeIf { it.lines.isNotEmpty() }?.let { CachedLyrics(it, raw) }
         }
     }
 
-    suspend fun lyrics(track: Track, inPlayer: Boolean = false, playerMs: Long = 0): LyricsText = withContext(Dispatchers.IO) {
+    suspend fun lyrics(track: Track, inPlayer: Boolean = false, playerMs: Long = 0,
+                       localOnly: Boolean = false, retry: Boolean = false): LyricsText = withContext(Dispatchers.IO) {
         val uid = requireUser().uid
         val recording = files.lyricsRecording(uid, track.id, inPlayer)
         val duration = recording.lookupDuration(playerMs, track.duration)
@@ -1196,7 +1198,8 @@ internal class MusicStore(val context: Context) {
         val saved = pinned?.let { readLyrics(it, offline, recording.key, duration) }
         val cached = readLyrics(file, offline, recording.key, duration)
         val previous = bestLyrics(local, saved?.text, cached?.text)
-        if (offline || previous.timing != LyricsTiming.PLAIN) {
+        if (localOnly) return@withContext previous
+        if (!lyricsRefreshNeeded(previous,retry,offline,localOnly)) {
             if (cached != null && previous === cached.text && !offline) synchronized(lyricsFiles) {
                 optional { files.saveDownloadLyrics(uid, track.id, recording, cached.raw) }
             }
@@ -1210,22 +1213,34 @@ internal class MusicStore(val context: Context) {
             (!inPlayer || files.playingLyricsRecording(uid, track.id)?.key?.let { it == recording.key } != false)
         // Plain text is a fallback, never a permanent negative cache for timings.
         // Re-query permitted sources on the next explicit open, including after a failed lookup.
-        fun lookup() = externalLyrics.find(track.copy(duration = duration), inPlayer, current = {
+        // A replacement may not have reported its length yet. Use the catalogue
+        // length only to reject other editions, never to synchronize that file.
+        val candidate = if (duration > 0) track.copy(duration = duration) else track
+        fun lookup() = externalLyrics.find(candidate, inPlayer, retry = retry, current = {
             allowExternal && current()
         }) {
             if (!current() || AlternateVersions.isSyntheticTrackId(track.id)) LyricsText()
             else recording.fromYandex(api().lyrics(track.id), duration, track.duration)
+        }.let { text ->
+            if (duration <= 0 && text.source in setOf(LyricsSource.LRCLIB, LyricsSource.NETEASE)) text.withoutTiming()
+            else text
         }
         val text = if (previous.lines.isEmpty()) lookup() else optional { lookup() } ?: return@withContext previous
         if (!current()) return@withContext previous
-        if (text.lines.isNotEmpty()) {
-            val raw = text.toCache(settings, recording.key, duration)
-            synchronized(lyricsFiles) {
+        if (text.lines.isEmpty()) return@withContext previous
+        synchronized(lyricsFiles) {
+            // A download can finish after a foreground retry. Never let a late
+            // plain-text response overwrite better timing from the player.
+            if (!current()) return@synchronized previous
+            val latest = readLyrics(file, false, recording.key, duration)?.text
+            val selected = bestLyrics(local, text, latest, previous)
+            if (selected === text) {
+                val raw = text.toCache(settings, recording.key, duration)
                 optional { file.writeText(raw) }
                 optional { files.saveDownloadLyrics(uid, track.id, recording, raw) }
             }
+            selected
         }
-        bestLyrics(local, text, previous)
     }
 
     suspend fun lyricsMatches(query: String): List<Track> = coroutineScope {

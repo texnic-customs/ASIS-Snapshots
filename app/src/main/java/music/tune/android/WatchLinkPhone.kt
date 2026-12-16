@@ -151,7 +151,8 @@ private object PhonePairing {
 class WatchLinkPhoneService : WearableListenerService() {
     override fun onMessageReceived(event: MessageEvent) {
         if (event.path != WatchWire.REQUEST || event.sourceNodeId.isNullOrBlank()) return
-        val data = WatchWire.read(event.data, 1024) ?: return
+        val data = WatchWire.read(event.data, 8192) ?: return
+        if (event.data.size > 1024 && data.optString("action")!="movePlay") return
         val source = event.sourceNodeId
         val ctx = applicationContext
         val store = (application as TuneApp).store
@@ -213,6 +214,22 @@ private object PhoneRemote {
             if (!permitted()) return@withLock answer("revoked")
             val current = player.currentMediaItem
             when (action) {
+                "moveRead","movePause" -> {
+                    val info=QueueHandoff.snapshot(player) ?: return@withLock answer("empty")
+                    if(action=="movePause") {
+                        if(data.optString("expected")!=info.current) return@withLock answer("changed")
+                        player.pause()
+                    }
+                    return@withLock answer("handoff").put("queue",info.pack())
+                }
+                "movePlay" -> {
+                    val info=QueueHandoff.parse(data.optJSONObject("queue")) ?: return@withLock answer("empty")
+                    val ready=try { info.resolve(store) } catch(e:CancellationException){throw e}
+                        catch(_:Exception){return@withLock answer("empty")}
+                    if(!permitted()) return@withLock answer("revoked")
+                    ready.start(player,info.ms,info.playing)
+                    return@withLock answer("handoff")
+                }
                 "wave" -> {
                     // Route through the phone's authenticated radio implementation and preferences.
                     player.shuffleModeEnabled = false

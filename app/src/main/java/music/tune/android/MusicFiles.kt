@@ -121,6 +121,9 @@ internal class MusicFiles(private val store: MusicStore) {
 
     private fun key(id: String, variant: String = "") = digest("$id:$variant")
     private fun local(uid: String, id: String) = existing(directory(uid), key(id, "local"))
+
+    internal fun personalSource(uid: String, id: String): File? =
+        if (PersonalSongs.imported(id) && store.profile.value?.uid == uid) local(uid, id) else null
     private fun downloaded(uid: String, id: String) = existing(directory(uid), key(id))
 
     /** The upload action only resolves an explicitly imported local copy. No stream, cache or bundled fallback. */
@@ -168,6 +171,9 @@ internal class MusicFiles(private val store: MusicStore) {
                     if (store.profile.value?.uid != uid || store.offline || !has(track) || downloadConnection().wait != null) return@withPermit
                     val covered = optional { saveDownloadCover(uid, track) } == true
                     if (store.profile.value?.uid != uid || store.offline || downloadConnection().wait != null) return@withPermit
+                    // The lookup now propagates transport failures for retry, whereas a
+                    // completed search without words (e.g. instrumental) is not an error.
+                    // No empty result is pinned. Opening the player will search again.
                     val lyricsChecked = optional { store.lyrics(track) } != null
                     if (covered && lyricsChecked) synchronized(this@MusicFiles) {
                         store.preferences.edit().putStringSet("downloadAssets:$uid", pendingAssets(uid) - track.id).apply()
@@ -253,6 +259,9 @@ internal class MusicFiles(private val store: MusicStore) {
             if (lyricsRecordings.size > 32) lyricsRecordings.remove(lyricsRecordings.keys.first())
         }
     }
+
+    internal fun vocalFile(uid: String, id: String, key: String): File? =
+        downloaded(uid, id)?.takeIf { downloadLyricsRecording(uid, id)?.key == key }
 
     private fun downloadLyricsRecording(uid: String, id: String): LyricsRecording? {
         val file = downloaded(uid, id) ?: return null

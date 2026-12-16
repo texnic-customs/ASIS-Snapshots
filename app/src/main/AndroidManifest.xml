@@ -31,6 +31,10 @@
             android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/asis_updates" />
         </provider>
+        <provider android:name=".LibraryBridgeProvider"
+            android:authorities="${applicationId}.bridge" android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/bridge_files" />
+        </provider>
         <activity
             android:name=".MainActivity"
             android:exported="true"

@@ -9,5 +9,7 @@ internal object PhoneWordSync {
     fun installed(context: Context, plan: RhythmLyrics) = false
     suspend fun fetch(context: Context, plan: RhythmLyrics, progress: (Int) -> Unit) = Unit
     suspend fun follow(context: Context, plan: RhythmLyrics, expected: () -> Int,
+                       preview: (Int,Long) -> Unit = { _, _ -> },
+                       file: java.io.File? = null,
                        apply: (Int,Long) -> Unit) = Unit
 }

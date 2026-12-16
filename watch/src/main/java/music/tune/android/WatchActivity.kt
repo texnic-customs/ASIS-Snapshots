@@ -364,10 +364,22 @@ class WatchActivity : ComponentActivity() {
             }
             note("Пульт работает рядом с телефоном.")
             row("Наушники",Symbol.SPEAKER) { headphones() }
-            note("У телефона и часов свои очереди треков.")
+            if(link.paired()) {
+                row("Забрать на часы",Symbol.DOWNLOAD,"С телефона"){moveQueue(false)}
+                row("На телефон",Symbol.OUTPUT,"Передать с часов"){moveQueue(true)}
+                note("До 300 треков каталога. Для переноса нужны сеть и телефон рядом.")
+            }
             row("К плееру",Symbol.BACK) { player() }
         }
     }
+    private fun moveQueue(toPhone:Boolean) {
+        load("Перенос очереди",::modes,{engine.transfer(link,toPhone)}) {
+            setPhone(toPhone)
+            player()
+            if(toPhone) remote("state")
+        }
+    }
+
     private fun network(): String {
         val manager = getSystemService(ConnectivityManager::class.java)
         val caps = manager?.getNetworkCapabilities(manager.activeNetwork) ?: return "Нет сети"
@@ -399,6 +411,12 @@ class WatchActivity : ComponentActivity() {
             row("Наушники",Symbol.OUTPUT,"Bluetooth") { headphones() }
             row(if (link.paired()) "Перепривязать" else "Подключить",Symbol.LINK,"Телефон") { intro() }
             if (s.signedIn) {
+                if (store.externalLyrics.hasSources) {
+                    row("Тексты",Symbol.LYRICS,"Выключить внешний поиск") {
+                        store.preferences.edit().putBoolean("lyricsExternal",false).apply()
+                        options()
+                    }
+                }
                 row("Обновить",Symbol.LIBRARY,"Коллекцию") {
                     load("Коллекция",::options,{ engine.refreshAccount() }) {
                         options()
@@ -640,13 +658,41 @@ class WatchActivity : ComponentActivity() {
         }
     }
 
-    private fun lyrics() {
-        val id = engine.state.track?.id ?: return player()
-        load("Текст",::menu,engine::lyrics) { data ->
+    private fun lyrics(retry: Boolean = false) {
+        val track = engine.state.track ?: return player()
+        val id = track.id
+        // The generic error screen calls the same fetch lambda again.
+        var refresh = retry
+        load("Текст",::menu,{
+            val force = refresh
+            refresh = true
+            engine.lyrics(force)
+        }) { data ->
+            if (engine.state.track?.id != id) return@load player()
             val lines = data.lines.filter { it.text.isNotBlank() }.take(500)
             val labels = mutableListOf<TextView>()
             val list = screen("Текст",::menu) {
                 if (lines.isEmpty()) note("Для этой песни нет текста")
+                if (data.timing == LyricsTiming.PLAIN && data.source != LyricsSource.LOCAL &&
+                    !store.offline && lyricsQuery(track) != null) {
+                    if (store.externalLyrics.hasSources || !AlternateVersions.isSyntheticTrackId(id)) {
+                        val detail = when {
+                            !store.externalLyrics.hasSources -> "Только Яндекс"
+                            lines.isEmpty() -> "Поиск текста"
+                            else -> "Поиск синхронизации"
+                        }
+                        row("Повторить",Symbol.HISTORY,detail) { lyrics(retry = true) }
+                    }
+                    if (store.externalLyrics.canOffer(track)) {
+                        note("LRCLIB выключен. При поиске часы передадут сервису название песни и имена исполнителей. Отключить можно в настройках.")
+                        row("Включить LRCLIB",Symbol.LYRICS) {
+                            if (engine.state.track?.id == id) {
+                                store.externalLyrics.enableAutomatic(track)
+                                lyrics(retry = true)
+                            } else player()
+                        }
+                    }
+                }
                 for (line in lines) {
                     val text = note(line.text,15,Color.WHITE)
                     text.typeface = ui.strong

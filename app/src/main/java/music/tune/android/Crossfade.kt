@@ -22,7 +22,8 @@ import kotlin.math.cos
 import kotlin.math.roundToLong
 import kotlin.math.sin
 
-internal data class FadeWindow(val start: Long, val end: Long, val incomingStart: Long, val incomingEnd: Long)
+internal data class FadeWindow(val start: Long, val end: Long, val incomingStart: Long, val incomingEnd: Long,
+                               val djGroup: Int? = null)
 
 // Unequal intro and outro lengths can put both tracks near full scale at
 // once. Preserve their ratio and never amplify a quiet part of a transition.
@@ -101,6 +102,8 @@ internal class Crossfade(
     private val restoreGain: () -> Unit,
     private val warm: (MediaItem) -> Unit = {},
     private val sleepAtEnd: () -> Boolean = { false },
+    private val refine: suspend (Track, Track, FadeWindow) -> FadeWindow? = { _, _, w -> w },
+    private val blended: (Track, Int) -> Unit = { _, _ -> },
 ) : Player.Listener {
     private var running: Job? = null
     private var auxiliary: ExoPlayer? = null
@@ -124,7 +127,7 @@ internal class Crossfade(
         val next = QueueItems.track(to) ?: return
         val context = QueueItems.context(from)
         val mix = context.kind == "radio" && context.item?.split(',')?.any { it.startsWith("mix-") } == true
-        val window = fadeWindow(current, next, main.duration, setting(), mix) ?: return
+        var window = fadeWindow(current, next, main.duration, setting(), mix) ?: return
         if (main.currentPosition > window.end - 500) return
         running = scope.launch {
             val job = currentCoroutineContext()[Job]
@@ -138,6 +141,8 @@ internal class Crossfade(
                     delay(waitMs)
                 }
                 if (!stillOn(from, to, nextIndex) || sleepAtEnd()) return@launch
+                window = refine(current, next, window) ?: return@launch
+                if (!stillOn(from, to, nextIndex) || sleepAtEnd() || main.currentPosition >= window.end - 300) return@launch
                 attempted = from to nextIndex
                 warmFrom = scope.launch(Dispatchers.IO) { optional { warm(from) } }
                 warmTo = scope.launch(Dispatchers.IO) { optional { warm(to) } }
@@ -245,6 +250,9 @@ internal class Crossfade(
                     delay(20)
                 }
                 reschedule = isActive && main.currentMediaItem == to && main.playWhenReady
+                if (reschedule && outDone && inDone && main.playerError == null && outgoing.playerError == null) {
+                    window.djGroup?.let { blended(next, it) }
+                }
             } finally {
                 warmFrom?.cancel()
                 warmTo?.cancel()

@@ -138,6 +138,8 @@ internal object PhoneWordSync {
     }
 
     suspend fun follow(context: Context, plan: RhythmLyrics, expected: () -> Int,
+                       preview: (Int,Long) -> Unit = { _, _ -> },
+                       file: File? = null,
                        apply: (Int,Long) -> Unit) = withContext(Dispatchers.Default) {
         // The small dynamic graph is restricted to lyric phrases and an unknown-word path.
         // Results must still pass phrase matching. A single word can never realign the song.
@@ -152,24 +154,52 @@ internal object PhoneWordSync {
         val grammar = JSONArray(phrases + "[unk]").toString()
         Model(language.folder(context).absolutePath).use { model ->
             ensureActive()
-            val clock = LocalWordClock(plan.plain)
+            val guide = if (file != null) plan.timeline(includeWords = false) else null
+            val source = file?.let { VocalFileDecoder.open(it, plan.duration) }
+            val clock = LocalWordClock(plan.plain, detached = source != null)
             clock.start()
             try {
+                suspend fun read() = if (source != null) source.next(clock) else clock.poll()
                 while (isActive) {
-                    val first = clock.poll()
+                    val first = read()
+                    if (first == null && source != null) break
                     if (first == null) { delay(80); continue }
                     Recognizer(model,16000f,grammar).use { recognizer ->
                         recognizer.setWords(true)
                         recognizer.setPartialWords(true)
                         val recent = ArrayList<Pair<String,Long>>()
                         var last = -1L
+                        var previous = ""
+                        var hint = -1
                         var chunk: LocalWordClock.Chunk? = first
                         while (isActive && first.generation == clock.generation) {
-                            val block = chunk ?: clock.poll()
+                            val block = chunk ?: read()
                             chunk = null
+                            if (block == null && source != null) break
                             if (block == null) { delay(60); continue }
                             if (block.generation != first.generation) break
                             val final = recognizer.acceptWaveForm(block.pcm,block.pcm.size)
+                            if (final) {
+                                previous = ""
+                                hint = -1
+                            } else if (source == null) {
+                                // Query two views of the same decoder, without feeding audio twice.
+                                // Partial words with confidence scores can trail the live path by
+                                // a full line. A tentative prefix must never become a timing mark.
+                                recognizer.setPartialWords(false)
+                                val path = JSONObject(recognizer.partialResult).optString("partial")
+                                recognizer.setPartialWords(true)
+                                if (path != previous) {
+                                    previous = path
+                                    val line = clock.preview(path, expected())
+                                    if (line != null && line != hint) {
+                                        hint = line
+                                        withContext(Dispatchers.Main.immediate) {
+                                            if (clock.generation == first.generation) preview(line, block.positionMs)
+                                        }
+                                    }
+                                }
+                            }
                             val data = JSONObject(if (final) recognizer.result else recognizer.partialResult)
                             val list = data.optJSONArray(if (final) "result" else "partial_result") ?: continue
                             val heard = recent.toMutableList()
@@ -183,9 +213,9 @@ internal object PhoneWordSync {
                             }
                             if (final) { recent.clear(); recent.addAll(heard.takeLast(10)) }
                             if (heard.size < 3 || first.generation != clock.generation) continue
-                            val found = clock.match(heard, expected()) ?: continue
+                            val found = clock.match(heard, guide?.lineAt(block.positionMs) ?: expected()) ?: continue
                             val at = found.second
-                            if (at <= last + 250 || at !in 0L..block.positionMs+200 || block.positionMs-at > 10_000) continue
+                            if ((last >= 0 && at <= last + 250) || at !in 0L..block.positionMs+200 || block.positionMs-at > 10_000) continue
                             last = at
                             withContext(Dispatchers.Main.immediate) {
                                 if (clock.generation == first.generation) apply(found.first, at)
@@ -193,7 +223,10 @@ internal object PhoneWordSync {
                         }
                     }
                 }
-            } finally { clock.close() }
+            } finally {
+                clock.close()
+                source?.close()
+            }
         }
     }
 }

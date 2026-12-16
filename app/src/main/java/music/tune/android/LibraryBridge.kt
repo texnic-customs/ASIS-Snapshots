@@ -1,0 +1,314 @@
+package music.tune.android
+
+import android.graphics.BitmapFactory
+import android.widget.EditText
+import android.text.InputType
+import android.view.View
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.*
+import java.io.*
+import java.net.*
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+import org.json.JSONObject
+
+class LibraryBridgeProvider : FileProvider()
+
+internal object BridgeWire {
+    const val CHUNK = 262144
+    const val IMAGE = 4194304
+    fun key(code: String, uid: String, challenge: ByteArray, response: ByteArray): ByteArray =
+        MessageDigest.getInstance("SHA-256").run {
+            update("ASIS/bridge/1\u0000".toByteArray())
+            update(code.toByteArray())
+            update(uid.toByteArray())
+            update(challenge)
+            digest(response)
+        }
+    fun crypt(encrypt: Boolean, k: ByteArray, direction: Int, counter: Long, bytes: ByteArray): ByteArray {
+        val iv = ByteBuffer.allocate(12).putInt(direction).putLong(counter).array()
+        return Cipher.getInstance("AES/GCM/NoPadding").run {
+            init(if (encrypt) Cipher.ENCRYPT_MODE else Cipher.DECRYPT_MODE, SecretKeySpec(k,"AES"), GCMParameterSpec(128,iv))
+            doFinal(bytes)
+        }
+    }
+    fun host(raw: String): InetAddress {
+        val parts = raw.trim().split(".")
+        require(parts.size == 4 && parts.all { it.length in 1..3 && it.all { c -> c in '0'..'9' } && it.toInt() in 0..255 })
+        return InetAddress.getByAddress(parts.map { it.toInt().toByte() }.toByteArray()).also { require(it.isSiteLocalAddress) }
+    }
+    fun password(raw: String) = raw.uppercase(Locale.ROOT).replace(" ","").replace("-","").also {
+        require(it.matches(Regex("[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{16}")))
+    }
+    fun header(v: JSONObject) {
+        require(v.getString("sha").matches(Regex("[a-f0-9]{64}")))
+        require(v.getString("ext") in listOf("flac","mp3","aac","m4a"))
+        require(v.getLong("size") in 1..ImportLimits.maxBytes && v.getLong("cover") in 0..IMAGE.toLong())
+        require(v.getString("words").toByteArray().size <= 98304 && v.getString("title").isNotBlank())
+        require(v.getString("credit").matches(Regex("[0-9]{0,19}")))
+    }
+}
+
+internal class BridgePipe(socket: Socket, uid:String, code:String) {
+    private val source = DataInputStream(socket.getInputStream())
+    private val out = DataOutputStream(socket.getOutputStream())
+    private var sent = 0L
+    private var got = 0L
+    private val key: ByteArray
+    init {
+        val challenge = ByteArray(32).also { source.readFully(it) }
+        val response = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        out.write(response)
+        key = BridgeWire.key(code,uid,challenge,response)
+    }
+    fun send(bytes:ByteArray){
+        val payload = BridgeWire.crypt(true,key,2,sent++,bytes)
+        out.writeInt(payload.size)
+        out.write(payload)
+    }
+    fun read(max:Int):ByteArray {
+        val size = source.readInt()
+        require(size in 16..(max+16))
+        val data = ByteArray(size).also {source.readFully(it)}
+        return BridgeWire.crypt(false,key,1,got++,data)
+    }
+    fun put(v:JSONObject) = send(v.toString().toByteArray())
+    fun get() = JSONObject(read(512*1024).toString(Charsets.UTF_8))
+}
+
+private class LibraryExchange(val store:MusicStore, val uid:String, val progress:(String)->Unit) {
+    private val base = File(store.context.cacheDir,"library-exchange")
+    private val seen = hashSetOf<String>()
+    private val hashes = mutableMapOf<String,Track>()
+    private val original = store.personal.mine()
+    private var skipped = 0
+    private fun artHash(bytes:ByteArray?) = MessageDigest.getInstance("SHA-256")
+        .digest(bytes ?: ByteArray(0)).joinToString("") { "%02x".format(Locale.ROOT,it) }
+    private suspend fun valid() {
+        currentCoroutineContext().ensureActive()
+        if(store.profile.value?.uid!=uid) throw MusicError("Аккаунт изменился")
+    }
+    private suspend fun hash(file:File):String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use {input ->
+            val block = ByteArray(BridgeWire.CHUNK)
+            while(true) {
+                valid()
+                val count = input.read(block)
+                if(count < 0) break
+                md.update(block,0,count)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(Locale.ROOT,it) }
+    }
+    private fun ext(file:File):String? {
+        val head=ByteArray(12)
+        file.inputStream().use { if(it.read(head)!=head.size) return null }
+        val first=head.toString(Charsets.ISO_8859_1)
+        return when {
+            first.startsWith("fLaC") -> "flac"
+            first.substring(4,8)=="ftyp" -> "m4a"
+            first.startsWith("ID3") -> "mp3"
+            head[0].toInt()==-1 && head[1].toInt() and 0xf6 == 0xf0 -> "aac"
+            head[0].toInt()==-1 && head[1].toInt() and 0xe0 == 0xe0 -> "mp3"
+            else -> null
+        }
+    }
+    private suspend fun receive(p:BridgePipe, pcWins:Boolean):Int {
+        var count=0
+        repeat(5001) {
+            valid()
+            val m=p.get()
+            if(m.optBoolean("done")) { skipped += m.optInt("skipped").coerceIn(0,5000); return count }
+            BridgeWire.header(m)
+            val sha=m.getString("sha")
+            val old=hashes[sha]
+            if ((old!=null && !pcWins) || !seen.add(sha)) {
+                p.put(JSONObject().put("need","skip"))
+                return@repeat
+            }
+            if(old!=null) {
+                val artist=old.artists.firstOrNull()
+                val edit=store.overrides.read(uid,"track",old.id)
+                val picture=MetadataOverrides.image(store.context,edit.cover.ifBlank{old.cover.orEmpty()})
+                if(edit.title.ifBlank{old.title}==m.getString("title") &&
+                    edit.artist.ifBlank{artist?.title.orEmpty()}==m.getString("artist") &&
+                    (m.optString("credit").isBlank() || m.getString("credit")==artist?.id) &&
+                    (m.getString("words").isBlank() || m.getString("words").trim()==store.lyricDraft(old,uid)?.trim()) &&
+                    (m.getInt("cover")==0 || (picture!=null && picture.length()<=BridgeWire.IMAGE &&
+                            artHash(picture.readBytes())==m.optString("art")))) {
+                    p.put(JSONObject().put("need","skip"))
+                    return@repeat
+                }
+            }
+            progress("Приём с ПК · " + (count+1))
+            var left=m.getLong("size")
+            if(old==null && base.usableSpace < 2*left+ImportLimits.reserve) throw MusicError("Освободите место для музыки")
+            p.put(JSONObject().put("need",if(old==null) "add" else "edit"))
+            val length=m.getInt("cover")
+            val picture=if(length==0) null else p.read(length).also { data ->
+                require(data.size==length)
+                val opt=BitmapFactory.Options().apply {inJustDecodeBounds=true}
+                BitmapFactory.decodeByteArray(data,0,data.size,opt)
+                require(opt.outWidth in 1..4096 && opt.outHeight in 1..4096 && opt.outMimeType=="image/jpeg")
+            }
+            val text=m.getString("words").takeIf { it.isNotBlank() }
+            val title=m.getString("title").trim().take(160)
+            val artist=Card(Kind.ARTIST,m.getString("credit").takeUnless(PersonalSongs::privateArtist).orEmpty(),
+                m.getString("artist").trim().take(160).ifBlank{"Неизвестный исполнитель"})
+            if(old==null) {
+                val temp=File.createTempFile("receive-","."+m.getString("ext"),base)
+                try {
+                    temp.outputStream().use {f ->
+                        while(left>0) {
+                            valid()
+                            val data=p.read(minOf(BridgeWire.CHUNK.toLong(),left).toInt())
+                            require(data.isNotEmpty())
+                            f.write(data)
+                            left-=data.size
+                        }
+                    }
+                    require(hash(temp)==sha)
+                    val ctx=store.context
+                    val uri=FileProvider.getUriForFile(ctx,ctx.packageName+".bridge",temp)
+                    val track=store.personal.preview(uri).copy(title=title,artists=listOf(artist))
+                    hashes[sha]=store.personal.add(track,uri,uid,artist.takeIf{it.id.isNotEmpty()},picture,text)
+                } finally {temp.delete()}
+            } else {
+                store.personal.mergeFromDesktop(uid,old,title,artist,picture,text)
+            }
+            count++
+            p.put(JSONObject().put("ok",true))
+        }
+        error("limit")
+    }
+    private suspend fun sendTracks(p:BridgePipe):Int {
+        var count=0
+        for((sha,t) in hashes) {
+            valid()
+            if(sha in seen) continue
+            val file=store.files.personalSource(uid,t.id) ?: continue
+            val format=ext(file)
+            if(format==null) { skipped++;continue }
+            val overrides=store.overrides.read(uid,"track",t.id)
+            val picture=MetadataOverrides.image(store.context,overrides.cover.ifBlank{t.cover.orEmpty()})
+            val words=store.lyricDraft(t,uid).orEmpty()
+            if(words.toByteArray().size>98304 || (picture?.length() ?: 0)>BridgeWire.IMAGE) {skipped++;continue}
+            val art=picture?.readBytes()
+            val artist=t.artists.firstOrNull()
+            val credit=artist?.id?.takeIf{it.matches(Regex("[1-9][0-9]{0,18}")) && !PersonalSongs.privateArtist(it)}.orEmpty()
+            val m=JSONObject().put("title",overrides.title.ifBlank{t.title})
+                .put("artist",overrides.artist.ifBlank{artist?.title ?: "Неизвестный исполнитель"})
+                .put("sha",sha).put("size",file.length()).put("ext",format).put("credit",credit)
+                .put("words",words).put("cover",art?.size ?: 0).put("art",artHash(art))
+            p.put(m)
+            val need=p.get().getString("need")
+            if(need=="skip") continue
+            require(need=="add"||need=="edit")
+            progress("Отправка на ПК · "+(count+1))
+            if(art!=null) p.send(art)
+            if(need=="add") file.inputStream().use {f ->
+                var left=m.getLong("size")
+                while(left>0) {
+                    valid()
+                    val data=ByteArray(minOf(left,BridgeWire.CHUNK.toLong()).toInt())
+                    DataInputStream(f).readFully(data)
+                    p.send(data)
+                    left-=data.size
+                }
+            }
+            require(p.get().getBoolean("ok"))
+            count++
+        }
+        p.put(JSONObject().put("done",true).put("skipped",skipped))
+        require(p.get().getBoolean("end"))
+        return count
+    }
+    suspend fun exchange(socket:Socket,host:InetAddress,code:String):String {
+        valid()
+        socket.connect(InetSocketAddress(host,46271),8000)
+        socket.tcpNoDelay=true
+        socket.soTimeout=15000
+        val p=BridgePipe(socket,uid,code)
+        p.put(JSONObject().put("hello",1))
+        val answer=p.get()
+        require(answer.getInt("hello")==1)
+        socket.soTimeout=300000
+        require(original.size<=5000)
+        base.mkdirs()
+        original.forEachIndexed { index,t ->
+            valid()
+            if(index%5==0) progress("Сверка записей · "+(index+1)+" из "+original.size)
+            val file=store.files.personalSource(uid,t.id)
+            if(file!=null && file.length() in 1..ImportLimits.maxBytes) hashes.putIfAbsent(hash(file),t) else skipped++
+        }
+        val got=receive(p,answer.getBoolean("pc"))
+        val sent=sendTracks(p)
+        return "Получено или обновлено на телефоне $got, на ПК $sent. Пропущено по размеру или формату $skipped."
+    }
+}
+
+private val sharingLibrary=AtomicBoolean(false)
+internal fun MainActivity.libraryExchange() {
+    val uid=store.profile.value?.uid ?: return toast("Войдите в ASIS")
+    val body=ui.column().apply {setPadding(ui.dp(22),ui.dp(20),ui.dp(22),ui.dp(26))}
+    fun add(v: View) = body.addView(v,ui.full().apply{topMargin=ui.dp(12)})
+    fun field(h:String) = EditText(this).apply {
+        hint=h;typeface=ui.regular;textSize=16f;setTextColor(ui.palette.text);setHintTextColor(ui.palette.muted)
+        setSingleLine(true); isSaveEnabled=false;inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        setPadding(ui.dp(14),ui.dp(12),ui.dp(14),ui.dp(12));background=ui.shape(ui.palette.lifted,12)
+    }
+    val host=field("Локальный IP компьютера")
+    val code=field("Одноразовый код с ПК")
+    val status=ui.text("ASIS передаст файлы, обложки и тексты личных песен в обе стороны. Приоритет правок выбирается на ПК. Ничего не удаляется.",14,ui.palette.muted)
+    lateinit var dialog:android.app.Dialog
+    add(ui.row().apply {
+        addView(ui.text("Обмен с ПК",21,bold=true),ui.weight())
+        addView(ui.icon(Symbol.CLOSE,"Закрыть"){dialog.dismiss()})
+    })
+    add(ui.text("Подключите оба устройства к одной сети. В ASIS на ПК откройте настройки и выберите «Личная библиотека по Wi-Fi».",15))
+    add(host);add(code);add(status)
+    var job:Job?=null
+    var live:Socket?=null
+    lateinit var start:android.widget.TextView
+    start=ui.button("Сверить библиотеку",true) {
+        if(job?.isActive==true){job?.cancel();live?.close();return@button}
+        val address=runCatching{BridgeWire.host(host.text.toString())}.getOrNull()
+        val secret=runCatching{BridgeWire.password(code.text.toString())}.getOrNull()
+        if(address==null || secret==null){status.text="Проверьте адрес и 16 символов кода";return@button}
+        if(!sharingLibrary.compareAndSet(false,true)){status.text="Дождитесь окончания обмена";return@button}
+        code.text.clear()
+        val socket=Socket()
+        live=socket
+        status.text="Устанавливаем соединение…"
+        val btn=start
+        btn.text="Остановить"
+        job=action {
+            try {
+                status.text=withContext(Dispatchers.IO){
+                    socket.use {LibraryExchange(store,uid){msg ->status.post{if(job?.isActive==true)status.text=msg}}
+                        .exchange(it,address,secret)}
+                }
+            } catch (e:CancellationException){status.text="Обмен остановлен"; throw e}
+            catch (e:Exception){
+                status.text=when(e){
+                    is MusicError -> e.message
+                    is ConnectException,is SocketTimeoutException -> "Проверьте одну сеть Wi-Fi и разрешение ASIS на ПК для частных сетей"
+                    else -> "Обмен прерван. Сверьте аккаунт, код, формат записи и версию ASIS."
+                }
+            } finally {socket.close();live=null;sharingLibrary.set(false);btn.text="Сверить библиотеку"}
+        }
+    }
+    add(start)
+    dialog=bottomSheet(body)
+    dialog.setOnDismissListener {job?.cancel();live?.close()}
+    dialog.show()
+    dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+    dialog.window?.setLayout(-1,-2)
+}

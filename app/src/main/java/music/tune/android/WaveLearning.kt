@@ -101,6 +101,10 @@ internal class WaveLearning private constructor(private val events: List<WaveEve
         }
     }
 
+    // A compact snapshot of existing signals for the opt-in acoustic ranker.
+    // Reusing the same retention and reset rules avoids a second listening log.
+    fun acousticHistory() = weighted.take(32).map { (event, weight) -> event.id to weight }
+
     fun score(track: Track): Double {
         if (count == 0 || track.isPodcastEpisode) return 0.0
         val artists = identifiers(track.artists.map { it.id }, 8)
@@ -162,7 +166,8 @@ internal fun MusicStore.waveLearning(uid: String): WaveLearning = synchronized(l
     if (learningEnabled()) snapshot else WaveLearning()
 }
 
-internal fun MusicStore.recordWaveSignal(uid: String, track: Track, signal: WaveSignal, generation: Long) {
+internal fun MusicStore.recordWaveSignal(uid: String, track: Track, signal: WaveSignal, generation: Long,
+                                        djGroup: Int? = null) {
     val at = System.currentTimeMillis()
     scope.launch(Dispatchers.IO) {
         synchronized(learningGeneration) {
@@ -170,7 +175,13 @@ internal fun MusicStore.recordWaveSignal(uid: String, track: Track, signal: Wave
             val key = learningKey(uid)
             val raw = preferences.getString(key, null) ?: "[]"
             val updated = WaveLearning.read(raw, System.currentTimeMillis()).append(track, signal, at)
-            preferences.edit().putString(key, updated.encode()).apply()
+            val editor = preferences.edit().putString(key, updated.encode())
+            if (djGroup != null && djGroup in 0..3) {
+                val bucket = djKey(uid, djGroup)
+                val next = DjFeedback.read(preferences.getInt(bucket, 0)).update(signal)
+                editor.putInt(bucket, next.packed())
+            }
+            editor.apply()
         }
     }
 }
@@ -178,5 +189,7 @@ internal fun MusicStore.recordWaveSignal(uid: String, track: Track, signal: Wave
 internal fun MusicStore.clearWaveLearning() = synchronized(learningGeneration) {
     val uid = profile.value?.uid ?: return@synchronized
     learningGeneration.incrementAndGet()
-    preferences.edit().remove(learningKey(uid)).apply()
+    val editor = preferences.edit().remove(learningKey(uid))
+    for (group in 0..3) editor.remove(djKey(uid, group))
+    editor.apply()
 }

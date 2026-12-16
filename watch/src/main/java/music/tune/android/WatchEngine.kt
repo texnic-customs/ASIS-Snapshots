@@ -255,6 +255,23 @@ internal class WatchEngine(
         changed()
     }
 
+    suspend fun transfer(link:WatchLink,toPhone:Boolean) = request { uid ->
+        val p=controller?.takeIf{it.isConnected} ?: throw MusicError("Откройте плеер часов")
+        if(toPhone){
+            val info=QueueHandoff.snapshot(p) ?: throw MusicError("Нужен трек каталога",404)
+            link.move("movePlay",info)
+            p.pause()
+        }else{
+            val info=link.move("moveRead") ?: throw MusicError("Очередь недоступна",404)
+            val ready=info.resolve(store)
+            if(controller!==p || !p.isConnected || store.profile.value?.uid!=uid) throw MusicError("Связь прервана")
+            val last=link.move("movePause",expected=info.current) ?: throw MusicError("Трек изменился",404)
+            if(controller!==p || !p.isConnected || store.profile.value?.uid!=uid) throw MusicError("Связь прервана")
+            cancelPending()
+            ready.start(p,last.ms,last.playing)
+        }
+    }
+
     fun play(tracks: List<Track>, index: Int, source: String) {
         cancelPending()
         val (songs, start) = WatchEnginePolicy.queue(tracks, index, store::canPlay)
@@ -409,11 +426,11 @@ internal class WatchEngine(
         WatchEnginePolicy.playable(store.mediaSearch(query), store::canPlay)
     }
 
-    suspend fun lyrics(): LyricsText = request {
+    suspend fun lyrics(retry: Boolean): LyricsText = request {
         val current = state
         val song = current.track ?: return@request LyricsText()
-        val text = store.lyrics(song, inPlayer = true, playerMs = current.durationMs)
+        val text = store.lyrics(song, inPlayer = true, playerMs = current.durationMs, retry = retry)
         if (state.track?.id != song.id) return@request LyricsText()
-        text
+        text.displayLyrics()
     }
 }

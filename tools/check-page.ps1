@@ -38,7 +38,8 @@ $media = @('docs/banner.png', 'docs/guide.pdf',
     'docs/windows-home.jpg', 'docs/windows-player.jpg', 'docs/windows-report.jpg',
     'docs/windows-lyrics-118.png', 'docs/windows-winter-118.png',
     'docs/windows-lyrics-119.png', 'docs/windows-settings-119.png',
-    'docs/windows-lyrics-1110.png', 'docs/android-lyrics-1110.png')
+    'docs/windows-lyrics-1110.png', 'docs/android-lyrics-1110.png',
+    'docs/windows-editor-1113.png', 'docs/windows-import-1113.png', 'docs/windows-copies-1113.png', 'docs/windows-zip-1113.png')
 $templates = @{'.github/ISSUE_TEMPLATE/censorship.md'='цензура'; '.github/ISSUE_TEMPLATE/lyrics.md'='текст'}
 $allowed = $documents + $media + 'docs/asis.svg' + @($templates.Keys)
 $utf8 = [Text.UTF8Encoding]::new($false, $true)

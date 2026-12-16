@@ -1253,29 +1253,23 @@ internal class MusicApi(
 
     fun lyrics(track: String): LyricsText {
         if (versions.isSyntheticTrackId(track)) return LyricsText()
-        for (format in listOf("LRC", "TEXT")) {
+        return yandexLyricsFormats { format ->
             val stamp = Instant.now().epochSecond.toString()
-            val value = try {
-                get("tracks/${segment(track)}/lyrics", "format" to format, "timeStamp" to stamp,
-                    "sign" to sign("$track$stamp")).objectValue()
-            } catch (error: MusicError) {
-                if (error.status in setOf(400, 403, 404)) continue
-                throw error
-            }
-            val link = value.text("downloadUrl") ?: continue
+            val value = get("tracks/${segment(track)}/lyrics", "format" to format, "timeStamp" to stamp,
+                "sign" to sign("$track$stamp")).objectValue()
+            val link = value.text("downloadUrl") ?: return@yandexLyricsFormats LyricsText()
             val connection = secureConnection(link)
             try {
-                if (connection.responseCode != 200) continue
+                connection.useCaches = false
+                val status = connection.responseCode
+                if (status != 200) throw MusicError("Текст не загрузился", status)
                 val lines = connection.inputStream.bufferedReader(Charsets.UTF_8).use { parseLyrics(it.readText()) }
-                if (lines.any { it.text.isNotBlank() }) {
-                    val authors = value.arr("writers").items().filterIsInstance<String>().map(String::trim).filter(String::isNotEmpty)
-                    return LyricsText(lines, authors, LyricsSource.YANDEX)
-                }
+                val authors = value.arr("writers").items().filterIsInstance<String>().map(String::trim).filter(String::isNotEmpty)
+                LyricsText(lines, authors, LyricsSource.YANDEX)
             } finally {
                 connection.disconnect()
             }
         }
-        return LyricsText()
     }
 
     companion object {

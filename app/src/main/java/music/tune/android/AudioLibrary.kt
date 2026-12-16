@@ -10,6 +10,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -74,6 +76,18 @@ internal fun MainActivity.showRecordingDetails(track:Track) {
     sheet.addView(ui.text("Формат записи",22,bold=true))
     sheet.addView(ui.text(info,17,ui.palette.accentText,true).apply { setPadding(0,ui.dp(14),0,ui.dp(8)) })
     sheet.addView(ui.text(track.artistText+" · "+track.title,15))
+    if (!BuildConfig.IS_WATCH) {
+        sheet.addView(TrackSpectrum(this, track.id), ui.full(120).apply { topMargin = ui.dp(14) })
+        val details = ui.text("", 14, ui.palette.text, true)
+        sheet.addView(details, ui.full().apply { topMargin = ui.dp(8) })
+        val uid = store.profile.value?.uid
+        val original = uid != null && store.files.playingLyricsRecording(uid, track.id)?.edition == AudioEdition.ORIGINAL
+        val job = lifecycleScope.launch {
+            val profile = withContext(Dispatchers.IO) { store.audioProfiles.get(track.id) }
+            if (store.profile.value?.uid == uid) details.text = analysisLabel(track, profile, original)
+        }
+        dlg.setOnDismissListener { job.cancel() }
+    }
     val explanation = if (info.endsWith("по данным сервиса")) "Звёздочка означает, что формат сообщил сервис. Сам файл не проверялся. "
         else "Характеристики источника. "
     sheet.addView(ui.text(explanation+"Телефон и подключённое устройство могут изменить сигнал при выводе.",13,ui.palette.muted).apply {

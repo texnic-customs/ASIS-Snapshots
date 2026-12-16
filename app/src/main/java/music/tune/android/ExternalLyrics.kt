@@ -3,6 +3,8 @@ package music.tune.android
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.net.URI
 import java.net.URLEncoder
 import java.time.ZonedDateTime
@@ -19,7 +21,24 @@ private fun encode(text: String) = URLEncoder.encode(text, "UTF-8")
 // album names, provider IDs and user-specific tags are never part of a URL.
 internal data class LyricsQuery(val artist: String, val title: String) {
     val lrclibPath get() = "/api/search?track_name=" + encode(title) + "&artist_name=" + encode(artist)
+    val exactPath get() = lrclibPath.replaceFirst("/api/search?", "/api/get?")
+    // Same two public fields, different index. Never include IDs.
+    val retryPath get() = "/api/search?q=" + encode("$artist " + lyricTitle(title))
     val words get() = "$artist $title"
+}
+
+// Measure bytes from the decoded HTTP stream, not compressed Content-Length or
+// UTF-16 character count. Large LRCLIB search results include word-timing data.
+internal fun readLyricsPayload(stream: InputStream, lrclibSearch: Boolean): String? {
+    val limit = if (lrclibSearch) 2 * 1024 * 1024 else 512 * 1024
+    val bytes = ByteArrayOutputStream(8192)
+    val buffer = ByteArray(8192)
+    while (true) {
+        val count = stream.read(buffer, 0, minOf(buffer.size, limit - bytes.size() + 1))
+        if (count < 0) return bytes.toString("UTF-8")
+        if (count == 0 || count > limit - bytes.size()) return null
+        bytes.write(buffer,0,count)
+    }
 }
 
 internal fun lyricsQuery(track: Track): LyricsQuery? {
@@ -31,6 +50,22 @@ internal fun lyricsQuery(track: Track): LyricsQuery? {
                 SearchAliases.privateQuery(it)
         }) return null
     return LyricsQuery(artist, title)
+}
+
+// Try a second *credited* artist only when the first query has no usable hit.
+// Validate the second artist with the same private-file and metadata checks.
+internal fun lyricsQueries(track: Track): List<LyricsQuery> {
+    val primary = lyricsQuery(track) ?: return emptyList()
+    val second = track.artists.getOrNull(1)?.let { artist ->
+        if (PersonalSongs.privateArtist(artist.id)) null else lyricsQuery(track.copy(artists=listOf(artist)))
+    }
+    val artists = listOfNotNull(primary,second).distinctBy { it.artist.lowercase(Locale.ROOT) }
+    val alt = when (lyricTitle(primary.title).lowercase(Locale.ROOT)) {
+        "5 минут назад" -> "Пять минут назад"
+        "пять минут назад" -> "5 минут назад"
+        else -> return artists
+    }
+    return artists + artists.map { it.copy(title = alt) }
 }
 
 internal fun geniusSearchUrl(track: Track): String? =
@@ -83,7 +118,7 @@ internal class ExternalLyrics(private val store: MusicStore) {
     val hasSources get() = lrclib || netEase
     fun allowLookup(inPlayer: Boolean) = hasSources && !store.offline && (inPlayer || prefs.getBoolean("lyricsOnDownload", false))
 
-    fun find(track: Track, inPlayer: Boolean, current: () -> Boolean, yandex: () -> LyricsText): LyricsText {
+    fun find(track: Track, inPlayer: Boolean, current: () -> Boolean, retry: Boolean = false, yandex: () -> LyricsText): LyricsText {
         val query = lyricsQuery(track)
         val sources = buildList<() -> LyricsText> {
             add(yandex)
@@ -91,10 +126,10 @@ internal class ExternalLyrics(private val store: MusicStore) {
             val preferNetEase = prefs.getBoolean("lyricsNetEaseFirst", false)
             fun allowed() = current() && allowLookup(inPlayer)
             val fromNetEase = {
-                LyricsText(netEase(track, query) { allowed() && netEase }, source = LyricsSource.NETEASE)
+                LyricsText(netEase(track) { allowed() && netEase }, source = LyricsSource.NETEASE)
             }
             if (preferNetEase && netEase) add(fromNetEase)
-            if (lrclib) add { LyricsText(lrclib(track, query) { allowed() && lrclib }, source = LyricsSource.LRCLIB) }
+            if (lrclib) add { LyricsText(lrclib(track, query, retry) { allowed() && lrclib }, source = LyricsSource.LRCLIB) }
             if (!preferNetEase && netEase) add(fromNetEase)
         }
         return selectLyrics(sources, always)
@@ -111,7 +146,7 @@ internal class ExternalLyrics(private val store: MusicStore) {
     }
 
     fun searchByLine(query: String): List<LyricsHit> =
-        if (!netEase || query.trim().split(Regex("\\s+")).size < 2) emptyList() else searchNetEase(query, 1006)
+        if (!netEase || query.trim().split(Regex("\\s+")).size < 2) emptyList() else searchNetEase(query, 1006).orEmpty()
 
     private fun get(hosts: List<String>, path: String, netease: Boolean = false, allowed: () -> Boolean): Any? {
         for (host in hosts) {
@@ -120,6 +155,7 @@ internal class ExternalLyrics(private val store: MusicStore) {
             val connection = optional { secureConnection(host + path) } ?: continue
             try {
                 connection.instanceFollowRedirects = false
+                connection.useCaches = false
                 connection.connectTimeout = 5_000
                 connection.readTimeout = 6_000
                 connection.setRequestProperty("User-Agent", "ASIS Android/${BuildConfig.VERSION_NAME} (https://github.com/texnic-customs/ASIS)")
@@ -131,15 +167,8 @@ internal class ExternalLyrics(private val store: MusicStore) {
                 }
                 if (code == 403 || code == 429 || code >= 500) continue
                 if (code !in 200..299) return null
-                val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
-                    val buffer = CharArray(8192)
-                    val out = StringBuilder()
-                    while (out.length <= 512 * 1024) {
-                        val size = reader.read(buffer)
-                        if (size < 0) break
-                        out.append(buffer, 0, size)
-                    }
-                    out.toString().takeIf { it.length <= 512 * 1024 }
+                val text = connection.inputStream.use {
+                    readLyricsPayload(it, !netease && path.startsWith("/api/search?"))
                 } ?: continue
                 return optional { JSONTokener(text).nextValue() }
             } catch (_: java.io.IOException) {
@@ -151,31 +180,38 @@ internal class ExternalLyrics(private val store: MusicStore) {
         return null
     }
 
-    private fun lrclib(track: Track, query: LyricsQuery, allowed: () -> Boolean): List<LyricsLine> {
+    private fun lrclib(track: Track, query: LyricsQuery, retry: Boolean, allowed: () -> Boolean): List<LyricsLine> {
         val hosts = (listOfNotNull(configuredMirror) + "https://lrclib.net").distinct()
-        val results = get(hosts, query.lrclibPath, allowed = allowed) as? JSONArray ?: return emptyList()
-        return matchLrclib(track, results)
+        return lookupPreferredLrclib(track,query,retry) { path ->
+            if (allowed()) get(hosts, path, allowed = allowed) else null
+        }
     }
 
-    private fun netEase(track: Track, query: LyricsQuery, allowed: () -> Boolean): List<LyricsLine> {
-        val candidates = searchNetEase(query.words, 1, allowed)
-            .filter { lyricsMatch(track, it) && lyricsTimingsMatch(track.duration, it.seconds) }
-            .sortedBy { abs(track.duration - it.seconds * 1000L) }.take(3)
-        for (hit in candidates) {
-            val id = hit.id?.takeIf { it.all(Char::isDigit) } ?: continue
-            val result = get(NETEASE, "/api/song/lyric?id=$id&lv=1", true, allowed) as? JSONObject ?: continue
-            val lines = externalLines(result.obj("lrc").text("lyric"))
-            if (lines.any { it.position != null && it.text.isNotBlank() }) return lines
+    private fun netEase(track: Track, allowed: () -> Boolean): List<LyricsLine> {
+        val attempted = mutableSetOf<String>()
+        for (query in lyricsQueries(track)) {
+            if (!allowed()) break
+            val candidates = searchNetEase(query.words, 1, allowed) ?: break
+            val matching = candidates.filter { lyricsMatch(track, it) && lyricsTimingsMatch(track.duration, it.seconds) }
+                .sortedBy { abs(track.duration - it.seconds * 1000L) }
+            for (hit in matching) {
+                val id = hit.id?.takeIf { it.isNotBlank() && it.all(Char::isDigit) } ?: continue
+                if (!attempted.add(id)) continue
+                if (attempted.size > 3) return emptyList()
+                val result = get(NETEASE, "/api/song/lyric?id=$id&lv=1", true, allowed) as? JSONObject ?: continue
+                val lines = externalLines(result.obj("lrc").text("lyric"))
+                if (lines.any { it.position != null && it.text.isNotBlank() }) return lines
+            }
         }
         return emptyList()
     }
 
-    private fun searchNetEase(query: String, type: Int, allowed: () -> Boolean = { netEase && !store.offline }): List<LyricsHit> {
+    private fun searchNetEase(query: String, type: Int, allowed: () -> Boolean = { netEase && !store.offline }): List<LyricsHit>? {
         val payload = get(NETEASE, "/api/search/get?s=${encode(query)}&type=$type&limit=8", true, allowed) as? JSONObject
-            ?: return emptyList()
+            ?: return null
         return payload.obj("result").arr("songs").objects().mapNotNull { song ->
             val title = song.text("name") ?: return@mapNotNull null
-            val artist = song.arr("artists").objects().mapNotNull { it.text("name") }.joinToString(" ")
+            val artist = song.arr("artists").objects().mapNotNull { it.text("name") }.joinToString(", ")
             if (artist.isBlank()) return@mapNotNull null
             LyricsHit(song.text("id"), title, artist, (song.optLong("duration") / 1000).toInt())
         }
@@ -200,21 +236,80 @@ private fun isCredit(line: String): Boolean {
     return label.any { it in '\u4E00'..'\u9FFF' } || creditLabels.any(label::startsWith)
 }
 
+internal fun LyricsText.usableLyrics(): LyricsText {
+    val filtered = lines.filterNot { it.text.contains("текст доступен по подписке", ignoreCase = true) }
+    return when {
+        filtered.none { it.text.isNotBlank() } -> LyricsText()
+        filtered.size == lines.size -> this
+        else -> copy(lines = filtered)
+    }
+}
+
+// Keep a good cache through transient failures. A manual retry may replace an
+// equal-quality result, but never downgrade existing line or word timestamps.
+internal fun lyricsRefreshNeeded(previous: LyricsText, retry: Boolean, offline: Boolean, localOnly: Boolean): Boolean =
+    !offline && !localOnly && (retry || previous.usableLyrics().timing == LyricsTiming.PLAIN)
+
+// A popular song can have twenty full transcripts in a single search response.
+// Prefer one validated record. Keep the full search for alternate recordings,
+// missing timecodes, unavailable records and mirrors without /api/get.
+internal fun lookupPreferredLrclib(track: Track, query: LyricsQuery, retry: Boolean, fetch: (String) -> Any?): List<LyricsLine> {
+    if (lyricsQuery(track) != query) return emptyList()
+    val exact = fetch(query.exactPath) as? JSONObject
+    val candidate = if (exact == null) LyricsText()
+        else LyricsText(matchLrclib(track, JSONArray().put(exact))).usableLyrics()
+    if (candidate.lines.isNotEmpty() && candidate.timing != LyricsTiming.PLAIN) return candidate.lines
+    val others = lookupLrclib(track,query,retry) { fetch(it) as? JSONArray }
+    return bestLyrics(candidate, LyricsText(others).usableLyrics()).lines
+}
+
+internal fun lookupLrclib(track: Track, query: LyricsQuery, retry: Boolean, fetch: (String) -> JSONArray?): List<LyricsLine> {
+    val queries = lyricsQueries(track)
+    if (queries.firstOrNull() != query) return emptyList()
+    val paths = queries.map { it.lrclibPath } + listOfNotNull(query.retryPath.takeIf { retry })
+    var best = LyricsText()
+    for (path in paths.distinct()) {
+        val result = fetch(path) ?: break // respect network errors and Retry-After
+        val found = LyricsText(matchLrclib(track,result)).usableLyrics()
+        best = bestLyrics(best,found)
+        if (best.lines.isNotEmpty() && (!retry || best.timing != LyricsTiming.PLAIN)) break
+    }
+    return best.lines
+}
+
+internal fun yandexLyricsFormats(fetch: (String) -> LyricsText): LyricsText {
+    var error: Exception? = null
+    for (format in listOf("LRC","TEXT")) {
+        try {
+            val text = fetch(format).usableLyrics()
+            if (text.lines.isNotEmpty()) return text
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException || e is MusicError && e.status in setOf(401,429)) throw e
+            if (e !is MusicError || e.status !in setOf(400,403,404)) error = e
+        }
+    }
+    error?.let { throw it }
+    return LyricsText()
+}
+
 // The first source is always Yandex. All others are lazy, opt-in fallbacks.
 internal fun selectLyrics(sources: List<() -> LyricsText>, always: Boolean): LyricsText {
     var previous = LyricsText()
+    var failure: Exception? = null
     for ((index, source) in sources.withIndex()) {
         val result = try { source() } catch (error: Exception) {
             if (error is kotlinx.coroutines.CancellationException) throw error
             if (index == 0 && error is MusicError && error.status == 401) throw error
+            failure = error
             continue
         }
-        val lines = result.lines.filterNot { it.text.contains("текст доступен по подписке", ignoreCase = true) }
-        if (lines.none { it.text.isNotBlank() }) continue
-        val text = result.copy(lines = lines, authors = result.authors.ifEmpty { previous.authors })
+        val usable = result.usableLyrics()
+        if (usable.lines.isEmpty()) continue
+        val text = usable.copy(authors = result.authors.ifEmpty { previous.authors })
         if (text.timing != LyricsTiming.PLAIN && (index > 0 || !always)) return text
         if (previous.lines.isEmpty()) previous = text
     }
+    if (previous.lines.isEmpty()) failure?.let { throw it }
     return previous
 }
 
@@ -229,7 +324,7 @@ internal fun matchLrclib(track: Track, results: JSONArray): List<LyricsLine> {
         ))
     }.sortedBy {
         val seconds = it.optInt("duration")
-        if (seconds > 0) abs(track.duration - seconds * 1000L) else Long.MAX_VALUE
+        if (seconds > 0 && track.duration > 0) abs(track.duration - seconds * 1000L) else Long.MAX_VALUE
     }
     var plain = emptyList<LyricsLine>()
     var lines = emptyList<LyricsLine>()
@@ -264,12 +359,27 @@ internal fun lyricsMirror(input: String): String? {
     return uri.toString()
 }
 
+private val trailingFeature = Regex("""(?i)\s+[\[(](?:feat\.?|ft\.?|featuring)\s+[^\[\]()]+[\])]\s*$""")
+private fun lyricTitle(title: String) = title.replace(trailingFeature, "").trim()
+
 internal fun lyricsMatch(track: Track, hit: LyricsHit): Boolean {
     fun clean(text: String) = text.lowercase(Locale.ROOT).replace('ё', 'е').replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
     val duration = track.duration / 1000
-    val title = clean(track.title)
-    if (title.isBlank() || title != clean(hit.title)) return false
+    fun normalizedTitle(raw: String) = clean(lyricTitle(raw)).let {
+        if (it == "пять минут назад") "5 минут назад" else it
+    }
+    val title = normalizedTitle(track.title)
+    if (title.isBlank() || title != normalizedTitle(hit.title)) return false
     if (duration > 0 && hit.seconds > 0 && abs(duration - hit.seconds) > 8) return false
+    val known = track.artists.map { clean(it.title) }.filter { it.isNotBlank() }.toSet()
     val name = clean(hit.artist)
-    return track.artists.any { artist -> clean(artist.title).let { it.isNotBlank() && (" $it " in " $name " || " $name " in " $it ") } }
+    if (name.isBlank()) return false
+    if (name in known) return true
+    val credits = hit.artist.split(artistSeparator).map(::clean).filter { it.isNotBlank() }
+    if (credits.size > 1 && credits.all { it in known }) return true
+    // Some indexes concatenate credits without a delimiter. A partial artist
+    // name (e.g. "Depo") or an unrelated guest is not enough to match.
+    return known.any { first -> name.startsWith("$first ") && name.removePrefix("$first ") in known }
 }
+
+private val artistSeparator = Regex("""(?i)\s*[,;&+/×]\s*|\s+(?:feat\.?|ft\.?|featuring|x|и|and)\s+""")
