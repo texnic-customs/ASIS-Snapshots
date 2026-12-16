@@ -20,6 +20,10 @@ use crate::equalizer::{EqSettings, Equalized, Shared};
 use crate::stretch::{Clock, Speed, Stretched};
 #[path = "read_ahead.rs"]
 mod read_ahead;
+#[path = "stream_details.rs"]
+mod stream_details;
+pub use stream_details::StreamDetails;
+use stream_details::Origin;
 
 type Ctr128 = ctr::Ctr128BE<aes::Aes128>;
 type Ctr256 = ctr::Ctr128BE<aes::Aes256>;
@@ -239,7 +243,7 @@ pub fn save_file(info: &FileInfo, path: &Path) -> Result<u64, String> {
 /// Следующий трек, который уже начал качаться.
 struct Prepared {
     key: String,
-    original: bool,
+    origin: Origin,
     codec: String,
     sound: crate::api::Sound,
     path: PathBuf,
@@ -297,6 +301,11 @@ pub struct Recording {
     pub channels: u16,
     pub rate: u32,
     pub verified: Option<String>,
+    container: &'static str,
+    bits: Option<u32>,
+    duration: Option<Duration>,
+    origin: &'static str,
+    reported_kbps: Option<u64>,
 }
 
 impl Recording {
@@ -320,13 +329,14 @@ pub struct Player {
     /// Два вывода: на переходе старый трек доигрывает на одном, новый начинается на другом.
     outputs: Arc<[rodio::Player; 2]>,
     output_rate: SampleRate,
+    output_channels: ChannelCount,
     /// Keep a late seek from touching a deck reused by the next song.
     deck_access: Arc<Mutex<()>>,
     playback_levels: Arc<Mutex<PlaybackLevels>>,
     active: Arc<AtomicUsize>,
     /// Затухание играющего трека и нарастание следующего.
     fade_out: Arc<Mutex<Option<FadeOut>>>,
-    pending_fade_out: Arc<Mutex<Option<(u64, FadeOut, Option<Clock>, (f32, f32))>>>,
+    pending_fade_out: Arc<Mutex<Option<(u64, FadeOut, (f32, f32))>>>,
     fade_in: Arc<Mutex<Option<((f32, f32), bool, f32)>>>,
     /// Загрузка и файл трека, который затихает после перехода.
     fading: Arc<Mutex<Option<(Option<Arc<Progress>>, Option<PathBuf>)>>>,
@@ -946,11 +956,22 @@ impl Player {
     }
 
     fn connected(mixer: &rodio::mixer::Mixer, relay: &Relay, slot: Arc<Mutex<Option<SendDevice>>>, signal: Sender<()>) -> Self {
-        let outputs = [rodio::Player::connect_new(mixer), rodio::Player::connect_new(mixer)];
+        // An empty rodio queue starts in mono at 48 kHz. A mixer attached at
+        // that point can interpret the first stereo block as repeated mono
+        // frames. Seed both queues in Pan's stereo layout at the mix rate
+        // and consume one silent frame before handing them to the mixer.
+        let outputs = std::array::from_fn(|_| {
+            let (player, mut queue) = rodio::Player::new();
+            player.append(rodio::source::Zero::new_samples(ChannelCount::new(2).unwrap(), relay.rate, 0));
+            let _ = queue.nth(1);
+            mixer.add(queue);
+            player
+        });
         let control = relay.source.lock().unwrap();
         Self {
             outputs: Arc::new(outputs),
             output_rate: relay.rate,
+            output_channels: relay.channels,
             deck_access: Arc::default(),
             playback_levels: Arc::default(),
             active: Arc::default(),
@@ -1067,7 +1088,6 @@ impl Player {
         let _access = self.deck_access.lock().unwrap();
         self.clear_fading();
         let old_fade = self.fade_out.lock().unwrap().take();
-        let old_clock = self.clock.lock().unwrap().clone();
         let generation = self.generation.load(Ordering::Acquire);
         let progress = self.current.lock().unwrap().take();
         let file = self.current_file.lock().unwrap().take().unwrap_or_else(|| Self::temp_path(generation));
@@ -1077,7 +1097,7 @@ impl Player {
         *self.fade_in.lock().unwrap() = Some((fade_in, dj && fade_in.1 > fade_in.0, brake));
         self.hold.store(false, Ordering::Release);
         let new_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.pending_fade_out.lock().unwrap() = old_fade.map(|fade| (new_gen, fade, old_clock, out));
+        *self.pending_fade_out.lock().unwrap() = old_fade.map(|fade| (new_gen, fade, out));
         new_gen
     }
 
@@ -1101,7 +1121,7 @@ impl Player {
         let progress = Arc::new(Progress::default());
         self.attach_progress(generation,&progress,None)?;
         let len = download(info, &path, progress.clone())?;
-        self.start(generation, track, info.original, &path, progress, len, &info.codec)
+        self.start(generation, track, Origin::stream(info), &path, progress, len, &info.codec)
     }
 
     /// Играет скачанный файл: он уже целиком на диске и после трека не удаляется.
@@ -1115,7 +1135,7 @@ impl Player {
         progress.written.store(len, Ordering::Release);
         progress.finished.store(true, Ordering::Release);
         self.attach_progress(generation,&progress,None)?;
-        self.start(generation, track, original, path, progress, len, codec)
+        self.start(generation, track, Origin::file(track, original), path, progress, len, codec)
     }
 
     pub fn invalidate_preload(&self) -> u64 {
@@ -1147,7 +1167,7 @@ impl Player {
             if progress.cancelled.load(Ordering::Acquire) {return Err("Отменено".into());}
             let path=std::env::temp_dir().join(format!("asis-windows-{}-next-{request}-{key}.part",std::process::id()));
             let len=download(&info,&path,progress.clone())?;
-            Ok(Prepared{key:key.to_owned(),original:info.original,codec:info.codec.clone(),sound:info.sound(),path,progress,len})
+            Ok(Prepared{key:key.to_owned(),origin:Origin::stream(&info),codec:info.codec.clone(),sound:info.sound(),path,progress,len})
         });
         let mut state=self.preparing.lock().unwrap();
         if state.0!=request {
@@ -1206,14 +1226,15 @@ impl Player {
             prepared.discard();
             return Some(Err(e));
         }
-        Some(self.start(generation, track, prepared.original, &prepared.path, prepared.progress, prepared.len, &prepared.codec).map(|()| prepared.sound))
+        Some(self.start(generation, track, prepared.origin, &prepared.path, prepared.progress, prepared.len, &prepared.codec).map(|()| prepared.sound))
     }
 
-    fn start(&self, generation: u64, track: Option<&Track>, original: bool, path: &Path, progress: Arc<Progress>, len: u64, codec: &str) -> Result<(), String> {
+    fn start(&self, generation: u64, track: Option<&Track>, origin: Origin, path: &Path, progress: Arc<Progress>, len: u64, codec: &str) -> Result<(), String> {
         let open = || -> Result<Reader, String> {
             Ok(Reader { file: File::open(path).map_err(|e| e.to_string())?, pos: 0, len, progress: progress.clone() })
         };
-        let verified = crate::hires::inspect(open()?, false, false)?;
+        let probe = crate::hires::probe(open()?, false, false)?;
+        let verified = probe.verified;
         if verified.is_none() && (self.strict.load(Ordering::Acquire) || crate::hires::flac(codec)) {
             progress.cancelled.store(true, Ordering::Release);
             return Err(crate::hires::NO_FLAC.into());
@@ -1238,7 +1259,7 @@ impl Player {
         let access = self.deck_access.lock().unwrap();
         if self.generation.load(Ordering::Acquire) != generation {
             let mut slot = self.pending_fade_out.lock().unwrap();
-            if slot.as_ref().is_some_and(|(gen, _, _, _)| *gen == generation) {
+            if slot.as_ref().is_some_and(|(gen, _, _)| *gen == generation) {
                 *slot = None;
             }
             return Ok(());
@@ -1251,43 +1272,42 @@ impl Player {
                 player_generation: self.generation.clone(), len, codec: codec.to_owned(),
                 channels: decoder.channels().get(), rate: decoder.sample_rate().get(),
                 verified: verified.as_ref().map(|s| s.label.clone()),
+                container: probe.container,
+                bits: verified.as_ref().and_then(|s| s.bits),
+                duration: verified.as_ref().and_then(|s| s.duration)
+                    .or_else(|| decoder.total_duration().filter(|d| !d.is_zero()))
+                    .or_else(|| track.map(|t| t.duration)),
+                origin: origin.name,
+                reported_kbps: origin.reported_kbps,
             });
         }
         *self.checked.lock().unwrap() = verified.map(|s|(generation,s.label));
-        let incoming = self.fade_in.lock().unwrap().take();
-        let dj = incoming.is_some_and(|(_, dj, _)| dj);
-        let brake = incoming.map_or(0., |(_, _, depth)| depth);
-        let mut fade_in = incoming.map(|(window, _, _)| window);
-        let pending_out = {
-            let mut slot = self.pending_fade_out.lock().unwrap();
-            if slot.as_ref().is_some_and(|(gen, _, _, _)| *gen == generation) { slot.take() } else { None }
-        };
+        let mut offset = self.fade_in.lock().unwrap().map_or(0., |(w, _, _)| w.0).max(0.);
         drop(access);
         // Seek and prime the PCM queue on the startup thread. Preloading
         // compressed bytes alone does not protect the mixer from decode
         // bursts, disk writes or analysis on two decks at the same time.
-        let mut offset = fade_in.map_or(0., |w| w.0).max(0.);
         let seek_failed = offset >= 0.08 && decoder.try_seek(Duration::from_secs_f32(offset)).is_err();
         if seek_failed || offset < 0.08 { offset = 0.; }
-        if dj && seek_failed { fade_in = Some((0., 0.4)); }
         let tapped: Box<dyn Source + Send> = match track.map(|t| t.id.as_str()).filter(|id| crate::audio_profile::get(id).is_none()) {
             Some(id) => Box::new(ProfileTap::new(decoder, id.to_string())),
             None => decoder,
         };
         let ready = read_ahead::ReadAhead::new(tapped, self.output_rate)?;
+        self.enqueue(generation, track, origin.original, ready, offset, seek_failed)
+    }
+
+    fn enqueue(&self, generation: u64, track: Option<&Track>, original: bool,
+        ready: impl Source + Send + 'static, offset: f32, seek_failed: bool) -> Result<(), String> {
         let _access = self.deck_access.lock().unwrap();
         if self.generation.load(Ordering::Acquire) != generation { return Ok(()); }
-        // Decoder startup and a stalled download can shorten a transition.
-        // The two envelopes must still end together. If the old deck has
-        // already run dry, let the new one start immediately at full level.
-        if dj {
-            let other = &self.outputs[1 - self.active.load(Ordering::Acquire)];
-            fade_in = fade_in.and_then(|window| {
-                let (_, _, clock, out) = pending_out.as_ref()?;
-                let now = clock.as_ref().map_or(out.0, |c| c.get().as_secs_f32());
-                crate::crossfade::late_in(window, *out, now, !other.empty())
-            });
-        }
+        // Keep the transition cancellable while the decoder is priming.
+        let incoming = self.fade_in.lock().unwrap().take();
+        let dj = incoming.is_some_and(|(_, dj, _)| dj);
+        let brake = incoming.map_or(0., |(_, _, depth)| depth);
+        let album_join = incoming.is_some_and(|(w, _, _)| w == (0., 0.));
+        let pending_out = self.pending_fade_out.lock().unwrap().take()
+            .filter(|(gen, _, _)| *gen == generation && !album_join && incoming.is_some());
         let fade_out = FadeOut::default();
         *self.fade_out.lock().unwrap() = Some(fade_out.clone());
         let deck = self.active.load(Ordering::Acquire);
@@ -1301,27 +1321,22 @@ impl Player {
         }
         let clock = Clock::default();
         *self.clock.lock().unwrap() = Some(clock.clone());
-        let faded = Faded::new(Equalized::new(ready, self.eq.clone()), fade_in, fade_out.clone())
+        let mut faded = Faded::new(Equalized::new(ready, self.eq.clone()), None, fade_out)
             .with_dj(dj).starting_at(offset);
+        if let Some((_, old_fade, _)) = &pending_out {
+            faded = faded.following(old_fade.clone());
+        }
         let stretched = Stretched::new(faded, self.speed.clone(), clock).starting_at(offset);
         let spatial = crate::spatial::Spatial::new(stretched, self.eight_d.clone());
-        let album_join = fade_in == Some((0.0, 0.0));
         let end = crate::dj::End::default();
         let rendered = crate::sq::Pan::new(crate::reverb::Reverb::new(spatial, self.reverb.clone()), self.pan.clone());
         if self.generation.load(Ordering::Acquire) != generation { return Ok(()); }
         let mut previous = self.ending.lock().unwrap().replace(end.clone()).filter(|_| album_join);
-        if let Some((_, old_fade, old_clock, out)) = pending_out.filter(|_| !album_join) {
-            let live = old_clock.as_ref().map_or(out.0, |c| c.get().as_secs_f32());
-            let anchored = if dj && seek_failed { crate::crossfade::dj_anchor((live, out.1.min(live + 0.4)), live) }
-                else if dj { crate::crossfade::dj_anchor(out, live) }
-                else { crate::crossfade::anchor_out(out, live) };
-            if dj {
-                if fade_in.is_some() && live < out.0 && !seek_failed {
-                    previous = Some(old_fade.cue());
-                }
-                old_fade.arm_dj(anchored.0, anchored.1, brake);
-            }
-            else { old_fade.arm(anchored.0, anchored.1); }
+        if let Some((_, old_fade, out)) = pending_out {
+            previous = Some(old_fade.cue());
+            let stop = if seek_failed { out.1.min(out.0 + 0.4) } else { out.1 };
+            if dj { old_fade.arm_dj(out.0, stop, brake); }
+            else { old_fade.arm(out.0, stop); }
         }
         let preserve_pause = incoming.is_some() && !self.outputs[1 - deck].empty() && self.outputs[1 - deck].is_paused();
         output.append(crate::dj::Joined::new(rendered, previous, end));
@@ -1470,6 +1485,90 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_stereo_block_is_not_replayed_as_mono_on_either_queue() {
+        for hz in [44_100, 48_000] {
+            let rate = SampleRate::new(hz).unwrap();
+            let channels = ChannelCount::new(2).unwrap();
+            let (mixer, source) = rodio::mixer::mixer(channels, rate);
+            let mut relay = Relay {
+                source: Arc::new(Mutex::new((source, Bands::new(channels, rate, Default::default()),
+                    Spectrum::new(channels, rate, Default::default())))),
+                channels, rate, want_levels: Arc::default(), want_spectrum: Arc::default(),
+            };
+            let player = Player::connected(&mixer, &relay, Default::default(), mpsc::channel().0);
+            let expected: Vec<_> = (1..=2048).flat_map(|i| {
+                let x = i as f32 / 2048.;
+                [x, -x]
+            }).collect();
+            for deck in 0..2 {
+                player.active.store(deck, Ordering::Release);
+                let pcm = rodio::buffer::SamplesBuffer::new(channels, rate, expected.clone());
+                player.enqueue(0, None, false, pcm, 0., false).unwrap();
+                let got: Vec<_> = relay.by_ref().take(8192).skip_while(|x| *x == 0.).collect();
+                assert!(got.starts_with(&expected), "deck={deck}, hz={hz}");
+                assert!(got[expected.len()..].iter().all(|x| *x == 0.));
+            }
+        }
+    }
+
+    // Render through both actual rodio queues, with no system audio device
+    // or wall-clock sleeps. Left is identical and near full scale, right
+    // distinguishes the two decks so a lost transition cannot pass.
+    fn render_overlap(out: (f32, f32), intro: (f32, f32), seek_failed: bool,
+                      old_seconds: f32, dj: bool) -> Vec<[f32; 2]> {
+        let rate = SampleRate::new(48_000).unwrap();
+        let channels = ChannelCount::new(2).unwrap();
+        let (mixer, source) = rodio::mixer::mixer(channels, rate);
+        let mut relay = Relay {
+            source: Arc::new(Mutex::new((source, Bands::new(channels, rate, Default::default()),
+                Spectrum::new(channels, rate, Default::default())))),
+            channels, rate, want_levels: Arc::default(), want_spectrum: Arc::default(),
+        };
+        let player = Player::connected(&mixer, &relay, Default::default(), mpsc::channel().0);
+        let pcm = |seconds: f32, marker: f32| rodio::buffer::SamplesBuffer::new(
+            channels, rate, [0.99, marker].repeat((48_000. * seconds) as usize));
+        player.enqueue(0, None, false, pcm(old_seconds, -0.5), 0., false).unwrap();
+        relay.by_ref().nth(48_000 - 1).unwrap();
+        let generation = player.crossfade(out, intro, dj, 0.);
+        let offset = if seek_failed { 0. } else { intro.0 };
+        player.enqueue(generation, None, false, pcm(3., 0.5), offset, seek_failed).unwrap();
+        let frames = (0..48_000 * 4).map(|_| [relay.next().unwrap(), relay.next().unwrap()]).collect();
+        assert!(player.is_empty() && !player.fading());
+        frames
+    }
+
+    #[test]
+    fn plain_overlap_uses_one_pcm_window_even_when_provider_ramps_disagree() {
+        for (out, intro, failed) in [
+            ((0.75, 2.25), (0.5, 1.), false),
+            ((0.75, 1.15), (0.3, 1.7), false),
+            ((0.25, 0.75), (1., 5.), false),
+            ((0.75, 2.25), (2., 4.), true),
+        ] {
+            let frames = render_overlap(out, intro, failed, 3., false);
+            let overlap = &frames[..48_000 * 2];
+            let peak_error = overlap.iter().map(|x| (x[0] - 0.99).abs()).fold(0., f32::max);
+            assert!(peak_error < 0.001, "out={out:?}, in={intro:?}, peak error={peak_error}");
+            if out.0 > 0.5 { assert!(frames[..9_600].iter().all(|x| x[1] == -0.5)); }
+            assert!(overlap.iter().any(|x| x[1].abs() < 0.001));
+            assert_eq!(overlap.last().unwrap()[1], 0.5);
+        }
+    }
+
+    #[test]
+    fn ended_deck_never_leaves_a_long_silent_intro_on_plain_or_dj_fade() {
+        for dj in [false, true] {
+            for old_seconds in [0.3, 0.9] {
+                let frames = render_overlap((0.75, 2.75), (0.3, 2.3), false, old_seconds, dj);
+                // Old source ended before startup, or disappeared 150 ms
+                // into a two second overlap. Neither may suppress the intro.
+                let dry = if old_seconds < 0.5 { 1_500 } else { 23_000 };
+                assert!(frames[dry..48_000].iter().all(|x| *x == [0.99, 0.5]));
+            }
+        }
+    }
+
+    #[test]
     fn preload_rejects_stale_source_and_decodes_only_the_matching_verified_flac() {
         let Some(folder) = std::env::var_os("ASIS_TEST_AUDIO") else { return; };
         let path = std::fs::read_dir(folder).unwrap().flatten().map(|f| f.path())
@@ -1500,8 +1599,23 @@ mod tests {
         player.set_strict(true);
         player.play_prepared_for(0,None,"new").unwrap().unwrap();
         assert!(player.checked_label(0).is_some());
+        let details = player.stream_details().unwrap();
+        assert!(details.verified_flac);
+        assert_eq!(details.codec, "flac");
+        assert_eq!(details.container, "FLAC");
+        assert_eq!(details.decoder, "Symphonia");
+        assert!(details.bits.is_some());
+        assert_eq!(details.output_rate, 16_000);
+        assert_eq!(details.output_channels, 2);
+        assert_eq!(details.bytes, path.metadata().unwrap().len());
+        assert_eq!(details.downloaded, details.bytes);
+        assert_eq!(details.origin, "Файл на ПК");
+        assert!(details.kbps.is_some());
+        assert_eq!(details.reported_kbps, None);
+        assert_eq!(details.spectrum, [0.; SPECTRUM_BANDS]);
         assert!(player.play_prepared_for(0,None,"new").is_none());
         player.stop();
+        assert!(player.stream_details().is_none());
         assert!(player.attach_progress(0,&Arc::default(),None).is_err());
         drop(player);
         run.store(false,Ordering::Release);

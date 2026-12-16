@@ -66,14 +66,26 @@ pub struct Plan {
     full:Option<Replacement>,
     saved:Option<offline::Saved>,
 }
+// This flag only selects audio. Preserve custom covers, titles, files
+// and the global catalogue switch when the user toggles one song.
+const SERVICE_AUDIO: &str = "useServiceAudio";
+
+fn prefer_service(choice: Choice, preview: bool, pinned: bool) -> bool {
+    preview || matches!(choice, Choice::Service | Choice::ServiceOnce)
+        || (choice == Choice::Auto && pinned)
+}
+
 impl Plan {
     pub fn new(app:&App,track:&Track,choice:Choice)->Self {
         let id=track.id.clone();
         let preview=track.smart_preview;
         let explicit=matches!(choice,Choice::ServiceOnce|Choice::FullOnce);
         let cap=app.traffic.cap().filter(|_|!explicit);
-        let full=if preview || matches!(choice,Choice::Service|Choice::ServiceOnce) {None}
-            else {Replacement::lookup(&id)};
+        let pinned = !track.unavailable && !uncensor::is_synthetic_track_id(&id)
+            && uncensor::own(uncensor::Kind::Track, &id).get(SERVICE_AUDIO)
+                .and_then(serde_json::Value::as_bool) == Some(true);
+        let full = if prefer_service(choice, preview, pinned) { None }
+            else { Replacement::lookup(&id) };
         let saved=app.downloads.iter().find(|saved| !preview && saved.track.id==id).cloned();
         Self {id,preview,cap,full,saved,quality:app.playback_quality(),choice,offline:app.offline,
             duration_ms:track.duration.as_millis() as u64}
@@ -255,6 +267,43 @@ impl App {
         self.active && self.current_track().is_some_and(|now|now.id==t.id)
             && self.sound.as_ref().is_some_and(|s|s.replacement)
     }
+    pub fn version_toggle_available(&self, track: &Track) -> bool {
+        self.active && !self.starting && self.sound.is_some() && !track.smart_preview
+            && !track.unavailable && !track.remember && !personal_song::is_local(&track.id)
+            && !uncensor::is_synthetic_track_id(&track.id)
+            && self.current_track().is_some_and(|t| t.id == track.id)
+            && uncensor::file(&track.id).is_some()
+            && (!uncensor::is_catalog_track(&track.id) || self.actual_replacement(track))
+    }
+
+    pub fn toggle_version(&mut self) -> Task<Message> {
+        let Some(track) = self.current_track().filter(|t| self.version_toggle_available(t)) else {
+            return Task::none();
+        };
+        let id = track.id.clone();
+        let service = self.actual_replacement(track);
+        // Preflight the alternate path before interrupting an offline song.
+        if self.offline {
+            let mut probe = Plan::new(self, track, Choice::Auto);
+            probe.full = if service { None } else { Replacement::lookup(&id) };
+            if probe.saved.as_ref().is_some_and(|s| !s.path().is_file()) { probe.saved = None; }
+            if probe.route().is_err() {
+                return self.notify("Для другой версии нужно подключение к интернету".into());
+            }
+        }
+        let mut fields = uncensor::own(uncensor::Kind::Track, &id);
+        if service {
+            fields.insert(SERVICE_AUDIO.into(), serde_json::Value::Bool(true));
+        } else {
+            fields.remove(SERVICE_AUDIO);
+        }
+        if let Err(error) = uncensor::set_own(uncensor::Kind::Track, &id, fields) {
+            return self.notify(error);
+        }
+        self.invalidate_source();
+        self.restart_audio()
+    }
+
     pub fn source_pick(&mut self,generation:u64,choice:Choice)->Task<Message> {
         if self.play_id!=generation || !matches!(self.dialog,Some(Dialog::SourceChoice(id,_)) if id==generation) {
             return Task::none();
@@ -321,6 +370,21 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn version_lock_is_per_track_and_respects_one_time_overrides() {
+        assert!(!prefer_service(Choice::Auto, false, false));
+        assert!(prefer_service(Choice::Auto, false, true));
+        assert!(!prefer_service(Choice::FullOnce, false, true));
+        assert!(prefer_service(Choice::Service, false, false));
+        assert!(prefer_service(Choice::Auto, true, false));
+        let full = plan(Quality::Lossless);
+        let mut service = plan(Quality::Lossless);
+        service.full = None;
+        assert_ne!(service.key(), full.key());
+        service.saved = Some(saved(full.full.as_ref().unwrap(), false));
+        assert_eq!(service.route().unwrap(), Route::Service);
+        assert_eq!(full.route().unwrap(), Route::Replacement);
+    }
     fn plan(quality: Quality) -> Plan {
         let id="105566237".to_string();
         let db:serde_json::Value=serde_json::from_str(include_str!("../assets/fc.json")).unwrap();

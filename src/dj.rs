@@ -413,10 +413,18 @@ pub fn plan(current: &Track, next: &Track, base: FadeWindow, album: bool, model:
 // durations. The new deck never consumes a sample before the handoff. No waits
 // or locks in the audio callback. Seek, failed decoder or dropping the old
 // deck all release the gate. A bound protects against bad duration metadata.
+#[derive(Default)]
+struct Gate {
+    waiting_for_input: AtomicBool,
+    released: AtomicBool,
+}
+
 #[derive(Clone, Default)]
-pub struct End(Arc<AtomicBool>);
+pub struct End(Arc<Gate>);
 impl End {
-    pub fn release(&self) { self.0.store(true, Ordering::Release); }
+    pub fn release(&self) { self.0.released.store(true, Ordering::Release); }
+    pub fn wait_for_input(&self) { self.0.waiting_for_input.store(true, Ordering::Release); }
+    pub fn waiting_for_input(&self) -> bool { self.0.waiting_for_input.load(Ordering::Acquire) }
 }
 pub struct Joined<S: Source> {
     source: S,
@@ -443,7 +451,10 @@ impl<S: Source> Iterator for Joined<S> {
                 self.silent -= 1;
                 return Some(0.);
             }
-            if self.remaining > 0 && !p.0.load(Ordering::Acquire) {
+            // Rodio may still be playing silence queued before append().
+            // Acknowledge the first real poll before the old deck fades.
+            if p.waiting_for_input() { p.0.waiting_for_input.store(false, Ordering::Release); }
+            if self.remaining > 0 && !p.0.released.load(Ordering::Acquire) {
                 self.remaining -= 1;
                 self.silent = self.channels().get() - 1;
                 return Some(0.);
@@ -451,7 +462,7 @@ impl<S: Source> Iterator for Joined<S> {
             self.previous = None;
         }
         let sample = self.source.next();
-        if sample.is_none() { self.end.0.store(true, Ordering::Release); }
+        if sample.is_none() { self.end.release(); }
         sample
     }
 }

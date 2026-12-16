@@ -888,6 +888,7 @@ struct UcPick {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Dialog {
+    StreamInfo,
     Songs,
     Spoof,
     UcPick,
@@ -1763,6 +1764,7 @@ struct App {
 
 #[derive(Clone, Debug)]
 enum Message {
+    ToggleVersion,
     Song(Box<song_editor::Action>),
     Bridge(bridge::Action),
     SmartWave(bool),
@@ -4614,7 +4616,7 @@ impl App {
                 return dj::after_seek(current,plan,position,elapsed).map(|p| (next,p));
             }
         }
-        if !crossfade::due(plan, position, adaptive) {
+        if !crossfade::due(plan, position) {
             return None;
         }
         Some((next, plan))
@@ -8154,7 +8156,7 @@ impl App {
             }
             Message::FocusMove(forward) => return if forward { operation::focus_next() } else { operation::focus_previous() },
             Message::Enter => {
-                let confirmable = !matches!(self.dialog, None | Some(Dialog::WaveTune | Dialog::Calibration | Dialog::SourceChoice(..) | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::TrackReport(_) | Dialog::ShareTitle(_) | Dialog::Songs | Dialog::PersonalUpload(..)));
+                let confirmable = !matches!(self.dialog, None | Some(Dialog::StreamInfo | Dialog::WaveTune | Dialog::Calibration | Dialog::SourceChoice(..) | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::TrackReport(_) | Dialog::ShareTitle(_) | Dialog::Songs | Dialog::PersonalUpload(..)));
                 if confirmable {
                     return self.handle(Message::DialogConfirm);
                 }
@@ -8256,7 +8258,7 @@ impl App {
                         move || api::track_details(&id, &token)
                     }), move |r| Message::TrackInfoLoaded(id.clone(), r));
                 }
-                let focus = !matches!(dialog, Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Calibration | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_) | Dialog::Songs | Dialog::PersonalUpload(..));
+                let focus = !matches!(dialog, Dialog::StreamInfo | Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Calibration | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_) | Dialog::Songs | Dialog::PersonalUpload(..));
                 self.dialog = Some(dialog);
                 if focus {
                     return operation::focus(Id::new(DIALOG_INPUT));
@@ -8326,7 +8328,7 @@ impl App {
                         self.dialog = Some(Dialog::UcPick);
                         self.handle(Message::UcPickGo)
                     }
-                    Dialog::WaveTune | Dialog::Calibration | Dialog::SourceChoice(..) | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::News(_) | Dialog::ShareTitle(_) | Dialog::TrackReport(_) => Task::none(),
+                    Dialog::StreamInfo | Dialog::WaveTune | Dialog::Calibration | Dialog::SourceChoice(..) | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::News(_) | Dialog::ShareTitle(_) | Dialog::TrackReport(_) => Task::none(),
                     Dialog::Logout => self.handle(Message::Logout),
                     Dialog::ConcertCity => {
                         let _ = (uid, token);
@@ -9739,6 +9741,7 @@ impl App {
                 return self.play(index);
             }
             Message::Traffic(action)=>return self.traffic_change(action),
+            Message::ToggleVersion => return self.toggle_version(),
             Message::SourcePick(generation,action)=>return self.source_pick(generation,action),
             Message::Started(generation, result) => {
                 // Пока трек запускался, могли включить другой.
@@ -10403,6 +10406,7 @@ impl App {
     /// Контекстное меню трека: те же пункты и названия, что в оригинале.
     fn view_dialog<'a>(&'a self, dialog: &'a Dialog) -> Element<'a, Message> {
         let (title, confirm, danger): (String, &str, bool) = match dialog {
+            Dialog::StreamInfo => return self.stream_dialog(),
             Dialog::Songs => return self.view_songs(),
             Dialog::WaveTune => return self.view_wave_tune(),
             Dialog::Calibration => return self.view_calibration(),
@@ -12141,9 +12145,10 @@ impl App {
         };
         let controls = column![
             reveal(info).shift(0.0, shift),
-            Space::new().height(if small { 18.0 } else { 30.0 }),
+            Space::new().height(if small { 12.0 } else { 20.0 }),
             self.seek_line(track, Length::Fixed(line)),
-            Space::new().height(if small { 16.0 } else { 24.0 }),
+            self.stream_controls(track, false),
+            Space::new().height(if small { 10.0 } else { 15.0 }),
             transport,
             Space::new().height(if small { 24.0 } else { 38.0 }),
             tools,
@@ -12221,9 +12226,6 @@ impl App {
         }
         if track.explicit {
             context = context.push(container(text("E").size(11).font(ui::font_medium()).color(ui::c().strong)).center(16).style(ui::explicit));
-        }
-        if self.actual_replacement(track) {
-            context = context.push(hint(ui::icon(ui::UNLOCKED, 16.0, ui::c().accent), "Альтернативная версия"));
         }
         if uncensor::is_catalog_track(&track.id) {
             context = context.push(hint(ui::icon(ui::NOTES, 16.0, ui::c().accent), "Дополнительный каталог"));
@@ -14310,7 +14312,7 @@ impl App {
             let stay = 1.0 - shown;
             let room = (zone - BAR_COVER - 12.0 - 2.0 * (LIKE + 12.0)).max(0.0);
             let width = if shown > 0.0 { Length::Fixed(room * stay) } else { Length::Fill };
-            about = about.push(column![track_title(track, self.actual_replacement(track), 16.0, ui::font_medium(), ui::c().strong.scale_alpha(stay), true), names(14.0, stay)].spacing(3).width(width).clip(true));
+            about = about.push(column![track_title(track, false, 16.0, ui::font_medium(), ui::c().strong.scale_alpha(stay), true), names(14.0, stay)].spacing(3).width(width).clip(true));
         }
         about = about.push(self.like_button(track, 22.0)).push(self.more_button(track, 20.0));
         let about = mouse_area(container(about).width(zone).clip(true)).on_right_press(Message::MenuOpen(track.clone()));
@@ -14356,7 +14358,7 @@ impl App {
         // Строка сверху выезжает плавно и обрезается по краю окна: название слева, громкость справа.
         let top: Element<'_, Message> = if self.bar_top > 0.0 {
             let about = row![
-                track_title(track, self.actual_replacement(track), BAR_TOP_SIZE, ui::font_medium(), ui::c().strong.scale_alpha(shown), true),
+                track_title(track, false, BAR_TOP_SIZE, ui::font_medium(), ui::c().strong.scale_alpha(shown), true),
                 text("·").size(BAR_TOP_SIZE).color(ui::c().muted.scale_alpha(shown)),
                 names(BAR_TOP_SIZE, shown),
             ]
@@ -14374,7 +14376,9 @@ impl App {
         };
         let bar = container(column![
             top,
-            container(self.seek_line(track, Length::Fill)).padding([0, 10]).height(TRACK_SEEK_HEIGHT),
+            container(row![
+                self.seek_line(track, Length::Fill), self.stream_controls(track, true),
+            ].spacing(10).align_y(Alignment::Center)).padding([0, 10]).height(TRACK_SEEK_HEIGHT),
             container(controls).padding([0, 8]).center_y(BAR_HEIGHT - 4.0).width(Length::Fill),
         ])
         .padding(Padding::ZERO.top(4))

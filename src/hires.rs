@@ -17,17 +17,34 @@ pub struct Verified {
     pub codec: &'static str,
     pub label: String,
     pub native: Option<Vec<u8>>,
+    pub bits: Option<u32>,
+    pub duration: Option<std::time::Duration>,
 }
 
 pub fn inspect_file(path: &Path, full: bool, extract: bool) -> Result<Option<Verified>, String> {
     inspect(std::fs::File::open(path).map_err(|_| "Файл недоступен")?, full, extract)
 }
 
-pub fn inspect<S: MediaSource + 'static>(mut src: S, full: bool, extract: bool) -> Result<Option<Verified>, String> {
+pub fn inspect<S: MediaSource + 'static>(src: S, full: bool, extract: bool) -> Result<Option<Verified>, String> {
+    probe(src, full, extract).map(|p| p.verified)
+}
+
+pub struct Probe {
+    pub verified: Option<Verified>,
+    pub container: &'static str,
+}
+
+pub fn probe<S: MediaSource + 'static>(mut src: S, full: bool, extract: bool) -> Result<Probe, String> {
     let mut magic = [0_u8; 8];
     src.read_exact(&mut magic).map_err(|_| "Не удалось прочитать заголовок аудио")?;
     let mp4 = &magic[4..] == b"ftyp";
-    if !mp4 && &magic[..4] != b"fLaC" { return Ok(None); }
+    let container = if mp4 { "MP4 / M4A" }
+        else if &magic[..4] == b"fLaC" { "FLAC" }
+        else if magic[0] == 0xff && magic[1] & 0xf6 == 0xf0 { "ADTS" }
+        else if &magic[..3] == b"ID3" || (magic[0] == 0xff && magic[1] & 0xe6 == 0xe2) { "MP3" }
+        else { "Не определён" };
+    let mut probe = Probe { verified: None, container };
+    if !mp4 && &magic[..4] != b"fLaC" { return Ok(probe); }
     src.rewind().map_err(|_| "Не удалось открыть начало записи")?;
     let mut hint = Hint::new();
     hint.with_extension(if mp4 { "m4a" } else { "flac" });
@@ -35,11 +52,11 @@ pub fn inspect<S: MediaSource + 'static>(mut src: S, full: bool, extract: bool) 
     let reader = symphonia::default::get_probe().format(&hint, stream, &Default::default(), &Default::default());
     let mut format = match reader {
         Ok(reader) => reader.format,
-        Err(_) if mp4 => return Ok(None),
+        Err(_) if mp4 => return Ok(probe),
         Err(_) => return Err("Повреждён заголовок FLAC".into()),
     };
     let track = format.default_track().ok_or("В контейнере нет звуковой дорожки")?;
-    if track.codec_params.codec != CODEC_TYPE_FLAC { return Ok(None); }
+    if track.codec_params.codec != CODEC_TYPE_FLAC { return Ok(probe); }
     let id = track.id;
     let params = &track.codec_params;
     let mut decoder = symphonia::default::get_codecs().make(params, &DecoderOptions { verify: full })
@@ -71,13 +88,18 @@ pub fn inspect<S: MediaSource + 'static>(mut src: S, full: bool, extract: bool) 
     if frames == 0 || (full && expected != 0 && frames != expected) || decoder.finalize().verify_ok == Some(false) {
         return Err("Проверка FLAC не пройдена. Проверьте целостность записи.".into());
     }
+    let duration = (expected > 0 && rate > 0)
+        .then(|| std::time::Duration::from_secs_f64(expected as f64 / rate as f64));
     let rate = format!("{:.1}", rate as f64 / 1000.0).trim_end_matches(".0").replace('.', ",");
     let depth = if bits > 0 { format!("{bits} бит · ") } else { String::new() };
-    Ok(Some(Verified {
+    probe.verified = Some(Verified {
         codec: if mp4 { "flac-mp4" } else { "flac" },
         label: format!("FLAC · {depth}{rate} кГц"),
         native,
-    }))
+        bits: (bits > 0).then_some(bits),
+        duration,
+    });
+    Ok(probe)
 }
 
 #[cfg(test)]

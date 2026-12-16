@@ -94,16 +94,15 @@ pub fn plan(
     Some(FadeWindow { out: (out_start, out_end), fade_in: (in_start, in_start + in_span) })
 }
 
-pub fn anchor_out(out: (f32, f32), live_position: f32) -> (f32, f32) {
-    let start = if live_position.is_finite() && live_position > out.0 { live_position } else { out.0 };
-    let stop = out.1.max(start + 0.35);
-    (start, stop)
+fn anchor_out(out: (f32, f32), position: f32) -> (f32, f32) {
+    let start = position.max(out.0);
+    (start, out.1.max(start + 0.045))
 }
 
-// Pre-arm a DJ transition before the UI tick crosses the cue point. The
-// audio thread gates the first incoming frame until the actual cue.
-pub fn due(plan: FadeWindow, position: f32, dj: bool) -> bool {
-    let lead = if dj && plan.fade_in.1 > plan.fade_in.0 { 0.35 } else { 0.0 };
+// Give the decoder time to prime both plain and DJ transitions. The mixer
+// holds the incoming PCM until the outgoing deck reaches the cue.
+pub fn due(plan: FadeWindow, position: f32) -> bool {
+    let lead = if plan.fade_in.1 > plan.fade_in.0 { 0.35 } else { 0.0 };
     position + lead >= plan.out.0 && position < plan.out.1 - 0.05
 }
 
@@ -166,21 +165,7 @@ pub fn after_seek(plan: FadeWindow, position: f32, duration: f32, beat: Option<f
         }
     }
     let new = FadeWindow { out: (end - span, end), fade_in: (plan.fade_in.0, plan.fade_in.0 + span) };
-    due(new, position, true).then_some(new)
-}
-
-// On a late seek the old decoder may have only a fraction of a second
-// left. The regular crossfader's 350 ms minimum would keep the incoming
-// deck quiet after the outgoing one has already reached EOF.
-pub fn dj_anchor(out: (f32, f32), now: f32) -> (f32, f32) {
-    let start = now.max(out.0);
-    (start, out.1.max(start + 0.045))
-}
-
-pub fn late_in(window: (f32, f32), out: (f32, f32), now: f32, audible: bool) -> Option<(f32, f32)> {
-    if !audible { return None; }
-    let (start, stop) = dj_anchor(out, now);
-    Some((window.0, window.1.min(window.0 + stop - start)))
+    due(new, position).then_some(new)
 }
 
 /// Затухание играющего трека. Пока его не включили, трек играет до конца как обычно.
@@ -191,6 +176,9 @@ struct Envelope {
     cancel_in: AtomicBool,
     brake: AtomicU32,
     cue: crate::dj::End,
+    // Published by the outgoing PCM source before opening the cue. A zero
+    // span at an open cue means the old recording has already ended.
+    span: AtomicU32,
 }
 
 #[derive(Clone, Default)]
@@ -198,6 +186,18 @@ pub struct FadeOut(Arc<Envelope>);
 
 impl FadeOut {
     pub fn cue(&self) -> crate::dj::End { self.0.cue.clone() }
+
+    fn begin(&self, window: (f32, f32), position: f32) -> (f32, f32) {
+        let actual = anchor_out(window, position);
+        self.0.span.store((actual.1 - actual.0).to_bits(), Ordering::Release);
+        self.0.cue.release();
+        actual
+    }
+
+    fn finish(&self) {
+        self.0.span.store(0, Ordering::Release);
+        self.0.cue.release();
+    }
 
     pub fn arm_dj(&self, start: f32, stop: f32, brake: f32) {
         let amount = if stop - start >= 4. { brake.clamp(0., 0.055) } else { 0. };
@@ -334,19 +334,44 @@ pub struct Faded<S: Source> {
     incoming_dj: bool,
     sweep: Sweep,
     dj_active: bool,
-    cued: bool,
+    previous: Option<FadeOut>,
+    active_out: Option<(f32, f32)>,
     release: Release,
 }
 
 impl<S: Source> Faded<S> {
     pub fn new(source: S, fade_in: Option<(f32, f32)>, fade_out: FadeOut) -> Self {
         Self { source, fade_in, fade_out, frames: 0, offset: 0.0, channel: 0, gain: 1.0,
-            incoming_dj: false, sweep: Sweep::default(), dj_active: false, cued: false, release: Release::default() }
+            incoming_dj: false, sweep: Sweep::default(), dj_active: false, previous: None, active_out: None, release: Release::default() }
     }
 
     pub fn with_dj(mut self, enabled: bool) -> Self {
         self.incoming_dj = enabled;
         self
+    }
+
+    pub fn following(mut self, old: FadeOut) -> Self {
+        old.0.cue.wait_for_input();
+        self.previous = Some(old);
+        self
+    }
+
+    fn sync_rise(&mut self, position: f32) {
+        let Some(old) = &self.previous else { return };
+        let span = f32::from_bits(old.0.span.load(Ordering::Acquire));
+        if self.frames == 0 {
+            // Both gain curves must use exactly the same span, even after
+            // slow startup or a failed seek to a nonzero intro marker.
+            self.fade_in = (span > 0.).then_some((position, position + span));
+        } else if span == 0. {
+            // Unexpected EOF mid-fade. Finish from the current gain within
+            // 20 ms, without a step or another long fade up from silence.
+            if let Some(window) = self.fade_in.filter(|w| w.1 - position > 0.020) {
+                let t = part(position, window);
+                self.fade_in = Some((position - t * 0.020, position + (1. - t) * 0.020));
+            }
+        }
+        if span == 0. { self.previous = None; }
     }
 
     pub fn starting_at(mut self, seconds: f32) -> Self {
@@ -360,7 +385,7 @@ impl<S: Source> Faded<S> {
 }
 
 impl<S: Source> Drop for Faded<S> {
-    fn drop(&mut self) { self.fade_out.0.cue.release(); }
+    fn drop(&mut self) { self.fade_out.finish(); }
 }
 
 impl<S: Source> Iterator for Faded<S> {
@@ -370,27 +395,30 @@ impl<S: Source> Iterator for Faded<S> {
         // Громкость считается раз на кадр, чтобы каналы шли вместе.
         if self.channel == 0 {
             let position = self.place();
-            let fade_out = self.fade_out.get();
+            if self.active_out.is_none() {
+                if let Some(window) = self.fade_out.get().filter(|w| position >= w.0 && !self.fade_out.0.cue.waiting_for_input()) {
+                    self.active_out = Some(self.fade_out.begin(window, position));
+                }
+            }
+            let fade_out = self.active_out;
             if fade_out.is_some_and(|(_, stop)| position >= stop) {
-                self.fade_out.0.cue.release();
+                self.fade_out.finish();
                 return None;
             }
+            self.sync_rise(position);
             if self.fade_in.is_some_and(|(_, end)| position >= end || self.fade_out.0.cancel_in.load(Ordering::Acquire)) {
                 self.fade_in = None;
+                self.previous = None;
                 self.sweep = Sweep::default();
             }
             self.dj_active = false;
-            if let Some(window) = fade_out.filter(|w| position >= w.0 && self.fade_out.0.sweep.load(Ordering::Relaxed)) {
-                if !self.cued {
-                    self.fade_out.0.cue.release();
-                    self.cued = true;
-                }
+            if let Some(window) = fade_out.filter(|_| self.fade_out.0.sweep.load(Ordering::Relaxed)) {
                 self.dj_active = true;
                 self.gain = self.sweep.update(false, part(position, window), self.source.sample_rate().get());
                 let depth = f32::from_bits(self.fade_out.0.brake.load(Ordering::Relaxed));
                 let tail = ((window.1 - window.0) * 0.30).min(2.);
                 let remaining = window.1 - position;
-                if depth > 0. && remaining < tail && self.source.channels().get() <= 8 {
+                if depth > 0. && window.1 - window.0 >= 4. && remaining < tail && self.source.channels().get() <= 8 {
                     let x = 1. - remaining / tail;
                     self.release.read(&mut self.source, 1. - depth * x * x * (3. - 2. * x))?;
                 }
@@ -402,7 +430,8 @@ impl<S: Source> Iterator for Faded<S> {
             }
         }
         let mut sample = if self.release.ready { self.release.sample(self.channel as usize) }
-            else { self.source.next()? };
+            else if let Some(sample) = self.source.next() { sample }
+            else { self.fade_out.finish(); return None; };
         if self.sweep.wet > 0. { sample = self.sweep.apply(self.channel, sample); }
         self.channel += 1;
         if self.channel >= self.source.channels().get() {
@@ -436,6 +465,8 @@ impl<S: Source> Source for Faded<S> {
         self.offset = position.as_secs_f32();
         self.frames = 0;
         self.channel = 0;
+        self.previous = None;
+        self.active_out = None;
         self.sweep = Sweep::default();
         self.release = Release::default();
         Ok(())
@@ -533,10 +564,9 @@ mod tests {
     fn prepared_deck_waits_for_pcm_cue_and_brake_is_local_to_the_outgoing_tail() {
         use crate::dj::{End, Joined};
         let plan = FadeWindow { out: (1., 33.), fade_in: (0., 32.) };
-        assert!(!due(plan,0.6,true));
-        assert!(due(plan,0.7,true));
-        assert!(!due(plan,0.7,false));
-        assert!(!due(FadeWindow { fade_in: (0.,0.), ..plan },0.7,true));
+        assert!(!due(plan,0.6));
+        assert!(due(plan,0.7));
+        assert!(!due(FadeWindow { fade_in: (0.,0.), ..plan },0.7));
         let pcm = || rodio::buffer::SamplesBuffer::new(
             ChannelCount::new(2).unwrap(), SampleRate::new(8_000).unwrap(),
             (0..(34 * 8000)).flat_map(|i| [0.4 * (i as f32 * std::f32::consts::TAU / 20.).sin(), 0.0]).collect::<Vec<_>>());
@@ -625,10 +655,8 @@ mod tests {
 
     #[test]
     fn dj_retimes_late_decoding_and_can_cancel_a_running_fade() {
-        assert_eq!(late_in((1., 6.), (115.,120.), 117.5, true), Some((1., 3.5)));
-        assert_eq!(late_in((1., 6.), (115.,120.), 119.875, true), Some((1., 1.125)));
-        assert_eq!(dj_anchor((115.,120.),119.875), (119.875,120.));
-        assert_eq!(late_in((1., 6.), (115.,120.), 120., false), None);
+        assert_eq!(anchor_out((115.,120.),117.5), (117.5,120.));
+        assert_eq!(anchor_out((115.,120.),119.875), (119.875,120.));
         let control = FadeOut::default();
         let data = vec![0.4, -0.5, 0.25, -0.75];
         let pcm = rodio::buffer::SamplesBuffer::new(ChannelCount::new(2).unwrap(), SampleRate::new(44100).unwrap(), data);
@@ -755,6 +783,6 @@ mod tests {
         let (start, stop) = anchor_out((176.0, 180.0), 177.25);
         assert!(close(start, 177.25) && close(stop, 180.0));
         let (late_start, late_stop) = anchor_out((178.6, 179.0), 178.9);
-        assert!(close(late_start, 178.9) && close(late_stop, 179.25));
+        assert!(close(late_start, 178.9) && close(late_stop, 179.0));
     }
 }
