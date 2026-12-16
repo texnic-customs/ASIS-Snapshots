@@ -1,19 +1,84 @@
 //! Перемотка в обоих плеерах и ползунки громкости.
 
+use std::cell::Cell;
 use std::f32::consts::TAU;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::mouse;
 use iced::widget::canvas::{self, Action, Event, Frame, Geometry, LineCap, LineJoin, Path, Stroke};
 use iced::{window, Color, Point, Rectangle, Renderer, Size, Theme};
 
-use crate::{settings::TrackStyle, ui, Message};
+use crate::{player::SPECTRUM_BANDS, settings::TrackStyle, ui, Message};
 
 const THIN: f32 = 3.0;
 const THICK: f32 = 5.0;
 const KNOB: f32 = 6.0;
 /// За сколько секунд полоска откликается на наведение.
 const FADE: f32 = 0.12;
+
+type Bands = [f32; SPECTRUM_BANDS];
+type AudioBands = Arc<[AtomicU32; SPECTRUM_BANDS]>;
+
+/// Одна копия последнего видимого спектра для мини-плеера, большого плеера и настроек.
+/// При паузе аудиомикшер продолжает выдавать тишину, поэтому сохраняем кадр на стороне UI.
+#[derive(Clone, Default)]
+pub struct TrackSpectrum {
+    input: Option<AudioBands>,
+    gain: f32,
+    frame: Rc<Cell<(Option<Instant>, Bands)>>,
+}
+
+impl TrackSpectrum {
+    pub fn bind(&mut self, input: Option<AudioBands>, gain: f32) {
+        self.input = input;
+        self.gain = gain;
+    }
+
+    pub fn clear(&mut self) {
+        self.input = None;
+        self.frame.set(Default::default());
+    }
+
+    fn sample(&self, now: Instant) -> Bands {
+        let (last, mut levels) = self.frame.get();
+        let Some(input) = &self.input else { return levels };
+        // Несколько шкал в одном кадре читают одно измерение. У FFT уже сглажена атака.
+        let dt = last.map_or(1.0, |time| now.saturating_duration_since(time).as_secs_f32());
+        if dt < 0.004 { return levels; }
+        let release = (-dt / 0.080).exp();
+        for (height, band) in levels.iter_mut().zip(input.iter()) {
+            let raw = f32::from_bits(band.load(Ordering::Relaxed));
+            let target = if raw.is_finite() && raw > 0.0 && self.gain > 0.0 {
+                // FFT снимается после регулятора громкости. Диапазон шкалы от -66 до -6 дБ.
+                ((20.0 * (raw / self.gain).log10() + 66.0) / 60.0).clamp(0.0, 1.0)
+            } else { 0.0 };
+            *height = target + (*height - target).max(0.0) * release;
+            if *height < 0.001 { *height = 0.0; }
+        }
+        self.frame.set((Some(now), levels));
+        levels
+    }
+}
+
+/// Низкие частоты слева, высокие у бегунка. Между полосами интерполируем реальные уровни.
+fn spectrum_height(bands: &Bands, fraction: f32) -> f32 {
+    let position = (fraction * SPECTRUM_BANDS as f32 - 0.5).clamp(0.0, (SPECTRUM_BANDS - 1) as f32);
+    let left = position as usize;
+    let right = (left + 1).min(SPECTRUM_BANDS - 1);
+    bands[left] + (bands[right] - bands[left]) * (position - left as f32)
+}
+
+fn phase_delta(style: TrackStyle, seconds: f32) -> f32 {
+    let rate = match style {
+        TrackStyle::Classic | TrackStyle::Equalizer => 0.0,
+        TrackStyle::Ribbon => 0.65,
+        _ => 1.0,
+    };
+    seconds * rate * TAU / 1.28
+}
 
 pub struct Seek {
     pub value: f32,
@@ -109,6 +174,7 @@ impl canvas::Program<Message> for Seek {
 pub struct TrackSeek {
     pub slider: Seek,
     pub style: TrackStyle,
+    pub spectrum: TrackSpectrum,
     pub id: String,
     pub expanded: bool,
     pub speed: f32,
@@ -161,7 +227,7 @@ fn marks(rail: f32, length: f32, spacing: f32, limit: usize) -> impl Iterator<It
 
 /// Одна отрисовка для обоих размеров плеера и образца в настройках.
 /// Фигуры группируем в контуры, число шагов ограничиваем для широких окон.
-fn played(frame: &mut Frame, style: TrackStyle, phase: f32, start: Point, length: f32, width: f32, radius: f32) {
+fn played(frame: &mut Frame, style: TrackStyle, phase: f32, spectrum: &TrackSpectrum, start: Point, length: f32, width: f32, radius: f32) {
     if length <= 0.0 {
         return;
     }
@@ -193,16 +259,22 @@ fn played(frame: &mut Frame, style: TrackStyle, phase: f32, start: Point, length
             frame.stroke(&curve, pen(width, accent));
         }
         TrackStyle::Equalizer => {
+            let bands = spectrum.sample(Instant::now());
+            frame.stroke(&line(), pen(width, accent));
+            if bands.iter().all(|&level| level == 0.0) {
+                return;
+            }
             let bars = Path::new(|p| {
-                for (t, x) in marks(rail, length, 4.5, 320) {
-                    let level = 0.52 + 0.30 * (2.31 * t + phase * 2.0).sin() + 0.18 * (0.32 * t - phase).cos();
-                    let h = width * 0.5 + height * envelope(x, length, 14.0) * level;
+                for (_, x) in marks(rail, length, 4.5, 320) {
+                    let level = spectrum_height(&bands, x / length);
+                    let extra = height * envelope(x, length, 10.0) * level;
+                    if extra < 0.05 { continue; }
+                    let h = width * 0.5 - 1.0 + extra;
                     p.move_to(at(x, -h));
                     p.line_to(at(x, h));
                 }
             });
-            frame.stroke(&bars, pen(1.9, accent.scale_alpha(0.52)));
-            frame.stroke(&line(), pen(width, accent));
+            frame.stroke(&bars, pen(2.0, accent.scale_alpha(0.82)));
         }
         TrackStyle::Ribbon => {
             let count = (length / 2.0).clamp(12.0, 640.0) as usize;
@@ -254,6 +326,7 @@ fn played(frame: &mut Frame, style: TrackStyle, phase: f32, start: Point, length
 pub struct Preview {
     pub style: TrackStyle,
     pub animate: bool,
+    pub spectrum: TrackSpectrum,
 }
 
 impl canvas::Program<Message> for Preview {
@@ -261,7 +334,7 @@ impl canvas::Program<Message> for Preview {
 
     fn update(&self, state: &mut Self::State, event: &Event, _: Rectangle, _: mouse::Cursor) -> Option<Action<Message>> {
         let Event::Window(window::Event::RedrawRequested(now)) = event else { return None };
-        if !self.animate || self.style == TrackStyle::Classic || !crate::caption::visible() {
+        if !self.animate || matches!(self.style, TrackStyle::Classic | TrackStyle::Equalizer) || !crate::caption::visible() {
             *state = Default::default();
             return None;
         }
@@ -274,7 +347,7 @@ impl canvas::Program<Message> for Preview {
             state.2 = 0.0;
             return None;
         }
-        state.2 = (elapsed * TAU / 1.28) % TAU;
+        state.2 = phase_delta(self.style, elapsed) % TAU;
         Some(Action::request_redraw_at(*now + Duration::from_millis(33)))
     }
 
@@ -289,7 +362,7 @@ impl canvas::Program<Message> for Preview {
         let thumb = Point::new(start.x + distance, start.y);
         let end = Point::new(start.x + rail.width, start.y);
         frame.stroke(&Path::line(thumb, end), pen(4.0, ui::c().control_pressed));
-        played(&mut frame, self.style, state.2, start, distance, 4.0, 6.0);
+        played(&mut frame, self.style, state.2, &self.spectrum, start, distance, 4.0, 6.0);
         frame.fill(&Path::circle(thumb, 8.0), ui::c().accent.scale_alpha(0.14));
         frame.fill(&Path::circle(thumb, 6.0), ui::c().accent);
         vec![frame.into_geometry()]
@@ -319,8 +392,8 @@ impl TrackState {
         self.sample = value;
         self.shown = self.shown.clamp(0.0, bar.slider.total);
         let animate = moving && self.shown < bar.slider.total && self.shown < value + 0.65 * bar.speed;
-        if animate && bar.style != TrackStyle::Classic && !changed {
-            self.phase = (self.phase + dt.min(0.08) * TAU / 1.28) % TAU;
+        if animate && !changed {
+            self.phase = (self.phase + phase_delta(bar.style, dt.min(0.08))) % TAU;
         }
         self.last = animate.then_some(now);
         animate
@@ -384,7 +457,7 @@ impl canvas::Program<Message> for TrackSeek {
         }
         // При ручной перемотке прямая линия для точного позиционирования.
         let style = if dragging { TrackStyle::Classic } else { self.style };
-        played(&mut frame, style, state.phase, Point::new(x0, mid), distance, width, radius);
+        played(&mut frame, style, state.phase, &self.spectrum, Point::new(x0, mid), distance, width, radius);
         // Метка под курсором не сдвигает позицию воспроизведения до клика.
         if !dragging && hover > 0.0 {
             if let Some(pos) = cursor.position_in(bounds) {
@@ -476,6 +549,45 @@ mod tests {
     }
 
     #[test]
+    fn equalizer_uses_real_bands_and_holds_the_same_frame_across_views_on_pause() {
+        let input: AudioBands = Arc::default();
+        let mut meter = TrackSpectrum::default();
+        let now = Instant::now();
+        meter.bind(Some(input.clone()), 0.25);
+        assert_eq!(meter.sample(now), [0.0; SPECTRUM_BANDS]);
+        input[3].store(0.125_f32.to_bits(), Ordering::Relaxed);
+        input[4].store(f32::NAN.to_bits(), Ordering::Relaxed);
+        let peak = meter.sample(now + Duration::from_millis(32));
+        assert!(peak[3] > 0.99);
+        assert!(peak.iter().enumerate().all(|(i, &v)| i == 3 || v == 0.0));
+        assert_eq!(spectrum_height(&peak, 3.5 / SPECTRUM_BANDS as f32), peak[3]);
+        assert_eq!(spectrum_height(&peak, 4.0 / SPECTRUM_BANDS as f32), peak[3] * 0.5);
+        assert_eq!(spectrum_height(&peak, 0.0), 0.0);
+        assert_eq!(spectrum_height(&peak, 1.0), 0.0);
+        meter.bind(None, 0.0);
+        input[3].store(0, Ordering::Relaxed);
+        let expanded = meter.clone();
+        assert_eq!(expanded.sample(now + Duration::from_secs(8)), peak);
+        meter.bind(Some(input), 0.25);
+        assert_eq!(meter.sample(now + Duration::from_secs(9)), [0.0; SPECTRUM_BANDS]);
+        meter.clear();
+        assert_eq!(expanded.sample(now + Duration::from_secs(10)), [0.0; SPECTRUM_BANDS]);
+    }
+
+    #[test]
+    fn ribbon_slows_down_without_changing_other_effects_or_the_playback_clock() {
+        let old = 0.05 * TAU / 1.28;
+        for style in TrackStyle::ALL {
+            let expected = match style {
+                TrackStyle::Classic | TrackStyle::Equalizer => 0.0,
+                TrackStyle::Ribbon => old * 0.65,
+                _ => old,
+            };
+            assert!((phase_delta(style, 0.05) - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn both_players_animate_only_the_selected_motion_styles() {
         let now = Instant::now();
         for style in TrackStyle::ALL {
@@ -483,11 +595,12 @@ mod tests {
                 let mut state = TrackState::default();
                 let bar = TrackSeek {
                     slider: Seek { value: 5.0, total: 60.0, on_change: Message::Seek, on_done: Some(Message::SeekDone) },
-                    id: "14".into(), style, expanded, speed: 1.0, seeking: false,
+                    id: "14".into(), style, spectrum: TrackSpectrum::default(), expanded, speed: 1.0, seeking: false,
                 };
                 assert!(state.advance(&bar, now, true));
                 assert!(state.advance(&bar, now + Duration::from_millis(32), true));
-                assert_eq!(state.phase > 0.0, style != TrackStyle::Classic);
+                assert_eq!(state.phase > 0.0, !matches!(style, TrackStyle::Classic | TrackStyle::Equalizer));
+                assert!((state.shown - 5.032).abs() < 1e-5);
                 let phase = state.phase;
                 state.slider.dragging = true;
                 assert!(!state.advance(&bar, now + Duration::from_millis(50), true));
@@ -501,7 +614,7 @@ mod tests {
         let mut state = TrackState::default();
         let mut bar = TrackSeek {
             slider: Seek { value: 10.0, total: 60.0, on_change: Message::Seek, on_done: Some(Message::SeekDone) },
-            id: "14".into(), style: TrackStyle::Comet, expanded: true, speed: 1.0, seeking: false,
+            id: "14".into(), style: TrackStyle::Comet, spectrum: TrackSpectrum::default(), expanded: true, speed: 1.0, seeking: false,
         };
         let at = Instant::now();
         assert!(state.advance(&bar, at, true));

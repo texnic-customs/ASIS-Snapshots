@@ -91,8 +91,6 @@ const CROSS_TICK: Duration = Duration::from_millis(50);
 const COVER: f32 = 40.0;
 const BAR_COVER: f32 = 52.0;
 const OPEN_PLAYER_HINT: &str = "Развернуть плеер на всё окно · W / Ц";
-/// Ссылка, которой запустили Tune, открывается чуть позже первого экрана.
-const START_LINK_DELAY: Duration = Duration::from_millis(800);
 /// Не скачавшуюся обложку просим снова через столько.
 const COVER_RETRY: Duration = Duration::from_secs(20);
 const BAR_HEIGHT: f32 = 68.0;
@@ -882,6 +880,7 @@ enum Dialog {
     /// HTML-код для сайта: адрес плеера и подпись со ссылками.
     Embed(Embed),
     ShareTitle(String),
+    SharedTrack(Track),
     TrackReport(sharing::Report),
     /// Предупреждение перед альбомом или исполнителем: что открыть и что показать.
     Unsafe(String, &'static str, api::Modal),
@@ -1281,6 +1280,9 @@ struct App {
     extra_tracks_all: bool,
     searching: bool,
     search_id: u64,
+    // До входа сохраняем только разобранную ссылку, без параметров браузера.
+    pending_link: Option<api::Link>,
+    link_request: u64,
     uid: Option<String>,
     liked_ids: Vec<String>,
     liked_set: HashSet<String>,
@@ -1507,6 +1509,7 @@ struct App {
     volume_wheel: bool,
     volume_step: u8,
     track_style: settings::TrackStyle,
+    seek_spectrum: seek::TrackSpectrum,
     speed_control: bool,
     speed_step: f32,
     pitch: bool,
@@ -1998,7 +2001,7 @@ enum Message {
     Noop,
     PlaylistLoaded(String, Result<Vec<Track>, String>),
     SimilarLoaded(String, Result<Vec<HomeItem>, String>),
-    LinkTrack(Result<Vec<Track>, String>),
+    LinkTrack(u64, String, Result<Option<Track>, String>),
     LinkPlaylist(Result<Playlist, String>),
     MenuOpen(Track),
     MenuClose,
@@ -2256,6 +2259,8 @@ impl App {
             extra_tracks_all: false,
             searching: false,
             search_id: 0,
+            pending_link: None,
+            link_request: 0,
             uid: None,
             liked_ids: Vec::new(),
             liked_set: HashSet::new(),
@@ -2388,6 +2393,7 @@ impl App {
             volume_wheel: saved.volume_wheel,
             volume_step: saved.volume_step,
             track_style: saved.track_style,
+            seek_spectrum: seek::TrackSpectrum::default(),
             speed_control: saved.speed_control,
             speed_step: saved.speed_step,
             pitch: saved.pitch,
@@ -2703,13 +2709,26 @@ impl App {
         !self.themes.aquarium.live || self.lite || !caption::visible()
     }
 
-    fn sync_player_analysis(&self) {
+    fn sync_player_analysis(&mut self) {
         if let Some(p) = &self.player {
             let visible = caption::visible();
             let levels = visible && !self.lite && (self.full_shader() || (self.skin == Skin::NightOfKnights && self.themes.knights.reactive));
             let kb_preview = visible && self.section == Section::Settings && self.settings_tab == SettingsTab::Keyboard;
-            let spectrum = self.keyboard_prefs.enabled || kb_preview;
+            let meter = self.track_style == settings::TrackStyle::Equalizer && self.active &&
+                !self.starting && !self.muted && !self.lite && self.clip.is_none();
+            let live = meter && visible && !p.is_paused() && self.seeking.is_none();
+            if live {
+                self.seek_spectrum.bind(Some(p.spectrum_handle()), p.active_volume());
+            } else if meter {
+                // На паузе или при перемотке не подменяем последний кадр тишиной микшера.
+                self.seek_spectrum.bind(None, 0.0);
+            } else {
+                self.seek_spectrum.clear();
+            }
+            let spectrum = self.keyboard_prefs.enabled || kb_preview || live;
             p.set_analysis(levels, spectrum);
+        } else {
+            self.seek_spectrum.clear();
         }
     }
 
@@ -3051,6 +3070,7 @@ impl App {
 
     /// Выход из аккаунта: чужих данных в окне оставаться не должно.
     fn reset(&mut self) {
+        self.link_request = self.link_request.wrapping_add(1);
         self.studio_lock();
         self.manual.invalidate();
         self.lyrics = None;
@@ -3153,10 +3173,18 @@ impl App {
 
     /// Открывает страницу, на которую ведёт ссылка.
     fn link_open(&mut self, link: api::Link, token: String) -> Task<Message> {
+        self.link_request = self.link_request.wrapping_add(1);
+        self.pending_link = None;
         match link {
             api::Link::Album(id) => self.open_list(Playlist::album(&id, "")),
             api::Link::Artist(id) => self.handle(Message::ArtistOpen(id)),
-            api::Link::Track(id) => Task::perform(background(move || api::tracks_by_ids(&[id], &token)), Message::LinkTrack),
+            api::Link::Track(id) => {
+                let request = self.link_request;
+                let wanted = id.clone();
+                let load = move || api::tracks_by_ids(std::slice::from_ref(&wanted), &token)
+                    .map(|tracks| sharing::matching_track(&wanted, tracks));
+                Task::perform(background(load), move |result| Message::LinkTrack(request, id.clone(), result))
+            }
             api::Link::Page(page) => self.handle(Message::Open(page_section(&page))),
             api::Link::Search(query) => {
                 let open = self.handle(Message::Open(Section::Search));
@@ -3205,7 +3233,16 @@ impl App {
             self.query.clear();
             self.searching = false;
             self.searched = false;
+            if self.uid.is_none() {
+                self.pending_link = Some(link);
+                return Task::none();
+            }
             return self.link_open(link, token);
+        }
+        if sharing::looks_like_asis_link(&text) {
+            self.searching = false;
+            self.searched = false;
+            return self.notify("Проверьте ссылку на трек ASIS".into());
         }
         if text.is_empty() {
             self.searching = false;
@@ -5398,7 +5435,8 @@ impl App {
         }
         // Запрос запоминается, когда по нему что-то открыли или нажали Enter, а не на каждой букве.
         let chosen = matches!(message, Message::Search | Message::Play(Section::Search, _) | Message::ArtistOpen(_) | Message::AlbumOpen(..) | Message::ListOpen(_));
-        if chosen && self.section == Section::Search && self.searched && api::parse_link(&self.query).is_none() {
+        if chosen && self.section == Section::Search && self.searched && api::parse_link(&self.query).is_none()
+            && !sharing::looks_like_asis_link(&self.query) {
             let list = session::remember_search(&self.searches, &self.query);
             if list != self.searches {
                 self.searches = list.clone();
@@ -5864,6 +5902,7 @@ impl App {
                 self.screen = Screen::Login(false);
             }
             Message::Logout => {
+                self.pending_link = None;
                 self.reset();
                 return Task::done(Message::LoginOpen);
             }
@@ -5887,7 +5926,8 @@ impl App {
                 let avatar = self.profile.as_ref().and_then(|p| p.avatar.clone()).map_or(Task::none(), |uri| self.fetch_cover_jobs(vec![(AVATAR_COVER.to_string(), uri)], "islands-200"));
                 // Новому аккаунту оригинал сразу предлагает выбрать любимых исполнителей.
                 let wizard = match (self.token(), self.offline, &self.preview) {
-                    (Some(token), false, None) => Task::perform(background(move || api::wizard_passed(&token).map(|passed| !passed)), Message::WizardNeeded),
+                    (Some(token), false, None) if self.pending_link.is_none() =>
+                        Task::perform(background(move || api::wizard_passed(&token).map(|passed| !passed)), Message::WizardNeeded),
                     (_, _, Some(Preview::Wizard)) => Task::done(Message::WizardNeeded(Ok(true))),
                     _ => Task::none(),
                 };
@@ -6116,7 +6156,11 @@ impl App {
                 };
                 // Страницу открыли раньше, чем пришёл аккаунт: без него она осталась пустой.
                 let reload = if self.preview.is_none() && account_page(self.section) && !(self.section == Section::Playlists && self.playlist.is_some()) { self.update(Message::Open(self.section)) } else { Task::none() };
-                return Task::batch([pins, page, reload]);
+                let link = match (self.token(), self.pending_link.take()) {
+                    (Some(token), Some(link)) => self.link_open(link, token),
+                    _ => Task::none(),
+                };
+                return Task::batch([pins, page, reload, link]);
             }
             Message::PinsLoaded(Ok(pins)) => {
                 if self.pin_saving > 0 {
@@ -6708,7 +6752,11 @@ impl App {
                 if let Some(hwnd) = self.hwnd {
                     show_window(hwnd);
                 }
-                let (Some(link), Some(token)) = (api::parse_link(&text), self.token()) else { return Task::none() };
+                let Some(link) = api::parse_link(&text) else { return Task::none() };
+                let Some(token) = self.token().filter(|_| self.uid.is_some()) else {
+                    self.pending_link = Some(link);
+                    return Task::none();
+                };
                 self.player_full = false;
                 return self.link_open(link, token);
             }
@@ -7819,16 +7867,22 @@ impl App {
                     return self.open_list(playlist);
                 }
             }
-            Message::LinkTrack(result) => match result.map(|tracks| tracks.into_iter().next()) {
-                Ok(Some(track)) if track.album.is_some() => return self.handle(Message::OpenAlbum(track)),
-                // Трек без альбома показать негде, поэтому просто включаем.
+            Message::LinkTrack(request, id, result) => match result {
+                _ if request != self.link_request || self.uid.is_none() => return Task::none(),
                 Ok(Some(track)) => {
-                    self.queue_from = QueueFrom::Unknown;
-                    let title = track.title.clone();
-                    return self.play_list(vec![track], title, 0);
+                    let cover = track.cover.as_ref().map_or_else(Task::none, |uri|
+                        self.fetch_cover_jobs(vec![(track.id.clone(), uri.clone())], "200x200"));
+                    let dialog = self.handle(Message::DialogOpen(Dialog::SharedTrack(track)));
+                    return Task::batch([cover, dialog]);
                 }
                 Ok(None) => return self.fail("Этот трек недоступен".to_string()),
-                Err(e) => return self.fail(e),
+                Err(e) => {
+                    if e == NEED_LOGIN {
+                        self.pending_link = Some(api::Link::Track(id));
+                        return self.fail(e);
+                    }
+                    return self.fail_retry(e, Message::LinkFromOutside(format!("asis://track/{id}")));
+                }
             },
             Message::LinkPlaylist(result) => match result {
                 Ok(list) => return self.open_list(list),
@@ -7973,7 +8027,7 @@ impl App {
                         move || api::track_details(&id, &token)
                     }), move |r| Message::TrackInfoLoaded(id.clone(), r));
                 }
-                let focus = !matches!(dialog, Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_));
+                let focus = !matches!(dialog, Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_));
                 self.dialog = Some(dialog);
                 if focus {
                     return operation::focus(Id::new(DIALOG_INPUT));
@@ -8004,6 +8058,13 @@ impl App {
                 }
                 self.dialog = None;
                 return match dialog {
+                    Dialog::SharedTrack(track) => {
+                        if !Self::is_track_playable(&track) {
+                            return self.notify(UNAVAILABLE.to_string());
+                        }
+                        self.queue_from = QueueFrom::Unknown;
+                        self.play_list(vec![track], "Трек по ссылке".into(), 0)
+                    }
                     Dialog::Spoof => self.handle(Message::SpoofSave),
                     Dialog::UcPick => {
                         self.dialog = Some(Dialog::UcPick);
@@ -8473,8 +8534,10 @@ impl App {
             }
             Message::CopyLink(track) => {
                 self.menu = None;
-                if let Some(link) = sharing::public_link(&track) {
-                    let notice = self.notify("Ссылка на трек в Яндекс Музыке скопирована".to_string());
+                if let Some(link) = sharing::share_link(&track) {
+                    let notice = self.notify(if sharing::ASIS_SHARE_LINKS {
+                        "Ссылка ASIS на трек скопирована"
+                    } else { "Ссылка на трек в Яндекс Музыке скопирована" }.to_string());
                     return Task::batch([iced::clipboard::write(link), notice]);
                 }
                 let caption = sharing::caption(&track);
@@ -10021,6 +10084,7 @@ impl App {
             Dialog::News(news) => return self.view_news(news),
             Dialog::TrackReport(_) => ("Сообщить об ошибке".to_string(), "На GitHub", false),
             Dialog::ShareTitle(_) => ("Скопировать только название?".to_string(), "Скопировать", false),
+            Dialog::SharedTrack(_) => ("Трек по ссылке".to_string(), "Слушать", false),
             Dialog::Logout => ("Выйти из аккаунта?".to_string(), "Выйти", true),
             Dialog::DownloadLikes => {
                 let left = self.liked_ids.iter().filter(|id| !self.download_ids.contains(*id)).count();
@@ -10038,7 +10102,22 @@ impl App {
         let alpha = self.dialog_fade.shown();
         let mut body = column![text(title).size(20).font(ui::font_medium()).color(ui::c().text.scale_alpha(alpha))].spacing(16);
         let mut submit = Some(Message::DialogConfirm);
-        if let Dialog::ShareTitle(caption) = dialog {
+        if let Dialog::SharedTrack(track) = dialog {
+            let title = fit(&track.title).size(19).font(ui::font_headline())
+                .color(ui::c().text.scale_alpha(alpha)).lines(2);
+            let artists = fit(&track.artists).size(15).font(ui::font_medium())
+                .color(ui::c().muted.scale_alpha(alpha)).lines(2);
+            let release = if track.album_title.is_empty() { clock(track.duration) }
+                else { format!("{} · {}", track.album_title, clock(track.duration)) };
+            let details = column![title, artists,
+                fit(release).size(13).color(ui::c().muted.scale_alpha(alpha))]
+                .spacing(5).width(Length::Fill);
+            body = body.push(row![self.cover(track, 88.0), details].spacing(16).align_y(Alignment::Center));
+            if !Self::is_track_playable(track) {
+                body = body.push(text(UNAVAILABLE).size(14).color(ui::c().muted.scale_alpha(alpha)));
+                submit = None;
+            }
+        } else if let Dialog::ShareTitle(caption) = dialog {
             body = body.push(text(caption.as_str()).color(ui::c().text.scale_alpha(alpha)))
                 .push(text("У записи нет публичной ссылки. В буфер обмена попадёт только этот текст.").size(14).color(ui::c().muted.scale_alpha(alpha)));
             submit = Some(Message::CopyTitle);
@@ -10487,7 +10566,7 @@ impl App {
     fn plain_lyrics<'a>(&'a self, lyrics: &'a api::Lyrics) -> Element<'a, Message> {
         let mut lines = column![].spacing(14).width(Length::Fill).align_x(Alignment::Center);
         for (_, words) in &lyrics.lines {
-            let line = text(words).size(f32::from(self.lyrics_size)).font(ui::font_headline())
+            let line = text(words).size(f32::from(self.lyrics_size)).font(ui::font_lyrics())
                 .width(Length::Fill).align_x(Alignment::Center).color(ui::c().text);
             lines = lines.push(container(line).padding([0, 24]));
         }
@@ -11927,7 +12006,7 @@ impl App {
                         toggle("Сворачивать в трей при закрытии", "Музыка продолжит играть. Выйти совсем — из меню значка в трее", Some(prefs.close_to_tray), set(|p| p.close_to_tray = !p.close_to_tray)),
                     ]),
                     group("Ссылки", vec![
-                        toggle("Открывать ссылки Яндекс Музыки в Tune", "Кнопка «Открыть в приложении» на music.yandex.ru и ссылки yandexmusic:// откроются в Tune, а не в официальном клиенте. Выключите — снова откроются в нём", Some(prefs.yandex_links), set(|p| p.yandex_links = !p.yandex_links)),
+                        toggle("Открывать ссылки Яндекс Музыки в ASIS", "Кнопка «Открыть в приложении» на music.yandex.ru и ссылки yandexmusic:// будут открывать ASIS. При отключении вернётся прежнее приложение.", Some(prefs.yandex_links), set(|p| p.yandex_links = !p.yandex_links)),
                     ]),
                     {
                         let choice = |render: settings::Render| {
@@ -12175,7 +12254,7 @@ impl App {
                 .on_press(Message::TrackStyleSet(style));
             line.push(shine(button, 18.0))
         });
-        let preview = seek::Preview { style: self.track_style, animate: !self.lite };
+        let preview = seek::Preview { style: self.track_style, animate: !self.lite, spectrum: self.seek_spectrum.clone() };
         column![
             text("Шкала трека").size(20).font(ui::font_medium()).color(ui::c().text),
             canvas(preview).width(Length::Fill).height(32.0),
@@ -13728,6 +13807,7 @@ impl App {
         let bar = seek::TrackSeek {
             slider: seek::Seek { value: shown, total, on_change: Message::Seek, on_done: Some(Message::SeekDone) },
             style: self.track_style,
+            spectrum: self.seek_spectrum.clone(),
             id: track.id.clone(),
             expanded,
             speed: if playing { self.speed_for(track) } else { 0.0 },
@@ -14914,7 +14994,7 @@ fn main() -> iced::Result {
         prev_hook(info);
     }));
     let start_link = match args.as_slice() {
-        [_, link] if api::parse_link(link).is_some() => Some(link.clone()),
+        [_, link] => api::parse_link(link),
         _ => None,
     };
     // DirectX 12 занимает меньше всего памяти из графических API. Нет видеокарты — iced сам
@@ -14935,8 +15015,6 @@ fn main() -> iced::Result {
         settings::Render::Cpu => std::env::set_var("ICED_BACKEND", "tiny-skia"),
     }
     let preview = match args.as_slice() {
-        // Ссылка в командной строке открывается как и в поиске.
-        [_, link] if api::parse_link(link).is_some() => Some(Preview::Search(link.clone())),
         [_, flag, what] if flag == "--preview" => Some(match what.as_str() {
             "wave" => Preview::Wave,
             "wave-words" => Preview::WaveWords,
@@ -15049,28 +15127,19 @@ fn main() -> iced::Result {
             }
         });
     }
-    let visible = preview.is_some() || !(minimized || prefs.start_minimized);
+    let visible = start_link.is_some() || preview.is_some() || !(minimized || prefs.start_minimized);
     // С сохранённым местом окно создаётся скрытым и показывается уже на нём, без прыжка.
     START_VISIBLE.store(visible, Ordering::Relaxed);
     let placed = preview.is_none() && placement::load().is_some();
     if preview.is_none() {
-        // Only register music links if the listener explicitly requests it.
-        // Программу могли перенести: ссылки yandexmusic:// ведут на нынешний путь.
-        if prefs.yandex_links {
-            std::thread::spawn(|| {
-                if let Err(e) = protocol::set_yandex(true) {
-                    api::log(&e);
-                }
-            });
-        }
+        protocol::register_own();
     }
     let mut app = iced::application(
         move || {
-            let (app, task) = App::new(preview.clone());
-            // Tune запустили ссылкой: она открывается, когда главный экран уже загружается.
-            let Some(link) = start_link.clone() else { return (app, task) };
-            let open = Task::perform(background(|| std::thread::sleep(START_LINK_DELAY)), move |()| Message::LinkFromOutside(link.clone()));
-            (app, Task::batch([task, open]))
+            let (mut app, task) = App::new(preview.clone());
+            // Обрабатываем ссылку один раз, когда аккаунт готов, включая первый вход.
+            app.pending_link = start_link.clone();
+            (app, task)
         },
         App::update,
         App::view,
@@ -15079,6 +15148,7 @@ fn main() -> iced::Result {
         include_bytes!(concat!(env!("OUT_DIR"), "/text.ttf")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/strong.ttf")).as_slice(),
         include_bytes!(concat!(env!("OUT_DIR"), "/display.ttf")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/lyrics.ttf")).as_slice(),
     ] {
         app = app.font(font);
     }

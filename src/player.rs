@@ -312,7 +312,7 @@ pub struct Player {
     want_spectrum: Arc<AtomicBool>,
 }
 
-/// Число частотных полос для 16-полосного анализатора спектра (клавиатурный эквалайзер).
+/// Общий спектр микшера для подсветки клавиатуры и шкал плеера.
 pub const SPECTRUM_BANDS: usize = 16;
 const FFT_SIZE: usize = 1024;
 const FFT_HOP: usize = 512;
@@ -452,6 +452,20 @@ impl Spectrum {
         self.pos = FFT_SIZE - FFT_HOP;
     }
 
+    /// После перерыва первое окно FFT должно состоять только из новых сэмплов.
+    fn suspend(&mut self) {
+        if self.pos == 0 && self.channel == 0 {
+            return;
+        }
+        self.pos = 0;
+        self.channel = 0;
+        self.frame = 0.0;
+        self.smoothed.fill(0.0);
+        for band in self.out.iter() {
+            band.store(0, Ordering::Relaxed);
+        }
+    }
+
     fn compute(&mut self) {
         for i in 0..FFT_SIZE {
             self.re[i] = self.samples[i] * self.window[i];
@@ -544,6 +558,8 @@ impl Iterator for Relay {
         }
         if self.want_spectrum.load(Ordering::Relaxed) {
             spectrum.push(sample);
+        } else {
+            spectrum.suspend();
         }
         Some(sample)
     }
@@ -1287,6 +1303,26 @@ Content-Length: 1000
         assert!(bands[peak_band] > 0.3, "expected strong peak, got {}", bands[peak_band]);
         assert!(bands[0] < 0.05, "expected low band near zero, got {}", bands[0]);
         assert!(bands[SPECTRUM_BANDS - 1] < 0.05, "expected high band near zero, got {}", bands[SPECTRUM_BANDS - 1]);
+    }
+
+    #[test]
+    fn spectrum_drops_old_pcm_and_partial_stereo_frame_across_suspension() {
+        let out: Arc<[AtomicU32; SPECTRUM_BANDS]> = Arc::default();
+        let mut spec = Spectrum::new(ChannelCount::new(2).unwrap(), SampleRate::new(48_000).unwrap(), out.clone());
+        for i in 0..FFT_SIZE {
+            let s = (std::f32::consts::TAU * 750.0 * i as f32 / 48_000.0).sin();
+            spec.push(s);
+            spec.push(s);
+        }
+        assert!(out.iter().any(|b| f32::from_bits(b.load(Ordering::Relaxed)) > 0.1));
+        spec.push(1.0);
+        spec.suspend();
+        assert_eq!((spec.pos, spec.channel, spec.frame), (0, 0, 0.0));
+        assert!(out.iter().all(|b| b.load(Ordering::Relaxed) == 0));
+        for _ in 0..2 * FFT_SIZE {
+            spec.push(0.0);
+        }
+        assert!(out.iter().all(|b| b.load(Ordering::Relaxed) == 0));
     }
 
     #[test]

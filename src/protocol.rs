@@ -1,15 +1,11 @@
-//! Ссылки из браузера и других программ. Протокол `music-application://` (так ссылается
-//! на свои страницы оригинал) Tune берёт себе, если он ничей. `yandexmusic://` — протокол
-//! официального клиента: кнопка «Открыть в приложении» на music.yandex.ru. Его Tune берёт,
-//! только когда это включено в настройках, а прежний обработчик запоминает и возвращает при
-//! выключении. Всё в разделе пользователя (HKCU), без прав администратора.
-//!
-//! Обычные https-ссылки на music.yandex.ru браузер открывает сам: перехватить их программа
-//! не может. Такую ссылку можно вставить в поиск Tune.
+//! ASIS регистрирует свой протокол только для текущего пользователя.
+//! Протокол Яндекс Музыки можно переключить вручную в настройках.
 
-use windows_sys::Win32::System::Registry::{RegDeleteTreeW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ};
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows_sys::Win32::System::Registry::{RegCloseKey, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW,
+    RegSetKeyValueW, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_READ, REG_SZ, RRF_RT_REG_SZ};
 
-const OWN: &str = "music-application";
+const OWN: &str = "asis";
 const YANDEX: &str = "yandexmusic";
 
 fn wide(text: &str) -> Vec<u16> {
@@ -74,25 +70,47 @@ fn is_tune(command: &str) -> bool {
         })
 }
 
-/// `music-application://` — Tune, если протокол ничей или уже наш. Вызывается при запуске.
+// HKCR объединяет регистрации компьютера и пользователя. Ключ без команды
+// или с отказом в чтении тоже считаем занятым.
+fn scheme_is_free() -> bool {
+    let name = wide(OWN);
+    let mut key = std::ptr::null_mut();
+    // SAFETY: name завершается нулём, при успехе закрываем выданный дескриптор.
+    unsafe {
+        let status = RegOpenKeyExW(HKEY_CLASSES_ROOT, name.as_ptr(), 0, KEY_READ, &mut key);
+        if status == 0 {
+            RegCloseKey(key);
+        }
+        status == ERROR_FILE_NOT_FOUND
+    }
+}
+
+fn our_registration(label: Option<&str>, registered: Option<&str>, current: &str) -> bool {
+    label == Some("URL:ASIS") && registered.is_some_and(|s| s == current || is_tune(s))
+}
+
+/// При переносе ASIS обновляем путь только в своей регистрации.
 pub fn register_own() {
     std::thread::spawn(|| {
-        let ours = command().ok();
-        match handler(OWN) {
-            Some(current) if Some(&current) == ours.as_ref() => {}
-            Some(current) if !is_tune(&current) => {}
-            _ => {
-                if let Err(e) = write(OWN) {
-                    crate::api::log(&e);
-                }
-            }
+        let Ok(current) = command() else { return };
+        let registered = handler(OWN);
+        if registered.as_deref() == Some(current.as_str()) {
+            return;
+        }
+        let label = get(&classes(OWN, ""), "");
+        if !our_registration(label.as_deref(), registered.as_deref(), &current) && !scheme_is_free() {
+            return;
+        }
+        if let Err(e) = write(OWN) {
+            crate::api::log(&e);
         }
     });
 }
 
-/// Убирает `music-application://`, если он ведёт в Tune: при удалении программы.
+/// При удалении не затрагиваем другую установленную копию.
 pub fn remove_own() {
-    if handler(OWN).as_deref().is_some_and(is_tune) {
+    let Ok(current) = command() else { return };
+    if get(&classes(OWN, ""), "").as_deref() == Some("URL:ASIS") && handler(OWN).as_deref() == Some(current.as_str()) {
         let key = wide(&classes(OWN, ""));
         // SAFETY: строка оканчивается нулём, удаляется только наш ключ протокола.
         unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) };
@@ -101,6 +119,24 @@ pub fn remove_own() {
 
 fn saved_path() -> std::path::PathBuf {
     crate::api::data_dir().join("yandexmusic-handler.txt")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_ownership_requires_our_label_and_command() {
+        let current = r#""C:\Apps\ASIS.exe" "%1""#;
+        let old = r#""D:\ASIS-1.1.9-Windows-x64.exe" "%1""#;
+        let other = r#""C:\Other\player.exe" "%1""#;
+        assert_eq!(OWN, "asis");
+        assert!(our_registration(Some("URL:ASIS"), Some(current), current));
+        assert!(our_registration(Some("URL:ASIS"), Some(old), current));
+        assert!(!our_registration(Some("Other"), Some(old), current));
+        assert!(!our_registration(Some("URL:ASIS"), Some(other), current));
+        assert!(!our_registration(None, None, current));
+    }
 }
 
 /// Берёт `yandexmusic://` себе или возвращает прежнему обработчику.

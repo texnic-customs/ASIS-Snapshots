@@ -322,7 +322,7 @@ impl State {
         let editor = text_editor(&draft.content).id(EDITOR)
             .on_action(move |a| Message::ManualLyrics(revision, Action::Edit(a)))
             .placeholder("Введите текст или нажмите Ctrl+V")
-            .size(18).padding(18).height(Length::Fill)
+            .font(ui::font_lyrics()).size(18).padding(18).height(Length::Fill)
             .style(|_, status| text_editor::Style {
                 background: ui::c().control.into(),
                 border: Border {

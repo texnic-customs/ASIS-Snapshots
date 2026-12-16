@@ -68,7 +68,7 @@ impl Row {
             bounds: Size::new(width, f32::INFINITY),
             size: Pixels(size),
             line_height: text::LineHeight::Relative(1.25),
-            font: if credit { ui::font() } else { ui::font_headline() },
+            font: if credit { ui::font() } else { ui::font_lyrics() },
             align_x: text::Alignment::Center,
             align_y: alignment::Vertical::Top,
             shaping: text::Shaping::Advanced,

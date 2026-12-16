@@ -2918,10 +2918,12 @@ const KIDS_FAVOURITE: &str = "kids-favourite";
 /// Так помечена страница лейбла среди страниц из блоков: у Яндекса это не скелет, а свои запросы.
 pub const LABEL: &str = "label:";
 
-/// Разбирает ссылку на music.yandex.*, ссылку протокола `yandexmusic://` и внутреннюю ссылку
-/// оригинала `music-application://desktop/…`. Всё остальное не ссылка, а обычный поиск.
+/// Ссылки ASIS и Яндекс Музыки из поиска, командной строки и уже открытого окна.
 pub fn parse_link(text: &str) -> Option<Link> {
     let text = text.trim();
+    if crate::sharing::looks_like_asis_link(text) {
+        return crate::sharing::parse_asis_track(text).map(Link::Track);
+    }
     let address = match text.strip_prefix("yandexmusic://").or_else(|| text.strip_prefix("music-application://desktop")) {
         Some(path) => path,
         None => {
@@ -2958,8 +2960,10 @@ pub fn parse_link(text: &str) -> Option<Link> {
             let index = value("activeIndex=").and_then(|v| v.parse().ok()).unwrap_or(0);
             Some(if ids.is_empty() { Link::Page("video".to_string()) } else { Link::Clips(ids, index) })
         }
+        ["album", album, "track", track, ..] if number(album).is_some() =>
+            crate::sharing::public_track_id(track).then(|| Link::Track(track.to_string())),
         ["album", album, ..] => number(album).map(Link::Album),
-        ["track", track, ..] => number(track).map(Link::Track),
+        ["track", track, ..] => crate::sharing::public_track_id(track).then(|| Link::Track(track.to_string())),
         ["artist", artist, ..] => number(artist).map(Link::Artist),
         ["users", owner, "playlists", kind, ..] => number(kind).map(|kind| Link::Playlist(owner.to_string(), kind)),
         // В ссылках на плейлисты перед номером бывает приставка.
@@ -5418,7 +5422,9 @@ mod tests {
     fn parses_links() {
         let link = |text: &str| parse_link(text);
         assert_eq!(link("https://music.yandex.ru/album/3389008"), Some(Link::Album("3389008".to_string())));
-        assert_eq!(link(" https://music.yandex.ru/album/1/track/2?utm_source=x "), Some(Link::Album("1".to_string())));
+        assert_eq!(link(" https://music.yandex.ru/album/1/track/2?utm_source=x "), Some(Link::Track("2".to_string())));
+        assert_eq!(link("yandexmusic://album/1/track/2"), Some(Link::Track("2".to_string())));
+        assert_eq!(link("music-application://desktop/album/1/track/2"), Some(Link::Track("2".to_string())));
         assert_eq!(link("music.yandex.com/track/5"), Some(Link::Track("5".to_string())));
         assert_eq!(link("https://music.yandex.kz/artist/3121/tracks"), Some(Link::Artist("3121".to_string())));
         assert_eq!(link("https://music.yandex.ru/users/music-blog/playlists/2131"), Some(Link::Playlist("music-blog".to_string(), "2131".to_string())));

@@ -349,6 +349,11 @@ pub fn font_headline() -> Font {
     Font { family: Family::Name("Resonant Display"), ..Font::DEFAULT }
 }
 
+/// Отдельное прямое начертание Display для строк песни и редактора.
+pub fn font_lyrics() -> Font {
+    Font { family: Family::Name("Resonant Lyrics"), ..Font::DEFAULT }
+}
+
 pub fn theme() -> Theme {
     Theme::custom("ASIS", Palette { background: c().base, text: c().text, primary: c().accent, success: c().accent, warning: c().accent, danger: c().danger })
 }

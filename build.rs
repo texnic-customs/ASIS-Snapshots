@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 fn main() {
-    for face in ["text", "strong", "display"] {
+    for face in ["text", "strong", "display", "lyrics"] {
         face_for_iced(face);
     }
     resources();

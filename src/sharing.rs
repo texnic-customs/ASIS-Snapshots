@@ -1,19 +1,72 @@
-//! Only the public Yandex card or reviewed text may leave the player.
+//! Only public catalogue IDs or reviewed text may leave the player.
 use crate::{api::{encode, Track}, uncensor};
 use std::time::Duration;
 
 const NEW_ISSUE: &str = "https://github.com/texnic-customs/ASIS/issues/new";
+pub const ASIS_SHARE_LINKS: bool = true;
+const SHARE_PAGE: &str = "https://texnic-customs.github.io/asis/?track=";
+const SHARE_SCHEME: &str = "asis://track/";
 
 fn numeric(id: &str) -> bool {
     (1..=10).contains(&id.len()) && !id.starts_with('0') && id.bytes().all(|c| c.is_ascii_digit())
 }
 
 pub fn public_album(id: &str) -> bool {
-    numeric(id) && !uncensor::is_synthetic_album_id(id) && !uncensor::is_synthetic_track_id(id)
+    numeric(id) && id.parse::<u64>().is_ok_and(|n| n <= 900_000_000)
+}
+
+pub fn public_track_id(id: &str) -> bool {
+    numeric(id) && !uncensor::is_synthetic_track_id(id)
+}
+
+pub fn matching_track(id: &str, tracks: Vec<Track>) -> Option<Track> {
+    tracks.into_iter().find(|t| t.id == id && !t.ugc && public_track_id(id))
+}
+
+// В запрос к Яндексу передаём только ID трека. Альбом является подсказкой
+// для веб-страницы, а в ASIS сведения о релизе приходят из каталога.
+pub fn parse_asis_track(text: &str) -> Option<String> {
+    let (tail, separator) = if let Some(tail) = text.strip_prefix(SHARE_PAGE) {
+        (tail, "&album=")
+    } else {
+        (text.strip_prefix(SHARE_SCHEME)?, "?album=")
+    };
+    let id = match tail.split_once(separator) {
+        Some((id, album)) if public_album(album) => id,
+        Some(_) => return None,
+        None => tail,
+    };
+    public_track_id(id).then(|| id.to_owned())
+}
+
+// Некорректную ссылку, в том числе с лишними параметрами, не отправляем как поисковый запрос.
+pub fn looks_like_asis_link(text: &str) -> bool {
+    let text = text.trim();
+    ["asis:", "https://texnic-customs.github.io", "http://texnic-customs.github.io"]
+        .iter().any(|prefix| text.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix)))
+}
+
+pub fn share_link(track: &Track) -> Option<String> {
+    share_link_for(track, ASIS_SHARE_LINKS)
+}
+
+fn share_link_for(track: &Track, use_page: bool) -> Option<String> {
+    if !use_page {
+        return public_link(track);
+    }
+    if track.ugc || !public_track_id(&track.id) {
+        return None;
+    }
+    let mut link = format!("{SHARE_PAGE}{}", track.id);
+    if let Some(album) = track.album.as_deref().filter(|id| public_album(id)) {
+        link.push_str("&album=");
+        link.push_str(album);
+    }
+    Some(link)
 }
 
 pub fn public_link(track: &Track) -> Option<String> {
-    if track.ugc || !numeric(&track.id) || uncensor::is_synthetic_track_id(&track.id) {
+    if track.ugc || !public_track_id(&track.id) {
         return None;
     }
     Some(match track.album.as_deref().filter(|id| public_album(id)) {
@@ -166,6 +219,59 @@ mod tests {
     }
 
     #[test]
+    fn both_share_formats_round_trip_through_the_track_parser() {
+        let mut t = song();
+        for album in [Some("45"), None, Some("900000345"), Some("9000000000"), Some("local:secret")] {
+            t.album = album.map(String::from);
+            let page = share_link_for(&t, true).unwrap();
+            let expected = if album == Some("45") { "&album=45" } else { "" };
+            assert_eq!(page, format!("https://texnic-customs.github.io/asis/?track=123{expected}"));
+            assert_eq!(crate::api::parse_link(&page), Some(crate::api::Link::Track("123".into())));
+            assert_eq!(share_link_for(&t, false), public_link(&t));
+        }
+        for url in ["asis://track/123", "asis://track/123?album=45"] {
+            assert_eq!(crate::api::parse_link(url), Some(crate::api::Link::Track("123".into())));
+        }
+    }
+
+    #[test]
+    fn resolves_only_the_requested_public_track() {
+        let private = Track { ugc: true, ..song() };
+        let synthetic = Track { id: "9000000123".into(), ..song() };
+        assert!(matching_track("123", vec![private.clone()]).is_none());
+        assert!(matching_track("9000000123", vec![synthetic]).is_none());
+        assert!(matching_track("321", vec![song()]).is_none());
+        let wrong = Track { id: "45".into(), ..song() };
+        let found = matching_track("123", vec![wrong, private, song()]).unwrap();
+        assert_eq!(found.id, "123");
+        assert!(!found.ugc);
+    }
+
+    #[test]
+    fn strict_asis_links_never_accept_unexpected_paths_private_ids_or_extra_arguments() {
+        for url in [
+            "http://texnic-customs.github.io/asis/?track=1",
+            "https://texnic-customs.github.io.evil.example/asis/?track=1",
+            "https://texnic-customs.github.io/asis?track=1",
+            "https://texnic-customs.github.io/asis/?track=1&track=1",
+            "https://texnic-customs.github.io/asis/?track=1&album=2&extra=3",
+            "https://texnic-customs.github.io/asis/?track=1&album=2#x",
+            "asis://track/1/2", "asis://track/1/", "asis://track/1?album=2&album=3",
+            "asis://track/1?album=2&x", "asis://track/1?x=3", "asis://artist/1",
+            "asis://track/1%2F2", "asis://track/1#fragment", "asis://track/1?album=900000001",
+        ] {
+            assert!(looks_like_asis_link(url));
+            assert_eq!(crate::api::parse_link(url), None, "{url}");
+        }
+        for id in ["", "0", "012", "+1", "-1", "1.0", "１２", "10000000000", "9000000001", "local:secret"] {
+            for url in [format!("{SHARE_PAGE}{id}"), format!("{SHARE_SCHEME}{id}"),
+                format!("{SHARE_PAGE}1&album={id}"), format!("{SHARE_SCHEME}1?album={id}")] {
+                assert_eq!(parse_asis_track(&url), None, "{url}");
+            }
+        }
+    }
+
+    #[test]
     fn private_and_synthetic_records_have_no_ids_or_filenames_in_drafts() {
         for (ugc, id) in [(true, "681243"), (false, "9000000123")] {
             let t = Track {
@@ -173,6 +279,7 @@ mod tests {
                 title: r"C:\Private Folder\song.mp3".into(), artists: format!("ABC {id}"), ..Track::default()
             };
             assert!(public_link(&t).is_none());
+            assert!(share_link_for(&t, true).is_none());
             assert_eq!(caption(&t), "ABC");
             let draft = Report::new(&t, Duration::ZERO);
             assert!(!draft.heading().contains("[T"));
