@@ -39,6 +39,9 @@ mod personal_song;
 mod song_editor;
 mod bridge;
 mod smart_wave;
+mod audio_pin;
+mod source_plan;
+mod traffic;
 mod wave_calibration;
 mod rhythm;
 mod media;
@@ -896,6 +899,7 @@ enum Dialog {
     RemoveTrack(Track),
     WaveTune,
     Calibration,
+    SourceChoice(u64, source_plan::Conflict),
     TrackInfo(Track),
     Logout,
     Account,
@@ -1357,8 +1361,6 @@ struct App {
     downloads: Vec<offline::Saved>,
     download_ids: HashSet<String>,
     download_tracks: Vec<Track>,
-    /// Треки, чья офлайн-версия помечена на автоматическую перезакачку после подмены.
-    download_replace: HashSet<String>,
     /// Версия списка FckCensor / Каталога Tune, для которой уже сверены скачанные треки.
     downloads_uncensor_version: u64,
     /// Что ждёт скачивания, что качается сейчас и итог текущей пачки: скачано и не вышло.
@@ -1630,6 +1632,7 @@ struct App {
     /// Формат файла, который играет сейчас: Яндекс может отдать не то, что просили.
     /// Кодек и битрейт играющего файла.
     sound: Option<api::Sound>,
+    traffic: traffic::Settings,
     /// Трек перезапускается в другом качестве; внутри — был ли он на паузе.
     restart: Option<bool>,
     /// Pause requested for the pending start, independent of the old audio output.
@@ -2232,7 +2235,9 @@ enum Message {
     Tray(tray::Event),
     Media(media::Event),
     Play(Section, usize),
-    Started(u64, Result<api::Sound, String>),
+    Started(u64, Result<api::Sound, source_plan::Failure>),
+    SourcePick(u64,source_plan::Choice),
+    Traffic(traffic::Action),
     Toggle,
     Next,
     Previous,
@@ -2354,7 +2359,7 @@ impl App {
             history_loading: false,
             download_ids: downloads.iter().map(|saved| saved.track.id.clone()).collect(),
             download_tracks: downloads.iter().map(|saved| saved.track.clone()).collect(),
-            download_replace: HashSet::new(),
+
             downloads_uncensor_version: 0,
             downloads,
             download_queue: VecDeque::new(),
@@ -2538,6 +2543,7 @@ impl App {
             look: saved.look,
             cross_plan: None,
             sound: None,
+            traffic: traffic::Settings::load(),
             restart: None,
             starting_paused: false,
             unhold: false,
@@ -2919,23 +2925,15 @@ impl App {
         self.apply_volume();
         self.save_settings();
         if previous == self.playback_quality() { return Task::none(); }
-        self.preloaded = None;
-        let restart = quality_restart(self.starting.then_some(self.starting_paused), self.active,
-            self.player.as_ref().is_some_and(Player::is_paused), self.unhold);
-        if let (Some(paused), Some(index)) = (restart, self.current) {
-            self.restart = Some(paused);
-            self.resume = Some(self.position);
-            self.resume_for = self.current_track().map(|track| track.id.clone());
-            return self.play(index);
-        }
-        Task::none()
+        self.invalidate_source();
+        self.restart_audio()
     }
 
     fn apply_speed(&self) {
         if let Some(p) = &self.player {
             p.set_speed(self.current_track().map_or(1.0, |track| self.speed_for(track)));
             p.set_pan(self.studio.pan());
-            p.set_strict(self.playback_quality() == Quality::OnlyFlac);
+
             p.set_pitch(!self.studio.pure && self.speed_control && self.pitch);
             if self.studio.pure {
                 p.cancel_transition();
@@ -3953,30 +3951,7 @@ impl App {
         offline::save(&self.downloads);
     }
 
-    fn is_downloaded_audio_stale(saved: &offline::Saved) -> bool {
-        let Some(target_url) = uncensor::canonical_audio_url(&saved.track.id) else {
-            return false;
-        };
-        if saved.source_url.as_ref() != Some(&target_url) {
-            return true;
-        }
-        if let Some(target_rev) = uncensor::canonical_audio_rev(&saved.track.id) {
-            if saved.audio_rev.as_deref() != Some(target_rev.as_str()) {
-                return true;
-            }
-        }
-        let saved_dur = saved
-            .audio_duration_ms
-            .unwrap_or(saved.track.duration.as_millis() as u64);
-        if saved_dur > 0 {
-            if let Some(target_dur) = uncensor::canonical_audio_duration_ms(&saved.track.id) {
-                if target_dur > 0 && saved_dur.abs_diff(target_dur) > 2_000 {
-                    return true;
-                }
-            }
-        }
-        false
-    }
+
 
     fn sync_catalog_and_downloads(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
@@ -4056,42 +4031,31 @@ impl App {
             }
 
             let own_ids: HashSet<String> = uncensor::own_audio_ids().into_iter().collect();
-            let mut removed_any = false;
             let mut redirected_download_ids: Vec<String> = Vec::new();
-            let mut keep_downloads = Vec::with_capacity(self.downloads.len());
-            for saved in self.downloads.drain(..) {
+            for saved in &self.downloads {
                 let id = &saved.track.id;
                 let dead = uncensor::is_synthetic_track_id(id)
                     && !res.active_track_ids.contains(id)
                     && !own_ids.contains(id);
                 if dead {
-                    offline::remove(&saved);
-                    self.download_replace.remove(id);
                     if let Some(target_id) = res.track_redirects.get(id) {
                         if !redirected_download_ids.contains(target_id) {
                             redirected_download_ids.push(target_id.clone());
                         }
                     }
-                    removed_any = true;
-                } else {
-                    keep_downloads.push(saved);
                 }
             }
-            self.downloads = keep_downloads;
             self.download_queue.retain(|t| {
                 !uncensor::is_synthetic_track_id(&t.id)
                     || res.active_track_ids.contains(&t.id)
                     || own_ids.contains(&t.id)
             });
-            if removed_any {
-                self.downloads_changed();
-            }
             redirected_download_ids.retain(|id| {
                 !self.download_ids.contains(id)
                     && self.download_now.as_deref() != Some(id.as_str())
                     && !self.download_queue.iter().any(|q| &q.id == id)
             });
-            if !redirected_download_ids.is_empty() && !self.offline {
+            if !redirected_download_ids.is_empty() && !self.offline && self.traffic.cap().is_none() {
                 if let Some(token) = self.token() {
                     tasks.push(Task::perform(
                         background(move || api::tracks_by_ids(&redirected_download_ids, &token).unwrap_or_default()),
@@ -4104,8 +4068,7 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// Проверяет скачанную коллекцию при обновлении FckCensor / Каталога Tune / своих подмен:
-    /// обновляет метаданные треков и ставит в очередь перезакачку, если изменился источник аудио.
+    /// Обновляет только метаданные. Сохранённые пользователем файлы остаются на диске.
     fn sync_download_replacements(&mut self) -> Task<Message> {
         let mut meta_changed = false;
         for saved in &mut self.downloads {
@@ -4134,41 +4097,10 @@ impl App {
         if meta_changed {
             self.downloads_changed();
         }
-        if self.offline || self.token().is_none() {
-            return Task::none();
-        }
+        // Never overwrite or remove a user's saved audio in response to a
+        // change of catalog or playback settings. Resolve its source at play time.
         self.downloads_uncensor_version = uncensor::version();
-        let mut to_queue: Vec<Track> = Vec::new();
-        for saved in &self.downloads {
-            let target_url = uncensor::canonical_audio_url(&saved.track.id);
-            if target_url.is_none() && uncensor::is_synthetic_track_id(&saved.track.id) {
-                continue;
-            }
-            let stale = if target_url.is_some() {
-                Self::is_downloaded_audio_stale(saved)
-            } else {
-                saved.source_url.is_some()
-            };
-            if !stale {
-                continue;
-            }
-            let id = &saved.track.id;
-            if self.download_now.as_deref() == Some(id.as_str())
-                || self.download_queue.iter().any(|queued| &queued.id == id)
-            {
-                continue;
-            }
-            self.covers.retain(|key, _| !key.contains(id.as_str()));
-            self.requested.borrow_mut().retain(|key| !key.contains(id.as_str()));
-            self.download_replace.insert(id.clone());
-            to_queue.push(saved.track.clone());
-        }
-        if to_queue.is_empty() {
-            return Task::none();
-        }
-        self.download_batch += to_queue.len();
-        self.download_queue.extend(to_queue);
-        self.download_next()
+        Task::none()
     }
 
     /// Пункт меню страницы: загрузить её треки без цензуры в «Загруженное».
@@ -4520,6 +4452,11 @@ impl App {
     }
 
     fn play(&mut self, index: usize) -> Task<Message> {
+        self.play_with_choice(index,source_plan::Choice::Auto)
+    }
+
+    fn play_with_choice(&mut self,index:usize,choice:source_plan::Choice) -> Task<Message> {
+        if matches!(self.dialog,Some(Dialog::SourceChoice(..))) {self.dialog=None;}
         self.cancel_album_request();
         // На недоступный трек попадают перемешиванием или сменой очереди: играет следующий доступный.
         if self.queue.get(index).is_some_and(|track| !Self::is_track_playable(track)) {
@@ -4621,58 +4558,13 @@ impl App {
         if restart.is_none() {
             self.feedback("trackStarted", Some(&track), None);
         }
-        let id = track.id.clone();
-        let quality = self.playback_quality();
-        // Отрывок трейлера — свой короткий файл: ни скачанный трек, ни подготовленный заранее не подходят.
-        let preview = track.smart_preview;
-        let local = self.downloads.iter()
-            .find(|saved| saved.track.id == track.id && !preview && (self.offline || (!self.download_replace.contains(&saved.track.id) && !Self::is_downloaded_audio_stale(saved))))
-            .map(|saved| (saved.path(), saved.codec.clone(), saved.sound(), saved.original));
-        let local_owner = self.uid.clone();
-        let offline_mode = self.offline;
-        let start = Task::perform(
-            background(move || {
-                if personal_song::is_local(&id) {
-                    return song_editor::play_local(&player, generation, &track, local_owner.as_deref(), quality);
-                }
-                let local = local.filter(|(path, _, _, _)| path.exists());
-                let flac_mode = hires::requested(quality.code());
-                if let Some((path, codec, mut sound, original)) = local.clone().filter(|(_, codec, _, _)| !flac_mode || offline_mode || hires::flac(codec)) {
-                    player.play_file_for(generation, Some(&track), original, &path, &codec)?;
-                    sound.label.push_str(" · скачано");
-                    return Ok(sound);
-                }
-                if offline_mode {
-                    if let Some((url, codec)) = uncensor::file(&id).filter(|(url, _)| url.starts_with(uncensor::LOCAL) && !preview) {
-                        let info = api::FileInfo { original: false, url, codec, key: None, quality: String::new(), bitrate: 0 };
-                        player.play_for(generation, Some(&track), &info)?;
-                        return Ok(info.sound());
-                    }
-                    return Err("Файл не найден на устройстве".into());
-                }
-                if preview {
-                    if quality == Quality::OnlyFlac { return Err(hires::NO_FLAC.into()); }
-                    let info = api::file_info(&id, SMART_PREVIEW, &token)?;
-                    player.play_for(generation, Some(&track), &info)?;
-                    return Ok(info.sound());
-                }
-                if let Some(started) = player.play_prepared_for(generation, Some(&track), &preload_key(&id, quality)) {
-                    return started;
-                }
-                let info = match api::file_info(&id, quality.code(), &token) {
-                    Ok(info) => info,
-                    Err(_) if quality == Quality::PreferFlac && local.is_some() => {
-                        let (path, codec, mut sound, original) = local.unwrap();
-                        player.play_file_for(generation, Some(&track), original, &path, &codec)?;
-                        sound.label.push_str(" · скачано");
-                        return Ok(sound);
-                    }
-                    Err(e) => return Err(e),
-                };
-                player.play_for(generation, Some(&track), &info)?;
-                Ok(info.sound())
-            }),
-            move |result| Message::Started(generation, result),
+        let plan=source_plan::Plan::new(self,&track,choice);
+        if self.preloaded.take().is_some_and(|key|key!=plan.key()) {player.invalidate_preload();}
+        player.set_strict(plan.strict());
+        let local_owner=self.uid.clone();
+        let start=Task::perform(
+            background(move || plan.play(&player,generation,&track,&token,local_owner.as_deref())),
+            move |result| Message::Started(generation,result),
         );
         // Карточка «Слов в волне» нужна уже этому треку, а не только следующим.
         Task::batch([start, self.wave_refill(), self.words_load(index)])
@@ -4775,38 +4667,7 @@ impl App {
                 }
             }
         }
-        let Some(next) = self.next_index().and_then(|i| self.queue.get(i)) else { return };
-        if next.smart_preview { return; }
-        let (id, quality) = (next.id.clone(), self.playback_quality());
-        let key = preload_key(&id, quality);
-        let local = personal_song::is_local(&id) || self.download_ids.contains(&id);
-        let duration = next.duration;
-        let analyze = scan && !next.remember && duration.as_secs() >= 30
-            && self.dj_prepared.as_ref() != Some(&key) && !dj::has_head(&id);
-        if analyze && (local || self.preloaded.as_ref() == Some(&key)) {
-            let uid = self.uid.clone();
-            let saved = self.downloads.iter().find(|s| s.track.id == id).map(|s| (s.path(), s.codec.clone()));
-            self.dj_prepared = Some(key.clone());
-            std::thread::spawn(move || {
-                let file = if personal_song::is_local(&id) {
-                    uid.and_then(|uid| personal_song::playback(&uid, &id)).map(|(p, c, _)| (p,c))
-                } else { saved };
-                player.profile_next(&id, &key, duration, file);
-            });
-            return;
-        }
-        if local || self.offline { return; }
-        let Some(token) = self.token() else { return };
-        if self.preloaded.as_ref() == Some(&key) {
-            return;
-        }
-        self.preloaded = Some(key.clone());
-        if analyze { self.dj_prepared = Some(key.clone()); }
-        std::thread::spawn(move || {
-            if let Ok(info) = api::file_info(&id, quality.code(), &token) {
-                if player.preload(&key, &info).is_ok() && analyze { player.profile_next(&id, &key, duration, None); }
-            }
-        });
+        if let Some(index)=self.next_index() {self.preload_source(player,index,scan);}
     }
 
     /// Считаем ключи очереди только в тех пачках, где действительно выбираем вставку.
@@ -4839,7 +4700,7 @@ impl App {
                 .filter(|track| audio_profile::get(&track.id).is_none())
                 .map(|track| track.id.clone())
                 .collect();
-            audio_profile::ensure_analyzed(need_profile, token);
+            if self.traffic.cap().is_none() {audio_profile::ensure_analyzed(need_profile, token);}
         }
         let recent_ids = self.recent_wave_artists();
         let recent_names = self.recent_wave_artist_names();
@@ -5045,7 +4906,7 @@ impl App {
                 .filter(|track| audio_profile::get(&track.id).is_none())
                 .map(|track| track.id.clone())
                 .collect();
-            audio_profile::ensure_analyzed(need_profile, token);
+            if self.traffic.cap().is_none() {audio_profile::ensure_analyzed(need_profile, token);}
         }
         let recent_ids = self.recent_wave_artists();
         let recent_names = self.recent_wave_artist_names();
@@ -7837,7 +7698,7 @@ impl App {
                             .filter(|track| audio_profile::get(&track.id).is_none())
                             .map(|track| track.id.clone())
                             .collect();
-                        audio_profile::ensure_analyzed(need_profile, token);
+                        if self.traffic.cap().is_none() {audio_profile::ensure_analyzed(need_profile, token);}
                     }
                 }
                 Err(e) => api::log(&format!("Свои треки для волны: {e}")),
@@ -7847,7 +7708,7 @@ impl App {
                 uncensor::set_enabled(self.uncensor);
                 self.search_cache.clear();
                 self.save_settings();
-                return self.sync_download_replacements();
+                return Task::batch([self.sync_download_replacements(),self.source_changed()]);
             }
             Message::CatalogToggle => {
                 self.catalog = !self.catalog;
@@ -7855,7 +7716,7 @@ impl App {
                 self.search_cache.clear();
                 self.save_settings();
                 let pins = self.token().map_or(Task::none(), |token| Task::perform(background(move || api::pins(&token)), Message::PinsLoaded));
-                return Task::batch([self.liked_pages_load(), self.playlists_load(), pins, self.sync_catalog_and_downloads()]);
+                return Task::batch([self.liked_pages_load(), self.playlists_load(), pins, self.sync_catalog_and_downloads(), self.source_changed()]);
             }
             Message::KeepTrackToggle => {
                 self.keep_track = !self.keep_track;
@@ -8293,7 +8154,7 @@ impl App {
             }
             Message::FocusMove(forward) => return if forward { operation::focus_next() } else { operation::focus_previous() },
             Message::Enter => {
-                let confirmable = !matches!(self.dialog, None | Some(Dialog::WaveTune | Dialog::Calibration | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::TrackReport(_) | Dialog::ShareTitle(_) | Dialog::Songs | Dialog::PersonalUpload(..)));
+                let confirmable = !matches!(self.dialog, None | Some(Dialog::WaveTune | Dialog::Calibration | Dialog::SourceChoice(..) | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::TrackReport(_) | Dialog::ShareTitle(_) | Dialog::Songs | Dialog::PersonalUpload(..)));
                 if confirmable {
                     return self.handle(Message::DialogConfirm);
                 }
@@ -8465,7 +8326,7 @@ impl App {
                         self.dialog = Some(Dialog::UcPick);
                         self.handle(Message::UcPickGo)
                     }
-                    Dialog::WaveTune | Dialog::Calibration | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::News(_) | Dialog::ShareTitle(_) | Dialog::TrackReport(_) => Task::none(),
+                    Dialog::WaveTune | Dialog::Calibration | Dialog::SourceChoice(..) | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::News(_) | Dialog::ShareTitle(_) | Dialog::TrackReport(_) => Task::none(),
                     Dialog::Logout => self.handle(Message::Logout),
                     Dialog::ConcertCity => {
                         let _ = (uid, token);
@@ -9094,9 +8955,10 @@ impl App {
                 let note = self.notify(if count == 1 { "Скачиваем трек".to_string() } else { format!("Скачиваем {count} {}", tracks_word(count)) });
                 return Task::batch([note, self.download_next()]);
             }
-            Message::Downloaded(id, result) => {
+            Message::Downloaded(_id, result) => {
                 self.download_now = None;
-                self.download_replace.remove(&id);
+
+                let mut reason=None;
                 match result {
                     Ok(saved) => {
                         if let Some(pos) = self.downloads.iter().position(|old| old.track.id == saved.track.id) {
@@ -9111,7 +8973,7 @@ impl App {
                         self.download_done += 1;
                     }
                     Err(e) => {
-                        eprintln!("трек {id} не скачался: {e}");
+                        if e.contains("FLAC") || e.contains("кбит/с") {reason=Some(e);}
                         self.download_failed += 1;
                     }
                 }
@@ -9122,7 +8984,7 @@ impl App {
                 self.download_batch = 0;
                 let note = match (done, failed) {
                     (_, 0) => format!("Скачано: {done} {}", tracks_word(done)),
-                    (0, _) => "Не удалось скачать. Проверьте подключение к интернету".to_string(),
+                    (0, _) => reason.unwrap_or_else(||"Не удалось скачать. Проверьте подключение к интернету".to_string()),
                     _ => format!("Скачано: {done} {}, не удалось: {failed}", tracks_word(done)),
                 };
                 return self.notify(note);
@@ -9876,6 +9738,8 @@ impl App {
                 }
                 return self.play(index);
             }
+            Message::Traffic(action)=>return self.traffic_change(action),
+            Message::SourcePick(generation,action)=>return self.source_pick(generation,action),
             Message::Started(generation, result) => {
                 // Пока трек запускался, могли включить другой.
                 if generation != self.play_id {
@@ -9883,12 +9747,8 @@ impl App {
                 }
                 self.starting = false;
                 match result {
-                    Ok(mut sound) => {
+                    Ok(sound) => {
                         self.dj_learning.confirm(self.player.as_ref().is_some_and(Player::fading));
-                        if let Some(label)=self.player.as_ref().and_then(|p| p.checked_label(generation)) {
-                            sound=api::FileInfo{original:false,url:String::new(),key:None,codec:"flac".into(),quality:"lossless".into(),bitrate:0}.sound();
-                            sound.label=label;
-                        }
                         self.sound = Some(sound);
                         self.active = true;
                         // Уровень записи выбран до старта декодера. Не меняем уровень затухающего трека.
@@ -9911,7 +9771,12 @@ impl App {
                             return self.update(Message::SeekDone);
                         }
                     }
-                    Err(e) => {
+                    Err(source_plan::Failure::Conflict(problem)) => {
+                        self.unhold=false;
+                        self.cross_plan=None;
+                        self.dialog=Some(Dialog::SourceChoice(generation,problem));
+                    }
+                    Err(source_plan::Failure::Other(e)) => {
                         self.unhold = false;
                         let skip = skippable(&e);
                         let task = self.fail(e);
@@ -10541,6 +10406,7 @@ impl App {
             Dialog::Songs => return self.view_songs(),
             Dialog::WaveTune => return self.view_wave_tune(),
             Dialog::Calibration => return self.view_calibration(),
+            Dialog::SourceChoice(generation,problem)=>return self.source_dialog(*generation,*problem),
             Dialog::Wizard => return self.view_wizard(),
             Dialog::TrackInfo(track) => return self.view_track_info(track),
             Dialog::Spoof => return self.view_spoof(),
@@ -11405,7 +11271,7 @@ impl App {
             artist_links(&track.artist_list, 16.0, ui::font(), names_color)
         };
         let names = self.download_mark(track, names);
-        let line = row![cover, column![track_title(track, 16.0, ui::font_medium(), title_color, false), names].width(Length::Fill).clip(true)].spacing(12).align_y(Alignment::Center);
+        let line = row![cover, column![track_title(track, self.actual_replacement(track), 16.0, ui::font_medium(), title_color, false), names].width(Length::Fill).clip(true)].spacing(12).align_y(Alignment::Center);
         let mut line = self.ugc_mark(track, line).push(self.like_button(track, 20.0));
         if self.main_width() >= TRACK_TIME_WIDTH {
             let time_color = if track.duration.is_zero() { iced::Color::TRANSPARENT } else { names_color };
@@ -11441,7 +11307,7 @@ impl App {
         }
         if let Some(sound) = &self.sound {
             let suffix = if sound.below(self.playback_quality().code()) { " · ниже выбранного" } else { "" };
-            body = body.push(container(text(format!("Сейчас играет: {}{suffix}", sound.label)).size(13).color(tint(ui::c().muted))).padding([4, 8]));
+            body = body.push(container(text(format!("Сейчас играет: {}{suffix}", self.traffic.label(&sound.label))).size(13).color(tint(ui::c().muted))).padding([4, 8]));
         }
         let line = tint(ui::c().control);
         body = body.push(container(container(Space::new()).width(Length::Fill).height(1).style(move |_| container::Style::default().background(line))).padding([8, 8]));
@@ -11662,8 +11528,8 @@ impl App {
         if kind == uncensor::Kind::Track {
             let state = match &form.audio {
                 Some(path) => format!("Свой файл: {}", std::path::Path::new(path).extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_uppercase()),
-                None if uncensor::has(&form.id) && form.auto => "Играет версия без цензуры из списка FckCensor".to_string(),
-                None => "Играет файл Яндекса".to_string(),
+                None if uncensor::has(&form.id) && form.auto => "Есть полная запись в каталоге ASIS".to_string(),
+                None => "Источник по умолчанию".to_string(),
             };
             let mut line = row![text(state).color(ui::c().text.scale_alpha(alpha)).width(Length::Fill), small(if form.audio.is_some() { "Другой…" } else { "Выбрать файл…" }, Message::SpoofAudioPick)].spacing(8).align_y(Alignment::Center);
             if form.audio.is_some() {
@@ -11844,7 +11710,10 @@ impl App {
         };
         // Трек на открытой странице списка тоже обновится вместе с ней.
         let page = if form.kind == uncensor::Kind::Track && self.section == Section::Playlists { self.handle(Message::ListReload) } else { Task::none() };
-        let dl_sync = if form.kind == uncensor::Kind::Track { self.sync_download_replacements() } else { Task::none() };
+        let dl_sync = if form.kind == uncensor::Kind::Track {
+            let restart = if self.current_track().is_some_and(|t|t.id==form.id) {self.source_changed()} else {self.invalidate_source();Task::none()};
+            Task::batch([self.sync_download_replacements(),restart])
+        } else { Task::none() };
         Task::batch([notice, refresh, page, dl_sync])
     }
 
@@ -12068,7 +11937,7 @@ impl App {
             };
             let details = column![
                 button(artists).padding(0).style(ui::bare).on_press(action),
-                button(track_title(track, if compact { 17.0 } else { 21.0 }, ui::font_medium(),
+                button(track_title(track, self.actual_replacement(track), if compact { 17.0 } else { 21.0 }, ui::font_medium(),
                     ui::c().muted, true)).padding(0).style(ui::bare).on_press(Message::FullToggle)
             ].align_x(Alignment::Center).spacing(5);
             body = body.push(stage).push(details);
@@ -12342,10 +12211,18 @@ impl App {
             hint(button(label).style(ui::ghost).padding(0).on_press(Message::DialogOpen(Dialog::WaveTune)), "Настроение, язык и характер")
         } else { label.into() };
         let mut context = row![label].spacing(8).align_y(Alignment::Center);
+        if let Some(cap)=self.traffic.cap() {
+            let current=self.sound.as_ref().map(|s|s.kbps).filter(|n|*n>0);
+            let meter=match current {
+                Some(n)=>format!("≈ {n} · лимит {cap} кбит/с"),
+                None=>format!("Лимит {cap} кбит/с"),
+            };
+            context=context.push(text(meter).size(12).color(ui::c().accent).wrapping(Wrapping::None));
+        }
         if track.explicit {
             context = context.push(container(text("E").size(11).font(ui::font_medium()).color(ui::c().strong)).center(16).style(ui::explicit));
         }
-        if uncensor::has(&track.id) {
+        if self.actual_replacement(track) {
             context = context.push(hint(ui::icon(ui::UNLOCKED, 16.0, ui::c().accent), "Альтернативная версия"));
         }
         if uncensor::is_catalog_track(&track.id) {
@@ -12687,7 +12564,7 @@ impl App {
                     .spacing(8),
                     group("Дополнительные источники", vec![
                         text("Музыка и обложки могут загружаться со сторонних серверов.").size(13).color(ui::c().muted).into(),
-                        toggle("Играть без цензуры", "При наличии оригинала в списке FckCensor плеер использует его и показывает открытый замок. Обновите страницу, чтобы увидеть изменения.", Some(self.uncensor), Some(Message::UncensorToggle)),
+                        toggle("Играть без цензуры", "Приоритет полной записи над версией Яндекса. Замок появляется после запуска замены. В режиме «Только FLAC» для записи другого формата потребуется ваш выбор.", Some(self.uncensor), Some(Message::UncensorToggle)),
                         toggle("Каталог Tune", "Дополнительные треки, альбомы и плейлисты помечены значком T. Изменения появятся при следующем открытии страницы.", Some(self.catalog), Some(Message::CatalogToggle)),
                     ]),
                     group("Треки", vec![toggle("Помнить последний трек", "После запуска в плеере трек и очередь, что играли при выходе, — даже если сервер синхронизации Яндекса (Ynison) их не вернул", Some(self.keep_track), Some(Message::KeepTrackToggle))]),
@@ -12700,7 +12577,7 @@ impl App {
                 let mut sound = column![title("Качество звука"), quality.wrap().vertical_spacing(8),
                     text(self.playback_quality().about()).size(13).color(ui::c().muted)].spacing(12);
                 if let Some(playing) = &self.sound {
-                    sound = sound.push(text(format!("Сейчас играет: {}", playing.label)).size(13).color(ui::c().muted));
+                    sound = sound.push(text(format!("Сейчас играет: {}", self.traffic.label(&playing.label))).size(13).color(ui::c().muted));
                     if playing.below(self.playback_quality().code()) {
                         sound = sound.push(text("Качество текущей записи ниже выбранного.").size(13).color(ui::c().muted));
                     }
@@ -14254,7 +14131,7 @@ impl App {
         };
         let names = self.download_mark(track, names);
         let play = if track.unavailable { Message::Unavailable } else { play };
-        let line = row![cover, column![track_title(track, 16.0, ui::font_medium(), title_color, false), names].width(Length::Fill).clip(true)].spacing(12).align_y(Alignment::Center);
+        let line = row![cover, column![track_title(track, self.actual_replacement(track), 16.0, ui::font_medium(), title_color, false), names].width(Length::Fill).clip(true)].spacing(12).align_y(Alignment::Center);
         let mut line = self.ugc_mark(track, line).push(self.like_button(track, 20.0));
         // У недоступных треков Яндекс длительности не присылает: вместо «00:00» пустое место той же ширины.
         if self.main_width() >= TRACK_TIME_WIDTH {
@@ -14433,7 +14310,7 @@ impl App {
             let stay = 1.0 - shown;
             let room = (zone - BAR_COVER - 12.0 - 2.0 * (LIKE + 12.0)).max(0.0);
             let width = if shown > 0.0 { Length::Fixed(room * stay) } else { Length::Fill };
-            about = about.push(column![track_title(track, 16.0, ui::font_medium(), ui::c().strong.scale_alpha(stay), true), names(14.0, stay)].spacing(3).width(width).clip(true));
+            about = about.push(column![track_title(track, self.actual_replacement(track), 16.0, ui::font_medium(), ui::c().strong.scale_alpha(stay), true), names(14.0, stay)].spacing(3).width(width).clip(true));
         }
         about = about.push(self.like_button(track, 22.0)).push(self.more_button(track, 20.0));
         let about = mouse_area(container(about).width(zone).clip(true)).on_right_press(Message::MenuOpen(track.clone()));
@@ -14479,7 +14356,7 @@ impl App {
         // Строка сверху выезжает плавно и обрезается по краю окна: название слева, громкость справа.
         let top: Element<'_, Message> = if self.bar_top > 0.0 {
             let about = row![
-                track_title(track, BAR_TOP_SIZE, ui::font_medium(), ui::c().strong.scale_alpha(shown), true),
+                track_title(track, self.actual_replacement(track), BAR_TOP_SIZE, ui::font_medium(), ui::c().strong.scale_alpha(shown), true),
                 text("·").size(BAR_TOP_SIZE).color(ui::c().muted.scale_alpha(shown)),
                 names(BAR_TOP_SIZE, shown),
             ]
@@ -14640,9 +14517,9 @@ fn queue_key(tracks: &[Track], title: &str, ranks: Option<&[usize]>) -> u64 {
 /// Название трека. Есть альбом — ведёт к нему.
 /// Название трека: не влезет — многоточие и полный текст в подсказке, а у играющего
 /// (`marquee`) бегущая строка при наведении.
-fn track_title<'a>(track: &'a Track, size: f32, font: iced::Font, color: iced::Color, marquee: bool) -> Element<'a, Message> {
+fn track_title<'a>(track: &'a Track, open:bool, size: f32, font: iced::Font, color: iced::Color, marquee: bool) -> Element<'a, Message> {
     let plus = if track.plus_only && !ui::HAS_PLUS.load(Ordering::Relaxed) { PLUS_RESERVE } else { 0.0 };
-    let open = uncensor::has(&track.id);
+
     let tune_cat = uncensor::is_catalog_track(&track.id);
     let label = fit(&track.title).size(size).font(font).reserve(if track.explicit { EXPLICIT_RESERVE } else { 0.0 } + if open { EXPLICIT_RESERVE } else { 0.0 } + if tune_cat { EXPLICIT_RESERVE } else { 0.0 } + plus);
     let label = if marquee { label.marquee() } else { label };
@@ -14660,7 +14537,7 @@ fn track_title<'a>(track: &'a Track, size: f32, font: iced::Font, color: iced::C
         line = line.push(container(text("E").size(11).font(ui::font_medium()).color(ui::c().strong)).center(16).style(ui::explicit));
     }
     if open {
-        line = line.push(hint(container(ui::icon(ui::UNLOCKED, 12.0, ui::c().strong)).center(16).style(ui::explicit), "Без цензуры: играет оригинальная версия (список FckCensor)"));
+        line = line.push(hint(container(ui::icon(ui::UNLOCKED, 12.0, ui::c().strong)).center(16).style(ui::explicit), "Сейчас играет замена"));
     }
     if tune_cat {
         line = line.push(hint(container(text("T").size(11).font(ui::font_medium()).color(ui::c().strong)).center(16).style(ui::explicit), "Каталог Tune"));
@@ -14999,9 +14876,7 @@ fn quality_restart(starting_paused: Option<bool>, active: bool, output_paused: b
     starting_paused.or_else(|| active.then_some(output_paused && !unhold))
 }
 
-fn preload_key(id: &str, quality: Quality) -> String {
-    format!("{id}:{}", quality.code())
-}
+
 
 /// 4733421 → «4 733 421».
 fn grouped(n: u64) -> String {

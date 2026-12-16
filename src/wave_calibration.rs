@@ -245,7 +245,8 @@ impl App {
                 self.calibration.preview = Some(Previewing {
                     id: track.id.clone(), play_id:self.play_id, started:false, resume:false, stop:stop.clone()
                 });
-                return Task::perform(background(move || player::calibration_excerpt(local,&track.id,token,&stop)),
+                let cap=self.traffic.cap();
+                return Task::perform(background(move || player::calibration_excerpt(local,&track.id,token,&stop,track.duration.as_millis() as u64,cap)),
                     move |clip| Cal(Action::Loaded(revision,clip)));
             }
             Action::Loaded(id,clip) if id == self.calibration.revision => {

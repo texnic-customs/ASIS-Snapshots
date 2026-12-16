@@ -22,6 +22,7 @@ impl Studio {
         if self.pure { Quality::OnlyFlac } else { saved }
     }
     pub fn unlocked(&self) -> bool { self.role.is_some() }
+    pub fn admin(&self) -> bool { self.role==Some(Role::Admin) }
     pub fn pan(&self)->u8 { if self.unlocked() && !self.pure {self.position} else {0} }
     fn tap(&mut self,now:Instant)->bool {
         if self.tapped.is_none_or(|t| now.saturating_duration_since(t)>Duration::from_secs(2)){ self.taps=0; }
@@ -219,6 +220,7 @@ impl App {
                 let bytes:u64=self.downloads.iter().map(|s|s.bytes).sum();
                 let count=self.queue.iter().filter(|t|t.unavailable).count();
                 card=card.push(text("Администратор").size(22).font(ui::font_headline()).color(ui::c().text))
+                    .push(self.traffic.view())
                     .push(text(format!("В очереди {} · недоступно {} · на диске {} файлов, {}",self.queue.len(),count,self.downloads.len(),crate::offline::size_label(bytes))).color(ui::c().muted).size(14))
                     .push(row![pill("Проверить FLAC",false,Action::Audit),pill("Выключить эффекты",false,Action::ResetDsp)].spacing(8).wrap().vertical_spacing(8));
             }
@@ -231,7 +233,7 @@ impl App {
     pub fn studio_sound(&self)->Element<'_,Message>{
         let mut panel=column![
             row![pill(if self.studio.pure {"Pure · включён"} else {"Pure"},self.studio.pure,Action::Pure),
-                text("Только FLAC, исходная скорость, без эффектов, эквалайзера, выравнивания и переходов. Выбор другого качества выключает Pure.").size(13).color(ui::c().muted).width(Length::Fill)].spacing(14).align_y(iced::Alignment::Center)
+                text(if self.traffic.cap().is_some() {"Экономия трафика временно отключает требование FLAC. Сохраняются исходная скорость и воспроизведение без эффектов."} else {"Только FLAC, исходная скорость, без эффектов, эквалайзера, выравнивания и переходов. Выбор другого качества выключает Pure."}).size(13).color(ui::c().muted).width(Length::Fill)].spacing(14).align_y(iced::Alignment::Center)
         ].spacing(14);
         if !self.studio.unlocked() {return panel.into();}
         let position=self.studio.pan();

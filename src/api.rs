@@ -215,6 +215,8 @@ pub struct Sound {
     pub label: String,
     pub quality: String,
     lossy: bool,
+    pub replacement: bool,
+    pub kbps: u64,
 }
 
 impl Sound {
@@ -244,7 +246,7 @@ fn actual_quality(codec: &str, reported: &str) -> String {
 impl FileInfo {
     pub fn sound(&self) -> Sound {
         // Also correct older download metadata that stored the requested tier.
-        Sound { label: self.label(), quality: actual_quality(&self.codec, &self.quality), lossy: lossy_codec(&self.codec) }
+        Sound { label: self.label(), quality: actual_quality(&self.codec, &self.quality), lossy: lossy_codec(&self.codec), replacement:false, kbps:self.bitrate }
     }
 
     /// Что слышит пользователь, например «AAC, 256 кбит/с».
@@ -4734,30 +4736,31 @@ fn sign(data: &str) -> String {
 }
 
 pub fn file_info(track_id: &str, quality: &str, token: &str) -> Result<FileInfo, String> {
-    let alt = crate::uncensor::file(track_id).filter(|_| quality != "smart_preview")
-        .map(|(url, codec)| FileInfo { original: false, url, key: None, quality: actual_quality(&codec, ""), codec, bitrate: 0 });
-    if !crate::hires::requested(quality) {
-        return alt.map_or_else(|| yandex_info(track_id, quality, token, false), Ok);
+    if quality != crate::SMART_PREVIEW {
+        if let Some((url,codec)) = crate::uncensor::file(track_id) {
+            if quality=="flac-only" && !crate::hires::flac(&codec) {
+                return Err("Полная запись недоступна в FLAC. Отключите замену для загрузки версии Яндекса.".into());
+            }
+            return Ok(alternative_info(url,codec));
+        }
     }
-    // Synthetic IDs stay local. Explicitly selected lossless modes can prefer
-    // the artist's original to a lossy replacement.
-    if alt.as_ref().is_some_and(|i| crate::hires::flac(&i.codec)) ||
-        crate::uncensor::is_synthetic_track_id(track_id) {
-        return alt.ok_or_else(|| crate::hires::NO_FLAC.to_string());
-    }
-    let requested = yandex_info(track_id, "lossless", token, true)
-        .or_else(|_| yandex_info(track_id, "lossless", token, false));
-    if let Ok(info) = &requested {
-        if crate::hires::flac(&info.codec) { return requested; }
-    }
-    if quality == "flac-only" {
-        return alt.ok_or_else(|| crate::hires::NO_FLAC.to_string());
-    }
-    if let Some(alternate) = alt { return Ok(alternate); }
-    requested
+    service_info(track_id,quality,token,0)
 }
 
-fn yandex_info(track_id: &str, quality: &str, token: &str, only_flac: bool) -> Result<FileInfo, String> {
+pub fn alternative_info(url:String,codec:String) -> FileInfo {
+    FileInfo {original:false,url,key:None,quality:actual_quality(&codec,""),codec,bitrate:0}
+}
+
+pub fn service_info(track_id:&str, quality:&str, token:&str, duration_ms:u64) -> Result<FileInfo,String> {
+    if crate::uncensor::is_synthetic_track_id(track_id) { return Err("Нет версии Яндекса для этой записи".into()); }
+    if !crate::hires::requested(quality) { return tier_info(track_id,quality,token,false,duration_ms); }
+    let file=tier_info(track_id,"lossless",token,true,duration_ms)
+        .or_else(|_|tier_info(track_id,"lossless",token,false,duration_ms))?;
+    if quality=="flac-only" && !crate::hires::flac(&file.codec) {return Err(crate::hires::NO_FLAC.into());}
+    Ok(file)
+}
+
+pub fn tier_info(track_id:&str,quality:&str,token:&str,only_flac:bool,duration_ms:u64) -> Result<FileInfo, String> {
     let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs().to_string();
     // HE-AAC просим только в MP4: его кадры декодирует декодер Windows (см. `heaac`).
     let codecs: Vec<&str> = CODECS.iter().copied().filter(|codec| *codec != "he-aac" && (!only_flac || crate::hires::flac(codec))).collect();
@@ -4777,7 +4780,7 @@ fn yandex_info(track_id: &str, quality: &str, token: &str, only_flac: bool) -> R
         key: info["key"].as_str().filter(|k| !k.is_empty()).map(str::to_string),
         quality: actual_quality(&codec, info["quality"].as_str().unwrap_or_default()),
         codec,
-        bitrate: info["bitrate"].as_u64().unwrap_or(0),
+        bitrate: crate::traffic::metadata(info,duration_ms).unwrap_or(0),
     })
 }
 

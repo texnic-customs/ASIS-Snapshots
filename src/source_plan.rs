@@ -1,0 +1,421 @@
+//! Resolve one immutable audio request for both playback and preloading.
+//! Source identity includes the recording revision, not just the track ID.
+use super::*;
+use iced::widget::column;
+use std::hash::{Hash,Hasher};
+
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Choice { Auto, FullOnce, Service, ServiceOnce, Skip }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Conflict {
+    FullFlac, FullLimit(u64,Option<u64>), Limit(u64), Offline, Unavailable,
+}
+#[derive(Clone,Debug)]
+pub enum Failure { Conflict(Conflict), Other(String) }
+impl From<String> for Failure { fn from(s:String) -> Self {Self::Other(s)} }
+impl From<Conflict> for Failure { fn from(c:Conflict) -> Self {Self::Conflict(c)} }
+type ResultOf<T>=Result<T,Failure>;
+
+#[derive(Clone,Debug,Hash)]
+struct Replacement {
+    url:String,
+    canonical:String,
+    codec:String,
+    revision:Option<String>,
+    ms:Option<u64>,
+    catalog:bool,
+    rate:Option<u64>,
+}
+impl Replacement {
+    fn lookup(id:&str) -> Option<Self> {
+        let (url,codec)=uncensor::file(id)?;
+        let canonical=uncensor::canonical_audio_url(id)?;
+        let pin=audio_pin::lookup(&url).filter(|p|p.id==id);
+        let ms=uncensor::canonical_audio_duration_ms(id);
+        let revision=pin.map(|p|p.hash.to_owned()).or_else(||uncensor::canonical_audio_rev(id));
+        let rate=pin.and_then(|p|traffic::average(p.bytes,ms?));
+        Some(Self {url,canonical,codec,revision,ms,catalog:uncensor::is_catalog_track(id),rate})
+    }
+    fn local(&self) -> bool {self.url.starts_with(uncensor::LOCAL)}
+    fn matches(&self,s:&offline::Saved) -> bool {
+        // Old releases could write a replacement URL alongside Yandex FLAC.
+        if self.local() || s.original || s.source_url.as_ref()!=Some(&self.canonical) ||
+            self.revision.as_ref().is_some_and(|r|s.audio_rev.as_ref()!=Some(r)) {return false;}
+        if let Some(pin)=audio_pin::lookup(&self.url) {
+            if pin.id!=s.track.id || pin.bytes!=s.bytes {return false;}
+        }
+        let duration=s.audio_duration_ms.unwrap_or(s.track.duration.as_millis() as u64);
+        !self.ms.is_some_and(|ms|duration>0 && ms.abs_diff(duration)>2000)
+    }
+}
+#[derive(Clone,Copy,Debug,PartialEq)]
+enum Route { Replacement, CachedFull, CachedService, Service }
+impl Route {
+    fn saved(self)->bool {matches!(self,Self::CachedService|Self::CachedFull)}
+    fn full(self)->bool {matches!(self,Self::CachedFull|Self::Replacement)}
+}
+pub struct Plan {
+    quality:Quality,
+    id:String,
+    duration_ms:u64,
+    preview:bool,
+    offline:bool,
+    cap:Option<u64>,
+    choice:Choice,
+    full:Option<Replacement>,
+    saved:Option<offline::Saved>,
+}
+impl Plan {
+    pub fn new(app:&App,track:&Track,choice:Choice)->Self {
+        let id=track.id.clone();
+        let preview=track.smart_preview;
+        let explicit=matches!(choice,Choice::ServiceOnce|Choice::FullOnce);
+        let cap=app.traffic.cap().filter(|_|!explicit);
+        let full=if preview || matches!(choice,Choice::Service|Choice::ServiceOnce) {None}
+            else {Replacement::lookup(&id)};
+        let saved=app.downloads.iter().find(|saved| !preview && saved.track.id==id).cloned();
+        Self {id,preview,cap,full,saved,quality:app.playback_quality(),choice,offline:app.offline,
+            duration_ms:track.duration.as_millis() as u64}
+    }
+    pub fn key(&self)->String {
+        let mut hash=std::collections::hash_map::DefaultHasher::new();
+        (&self.id,self.quality.code(),self.cap,self.preview,self.offline,&self.full).hash(&mut hash);
+        format!("{:016x}",hash.finish())
+    }
+    pub fn strict(&self) -> bool {
+        self.quality==Quality::OnlyFlac && self.cap.is_none() && self.choice!=Choice::FullOnce
+    }
+    fn route(&self) -> ResultOf<Route> {
+        if let Some(a)=&self.full {
+            let cached=self.saved.as_ref().is_some_and(|s|a.matches(s));
+            if self.offline && !cached && !a.local() {return Err(Conflict::Offline.into());}
+            let codec=if cached {&self.saved.as_ref().unwrap().codec} else {&a.codec};
+            if self.strict() && !hires::flac(codec) {return Err(Conflict::FullFlac.into());}
+            if cached {return Ok(Route::CachedFull);}
+            if let Some(cap)=self.cap.filter(|_|!a.local()) {
+                if a.rate.is_none_or(|rate|rate>cap) {return Err(Conflict::FullLimit(cap,a.rate).into());}
+            }
+            return Ok(Route::Replacement);
+        }
+        if self.choice==Choice::FullOnce {return Err(Conflict::Unavailable.into());}
+        if let Some(s)=self.saved.as_ref().filter(|s| s.original || s.source_url.is_none()) {
+            if self.cap.is_some() || !hires::requested(self.quality.code()) || hires::flac(&s.codec)
+                || (self.offline && !self.strict()) {return Ok(Route::CachedService);}
+            if self.offline {return Err(hires::NO_FLAC.to_owned().into());}
+        }
+        if self.offline {return Err("Нет подходящей записи на устройстве".to_owned().into());}
+        if self.preview && self.strict() {return Err(hires::NO_FLAC.to_owned().into());}
+        Ok(Route::Service)
+    }
+    fn resolve(&self,route:Route,token:&str)->ResultOf<api::FileInfo> {
+        if route==Route::Replacement {
+            let source=self.full.as_ref().unwrap();
+            let mut info=api::alternative_info(source.url.clone(),source.codec.clone());
+            info.bitrate=source.rate.unwrap_or(0);
+            return Ok(info);
+        }
+        if uncensor::is_synthetic_track_id(&self.id) {
+            return Err("Эта запись отсутствует в каталоге Яндекса".to_owned().into());
+        }
+        if let Some(cap)=self.cap {
+            return traffic::select(&self.id,self.duration_ms,token,cap,self.preview)?
+                .ok_or_else(||Conflict::Limit(cap).into());
+        }
+        let quality=if self.preview {SMART_PREVIEW} else {self.quality.code()};
+        Ok(api::service_info(&self.id,quality,token,self.duration_ms)?)
+    }
+    fn started(&self,player:&Player,generation:u64,mut sound:api::Sound,route:Route)->api::Sound {
+        let ms=self.full.as_ref().and_then(|a|a.ms).unwrap_or(self.duration_ms);
+        let rate=player.recording().and_then(|r|traffic::average(r.len,ms)).unwrap_or(sound.kbps);
+        if let Some(label)=player.checked_label(generation) {
+            sound=api::alternative_info(String::new(),"flac".into()).sound();
+            sound.label=label;
+        }
+        if sound.kbps==0 && rate>0 {
+            sound.kbps=rate;
+            sound.label.push_str(&format!(" · ≈ {rate} кбит/с"));
+        }
+        let origin = if let Some(a)=self.full.as_ref().filter(|_|route.full()) {
+            sound.replacement=!a.catalog || a.local();
+            if a.local() {"свой файл"} else if a.catalog {"Tune"} else {"полная запись"}
+        } else if self.preview {"трейлер"} else if route.saved() && !self.saved.as_ref().unwrap().original {"из библиотеки"} else {"Яндекс"};
+        sound.label.push_str(&format!(" · {origin}"));
+        if route.saved() {sound.label.push_str(" · скачано");}
+        if self.choice==Choice::FullOnce || self.choice==Choice::ServiceOnce {
+            sound.label.push_str(" · разовое исключение");
+        }
+        sound
+    }
+    pub fn play(mut self,player:&Player,generation:u64,track:&Track,token:&str,owner:Option<&str>)->ResultOf<api::Sound> {
+        if personal_song::is_local(&self.id) {
+            let q=if self.cap.is_some() {Quality::Normal} else {self.quality};
+            return Ok(song_editor::play_local(player,generation,track,owner,q)?);
+        }
+        if self.saved.as_ref().is_some_and(|s|!s.path().is_file()){self.saved=None;}
+        let mut route=self.route()?;
+        if route==Route::CachedFull {
+            let s=self.saved.as_ref().unwrap();
+            if s.source_url.as_deref().and_then(audio_pin::lookup).is_some_and(|pin|!pin.file_ok(&s.path())) {
+                self.saved=None;
+                route=self.route()?;
+            }
+        }
+        let cached=|s:&offline::Saved| ->ResultOf<api::Sound> {
+            player.play_file_for(generation,Some(track),s.original,&s.path(),&s.codec)?;
+            Ok(s.sound())
+        };
+        let sound=if route.saved() {
+            cached(self.saved.as_ref().unwrap())?
+        } else if let Some(prepared)=player.play_prepared_for(generation,Some(track),&self.key()) {
+            prepared?
+        } else {
+            let file = match self.resolve(route,token) {
+                Ok(info)=>info,
+                Err(_) if route==Route::Service && self.quality==Quality::PreferFlac &&
+                    self.cap.is_none() && self.saved.as_ref().is_some_and(|s|s.original || s.source_url.is_none()) => {
+                    let sound=cached(self.saved.as_ref().unwrap())?;
+                    return Ok(self.started(player,generation,sound,Route::CachedService));
+                }
+                Err(e)=>return Err(e),
+            };
+            if let Err(e)=player.play_for(generation,Some(track),&file) {
+                if route.full() && e!=hires::NO_FLAC {return Err(Conflict::Unavailable.into());}
+                return Err(e.into());
+            }
+            file.sound()
+        };
+        Ok(self.started(player,generation,sound,route))
+    }
+}
+
+impl App {
+    pub fn invalidate_source(&mut self) {
+        self.preloaded=None;
+        self.dj_prepared=None;
+        if let Some(player)=&self.player {player.invalidate_preload();}
+    }
+    pub fn restart_audio(&mut self) -> Task<Message> {
+        let restart=quality_restart(self.starting.then_some(self.starting_paused), self.active,
+            self.player.as_ref().is_some_and(Player::is_paused),self.unhold);
+        if let (Some(paused), Some(index))=(restart,self.current) {
+            self.restart=Some(paused);
+            self.resume=Some(self.position);
+            self.resume_for=self.current_track().map(|t|t.id.clone());
+            return self.play(index);
+        }
+        Task::none()
+    }
+    pub fn source_changed(&mut self)->Task<Message> {
+        self.invalidate_source();
+        if self.current_track().is_some_and(|t|!t.smart_preview && !personal_song::is_local(&t.id) &&
+            (uncensor::file(&t.id).is_some() || self.sound.as_ref().is_some_and(|s|s.replacement) || self.starting)) {
+            return self.restart_audio();
+        }
+        self.preload_next();
+        Task::none()
+    }
+    pub fn preload_source(&mut self,player:Player,next_index:usize,scan:bool) {
+        let Some(next)=self.queue.get(next_index) else{return};
+        if next.smart_preview {return;}
+        let (id,duration)=(next.id.clone(),next.duration);
+        let plan=Plan::new(self,next,Choice::Auto);
+        let key=plan.key();
+        let personal=personal_song::is_local(&id);
+        let route=if personal {Route::CachedService} else {
+            let Ok(route)=plan.route() else { return; };
+            route
+        };
+        let local=route.saved();
+        let analyze=scan && !next.remember && duration.as_secs()>=30 && self.dj_prepared.as_ref()!=Some(&key) && !dj::has_head(&id);
+        if analyze && (local || self.preloaded.as_ref()==Some(&key)) {
+            let uid=self.uid.clone();
+            let saved=plan.saved.as_ref().map(|s|(s.path(),s.codec.clone()));
+            self.dj_prepared=Some(key.clone());
+            std::thread::spawn(move || {
+                let file=if personal {
+                    uid.and_then(|uid|personal_song::playback(&uid,&id)).map(|(p,c,_)|(p,c))
+                } else {saved};
+                player.profile_next(&id,&key,duration,file);
+            });
+            return;
+        }
+        if local || self.preloaded.as_ref()==Some(&key) {return;}
+        let Some(token)=self.token() else{return};
+        self.preloaded=Some(key.clone());
+        if analyze {self.dj_prepared=Some(key.clone());}
+        let request=player.reserve_preload(&key);
+        std::thread::spawn(move || {
+            if player.preload(request,&key,||plan.resolve(route,&token).ok()).is_ok() && analyze {
+                player.profile_next(&id,&key,duration,None);
+            }
+        });
+    }
+    pub fn actual_replacement(&self,t:&Track)->bool {
+        self.active && self.current_track().is_some_and(|now|now.id==t.id)
+            && self.sound.as_ref().is_some_and(|s|s.replacement)
+    }
+    pub fn source_pick(&mut self,generation:u64,choice:Choice)->Task<Message> {
+        if self.play_id!=generation || !matches!(self.dialog,Some(Dialog::SourceChoice(id,_)) if id==generation) {
+            return Task::none();
+        }
+        self.dialog=None;
+        let Some(index)=self.current else{return Task::none()};
+        if choice==Choice::Skip {return self.handle(Message::Next);}
+        self.resume=Some(self.position);
+        self.resume_for=self.current_track().map(|t|t.id.clone());
+        self.restart=Some(self.starting_paused);
+        self.play_with_choice(index,choice)
+    }
+    pub fn source_dialog(&self,generation:u64,problem:Conflict)->Element<'_,Message> {
+        use Conflict::*;
+        let alpha=self.dialog_fade.shown();
+        let available=self.current_track().is_some_and(|t| !uncensor::is_synthetic_track_id(&t.id));
+        let description=match problem {
+            FullFlac=>"Полная запись в другом формате. Для неё можно один раз сделать исключение из «Только FLAC». Настройки сохранятся.".into(),
+            FullLimit(limit,rate)=>match rate {
+                Some(rate)=>format!("Полная запись ≈ {rate} кбит/с. Ваш предел {limit} кбит/с."),
+                None=>format!("Для полной записи не указан битрейт. Ваш предел {limit} кбит/с."),
+            },
+            Limit(limit)=>format!("Нет подтверждённой версии до {limit} кбит/с. Загрузить запись без ограничения один раз?"),
+            Offline=>"Полная запись недоступна без интернета. На устройстве сохранена другая версия.".into(),
+            Unavailable=>"Не удалось получить или проверить полную запись. Выберите другую версию или пропустите трек.".into(),
+        };
+        let press=|label:&'static str,action:Choice,accent:bool| {
+            let color=if accent {ui::c().on_accent} else {ui::c().text};
+            button(text(label).color(color.scale_alpha(alpha)).font(ui::font_medium()).center().width(Length::Fill))
+                .style(ui::button_faded(if accent{ui::accent}else{ui::secondary},alpha))
+                .padding([10,14]).width(Length::Fill).on_press(Message::SourcePick(generation,action))
+        };
+        let mut body=column![
+            text("Выбор записи").size(21).font(ui::font_medium()).color(ui::c().text),
+            text(self.current_track().map_or_else(String::new,|t|clipped(&format!("{} · {}",t.artists,t.title),64))).size(15).color(ui::c().accent),
+            text(description).color(ui::c().muted).size(15),
+        ].spacing(12);
+        if available && !matches!(problem,Limit(_)) {
+            let label=match problem {
+                FullLimit(..)=>"Версия Яндекса в пределах лимита",
+                Offline=>"Включить скачанную версию",
+                _ if self.playback_quality()==Quality::OnlyFlac && self.traffic.cap().is_none()=>"Искать FLAC в Яндекс Музыке",
+                _=>"Версия Яндекса",
+            };
+            body=body.push(press(label,Choice::Service,true));
+        }
+        if matches!(problem,FullLimit(..)) && self.playback_quality()==Quality::OnlyFlac {
+            body=body.push(text("Разовый выбор полной записи также разрешит формат без FLAC.").size(14).color(ui::c().muted));
+        }
+        if matches!(problem,FullLimit(..)|FullFlac) {
+            body=body.push(press("Полная запись один раз",Choice::FullOnce,!available));
+        } else if matches!(problem,Limit(_)) {
+            body=body.push(press("Без лимита один раз",Choice::ServiceOnce,false));
+        }
+        body=body.push(press("Пропустить трек",Choice::Skip,false));
+        let panel=reveal(container(body).width(460).padding(24).style(ui::popover_faded(alpha)))
+            .scale(0.96+0.04*alpha,0.5,0.5);
+        let dim=iced::Color::BLACK.scale_alpha(0.6*alpha);
+        reveal(mouse_area(container(panel).center(Length::Fill).style(move |_|container::Style::default().background(dim))))
+            .inert(!self.dialog_fade.live).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn plan(quality: Quality) -> Plan {
+        let id="105566237".to_string();
+        let db:serde_json::Value=serde_json::from_str(include_str!("../assets/fc.json")).unwrap();
+        let entry=&db["sources"][0]["tracksStorages"][0]["tracks"][&id];
+        let url=entry["url"].as_str().unwrap().to_owned();
+        let pin=audio_pin::lookup(&url).unwrap();
+        let full=Replacement{url:url.clone(),canonical:url,codec:"mp3".into(),revision:Some(pin.hash.into()),
+            ms:Some(162743),catalog:false,rate:traffic::average(pin.bytes,162743)};
+        Plan{id,quality,full:Some(full),saved:None,choice:Choice::Auto,cap:None,offline:false,
+            preview:false,duration_ms:162460}
+    }
+    fn saved(full:&Replacement,original:bool)->offline::Saved {
+        offline::Saved{track:Track{id:"105566237".into(),..Default::default()},codec:if original {"flac"}else{"mp3"}.into(),
+            bitrate:0, quality:String::new(), bytes:6556487, source_url:Some(full.canonical.clone()),
+            original,audio_rev:full.revision.clone(),audio_duration_ms:full.ms}
+    }
+    #[test] fn elon_musk_full_version_beats_yandex_download_including_prefer_flac() {
+        let mut p=plan(Quality::PreferFlac);
+        for quality in [Quality::Low,Quality::Normal,Quality::Lossless,Quality::PreferFlac] {
+            p.quality=quality;
+            p.saved=None;
+            assert_eq!(p.route().unwrap(),Route::Replacement);
+            p.saved=Some(saved(p.full.as_ref().unwrap(),true));
+            assert_eq!(p.route().unwrap(),Route::Replacement);
+            let audio=p.resolve(p.route().unwrap(),"").unwrap();
+            assert!(!audio.original);
+            assert_eq!(audio_pin::lookup(&audio.url).unwrap().id,"105566237");
+            assert_eq!(audio.bitrate,323);
+        }
+        p.full=None;
+        assert_eq!(p.route().unwrap(),Route::CachedService);
+    }
+    #[test] fn mismatched_revision_and_offline_cache_never_masquerade_as_current() {
+        let mut p=plan(Quality::PreferFlac);
+        p.saved=Some(saved(p.full.as_ref().unwrap(),false));
+        assert_eq!(p.route().unwrap(), Route::CachedFull);
+        p.offline=true;
+        assert_eq!(p.route().unwrap(), Route::CachedFull);
+        p.saved.as_mut().unwrap().audio_rev=Some("older".into());
+        assert!(matches!(p.route(),Err(Failure::Conflict(Conflict::Offline))));
+        p.offline=false;
+        assert_eq!(p.route().unwrap(), Route::Replacement);
+        p.saved=Some(saved(p.full.as_ref().unwrap(),false));
+        p.saved.as_mut().unwrap().bytes-=1;
+        assert_eq!(p.route().unwrap(), Route::Replacement);
+        p.full=None;
+        assert_eq!(p.route().unwrap(),Route::Service);
+    }
+    #[test] fn pure_and_strict_never_substitute_automatically() {
+        let pure=studio::Studio::new(true);
+        assert_eq!(pure.quality(Quality::Normal),Quality::OnlyFlac);
+        let mut p=plan(pure.quality(Quality::Normal));
+        assert!(matches!(p.route(),Err(Failure::Conflict(Conflict::FullFlac))));
+        p.saved=Some(saved(p.full.as_ref().unwrap(),true));
+        assert!(matches!(p.route(),Err(Failure::Conflict(Conflict::FullFlac))));
+        p.choice=Choice::FullOnce;
+        assert!(!p.strict());
+        assert_eq!(p.route().unwrap(),Route::Replacement);
+        p.choice=Choice::Service;
+        p.full=None;
+        assert!(p.strict());
+        assert_eq!(p.route().unwrap(),Route::CachedService);
+    }
+    #[test] fn budget_takes_priority_over_strict_but_never_downgrades_local_files() {
+        let mut p=plan(Quality::OnlyFlac);
+        p.cap=Some(150);
+        assert!(!p.strict());
+        assert!(matches!(p.route(),Err(Failure::Conflict(Conflict::FullLimit(150,Some(323))))));
+        p.full.as_mut().unwrap().rate=None;
+        assert!(matches!(p.route(),Err(Failure::Conflict(Conflict::FullLimit(150,None)))));
+        p.saved=Some(saved(p.full.as_ref().unwrap(),false));
+        assert_eq!(p.route().unwrap(),Route::CachedFull);
+        p.saved=Some(saved(p.full.as_ref().unwrap(),true));
+        p.full=None;
+        assert_eq!(p.route().unwrap(),Route::CachedService);
+        p.cap=None;
+        assert!(p.strict());
+    }
+    #[test] fn prepared_identity_tracks_toggles_revision_and_budget() {
+        let mut p=plan(Quality::Lossless);
+        let first=p.key();
+        let mut full=p.full.take().unwrap();
+        let service=p.key();
+        assert_ne!(first,service);
+        full.revision=Some("new".into());
+        p.full=Some(full);
+        let updated=p.key();
+        assert_ne!(updated,first);
+        p.cap=Some(150);
+        assert_ne!(updated,p.key());
+        let local=p.full.as_mut().unwrap();
+        local.url="local:personal.flac".into();
+        local.codec="flac".into();
+        p.offline=true;
+        assert_eq!(p.route().unwrap(),Route::Replacement);
+        assert!(!p.key().contains("personal"));
+    }
+}

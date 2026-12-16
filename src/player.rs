@@ -204,6 +204,12 @@ fn pump(agent: &ureq::Agent, url: &str, mut body: Box<dyn Read>, len: u64, ciphe
 
 /// Качает файл в фоне и возвращает его длину, когда известен ответ сервера.
 fn download(info: &FileInfo, path: &Path, progress: Arc<Progress>) -> Result<u64, String> {
+    if let Some(pin)=crate::audio_pin::lookup(&info.url) {
+        let n=pin.fetch(&info.url,path,&progress.cancelled)?;
+        progress.written.store(n, Ordering::Release);
+        progress.finished.store(true, Ordering::Release);
+        return Ok(n);
+    }
     let mut cipher = Cipher::new(info.key.as_deref())?;
     let agent = agent();
     let (body, len) = request(&agent, &info.url, 0)?;
@@ -218,6 +224,9 @@ fn download(info: &FileInfo, path: &Path, progress: Arc<Progress>) -> Result<u64
 
 /// Качает файл целиком и расшифровывает: так сохраняются скачанные треки. Блокирует поток.
 pub fn save_file(info: &FileInfo, path: &Path) -> Result<u64, String> {
+    if let Some(pin)=crate::audio_pin::lookup(&info.url) {
+        return pin.fetch(&info.url,path,&AtomicBool::new(false));
+    }
     let mut cipher = Cipher::new(info.key.as_deref())?;
     let agent = agent();
     let (body, len) = request(&agent, &info.url, 0)?;
@@ -325,6 +334,7 @@ pub struct Player {
     /// Файл играющего трека, если он был подготовлен заранее.
     current_file: Arc<Mutex<Option<PathBuf>>>,
     prepared: Arc<Mutex<Option<Prepared>>>,
+    preparing: Arc<Mutex<(u64, Option<(String, Arc<Progress>)>)>>,
     generation: Arc<AtomicU64>,
     /// Следующий трек откроется на паузе: его ещё надо перемотать или он и был на паузе.
     hold: Arc<AtomicBool>,
@@ -832,6 +842,7 @@ fn decode_source(reader: impl Read + Seek + Send + Sync + 'static, len: u64, cod
 // A bounded, decoded excerpt never occupies a deck, reports a play, or touches the queue.
 pub fn calibration_excerpt(
     local: Option<(PathBuf, String)>, id: &str, token: Option<String>, stop: &AtomicBool,
+    duration_ms: u64, cap: Option<u64>,
 ) -> Option<rodio::buffer::SamplesBuffer> {
     if let Some((path, codec)) = local {
         if let Ok(file) = File::open(path) {
@@ -843,7 +854,11 @@ pub fn calibration_excerpt(
     let token = token?;
     for quality in [crate::SMART_PREVIEW, crate::Quality::Normal.code()] {
         if stop.load(Ordering::Relaxed) { return None; }
-        let Ok(info) = crate::api::file_info(id, quality, &token) else { continue };
+        let candidate = match cap {
+            Some(max) => crate::traffic::select(id, duration_ms, &token, max, quality == crate::SMART_PREVIEW).ok().flatten(),
+            None => crate::api::service_info(id, quality, &token, duration_ms).ok(),
+        };
+        let Some(info) = candidate else { continue };
         if stop.load(Ordering::Relaxed) { return None; }
         let Ok((mut body, length)) = request(&agent(), &info.url, 0) else { continue };
         let mut cipher = Cipher::new(info.key.as_deref()).ok()?;
@@ -946,6 +961,7 @@ impl Player {
             current: Arc::default(),
             current_file: Arc::default(),
             prepared: Arc::default(),
+            preparing: Arc::default(),
             generation: Arc::default(),
             hold: Arc::default(),
             eq: Shared::default(),
@@ -1070,10 +1086,20 @@ impl Player {
         self.play_for(generation, None, info)
     }
 
+    // A previous metadata request may finish after a skip or source switch.
+    // Do not let it replace the active cancellation token or start a download.
+    fn attach_progress(&self, generation: u64, progress: &Arc<Progress>, temp: Option<&Path>) -> Result<(),String> {
+        let mut current = self.current.lock().unwrap();
+        if self.generation.load(Ordering::Acquire) != generation { return Err("Отменено".into()); }
+        if let Some(path) = temp { *self.current_file.lock().unwrap() = Some(path.to_owned()); }
+        *current = Some(progress.clone());
+        Ok(())
+    }
+
     pub fn play_for(&self, generation: u64, track: Option<&Track>, info: &FileInfo) -> Result<(), String> {
         let path = Self::temp_path(generation);
         let progress = Arc::new(Progress::default());
-        *self.current.lock().unwrap() = Some(progress.clone());
+        self.attach_progress(generation,&progress,None)?;
         let len = download(info, &path, progress.clone())?;
         self.start(generation, track, info.original, &path, progress, len, &info.codec)
     }
@@ -1088,19 +1114,48 @@ impl Player {
         let progress = Arc::new(Progress::default());
         progress.written.store(len, Ordering::Release);
         progress.finished.store(true, Ordering::Release);
-        *self.current.lock().unwrap() = Some(progress.clone());
+        self.attach_progress(generation,&progress,None)?;
         self.start(generation, track, original, path, progress, len, codec)
     }
 
-    /// Начинает качать следующий трек заранее, чтобы он зазвучал без паузы.
-    pub fn preload(&self, key: &str, info: &FileInfo) -> Result<(), String> {
-        let path = std::env::temp_dir().join(format!("asis-windows-{}-next-{}.part", std::process::id(), key.replace(':', "-")));
-        let progress = Arc::new(Progress::default());
-        let len = download(info, &path, progress.clone())?;
-        let new = Prepared { key: key.to_string(), original: info.original, codec: info.codec.clone(), sound: info.sound(), path, progress, len };
-        if let Some(old) = self.prepared.lock().unwrap().replace(new) {
-            old.discard();
+    pub fn invalidate_preload(&self) -> u64 {
+        let mut state=self.preparing.lock().unwrap();
+        state.0=state.0.wrapping_add(1);
+        if let Some((_,progress))=state.1.take() {progress.cancelled.store(true,Ordering::Release);}
+        if let Some(old)=self.prepared.lock().unwrap().take() {old.discard();}
+        state.0
+    }
+
+    pub fn reserve_preload(&self,key:&str) -> u64 {
+        let request=self.invalidate_preload();
+        let mut state=self.preparing.lock().unwrap();
+        if state.0==request {
+            state.1=Some((key.to_owned(),Arc::new(Progress::default())));
         }
+        request
+    }
+
+    /// The reservation exists even while only metadata is loading. Manual
+    /// "next" can wait on it instead of downloading a large replacement twice.
+    pub fn preload(&self,request:u64,key:&str,resolve:impl FnOnce()->Option<FileInfo>) -> Result<(),String> {
+        let progress={
+            let state=self.preparing.lock().unwrap();
+            if state.0!=request {return Err("Отменено".into());}
+            state.1.as_ref().map(|(_,p)|p.clone()).ok_or("Отменено")?
+        };
+        let result=resolve().ok_or_else(||"Нет подходящего варианта".to_string()).and_then(|info|{
+            if progress.cancelled.load(Ordering::Acquire) {return Err("Отменено".into());}
+            let path=std::env::temp_dir().join(format!("asis-windows-{}-next-{request}-{key}.part",std::process::id()));
+            let len=download(&info,&path,progress.clone())?;
+            Ok(Prepared{key:key.to_owned(),original:info.original,codec:info.codec.clone(),sound:info.sound(),path,progress,len})
+        });
+        let mut state=self.preparing.lock().unwrap();
+        if state.0!=request {
+            if let Ok(new)=result {new.discard();}
+            return Err("Отменено".into());
+        }
+        state.1=None;
+        if let Some(old)=self.prepared.lock().unwrap().replace(result?) {old.discard();}
         Ok(())
     }
 
@@ -1135,6 +1190,11 @@ impl Player {
     }
 
     pub fn play_prepared_for(&self, generation: u64, track: Option<&Track>, key: &str) -> Option<Result<crate::api::Sound, String>> {
+        while self.preparing.lock().unwrap().1.as_ref().is_some_and(|(k,_)|k==key) {
+            if self.generation.load(Ordering::Acquire)!=generation {return Some(Err("Отменено".into()));}
+            std::thread::sleep(WAIT);
+        }
+        if self.generation.load(Ordering::Acquire)!=generation {return Some(Err("Отменено".into()));}
         let prepared = {
             let mut slot = self.prepared.lock().unwrap();
             if slot.as_ref().is_none_or(|p| p.key != key) {
@@ -1142,8 +1202,10 @@ impl Player {
             }
             slot.take()?
         };
-        *self.current.lock().unwrap() = Some(prepared.progress.clone());
-        *self.current_file.lock().unwrap() = Some(prepared.path.clone());
+        if let Err(e) = self.attach_progress(generation,&prepared.progress,Some(&prepared.path)) {
+            prepared.discard();
+            return Some(Err(e));
+        }
         Some(self.start(generation, track, prepared.original, &prepared.path, prepared.progress, prepared.len, &prepared.codec).map(|()| prepared.sound))
     }
 
@@ -1406,6 +1468,45 @@ impl Drop for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preload_rejects_stale_source_and_decodes_only_the_matching_verified_flac() {
+        let Some(folder) = std::env::var_os("ASIS_TEST_AUDIO") else { return; };
+        let path = std::fs::read_dir(folder).unwrap().flatten().map(|f| f.path())
+            .find(|p| p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("flac"))).unwrap();
+        let rate = SampleRate::new(16_000).unwrap();
+        let channels = ChannelCount::new(2).unwrap();
+        let (mixer, source) = rodio::mixer::mixer(channels,rate);
+        let mut relay = Relay {
+            source: Arc::new(Mutex::new((source,Bands::new(channels,rate,Default::default()),
+                Spectrum::new(channels,rate,Default::default())))),
+            channels, rate, want_levels: Arc::default(), want_spectrum: Arc::default()
+        };
+        let player = Player::connected(&mixer,&relay,Default::default(),mpsc::channel().0);
+        let run = Arc::new(AtomicBool::new(true));
+        let running = run.clone();
+        let pump = std::thread::spawn(move || {
+            while running.load(Ordering::Acquire) {
+                for _ in 0..160 { let _ = relay.next(); }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let obsolete=player.reserve_preload("old");
+        let fresh=player.reserve_preload("new");
+        assert!(player.preload(obsolete,"old",||panic!("stale request reached metadata")).is_err());
+        let file=crate::api::alternative_info(format!("{}{}",crate::uncensor::LOCAL,path.display()),"flac".into());
+        player.preload(fresh,"new",||Some(file)).unwrap();
+        assert!(player.play_prepared_for(0,None,"old").is_none());
+        player.set_strict(true);
+        player.play_prepared_for(0,None,"new").unwrap().unwrap();
+        assert!(player.checked_label(0).is_some());
+        assert!(player.play_prepared_for(0,None,"new").is_none());
+        player.stop();
+        assert!(player.attach_progress(0,&Arc::default(),None).is_err());
+        drop(player);
+        run.store(false,Ordering::Release);
+        pump.join().unwrap();
+    }
 
     #[test]
     fn seeking_paused_and_mid_overlap_rearms_the_current_deck_and_rejects_stale_requests() {

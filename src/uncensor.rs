@@ -25,12 +25,11 @@ const CATALOG_MIRRORS: [&str; 2] = [
 
 pub const CATALOG_OWNER: &str = "tune-catalog";
 
-/// Авторы FckCensor дополняют список: перечитываем его раз в час, пока Tune открыт.
-const REFRESH: Duration = Duration::from_secs(3600);
+const BUNDLED_FCK: &str = include_str!("../assets/fc.json");
+const BUNDLED_TUNE: &str = include_str!("../assets/tune.json");
 /// Каталог Tune обновляется каждые 2 минуты (и сразу при запуске), чтобы новые загрузки появлялись сразу.
 const CATALOG_REFRESH: Duration = Duration::from_secs(120);
-/// Не скачался — повтор через десять минут (для каталога Tune — через минуту).
-const RETRY: Duration = Duration::from_secs(600);
+/// Повтор обновления каталога через минуту.
 const CATALOG_RETRY: Duration = Duration::from_secs(60);
 /// Поля, которые не подменяются напрямую: служебные и список треков альбома.
 const SKIP: [&str; 6] = ["__fckCensor", "volumes", "id", "audio", "noAuto", "insert"];
@@ -1598,8 +1597,10 @@ fn album_ids(album: &Map<String, Value>) -> Vec<String> {
         .collect()
 }
 
-fn cache_path() -> std::path::PathBuf {
-    crate::api::data_dir().join("uncensor.json")
+fn bundled(text: &str) -> Value {
+    // These sources are part of the executable. A smaller legacy uncensor.json
+    // must not replace the catalog used by Android for the same version.
+    serde_json::from_str(text).expect("Invalid built-in catalog")
 }
 
 fn catalog_cache_path() -> std::path::PathBuf {
@@ -4004,27 +4005,15 @@ pub fn reconcile_catalog_lifecycle() -> Option<CatalogReconcileResult> {
     Some(out)
 }
 
-/// Читает списки с диска и запускает фоновое обновление FckCensor и каталога Tune.
+/// Каталог полных записей поставляется вместе с ASIS. У Tune сохраняем сетевые обновления.
 pub fn start() {
     read_own();
     read_local_library();
-    let (at, _) = read_cache_into(cache_path(), &FCK_RAW, MIRRORS.len()).unwrap_or((0, 0));
-    let _ = read_cache_into(catalog_cache_path(), &CATALOG_RAW, CATALOG_MIRRORS.len());
+    *FCK_RAW.write().unwrap() = Some((bundled(BUNDLED_FCK), 0));
+    if read_cache_into(catalog_cache_path(), &CATALOG_RAW, CATALOG_MIRRORS.len()).is_none() {
+        *CATALOG_RAW.write().unwrap() = Some((bundled(BUNDLED_TUNE), 0));
+    }
     rebuild_lists();
-
-    std::thread::spawn(move || {
-        let mut wait = Duration::from_secs(REFRESH.as_secs().saturating_sub(now().saturating_sub(at)));
-        loop {
-            std::thread::sleep(wait);
-            wait = match fetch_from(&MIRRORS, 0, &FCK_RAW, cache_path(), false) {
-                Ok(_) => REFRESH,
-                Err(e) => {
-                    crate::api::log(&format!("Список FckCensor не скачался: {e}"));
-                    RETRY
-                }
-            };
-        }
-    });
 
     std::thread::spawn(move || {
         let mut wait = Duration::ZERO;
@@ -4059,6 +4048,27 @@ mod tests {
     // Эти тесты временно заменяют общие каталоги. Защищаем весь цикл
     // от сохранения начального состояния до восстановления списков.
     static CATALOG_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn bundled_sources_cover_same_elon_musk_id_and_pins_as_android() {
+        let fck = bundled(BUNDLED_FCK);
+        let tune = bundled(BUNDLED_TUNE);
+        for list in [parse_sources(&[&fck],0), parse_merged(&tune,&fck,0)] {
+            let id="105566237";
+            let pin=crate::audio_pin::lookup(&list.files[id]).unwrap();
+            assert_eq!(pin.id,id);
+            assert_eq!(pin.bytes,6556487);
+            assert_eq!(pin.hash,"c80a4102c5d72cfdd6f06378c23cfd41587e25fd");
+            assert_eq!(list.durations[id],162743);
+            assert_eq!(list.revs[id],pin.hash);
+            assert!(list.files.len()>=4200);
+            for (id,url) in &list.files {
+                let bound=crate::audio_pin::lookup(url).unwrap();
+                assert_eq!(bound.id,id);
+                assert_eq!(list.revs[id],bound.hash);
+            }
+        }
+    }
 
     #[test]
     fn reads_fields_and_files() {
