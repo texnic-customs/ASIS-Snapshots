@@ -243,7 +243,7 @@ impl App {
         let selected=(0..5).fold(row![].spacing(6),|row,i|row.push(
             button(text(modes[i]).size(13).width(Length::Fill).center()).padding([10,3]).width(Length::FillPortion(1))
                 .on_press(msg(Action::Position(i as u8+1))).style(ui::chip(position as usize == i+1))));
-        panel=panel.push(row![text("HQ Audio").size(25).font(ui::font_headline()).color(ui::c().text).width(Length::Fill),
+        panel=panel.push(row![self.mark("HQ Audio",text("HQ Audio").size(25).font(ui::font_headline()).color(ui::c().text).width(Length::Fill)),
             pill("Стерео",position==0,Action::Position(0))].align_y(iced::Alignment::Center))
             .push(text("Пять позиций на музыкальном треке · моносумма L + R").size(14).color(ui::c().muted))
             .push(canvas(Scene(position)).width(Length::Fill).height(156))

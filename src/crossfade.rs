@@ -4,7 +4,7 @@
 use std::f32::consts::FRAC_PI_2;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rodio::source::SeekError;
 use rodio::{ChannelCount, Sample, SampleRate, Source};
@@ -107,9 +107,79 @@ pub fn due(plan: FadeWindow, position: f32, dj: bool) -> bool {
     position + lead >= plan.out.0 && position < plan.out.1 - 0.05
 }
 
+// Serialise asynchronous seeks for one playback generation. Submitting a
+// second slider release or a hotkey replaces just the waiting destination.
+#[derive(Default)]
+pub struct Seeks {
+    pending: bool,
+    waiting: Option<Duration>,
+    settled: Option<Instant>,
+}
+
+impl Seeks {
+    pub fn pending(&self) -> bool { self.pending }
+
+    pub fn submit(&mut self, destination: Duration) -> bool {
+        if self.pending {
+            self.waiting = Some(destination);
+            return false;
+        }
+        self.pending = true;
+        true
+    }
+
+    pub fn complete(&mut self, success: bool) -> Option<Duration> {
+        if let Some(next) = self.waiting.take() { return Some(next); }
+        self.pending = false;
+        self.settled = success.then(Instant::now);
+        None
+    }
+
+    pub fn elapsed(&self) -> Option<Duration> {
+        self.settled.filter(|_| !self.pending).map(|t| t.elapsed())
+    }
+}
+
+const MIN_REMAINING: f32 = 0.50;
+
+/// Re-plan using the decoded playhead after the last seek, including seeks
+/// inside the original overlap and beyond a trimmed outro. Never skip any
+/// of the incoming music. Leave sub-half-second tails to normal EOF.
+pub fn after_seek(plan: FadeWindow, position: f32, duration: f32, beat: Option<f32>, elapsed: Duration) -> Option<FadeWindow> {
+    if !position.is_finite() || !duration.is_finite() || position < 0. { return None; }
+    let remaining = duration - position;
+    if remaining < MIN_REMAINING || (remaining > 1. && elapsed < Duration::from_millis(140)) {
+        return None;
+    }
+    let available = (plan.out.1 - plan.out.0).min(plan.fade_in.1 - plan.fade_in.0);
+    if available <= 0. { return None; }
+    let planned_end = plan.out.1.min(duration);
+    let end = if planned_end - position < MIN_REMAINING {
+        // The user explicitly landed in padding or after the provider's end
+        // marker. Hand off promptly rather than staying in dead air.
+        duration.min(position + 0.8)
+    } else { planned_end };
+    let mut span = available.min(end - position);
+    if let Some(period) = beat.filter(|b| (0.25..=1.1).contains(b)) {
+        if span >= 2. && span < available - 0.01 {
+            span = (((span / period) + 1e-5).floor() * period).min(span);
+        }
+    }
+    let new = FadeWindow { out: (end - span, end), fade_in: (plan.fade_in.0, plan.fade_in.0 + span) };
+    due(new, position, true).then_some(new)
+}
+
+// On a late seek the old decoder may have only a fraction of a second
+// left. The regular crossfader's 350 ms minimum would keep the incoming
+// deck quiet after the outgoing one has already reached EOF.
+pub fn dj_anchor(out: (f32, f32), now: f32) -> (f32, f32) {
+    let start = now.max(out.0);
+    (start, out.1.max(start + 0.045))
+}
+
 pub fn late_in(window: (f32, f32), out: (f32, f32), now: f32, audible: bool) -> Option<(f32, f32)> {
     if !audible { return None; }
-    let (start, stop) = anchor_out(out, now);
+    let (start, stop) = dj_anchor(out, now);
     Some((window.0, window.1.min(window.0 + stop - start)))
 }
 
@@ -377,6 +447,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn seeking_does_not_skip_an_active_window_or_start_the_next_song_too_soon() {
+        let plan = FadeWindow { out: (148.,180.), fade_in: (0.25,32.25) };
+        let check = |pos| after_seek(plan,pos,180.,Some(0.5),Duration::from_secs(1));
+        assert_eq!(check(140.),None);
+        assert_eq!(check(147.70),Some(plan));
+        for remaining in [32.,20.,5.,1.,0.5] {
+            let pos = 180. - remaining;
+            let mix = check(pos).unwrap();
+            assert_eq!(mix.out,(pos,180.));
+            assert_eq!(mix.fade_in,(0.25,remaining + 0.25));
+        }
+        assert_eq!(check(179.51),None);
+        assert_eq!(check(180.),None);
+        // Moving back before the cue restores the full plan.
+        assert_eq!(check(60.),None);
+        assert_eq!(check(148.),Some(plan));
+        assert_eq!(check(161.27).unwrap().out,(161.5,180.));
+        assert_eq!(after_seek(plan,175.,180.,None,Duration::from_millis(100)),None);
+        assert_eq!(after_seek(plan,175.,180.,None,Duration::from_millis(140)).unwrap().out,(175.,180.));
+        assert!(after_seek(plan,179.,180.,None,Duration::ZERO).is_some());
+        assert_eq!(after_seek(FadeWindow { fade_in: (0.,0.), ..plan },175.,180.,None,Duration::from_secs(1)),None);
+    }
+
+    #[test]
+    fn seeking_beyond_provider_end_uses_the_actual_tail_without_losing_incoming_audio() {
+        let plan = FadeWindow { out: (143.,175.), fade_in: (0.15,32.15) };
+        let landed = after_seek(plan,177.,180.,Some(0.5),Duration::from_secs(1)).unwrap();
+        assert_eq!(landed.out,(177.,177.8));
+        assert!(close(landed.fade_in.0,0.15) && close(landed.fade_in.1,0.95));
+        assert_eq!(after_seek(plan,177.,177.35,None,Duration::from_secs(1)), None);
+        assert_eq!(after_seek(plan,f32::NAN,180.,None,Duration::ZERO), None);
+    }
+
+    #[test]
+    fn fast_seeks_collapse_to_last_destination_and_delay_scheduling_until_it_lands() {
+        let mut seeks = Seeks::default();
+        assert!(seeks.submit(Duration::from_secs(160)));
+        assert!(!seeks.submit(Duration::from_secs(175)));
+        assert!(!seeks.submit(Duration::from_secs(35)));
+        assert_eq!(seeks.complete(true),Some(Duration::from_secs(35)));
+        assert!(seeks.pending());
+        assert!(seeks.elapsed().is_none());
+        assert_eq!(seeks.complete(true),None);
+        assert!(!seeks.pending());
+        assert!(seeks.elapsed().is_some());
+        assert!(seeks.submit(Duration::from_secs(120)));
+        assert!(seeks.elapsed().is_none());
+        assert_eq!(seeks.complete(false),None);
+        assert!(!seeks.pending());
+        assert!(seeks.elapsed().is_none());
+    }
+
+    #[test]
     fn dj_hands_over_the_bass_and_opens_incoming_treble() {
         let response = |incoming: bool, t: f32, hz: f32| {
             let mut s = Sweep::default();
@@ -503,6 +626,8 @@ mod tests {
     #[test]
     fn dj_retimes_late_decoding_and_can_cancel_a_running_fade() {
         assert_eq!(late_in((1., 6.), (115.,120.), 117.5, true), Some((1., 3.5)));
+        assert_eq!(late_in((1., 6.), (115.,120.), 119.875, true), Some((1., 1.125)));
+        assert_eq!(dj_anchor((115.,120.),119.875), (119.875,120.));
         assert_eq!(late_in((1., 6.), (115.,120.), 120., false), None);
         let control = FadeOut::default();
         let data = vec![0.4, -0.5, 0.25, -0.75];

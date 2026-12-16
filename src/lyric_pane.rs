@@ -19,6 +19,27 @@ pub(super) fn full_art(line: f32, height: f32) -> Option<f32> {
     (edge >= 86.0).then_some(edge)
 }
 
+/// Only the paint transform moves. Wrapping and the line scroller keep
+/// their final viewport throughout the transition, including reversals.
+#[derive(Default)]
+pub(super) struct Motion {
+    value: f32,
+    open: bool,
+}
+
+impl Motion {
+    pub fn target(&mut self, open: bool, immediate: bool) {
+        self.open = open;
+        if immediate { self.value = if open { 1. } else { 0. }; }
+    }
+    pub fn busy(&self) -> bool { if self.open { self.value < 1. } else { self.value > 0. } }
+    pub fn mounted(&self) -> bool { self.open || self.value > 0. }
+    pub fn advance(&mut self, elapsed: f32) {
+        self.value = (self.value + elapsed / if self.open { 0.34 } else { -0.26 }).clamp(0., 1.);
+    }
+    pub fn shown(&self) -> f32 { self.value * self.value * (3. - 2. * self.value) }
+}
+
 // Прокрутка и подсветка идут независимо. Как только аудиочасы дошли до
 // метки, новая строка уже ярче прежней, даже если она длится один кадр.
 const TRANSITION: f32 = 0.48;
@@ -32,14 +53,15 @@ pub(super) fn wake_up(now: Instant, position: f32, next: Option<f32>, speed: f32
         .then(|| now + Duration::from_secs_f32(secs.max(0.016)))
 }
 
-pub(super) fn synced<'a>(app: &'a App, id: &'a str, lyrics: &'a Lyrics) -> Element<'a, Message> {
-    Element::new(Pane { app, id, lyrics })
+pub(super) fn synced<'a>(app: &'a App, id: &'a str, lyrics: &'a Lyrics, opacity: f32) -> Element<'a, Message> {
+    Element::new(Pane { app, id, lyrics, opacity })
 }
 
 struct Pane<'a> {
     app: &'a App,
     id: &'a str,
     lyrics: &'a Lyrics,
+    opacity: f32,
 }
 
 impl Pane<'_> {
@@ -349,6 +371,7 @@ impl Widget<Message, Theme, Renderer> for Pane<'_> {
 
     fn draw(&self, tree: &Tree, renderer: &mut Renderer, _: &Theme, _: &renderer::Style, layout: Layout<'_>, _: mouse::Cursor, viewport: &Rectangle) {
         let state = tree.state.downcast_ref::<State>();
+        let opacity = self.opacity;
         let bounds = layout.bounds();
         let Some(clip) = bounds.intersection(viewport) else { return };
         let palette = ui::c();
@@ -360,7 +383,7 @@ impl Widget<Message, Theme, Renderer> for Pane<'_> {
                 let current = state.active == Some(i);
                 let focus = if current { mix } else if state.previous == Some(i) { 1.0 - mix } else { 0.0 };
                 let edge = ((bounds.height * 0.5 - (y - bounds.center_y()).abs()) / (bounds.height * 0.17).max(1.0)).clamp(0.0, 1.0);
-                let fade = if current { 1.0 } else { 0.24 + 0.76 * edge };
+                let fade = opacity * if current { 1.0 } else { 0.24 + 0.76 * edge };
                 if let Some(paragraph) = &row.paragraph {
                     let credit = i >= self.lyrics.lines.len();
                     let distance = i.abs_diff(state.active.unwrap_or(0)) as f32;
@@ -518,6 +541,29 @@ mod tests {
         let mut s = geometry(&[32.0; 2000]);
         s.scroll.y = s.center(Some(1000));
         assert_eq!(s.visible(300.0), 997..1004);
+    }
+
+    #[test]
+    fn panel_motion_reverses_without_reset_and_stops_at_both_ends() {
+        let mut motion = Motion::default();
+        motion.target(true, false);
+        assert!(motion.busy() && motion.mounted());
+        motion.advance(0.17);
+        let half = motion.shown();
+        assert!((half - 0.5).abs() < 1e-5);
+        motion.target(false, false);
+        assert_eq!(motion.shown(), half);
+        motion.advance(0.08);
+        assert!(motion.mounted() && motion.shown() < half);
+        motion.target(true, false);
+        motion.advance(0.34);
+        assert!(!motion.busy() && motion.mounted());
+        assert_eq!(motion.shown(), 1.);
+        motion.target(false, false);
+        motion.advance(0.26);
+        assert!(!motion.busy() && !motion.mounted());
+        motion.target(true, true);
+        assert!(!motion.busy() && motion.mounted());
     }
 
     #[test]

@@ -267,8 +267,8 @@ impl App{
     pub(super) fn bridge_settings(&self)->Element<'_,Message>{
         let c=ui::c();
         let mut body=column![
-            text("Личная библиотека по Wi-Fi").size(20).font(ui::font_medium()).color(c.text),
-            text("На обоих устройствах откройте один аккаунт ASIS. В настройках телефона выберите «Обмен с ПК». Новые файлы передаются в обе стороны. Выберите, чьи правки названий, обложек и текстов важнее при совпадении аудио.").size(14).color(c.muted),
+            self.explain("Личная библиотека по Wi-Fi", "На телефоне войдите в тот же аккаунт и выберите «Обмен с ПК». При совпадении аудио приоритет определяет, с какого устройства взять название, обложку и текст."),
+            text("Новые файлы передаются между телефоном и ПК в обе стороны.").size(14).color(c.muted),
         ].spacing(10);
         if let Some((label,_))=&self.bridge.pending{
             body=body.push(text(label).size(20).color(c.accent).font(ui::font_medium()))

@@ -97,6 +97,14 @@ fn edges(id: &str) -> Edges {
 pub fn has_head(id: &str) -> bool { edges(id).head.is_some() }
 pub fn has_tail(id: &str) -> bool { edges(id).tail.is_some() }
 
+pub fn after_seek(current: &Track, window: FadeWindow, position: f32, elapsed: Duration) -> Option<FadeWindow> {
+    let tail = edges(&current.id).tail;
+    let beat = tail.and_then(|e| e.grid).map(|g| g.period)
+        .or_else(|| tempo(tail.and_then(|e| e.profile), current.wave_params.map(|p| p.bpm)).map(|bpm| 60. / bpm));
+    let end = tail.map_or(current.duration.as_secs_f32(), |e| e.file_end);
+    crate::crossfade::after_seek(window, position, end, beat, elapsed)
+}
+
 // Each independent decoder reads a bounded PCM window. Silence is measured
 // on all channels so even a side-only signal cannot be mistaken for padding.
 fn scan(source: &mut dyn Source, tail: bool, offset: f32, seconds: f32) -> Option<Edge> {
