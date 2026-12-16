@@ -103,17 +103,32 @@ fn score(f:&Value,near:&[String],events:&VecDeque<Value>,time:u64,period:u16)->f
     }
     direct+4.0*(total/6.0).tanh()
 }
-pub fn sort(batch:&mut [Track],liked:&HashSet<String>,previous:Option<&Track>){
+fn affinity(track:&Value,near:&[String],seeds:&[Value])->f64 {
+    // Multiple tracks by one artist should not drown out the rest of the station.
+    seeds.iter().map(|seed| {
+        let by_artist = if overlap(&seed["a"],&track["a"]) { 2.4 }
+            else if seed["a"].as_array().is_some_and(|artists|near.iter().any(|id|artists.iter().any(|a|a==id))) { 1.25 }
+            else { 0.0 };
+        by_artist + if overlap(&seed["g"],&track["g"]) { 0.8 } else { 0.0 }
+    }).fold(0.,f64::max)
+}
+pub fn sort(batch:&mut [Track],liked:&HashSet<String>,previous:Option<&Track>,calibration:&[Track]){
     if batch.len()<2{return}
     let history={
         let guard=LEARNING.lock().unwrap();
-        let Some(m)=guard.as_ref().filter(|m|m.enabled)else{return};
-        m.events.clone()
+        match guard.as_ref().filter(|m|m.enabled) {
+            Some(m) => m.events.clone(),
+            None if calibration.is_empty() => return,
+            None => VecDeque::default(),
+        }
     };
+    let seeds = calibration.iter().map(features).collect::<Vec<_>>();
     let time=now();let daypart=period();
     let mut items:Vec<_>=batch.iter().enumerate().map(|(i,t)|{
         let near=t.similar_artists.iter().take(25).map(|a|tag(a)).collect::<Vec<_>>();
-        let mut n=score(&features(t),&near,&history,time,daypart)-i as f64*0.15;
+        let candidate = features(t);
+        let mut n=score(&candidate,&near,&history,time,daypart)
+            + affinity(&candidate,&near,&seeds) -i as f64*0.15;
         if liked.contains(&t.id){n+=0.35}
         (n,artist(t))
     }).collect();
@@ -127,6 +142,16 @@ pub fn sort(batch:&mut [Track],liked:&HashSet<String>,previous:Option<&Track>){
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn manual_calibration_does_not_require_learning_or_repeat_bonus(){
+        let anchor=json!({"a":["19"],"g":["metal"]});
+        let other=json!({"a":["5"],"g":["jazz"]});
+        let same_genre=json!({"a":["4"],"g":["metal"]});
+        let refs=std::slice::from_ref(&anchor);
+        assert_eq!(affinity(&other,&[],refs),0.);
+        assert!(affinity(&other,&["19".into()],refs)>affinity(&same_genre,&[],refs));
+        assert!(affinity(&anchor,&[],refs)>affinity(&other,&["19".into()],refs));
+        assert_eq!(affinity(&anchor,&[],refs),affinity(&anchor,&[],&[anchor.clone(),anchor.clone()]));
+    }
     #[test]fn listening_signals(){
         assert!(impact("skip",2.,150.)<0.);assert!(impact("trackFinished",149.,150.)>0.);
         assert_eq!(impact("trackStarted",0.,160.),0.);assert_eq!(impact("trackFinished",10.,150.),0.);

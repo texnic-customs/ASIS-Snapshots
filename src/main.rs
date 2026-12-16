@@ -39,6 +39,7 @@ mod personal_song;
 mod song_editor;
 mod bridge;
 mod smart_wave;
+mod wave_calibration;
 mod rhythm;
 mod media;
 mod heaac;
@@ -894,6 +895,7 @@ enum Dialog {
     /// Убрать трек из своего плейлиста.
     RemoveTrack(Track),
     WaveTune,
+    Calibration,
     TrackInfo(Track),
     Logout,
     Account,
@@ -1704,6 +1706,7 @@ struct App {
     wave_title: Option<String>,
     /// Выбранные настройки волны и зёрна, к которым они добавляются.
     wave_tuning: [usize; 4],
+    calibration: wave_calibration::State,
     wave_base: Vec<String>,
     /// Текст: для какого трека он загружен, что загружается, куда прокручена страница.
     manual: manual_lyrics::State,
@@ -1913,6 +1916,8 @@ enum Message {
     /// Группа настроек и выбранный вариант.
     WaveTune(usize, usize),
     WaveTuneReset,
+    WaveSettings,
+    Calibration(wave_calibration::Action),
     LyricsToggle,
     LyricsLoaded(String, lyrics::Sources, u64, Result<manual_lyrics::Found, String>),
     ManualLyrics(u64, manual_lyrics::Action),
@@ -2582,6 +2587,7 @@ impl App {
             notice_fade: Fade::new(NOTICE_OPEN, NOTICE_CLOSE),
             wave_title: None,
             wave_tuning: saved.wave,
+            calibration: Default::default(),
             wave_base: vec![api::MY_WAVE.to_string()],
             manual: manual_lyrics::State::default(),
             songs: song_editor::State::default(),
@@ -3191,6 +3197,7 @@ impl App {
         self.songs = Default::default();
         self.bridge.reset();
         smart_wave::bind(None);
+        self.bind_calibration(None);
         self.wave = None;
         self.wave_pending = None;
         self.queue_title = None;
@@ -5775,7 +5782,11 @@ impl App {
         let ready = self.page_ready();
         let loading = self.area_loading();
         let old_target = self.settings_target();
+        if matches!(message, Message::Toggle | Message::Next | Message::Previous | Message::Seek(_) | Message::SeekDone) {
+            self.stop_calibration_preview();
+        }
         let task = self.handle(message);
+        self.check_calibration();
         // Другая страница открывается там, где её оставили; новая — с начала.
         if place.0 != self.section && self.section != Section::Customize {
             self.settings_find = Default::default();
@@ -6153,6 +6164,7 @@ impl App {
                 if self.uid.as_ref() != Some(&profile.uid) { self.bridge.reset(); }
                 self.uid = Some(profile.uid.clone());
                 smart_wave::bind(self.uid.as_deref());
+                self.bind_calibration(Some(&profile.uid));
                 let songs = self.load_songs(profile.uid.clone());
                 ui::HAS_PLUS.store(profile.plus, Ordering::Relaxed);
                 self.profile = Some(profile);
@@ -7491,19 +7503,29 @@ impl App {
                 }
             }
             Message::WaveReset => {
-                self.wave_tuning = [0; 4];
+                settings::reset_quick_wave(&mut self.wave_tuning);
                 self.save_settings();
                 return self.update(Message::WaveStart);
             }
+            Message::WaveSettings => {
+                let open = self.handle(Message::Open(Section::Settings));
+                let tab = self.handle(Message::SettingsTabSet(SettingsTab::Recommendations));
+                return Task::batch([open, tab]);
+            }
+            Message::Calibration(action) => return self.calibrate(action),
             Message::WaveTune(group, choice) => {
+                if !settings::WAVE_GROUPS.get(group).is_some_and(|(_, options)| choice < options.len()) {
+                    return Task::none();
+                }
                 self.wave_tuning[group] = choice;
                 self.save_settings();
-                return self.update(Message::WaveStartSeeds(self.wave_base.clone(), self.wave_title.clone()));
+                if group == settings::ACTIVITY { return Task::none(); }
+                return self.apply_quick_wave();
             }
             Message::WaveTuneReset => {
-                self.wave_tuning = [0; 4];
+                settings::reset_quick_wave(&mut self.wave_tuning);
                 self.save_settings();
-                return self.update(Message::WaveStartSeeds(self.wave_base.clone(), self.wave_title.clone()));
+                return self.apply_quick_wave();
             }
             Message::LyricsToggle => {
                 if self.player_full {
@@ -8078,7 +8100,7 @@ impl App {
                         self.wave_base = resolved;
                         self.queue = wave.tracks;
                         if self.wave_base == [api::MY_WAVE] {
-                            smart_wave::sort(&mut self.queue,&self.liked_set,None);
+                            smart_wave::sort(&mut self.queue,&self.liked_set,None,&self.calibration.saved);
                             if self.dj && !self.studio.pure { dj::rank(&mut self.queue, None); }
                             taste::mark_played(&self.wave_base, self.queue.iter().filter(|t| t.ugc));
                         }
@@ -8128,7 +8150,7 @@ impl App {
                         // Удалённый трек по вкусу, иначе иногда — свой.
                         let extra = self.restored_pick(&fresh).or_else(|| self.own_wave_pick(&fresh));
                         let personal = self.wave_base == [api::MY_WAVE];
-                        if personal {smart_wave::sort(&mut fresh,&self.liked_set,self.queue.last());}
+                        if personal {smart_wave::sort(&mut fresh,&self.liked_set,self.queue.last(),&self.calibration.saved);}
                         if personal && self.dj && !self.studio.pure {
                             dj::rank(&mut fresh, extra.as_ref().or_else(|| self.queue.last()));
                         }
@@ -8271,7 +8293,7 @@ impl App {
             }
             Message::FocusMove(forward) => return if forward { operation::focus_next() } else { operation::focus_previous() },
             Message::Enter => {
-                let confirmable = !matches!(self.dialog, None | Some(Dialog::WaveTune | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::TrackReport(_) | Dialog::ShareTitle(_) | Dialog::Songs | Dialog::PersonalUpload(..)));
+                let confirmable = !matches!(self.dialog, None | Some(Dialog::WaveTune | Dialog::Calibration | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::TrackReport(_) | Dialog::ShareTitle(_) | Dialog::Songs | Dialog::PersonalUpload(..)));
                 if confirmable {
                     return self.handle(Message::DialogConfirm);
                 }
@@ -8373,7 +8395,7 @@ impl App {
                         move || api::track_details(&id, &token)
                     }), move |r| Message::TrackInfoLoaded(id.clone(), r));
                 }
-                let focus = !matches!(dialog, Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_) | Dialog::Songs | Dialog::PersonalUpload(..));
+                let focus = !matches!(dialog, Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Calibration | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_) | Dialog::Songs | Dialog::PersonalUpload(..));
                 self.dialog = Some(dialog);
                 if focus {
                     return operation::focus(Id::new(DIALOG_INPUT));
@@ -8443,7 +8465,7 @@ impl App {
                         self.dialog = Some(Dialog::UcPick);
                         self.handle(Message::UcPickGo)
                     }
-                    Dialog::WaveTune | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::News(_) | Dialog::ShareTitle(_) | Dialog::TrackReport(_) => Task::none(),
+                    Dialog::WaveTune | Dialog::Calibration | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::News(_) | Dialog::ShareTitle(_) | Dialog::TrackReport(_) => Task::none(),
                     Dialog::Logout => self.handle(Message::Logout),
                     Dialog::ConcertCity => {
                         let _ = (uid, token);
@@ -10518,6 +10540,7 @@ impl App {
         let (title, confirm, danger): (String, &str, bool) = match dialog {
             Dialog::Songs => return self.view_songs(),
             Dialog::WaveTune => return self.view_wave_tune(),
+            Dialog::Calibration => return self.view_calibration(),
             Dialog::Wizard => return self.view_wizard(),
             Dialog::TrackInfo(track) => return self.view_track_info(track),
             Dialog::Spoof => return self.view_spoof(),
@@ -10916,9 +10939,11 @@ impl App {
     fn view_wave_tune(&self) -> Element<'_, Message> {
         let alpha = self.dialog_fade.shown();
         let mut body = column![text("Настроить волну").size(20).font(ui::font_medium()).color(ui::c().text.scale_alpha(alpha))].spacing(16);
-        body=body.push(button(row![text("Умная волна · эксперимент").width(Length::Fill),view_switch(Some(smart_wave::enabled()))].align_y(Alignment::Center))
-            .padding(8).style(ui::row).on_press(Message::SmartWave(false)));
-        for (group, (title, options)) in settings::WAVE_GROUPS.iter().enumerate() {
+        if self.section == Section::Settings && !self.player_full {
+            body = body.push(text("Со следующего запуска волны").size(14).color(ui::c().muted.scale_alpha(alpha)));
+        }
+        for group in settings::QUICK_WAVE {
+            let (title, options) = &settings::WAVE_GROUPS[group];
             let chips = options.iter().enumerate().fold(row![].spacing(8), |chips, (choice, (name, _))| {
                 let active = self.wave_tuning[group] == choice;
                 chips.push(shine(button(text(*name).wrapping(Wrapping::None)).padding([7, 14]).style(ui::chip_faded(active, alpha)).on_press(Message::WaveTune(group, choice)), 18.0))
@@ -12001,12 +12026,17 @@ impl App {
                 .padding(9).style(ui::secondary).on_press(Message::WaveReset), "К Моей волне"));
         }
         let tune = hint(glow(button(ui::icon(ui::TUNE, 25.0, ui::c().accent))
-            .padding(6).style(ui::ghost).on_press(Message::DialogOpen(Dialog::WaveTune)), 18.0),
-            "Настроить волну");
+            .padding(6).style(ui::ghost).on_press(Message::WaveSettings), 18.0),
+            "Все настройки волны");
+        let personal = title == "Моя волна" || self.wave_queue;
+        let caption = text(title).size(if compact { 25 } else { 30 }).wrapping(Wrapping::WordOrGlyph).align_x(Alignment::Center).font(ui::font_headline()).color(ui::c().strong);
+        let caption: Element<'_, Message> = if personal {
+            hint(button(caption).style(ui::ghost).padding(0).on_press(Message::DialogOpen(Dialog::WaveTune)), "Настроение, язык и характер")
+        } else { caption.into() };
         let head = row![
             Space::new().width(44),
             container(row![
-                text(title).size(if compact { 25 } else { 30 }).wrapping(Wrapping::WordOrGlyph).align_x(Alignment::Center).font(ui::font_headline()).color(ui::c().strong),
+                caption,
                 tools
             ].spacing(10).align_y(Alignment::Center)).center_x(Length::Fill),
             container(tune).center(44)
@@ -12308,6 +12338,9 @@ impl App {
         };
         let collapse = hint(glow(button(ui::icon(ui::COLLAPSE, 30.0, ui::c().text)).padding(7).style(ui::ghost).on_press(Message::FullToggle), 22.0), "Свернуть плеер · W / Ц");
         let label = fit(source).size(16).font(ui::font_medium()).color(ui::c().text);
+        let label: Element<'_, Message> = if self.wave_queue {
+            hint(button(label).style(ui::ghost).padding(0).on_press(Message::DialogOpen(Dialog::WaveTune)), "Настроение, язык и характер")
+        } else { label.into() };
         let mut context = row![label].spacing(8).align_y(Alignment::Center);
         if track.explicit {
             context = context.push(container(text("E").size(11).font(ui::font_medium()).color(ui::c().strong)).center(16).style(ui::explicit));
@@ -12705,7 +12738,7 @@ impl App {
                 .into()
             }
             SettingsTab::Recommendations => {
-                let mut wave = column![title("Моя волна"),
+                let mut wave = column![title("Моя волна"), self.wave_preferences(),
                     toggle("Умная волна · эксперимент", "Учитывает реакции, время суток, близких артистов, жанры и звучание. Обучение хранится на этом компьютере.", Some(smart_wave::enabled()), self.uid.is_some().then_some(Message::SmartWave(false)))].spacing(8);
                 if smart_wave::enabled() {
                     wave = wave.push(self.mark("Сбросить обучение эксперимента",link("Сбросить обучение эксперимента",Message::SmartWave(true))));

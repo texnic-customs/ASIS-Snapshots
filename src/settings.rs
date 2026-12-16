@@ -340,6 +340,13 @@ pub const WAVE_GROUPS: [(&str, &[(&str, &str)]); 4] = [
     ("По языку", &[("Любой", ""), ("Русский", "settingLanguage:russian"), ("Иностранный", "settingLanguage:not-russian"), ("Без слов", "settingLanguage:without-words")]),
 ];
 
+// Идентификаторы соответствуют сохранённому порядку, независимо от порядка кнопок.
+pub const ACTIVITY: usize = 0;
+pub const QUICK_WAVE: [usize; 3] = [2, 3, 1];
+pub fn reset_quick_wave(tuning: &mut [usize; 4]) {
+    for group in QUICK_WAVE { tuning[group] = 0; }
+}
+
 /// Зёрна выбранных настроек волны.
 pub fn wave_seeds(tuning: [usize; 4]) -> Vec<String> {
     WAVE_GROUPS.iter().zip(tuning).filter_map(|((_, options), choice)| options.get(choice)).filter(|(_, seed)| !seed.is_empty()).map(|(_, seed)| seed.to_string()).collect()

@@ -809,6 +809,10 @@ pub fn analyze_file_info(info: &FileInfo) -> Result<crate::audio_profile::AudioP
 
 fn open_analysis(path: &Path, progress: Arc<Progress>, len: u64, codec: &str) -> Result<Box<dyn Source + Send>, String> {
     let reader = Reader { file: File::open(path).map_err(|e| e.to_string())?, pos: 0, len, progress };
+    decode_source(reader, len, codec)
+}
+
+fn decode_source(reader: impl Read + Seek + Send + Sync + 'static, len: u64, codec: &str) -> Result<Box<dyn Source + Send>, String> {
     let decoder: Box<dyn Source + Send> = if codec.starts_with("he-aac") {
         Box::new(crate::heaac::HeAac::new(reader, len)?)
     } else {
@@ -823,6 +827,75 @@ fn open_analysis(path: &Path, progress: Arc<Progress>, len: u64, codec: &str) ->
         )
     };
     Ok(decoder)
+}
+
+// A bounded, decoded excerpt never occupies a deck, reports a play, or touches the queue.
+pub fn calibration_excerpt(
+    local: Option<(PathBuf, String)>, id: &str, token: Option<String>, stop: &AtomicBool,
+) -> Option<rodio::buffer::SamplesBuffer> {
+    if let Some((path, codec)) = local {
+        if let Ok(file) = File::open(path) {
+            if let Some(source) = file.metadata().ok().and_then(|m| decode_source(file, m.len(), &codec).ok()) {
+                return excerpt(source, stop);
+            }
+        }
+    }
+    let token = token?;
+    for quality in [crate::SMART_PREVIEW, crate::Quality::Normal.code()] {
+        if stop.load(Ordering::Relaxed) { return None; }
+        let Ok(info) = crate::api::file_info(id, quality, &token) else { continue };
+        if stop.load(Ordering::Relaxed) { return None; }
+        let Ok((mut body, length)) = request(&agent(), &info.url, 0) else { continue };
+        let mut cipher = Cipher::new(info.key.as_deref()).ok()?;
+        // Limit fallback traffic even if a provider only has a full track.
+        let limit = length.min(2 * 1024 * 1024) as usize;
+        let mut bytes = vec![0; limit];
+        let mut pos = 0;
+        while pos < limit {
+            if stop.load(Ordering::Relaxed) { return None; }
+            let Ok(n) = body.read(&mut bytes[pos..]) else { break };
+            if n == 0 { break; }
+            cipher.apply(&mut bytes[pos..pos+n]);
+            pos += n;
+        }
+        bytes.truncate(pos);
+        if let Ok(source) = decode_source(io::Cursor::new(bytes), pos as u64, &info.codec) {
+            if let Some(clip) = excerpt(source, stop) { return Some(clip); }
+        }
+    }
+    None
+}
+
+fn excerpt(source: impl Source, stop: &AtomicBool) -> Option<rodio::buffer::SamplesBuffer> {
+    let (channels, rate) = (source.channels(), source.sample_rate());
+    let width = channels.get() as usize;
+    let hz = rate.get() as usize;
+    if width > 2 || hz > 192_000 { return None; }
+    let mut samples = Vec::new();
+    for (i, sample) in source.take(hz * width * 15).enumerate() {
+        if i % 4096 == 0 && stop.load(Ordering::Relaxed) { return None; }
+        samples.push(sample);
+    }
+    let frames = samples.len() / width;
+    if frames < hz / 2 || frames == 0 { return None; }
+    samples.truncate(frames * width);
+    for (i, frame) in samples.chunks_exact_mut(width).enumerate() {
+        let gain = (i as f32 / (hz as f32 * 0.06)).min((frames - 1 - i) as f32 / (hz as f32 * 0.45)).min(1.);
+        frame.iter_mut().for_each(|s| *s *= gain);
+    }
+    Some(rodio::buffer::SamplesBuffer::new(channels, rate, samples))
+}
+
+#[cfg(test)]
+#[test]
+fn calibration_excerpt_is_bounded_cancellable_and_fades_both_channels() {
+    let audio = rodio::buffer::SamplesBuffer::new(ChannelCount::new(2).unwrap(), SampleRate::new(8000).unwrap(), vec![0.5; 16_000 * 20]);
+    assert!(excerpt(audio.clone(),&AtomicBool::new(true)).is_none());
+    let samples = excerpt(audio,&AtomicBool::new(false)).unwrap().collect::<Vec<_>>();
+    assert_eq!(samples.len(), 16_000 * 15);
+    assert_eq!(&samples[..2], &[0.,0.]);
+    assert_eq!(&samples[16000..16002], &[0.5,0.5]);
+    assert_eq!(&samples[samples.len()-2..], &[0.,0.]);
 }
 
 fn analyze_local_file(path: &Path, progress: Arc<Progress>, len: u64, codec: &str) -> Result<crate::audio_profile::AudioProfile, String> {
@@ -925,6 +998,12 @@ impl Player {
         self.recording.lock().ok()?.as_ref().filter(|r| r.current()).cloned()
     }
     pub fn reference_playing(&self)->bool { !self.reference.empty() }
+    pub fn play_excerpt(&self, audio: rodio::buffer::SamplesBuffer, volume: f32) {
+        self.end_reference();
+        self.reference_volume(volume);
+        self.reference.append(audio);
+        self.reference.play();
+    }
     pub fn end_reference(&self) {
         if !self.reference.empty() { self.reference.clear(); }
     }
