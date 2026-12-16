@@ -6866,6 +6866,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     override fun onEvents(player: Player, events: Player.Events) {
+        if (events.size() == 1 && events.contains(Player.EVENT_VOLUME_CHANGED)) return
         updatePlaying()
         if (events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_IS_PLAYING_CHANGED, Player.EVENT_PLAYBACK_STATE_CHANGED)) {
             if (route.screen == Screen.HOME) waveHead?.bindHero()

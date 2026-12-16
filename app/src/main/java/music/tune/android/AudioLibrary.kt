@@ -136,6 +136,7 @@ internal fun MainActivity.showRecordingDetails(track:Track) {
                 if (source.text != title) source.text = title
                 val signalLabel = listOfNotNull(
                     store.files.playingSource(track.id)?.let { "Запись · $it" },
+                    store.files.formatEvidence(track.id),
                     store.trafficLimit?.let { "Лимит для сети · $it кбит/с" },
                     decoded?.takeIf { info != null }?.let { "Декодер · $it" },
                     spectrumPcmLabel(spectrum.measuredFormat)

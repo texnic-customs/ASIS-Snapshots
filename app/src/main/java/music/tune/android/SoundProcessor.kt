@@ -109,6 +109,7 @@ internal class SoundProcessor(
     private val onHapticBeat: ((Long, Float, Float, Boolean) -> Unit)? = null,
     private val onHapticTexture: ((Long, Float, Float) -> Unit)? = null,
     private val onHapticsFlush: (() -> Unit)? = null,
+    private val publish: () -> Boolean = { true },
     private val tuning: () -> PcmTuning,
 ) : BaseAudioProcessor() {
     private var renderer: SoundDsp? = null
@@ -126,7 +127,7 @@ internal class SoundProcessor(
     }
 
     override fun onFlush() {
-        if (inputTimestampUs != null) {
+        if (publish() && inputTimestampUs != null) {
             BeatClock.flush()
             LocalWordClock.flush()
             if (!BuildConfig.IS_WATCH) PlayedSpectrum.flush()
@@ -141,7 +142,7 @@ internal class SoundProcessor(
         } else {
             null
         }
-        onHapticsFlush?.invoke()
+        if (publish()) onHapticsFlush?.invoke()
     }
 
     override fun onReset() {
@@ -150,12 +151,12 @@ internal class SoundProcessor(
         hapticAnalyzer = null
         frame = FloatArray(0)
         streamMediaUs = C.TIME_UNSET
-        onHapticsFlush?.invoke()
+        if (publish()) onHapticsFlush?.invoke()
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         if (!inputBuffer.hasRemaining()) return
-        if (inputTimestampUs != null) {
+        if (publish() && inputTimestampUs != null) {
             BeatClock.sample(inputBuffer, inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
             if (lyricTimestampUs != null) {
                 LocalWordClock.sample(inputBuffer, inputAudioFormat.sampleRate, inputAudioFormat.channelCount, lyricTimestampUs)
@@ -187,14 +188,14 @@ internal class SoundProcessor(
         }
         output.flip()
         val channels = outputAudioFormat.channelCount
-        AudioMeter.sample(output, channels)
-        if (!BuildConfig.IS_WATCH && inputTimestampUs != null) {
+        if (publish()) AudioMeter.sample(output, channels)
+        if (publish() && !BuildConfig.IS_WATCH && inputTimestampUs != null) {
             PlayedSpectrum.sample(output, inputAudioFormat.sampleRate, channels, inputTimestampUs)
         }
         val beatSink = onHapticBeat
         val textureSink = onHapticTexture
         val rate = inputAudioFormat.sampleRate
-        if (options.haptics && (beatSink != null || textureSink != null) && channels > 0 && rate > 0) {
+        if (publish() && options.haptics && (beatSink != null || textureSink != null) && channels > 0 && rate > 0) {
             val hintUs = inputTimestampUs?.invoke() ?: C.TIME_UNSET
             if (hintUs != C.TIME_UNSET && (streamMediaUs == C.TIME_UNSET || abs(hintUs - streamMediaUs) > 15_000L)) {
                 streamMediaUs = hintUs

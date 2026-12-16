@@ -19,6 +19,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
@@ -164,7 +165,6 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     private var levels: Job? = null
     private var normalizing = false
     private var crossfade: Crossfade? = null
-    private val djBus = DjBus()
     private var resumeWave: Job? = null
     private val connectivity get() = getSystemService(ConnectivityManager::class.java)
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
@@ -234,6 +234,58 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         }
     }
 
+    private fun controlsFor(engine: ExoPlayer): Player = object : ForwardingPlayer(engine) {
+        override fun addMediaItems(index: Int, mediaItems: List<MediaItem>) {
+            // Controller snapshots can lag during rapid taps and automatic transitions.
+            // Resolve the final position against the service's authoritative queue.
+            val at = if (QueueItems.nextToken(mediaItems.firstOrNull()) != null)
+                QueueItems.nextInsertion(this) else index
+            super.addMediaItems(at, mediaItems)
+        }
+        override fun getAvailableCommands(): Player.Commands {
+            val commands = super.getAvailableCommands()
+            if (albumSeed(manual = true) == null) return commands
+            return commands.buildUpon().add(Player.COMMAND_SEEK_TO_NEXT)
+                .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM).build()
+        }
+        override fun isCommandAvailable(command: Int): Boolean = super.isCommandAvailable(command) ||
+            (command == Player.COMMAND_SEEK_TO_NEXT || command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM) &&
+            albumSeed(manual = true) != null
+        override fun seekToNextMediaItem() = skipForward(mediaItem = true)
+        override fun seekToNext() = skipForward(mediaItem = false)
+    }
+
+    // Move the existing session and observers to the already prepared deck.
+    // No seek, decoder reset or second instance of the currently audible song.
+    private fun switchDeck(previous: PlaybackDeck, next: PlaybackDeck) {
+        val old = previous.player
+        val fresh = next.player
+        listen?.position = old.currentPosition
+        old.removeListener(this)
+        previous.signals.foreground = false
+        previous.signals.clock?.setPublishing(false)
+        old.setAudioAttributes(old.audioAttributes, false)
+        fresh.setAudioAttributes(fresh.audioAttributes, true)
+        fresh.play()
+        player = fresh
+        activeTrackId = fresh.currentMediaItem?.mediaId
+        musicHaptics.flush()
+        BeatClock.flush()
+        LocalWordClock.flush()
+        if (!BuildConfig.IS_WATCH) PlayedSpectrum.flush()
+        next.signals.foreground = true
+        next.signals.clock?.let {
+            it.setPublishing(true)
+            musicHaptics.attachClock(it)
+        }
+        fresh.addListener(this)
+        store.ynison.swapPlayer(old, fresh)
+        session?.setPlayer(controlsFor(fresh))
+        confirmFormat()
+        onMediaItemTransition(fresh.currentMediaItem, Player.MEDIA_ITEM_TRANSITION_REASON_AUTO)
+        musicHaptics.setPlaying(fresh.isPlaying)
+    }
+
     override fun onCreate() {
         super.onCreate()
         setMediaNotificationProvider(DefaultMediaNotificationProvider.Builder(this).build().apply {
@@ -249,7 +301,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             spec.withUri(resolveAudio(uid, track, spec.uri.getQueryParameter("source"),
                 onePlay?.takeIf { it.first == spec.uri }?.second))
         }
-        val mediaSources = DefaultMediaSourceFactory(resolving).setLoadErrorHandlingPolicy(
+        val probed = DataSource.Factory { StreamProbe(resolving.createDataSource(), store.files::streamProof) }
+        val mediaSources = DefaultMediaSourceFactory(probed).setLoadErrorHandlingPolicy(
             object : DefaultLoadErrorHandlingPolicy() {
                 override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
                     // A confirmed codec mismatch is permanent. Retrying it would
@@ -260,28 +313,28 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                     return super.getRetryDelayMsFor(info)
                 }
             })
-        player = ExoPlayer.Builder(this, soundRenderers(enableHaptics = true)).setMediaSourceFactory(mediaSources)
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
-                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
-            .setHandleAudioBecomingNoisy(true)
-            .setWakeMode(C.WAKE_MODE_NETWORK)
-            .build().also {
-                it.repeatMode = store.preferences.getInt("repeat", Player.REPEAT_MODE_OFF)
-                it.shuffleModeEnabled = store.preferences.getBoolean("shuffle", false)
-                it.addListener(this)
-            }
-        crossfade = Crossfade(player, scope, create = {
-            ExoPlayer.Builder(this, soundRenderers(enableHaptics = false)).setMediaSourceFactory(mediaSources)
-                // Keep the remaining audio buffered on the second deck, even
-                // while the first player is fetching the next track.
+        fun makeDeck(active: Boolean): PlaybackDeck {
+            val signals = DjBus().apply { foreground = active }
+            val engine = ExoPlayer.Builder(this, soundRenderers(signals)).setMediaSourceFactory(mediaSources)
                 .setLoadControl(DefaultLoadControl.Builder()
                     .setBufferDurationsMs(15_000, 50_000, 3_000, 4_000)
                     .setPrioritizeTimeOverSizeThresholds(true).build())
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), false)
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), active)
+                .setHandleAudioBecomingNoisy(true)
+                .setWakeMode(C.WAKE_MODE_NETWORK)
                 .build()
-        }, setting = { djFadeSetting(store.preferences.getInt("crossfade", -1),
+            return PlaybackDeck(engine, signals)
+        }
+        val initial = makeDeck(true)
+        player = initial.player.also {
+            it.repeatMode = store.preferences.getInt("repeat", Player.REPEAT_MODE_OFF)
+            it.shuffleModeEnabled = store.preferences.getBoolean("shuffle", false)
+            it.addListener(this)
+        }
+        crossfade = Crossfade(initial, scope, create = { makeDeck(false) }, promote = ::switchDeck,
+            setting = { djFadeSetting(store.preferences.getInt("crossfade", -1),
                 store.preferences.getBoolean("smartDj", false), pureAudio) },
-            djBus = djBus,
             gain = { SoundSettings.gain(it.takeIf(::canNormalize)) },
             restoreGain = { volume(QueueItems.track(player.currentMediaItem)) },
             analyzeEdges = { a, b -> !pureAudio && store.preferences.getBoolean("smartDj", false) &&
@@ -290,8 +343,10 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 val uid = activeUser
                 val track = QueueItems.track(item)
                 if (uid != null && track != null) {
+                    // A background scan must not replace the format proof for
+                    // the audible source with an unverified service label.
                     val uri = resolveAudio(uid, track.id, QueueItems.context(item).kind,
-                        onePlay?.takeIf { it.first == item.localConfiguration?.uri }?.second)
+                        onePlay?.takeIf { it.first == item.localConfiguration?.uri }?.second, analysis = true)
                     if (head != null && keep()) store.scanDjEdge(uid, track, uri, head, keep)
                 }
             },
@@ -316,26 +371,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         // Only controller Next commands count. Queue edits, remote sync,
         // switching stations and automatic crossfades also cause Media3 seeks.
-        val controls = object : ForwardingPlayer(player) {
-            override fun addMediaItems(index: Int, mediaItems: List<MediaItem>) {
-                // Controller snapshots can lag during rapid taps and automatic transitions.
-                // Resolve the final position against the service's authoritative queue.
-                val at = if (QueueItems.nextToken(mediaItems.firstOrNull()) != null)
-                    QueueItems.nextInsertion(this) else index
-                super.addMediaItems(at, mediaItems)
-            }
-            override fun getAvailableCommands(): Player.Commands {
-                val commands = super.getAvailableCommands()
-                if (albumSeed(manual = true) == null) return commands
-                return commands.buildUpon().add(Player.COMMAND_SEEK_TO_NEXT)
-                    .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM).build()
-            }
-            override fun isCommandAvailable(command: Int): Boolean = super.isCommandAvailable(command) ||
-                (command == Player.COMMAND_SEEK_TO_NEXT || command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM) &&
-                albumSeed(manual = true) != null
-            override fun seekToNextMediaItem() = skipForward(mediaItem = true)
-            override fun seekToNext() = skipForward(mediaItem = false)
-        }
+        val controls = controlsFor(player)
         session = MediaLibrarySession.Builder(this, controls, Callback()).setSessionActivity(open)
             .setSessionExtras(Bundle().apply {
                 putBoolean(MediaConstants.EXTRAS_KEY_SLOT_RESERVATION_SEEK_TO_NEXT, true)
@@ -402,9 +438,9 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         store.files.audioConflict.value = null
     }
 
-    private fun resolveAudio(uid: String, id: String, source: String?, choice: AudioChoice?): Uri {
+    private fun resolveAudio(uid: String, id: String, source: String?, choice: AudioChoice?, analysis: Boolean = false): Uri {
         if (source == "local-flac") return store.files.resolveDownloadedFlac(uid, id)
-        if (!OpenAudio.temporary(id)) return store.files.resolve(uid, id, id == forceFile, wave = source == "radio", choice = choice)
+        if (!OpenAudio.temporary(id)) return store.files.resolve(uid, id, id == forceFile, preview = analysis, wave = source == "radio", choice = choice)
         if (uid != store.profile.value?.uid) throw MusicError("Аккаунт изменился")
         val file = OpenAudio.file(this, uid, id)
         if (!file.isFile) throw MusicError("Откройте файл заново")
@@ -864,7 +900,25 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         }
     }
 
+    private fun confirmFormat() {
+        if (player.playbackState != Player.STATE_READY) return
+        val id = player.currentMediaItem?.mediaId ?: return
+        for (group in player.currentTracks.groups) {
+            if (group.type != C.TRACK_TYPE_AUDIO) continue
+            for (i in 0 until group.length) {
+                if (!group.isTrackSelected(i)) continue
+                val format = group.getTrackFormat(i)
+                store.files.confirmPlayingFormat(id, format.sampleMimeType, format.sampleRate, format.channelCount,
+                    format.averageBitrate, format.initializationData, player.duration)
+                return
+            }
+        }
+    }
+
+    override fun onTracksChanged(tracks: androidx.media3.common.Tracks) = confirmFormat()
+
     override fun onPlaybackStateChanged(playbackState: Int) {
+        if (playbackState == Player.STATE_READY) confirmFormat()
         if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
             store.files.audioConflict.value = null
             if (playbackState == Player.STATE_ENDED) onePlay = null
@@ -1019,21 +1073,18 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         updateWidget()
         if (pureAudio) speed() else store.preferences.edit().putFloat("speed", parameters.speed).apply()
     }
-    private fun soundRenderers(enableHaptics: Boolean = true) = object : DefaultRenderersFactory(this) {
+    private fun soundRenderers(signals: DjBus) = object : DefaultRenderersFactory(this) {
         override fun buildAudioSink(context: Context, enableFloatOutput: Boolean, enableAudioTrackPlaybackParams: Boolean): AudioSink {
             var clockSink: AudioClockSink? = null
-            val processor = if (enableHaptics) {
-                SoundProcessor(
-                    inputTimestampUs = { clockSink?.lastInputPresentationUs ?: C.TIME_UNSET },
-                    lyricTimestampUs = { clockSink?.trackInputUs ?: C.TIME_UNSET },
-                    onHapticBeat = musicHaptics::onBeat,
-                    onHapticTexture = musicHaptics::onTexture,
-                    onHapticsFlush = musicHaptics::flush,
-                    tuning = { effects },
-                )
-            } else {
-                SoundProcessor { effects }
-            }
+            val processor = SoundProcessor(
+                inputTimestampUs = { clockSink?.lastInputPresentationUs ?: C.TIME_UNSET },
+                lyricTimestampUs = { clockSink?.trackInputUs ?: C.TIME_UNSET },
+                onHapticBeat = musicHaptics::onBeat,
+                onHapticTexture = musicHaptics::onTexture,
+                onHapticsFlush = musicHaptics::flush,
+                publish = { signals.foreground },
+                tuning = { effects },
+            )
             val baseSink = DefaultAudioSink.Builder(context)
                 .setEnableFloatOutput(false)
                 // Keep extra decoded PCM ready for the second decoder's startup.
@@ -1047,16 +1098,17 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 }
                 // Continuous changes on the muted deck used to flush Sonic with
                 // partial pitch periods. API 26+ can change rate on AudioTrack.
-                .setEnableAudioTrackPlaybackParams(!enableHaptics || enableAudioTrackPlaybackParams)
+                .setEnableAudioTrackPlaybackParams(true)
                 .setAudioProcessors(arrayOf(
-                    AudioProfileProcessor(store.audioProfiles, store.scope) { if (enableHaptics) activeTrackId else null },
+                    AudioProfileProcessor(store.audioProfiles, store.scope) { if (signals.foreground) activeTrackId else null },
                     processor,
-                    DjTransitionProcessor(djBus, incoming = enableHaptics) { clockSink?.trackInputUs ?: C.TIME_UNSET },
+                    DjTransitionProcessor(signals) { clockSink?.trackInputUs ?: C.TIME_UNSET },
                 ))
                 .build()
-            return AudioClockSink(baseSink, publishClock = enableHaptics).also {
+            return AudioClockSink(baseSink, publishClock = signals.foreground).also {
                 clockSink = it
-                if (enableHaptics) musicHaptics.attachClock(it)
+                signals.clock = it
+                if (signals.foreground) musicHaptics.attachClock(it)
             }
         }
     }

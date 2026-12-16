@@ -197,6 +197,13 @@ internal class Ynison(private val store: MusicStore) {
             store.preferences.edit().putString("ynisonDeviceId", it).apply()
         }
 
+    fun swapPlayer(previous: Player, next: Player) {
+        if (bound !== previous) return
+        bound = next
+        snapshotTimeline = null
+        snapshotTracks = emptyList()
+    }
+
     fun bind(player: Player?, account: String?) {
         if (bound === player && uid == account) return
         bound = player
@@ -486,7 +493,7 @@ internal class Ynison(private val store: MusicStore) {
         val same = local.songs.size == playback.songs.size && local.songs.zip(playback.songs).all { (a, b) -> a.id == b.id }
         val position = { playback.predicted(SystemClock.elapsedRealtime() - at) }
         if (same) {
-            if (!current()) throw CancellationException()
+            if (!current() || bound !== player) throw CancellationException()
             val start = (player.currentMediaItemIndex - local.index).coerceAtLeast(0)
             if (player.currentMediaItemIndex != start + playback.index || abs(player.currentPosition - position()) > 2_000L) {
                 player.seekTo(start + playback.index, position())
@@ -497,7 +504,7 @@ internal class Ynison(private val store: MusicStore) {
             val available = playback.songs.mapIndexedNotNull { index, song -> found[song.id]?.let { index to it } }
             val target = available.indexOfFirst { it.first == playback.index }
             if (target < 0) throw MusicError("Трек «${original.title}» недоступен")
-            if (!current()) throw CancellationException()
+            if (!current() || bound !== player) throw CancellationException()
             val kind = playback.entity.lowercase(java.util.Locale.ROOT)
             val source = PlayContext(kind, playback.item.takeIf(String::isNotBlank), "С другого устройства")
             player.setMediaItems(available.map { (_, track) -> QueueItems.make(track, source, account) }, target, position())

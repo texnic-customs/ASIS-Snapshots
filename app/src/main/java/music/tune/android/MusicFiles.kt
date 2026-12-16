@@ -99,7 +99,8 @@ internal class MusicFiles(private val store: MusicStore) {
     private val activeAssets = mutableSetOf<Pair<String, String>>()
     private val forcedReplace = ConcurrentHashMap.newKeySet<String>()
     private val streamCache = ConcurrentHashMap<String, Pair<Long, Stream>>()
-    private data class PlayingSource(val format: String?, val edition: AudioEdition?, val label: String?)
+    private data class PlayingSource(val format: String?, val edition: AudioEdition?, val label: String?,
+                                     val proof: StreamProof = StreamProof())
     private val formats = object : LinkedHashMap<Pair<String, String>, PlayingSource>() {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, String>, PlayingSource>?) = size > 32
     }
@@ -838,7 +839,27 @@ internal class MusicFiles(private val store: MusicStore) {
         return synchronized(formats) { formats[uid to id] }
     }
 
-    fun playingFormat(id: String) = playing(id)?.format
+    fun streamProof(uid: String, id: String) = synchronized(formats) { formats[uid to id]?.proof }
+    fun playingFormat(id: String) = playing(id)?.let { it.proof.confirmed?.label ?: it.format }
+    fun formatEvidence(id: String) = playing(id)?.let { source ->
+        source.proof.confirmed?.evidence ?: when {
+            source.format?.endsWith("по данным сервиса") == true -> "* Формат пока не подтверждён плеером"
+            source.format?.startsWith("FLAC · ") == true -> "Проверены заголовок и первый кадр FLAC"
+            else -> null
+        }
+    }
+
+    fun confirmPlayingFormat(id: String, mime: String?, rate: Int, channels: Int, bitrate: Int,
+                             init: List<ByteArray>, durationMs: Long) {
+        val source = playing(id) ?: return
+        val proof = source.proof
+        val header = proof.header ?: init.firstNotNullOfOrNull(::flacHeader)
+        val result = confirmStream(mime, rate, channels, bitrate, header, proof.totalBytes, durationMs) ?: return
+        // Retain the more precise frame-validated file metrics when available.
+        if (source.format?.startsWith("FLAC · ") == true && !source.format.endsWith("по данным сервиса") &&
+            result.label.startsWith("FLAC")) return
+        proof.confirmed = result
+    }
     fun playingSource(id: String) = playing(id)?.label
     fun playingReplacement(id: String) = when (playing(id)?.edition) {
         AudioEdition.ALTERNATE, AudioEdition.LOCAL -> true

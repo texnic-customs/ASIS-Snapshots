@@ -10,10 +10,12 @@ import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.roundToInt
 
-/** One bus per playback service. The auxiliary and main decoders have independent media clocks. */
+/** Each deck owns a DSP chain and a clock. Only the foreground deck publishes measurements. */
 internal class DjBus {
     @Volatile var window: FadeWindow? = null
-    @Volatile var incomingArmed = false
+    @Volatile var incoming = true
+    @Volatile var foreground = false
+    @Volatile var clock: AudioClockSink? = null
 }
 
 /** Half-beat echo and a fractional-delay slowdown on the outgoing deck only.
@@ -93,7 +95,6 @@ internal class DjSweep(private val rate: Int, channels: Int, private val incomin
 @OptIn(UnstableApi::class)
 internal class DjTransitionProcessor(
     private val bus: DjBus,
-    private val incoming: Boolean,
     private val clockUs: () -> Long,
 ) : BaseAudioProcessor() {
     private var filter: DjSweep? = null
@@ -119,9 +120,8 @@ internal class DjTransitionProcessor(
         if (!inputBuffer.hasRemaining()) return
         val output = replaceOutputBuffer(inputBuffer.remaining())
         val window = bus.window
-        // On a short song the current position may still overlap the next
-        // intro's time range while the outgoing copy is being prepared.
-        if (window == null || incoming && !bus.incomingArmed) {
+        val incoming = bus.incoming
+        if (window == null) {
             last = null
             tail = null
             output.put(inputBuffer).flip()

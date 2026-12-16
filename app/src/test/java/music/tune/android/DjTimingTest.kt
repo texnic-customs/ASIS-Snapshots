@@ -65,11 +65,22 @@ class DjTimingTest {
         assertEquals(1f,rate,.00001f)
     }
 
-    @Test fun neverSwitchToAnUnreadyOrMisalignedCopy() {
-        assertTrue(readyForHandoff(85_000,85_010,12_000,120_000))
-        assertFalse(readyForHandoff(85_000,85_075,10_000,120_000))
-        assertFalse(readyForHandoff(85_000,85_000,100,120_000))
-        assertFalse(readyForHandoff(119_920,119_920,80,120_000))
+    @Test fun insufficientRunwayLeavesTheOriginalPlaying() {
+        assertTrue(readyForMix(35_000,12_000,4_000,1f))
+        assertFalse(readyForMix(35_000,12_000,200,1f))
+        assertFalse(readyForMix(35_000,100,4_000,1f))
+        assertFalse(readyForMix(80,80,4_000,1f))
+        assertTrue(readyForMix(450,450,4_000,1f))
+        assertFalse(readyForMix(450,450,4_000,2f))
+    }
+
+    @Test fun noFadeUntilNewAudioMovesAndNoDipAtTheEnd() {
+        for (dj in listOf(false, true)) {
+            assertEquals(0f, mixProgress(0, 900, 500, 1f, 0f, true, dj), .0001f)
+            assertEquals(.3f, mixProgress(400, 200, 500, 1f, .3f, false, dj), .0001f)
+            assertEquals(1f, mixProgress(400, 0, 1500, 1f, .3f, true, dj), .0001f)
+            assertEquals(.8f, mixProgress(100, 800, 1500, 1f, .8f, true, dj), .0001f)
+        }
     }
 
     @Test fun stalledDecoderDoesNotDrainTheOtherFaderOnTheWallClock() {

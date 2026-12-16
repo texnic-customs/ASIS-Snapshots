@@ -842,7 +842,12 @@ internal fun trackTimestampUs(stamp: Long, offset: Long): Long =
     if (stamp == C.TIME_UNSET || offset == C.TIME_UNSET) C.TIME_UNSET else (stamp - offset).coerceAtLeast(0L)
 
 @OptIn(UnstableApi::class)
-internal class AudioClockSink(delegate: AudioSink, private val publishClock: Boolean = true) : ForwardingAudioSink(delegate) {
+internal class AudioClockSink(delegate: AudioSink, @Volatile private var publishClock: Boolean = true) : ForwardingAudioSink(delegate) {
+    fun setPublishing(value: Boolean) {
+        publishClock = value
+        if (value && !BuildConfig.IS_WATCH) output = WeakReference(this)
+    }
+
     companion object {
         @Volatile private var output: WeakReference<AudioClockSink>? = null
 

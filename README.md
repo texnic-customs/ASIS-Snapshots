@@ -2,11 +2,15 @@
   <a href="docs/asis.svg"><img src="docs/asis.png" width="116" alt="Знак ASIS"></a>
   <h1>ASIS</h1>
   <p><strong>Своя версия музыки. Одна очередь для любимых треков и личных записей.</strong></p>
-  <p>1.1.18 &nbsp;·&nbsp; Телефон 133 · Часы 133 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Galaxy Watch &nbsp;·&nbsp; Media3</p>
+  <p>1.1.19 &nbsp;·&nbsp; Телефон 134 · Часы 134 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Galaxy Watch &nbsp;·&nbsp; Media3</p>
   <p><a href="https://github.com/texnic-customs/ASIS">Канал обновлений</a> &nbsp;·&nbsp; <a href="https://github.com/texnic-customs/ASIS/blob/main/docs/guide.pdf">Руководство</a> &nbsp;·&nbsp; <a href="PRIVACY.md">Приватность</a> &nbsp;·&nbsp; <a href="LICENSE">GPLv3</a></p>
 </div>
 
-Сборка 133 включает два APK. Установите `ASIS-1.1.18.apk` на телефон и `ASIS-Watch-1.1.18.apk` на часы. Начиная с 1.1.9 часы могут получать опубликованные обновления с GitHub самостоятельно. [Установка, вход и проверка Galaxy Watch](watch/README.md).
+Сборка 134 включает два APK. Установите `ASIS-1.1.19.apk` на телефон и `ASIS-Watch-1.1.19.apk` на часы. Начиная с 1.1.9 часы могут получать опубликованные обновления с GitHub самостоятельно. [Установка, вход и проверка Galaxy Watch](watch/README.md).
+
+Перед плавным переходом ASIS подготавливает следующую песню. Текущая доигрывает на том же декодере. Если второй поток не успел загрузиться, плеер пропускает сведение. Изменение касается и «Умного DJ».
+
+В «Спектре и формате» появилась проверка потока. Метка FLAC в цвете темы означает, что плеер подтвердил формат. Серая метка FLAC\* означает, что пока известны только данные сервиса. Знак ≈ перед битрейтом обозначает оценку по размеру и длительности.
 
 В 1.1.18 на Android-магнитолах появились масштаб интерфейса, широкая шкала времени и переключение между текстом, фоном и обложкой. Полноэкранная студия и панель в плеере позволяют проверить пять положений сцены. Для слабой сети можно ограничить битрейт потока.
 
@@ -53,9 +57,9 @@
 
 ASIS объединяет «Мою волну» Яндекс Музыки, личные аудиофайлы и альтернативные версии треков. Это неофициальный Android-клиент на основе Tune. Он работает самостоятельно, без изменения официального приложения, отдельного патчера или домашнего сервера.
 
-[Android и Galaxy Watch, сборка 133](https://github.com/texnic-customs/ASIS-Snapshots/tree/v1.1.18)
+[Android и Galaxy Watch, сборка 134](https://github.com/texnic-customs/ASIS-Snapshots/tree/v1.1.19)
 
-Снимок соответствует [выпуску для Android и часов](https://github.com/texnic-customs/ASIS/releases/tag/v1.1.18). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
+Снимок соответствует [выпуску для Android и часов](https://github.com/texnic-customs/ASIS/releases/tag/v1.1.19). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
 
 <p align="center">
   <a href="https://github.com/texnic-customs/ASIS#screenshots"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/home.jpg" width="32%" alt="Моя волна на Samsung Galaxy S23 Ultra"></a>

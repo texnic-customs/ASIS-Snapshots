@@ -643,11 +643,12 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         if (details != null || cap != null) {
             val short = cap ?: (details.orEmpty().substringBefore(" · ").take(14) + if (details?.endsWith("по данным сервиса") == true) "*" else "")
             val color = if (short == "FLAC") Palette.accent else subdued
+            val explanation = store.files.formatEvidence(track.id).orEmpty()
             statusRow.addView(ui.line(short, 10, color, bold = true).apply {
                 gravity = Gravity.CENTER
                 setPadding(ui.dp(7),0,ui.dp(7),0)
                 background = ui.touch(ColorUtils.setAlphaComponent(color, 35), 10)
-                contentDescription = "Формат записи. ${details.orEmpty()} ${cap.orEmpty()}"
+                contentDescription = "Формат записи. ${details.orEmpty()} $explanation ${cap.orEmpty()}"
                 isFocusable = true
                 setOnClickListener { activity.showRecordingDetails(track) }
             }, LinearLayout.LayoutParams(-2, ui.dp(20)))

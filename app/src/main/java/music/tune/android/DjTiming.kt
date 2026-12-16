@@ -15,9 +15,22 @@ internal const val DJ_SCAN_SECONDS = 45L
 // Do not turn timestamp jitter around a half-beat into an abrupt tempo jump.
 internal fun slewDjRate(previous: Float, target: Float) = target.coerceIn(previous - .005f, previous + .005f)
 
-internal fun readyForHandoff(main: Long, shadow: Long, buffered: Long, end: Long) =
-    abs(main - shadow) <= 45L && end - main >= 350L &&
-        buffered >= minOf(2500L, (end - shadow - 100).coerceAtLeast(0))
+// Keep the current track intact if there is not enough runway for a mix.
+// Count only bytes decoded/buffered for the actual incoming item.
+internal fun readyForMix(remaining: Long, outgoingBuffer: Long, incomingBuffer: Long, speed: Float): Boolean =
+    remaining >= (300 * speed).toLong().coerceAtLeast(250) &&
+        outgoingBuffer >= minOf((2500 * speed).toLong(), remaining - 80) &&
+        incomingBuffer >= (2500 * speed).toLong()
+
+// Both faders use one phase. A late decoder cannot turn down the old track
+// before the new playhead moves, even for asymmetric intro/outro markers.
+internal fun mixProgress(played: Long, remaining: Long, intro: Long, rate: Float,
+                         previous: Float, playing: Boolean, dj: Boolean): Float {
+    if (!playing || played <= 0) return previous
+    val phase = djProgress(played, remaining.coerceAtLeast(0), rate, previous, true)
+    if (dj) return phase
+    return maxOf(phase, (played.toFloat() / intro.coerceAtLeast(1)).coerceAtMost(1f))
+}
 
 // A seek can land inside the original scan or mix. Give a cold pair a
 // bounded chance to produce a grid, reserving time for the muted renderer.
