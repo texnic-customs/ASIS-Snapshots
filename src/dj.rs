@@ -2,7 +2,85 @@
 //! original producer's sequence in an album and the curated mix in a DJ set.
 use crate::{api::Track, audio_profile::{self, AudioProfile}, crossfade::FadeWindow};
 use rodio::{ChannelCount, SampleRate, Source, source::SeekError};
-use std::{fs, sync::{Arc, atomic::{AtomicBool, Ordering}}, time::Duration};
+use std::{collections::HashMap, fs, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
+
+const OVERLAP: f32 = 15.0;
+const WINDOW: f32 = 20.0;
+
+#[derive(Clone, Copy)]
+struct Edge {
+    profile: Option<AudioProfile>,
+    padding: f32,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Edges {
+    head: Option<Edge>,
+    tail: Option<Edge>,
+}
+
+// Local, bounded session cache. No PCM or raw file paths are retained.
+static EDGES: LazyLock<Mutex<HashMap<String, Edges>>> = LazyLock::new(Default::default);
+
+fn edges(id: &str) -> Edges {
+    EDGES.lock().unwrap().get(id).copied().unwrap_or_default()
+}
+
+pub fn has_head(id: &str) -> bool { edges(id).head.is_some() }
+pub fn has_tail(id: &str) -> bool { edges(id).tail.is_some() }
+
+// Each independent decoder reads a bounded PCM window. Silence is measured
+// on all channels so even a side-only signal cannot be mistaken for padding.
+fn scan(source: &mut dyn Source, tail: bool) -> Option<Edge> {
+    let rate = source.sample_rate().get();
+    let channels = source.channels().get();
+    let per_sec = rate as usize * channels as usize;
+    let mut analyzer = audio_profile::StreamingAnalyzer::new(channels, rate);
+    let mut first = usize::MAX;
+    let mut last = 0;
+    let mut n = 0;
+    let mut active = 0;
+    let block = (per_sec / 20).max(1);
+    let mut power = 0.0;
+    let limit = per_sec * (WINDOW as usize + usize::from(tail));
+    while n < limit {
+        let Some(sample) = source.next() else { break };
+        if !sample.is_finite() { return None }
+        analyzer.push_sample(sample);
+        power += sample * sample;
+        n += 1;
+        if n % block == 0 {
+            if power > block as f32 * 0.000004 {
+                first = first.min(n - block);
+                last = n;
+                active += 1;
+            }
+            power = 0.;
+        }
+    }
+    if n < per_sec * 8 || (tail && n == limit) { return None }
+    let padding = if active == 0 { n as f32 / per_sec as f32 - 0.1 } else {
+        let quiet = if tail { n - last } else { first };
+        (quiet as f32 / per_sec as f32 - 0.1).max(0.)
+    };
+    Some(Edge { profile: analyzer.finalize(), padding })
+}
+
+pub fn analyze(id: &str, source: &mut dyn Source, duration: Duration, tail: bool) {
+    if id.is_empty() || duration.as_secs() < 30 { return }
+    if tail {
+        let end = source.total_duration().unwrap_or(duration);
+        if end.abs_diff(duration) > Duration::from_secs(2) { return }
+        if source.try_seek(end.saturating_sub(Duration::from_secs_f32(WINDOW))).is_err() { return }
+    }
+    let Some(edge) = scan(source, tail) else { return };
+    let mut cache = EDGES.lock().unwrap();
+    if cache.len() >= 512 && !cache.contains_key(id) {
+        if let Some(key) = cache.keys().next().cloned() { cache.remove(&key); }
+    }
+    let entry = cache.entry(id.to_owned()).or_default();
+    if tail { entry.tail = Some(edge) } else { entry.head = Some(edge) }
+}
 
 pub fn enabled() -> bool {
     fs::read(crate::api::data_dir().join("dj-v1")).is_ok_and(|s| s == b"on")
@@ -23,20 +101,18 @@ fn length(bpm: Option<f32>, next: Option<f32>, profiles: Option<(AudioProfile, A
     let mixed = profiles.map_or(0.0, |(a, b)| a.distance(&b));
     let vocals = profiles.is_some_and(|(a,b)| a.vocal.unwrap_or(0.) > 0.64 && b.vocal.unwrap_or(0.) > 0.64);
     let far = mixed > 0.35 || vocals;
-    let limit = limit.clamp(0.4, 6.0);
+    let limit = limit.clamp(0.4, OVERLAP);
     let Some(bpm) = bpm else {
-        return limit.min(if far { 0.75 } else if profiles.is_some() { 2.5 } else { 1.5 });
+        return limit.min(if far { 6.0 } else { OVERLAP });
     };
     let delta = next.map_or(0.12, |n| {
         [0.5, 1.0, 2.0].iter().map(|f| (n * f / bpm - 1.0).abs()).fold(1.0, f32::min)
     });
-    let count = if far || delta > 0.18 { 2 } else if delta < 0.055 && mixed < 0.20 { 8 } else { 4 };
     let beat = 60.0 / bpm;
-    for beats in [8, 4, 2, 1] {
-        let span = beat * beats as f32;
-        if beats <= count && span <= limit { return span.max(0.4); }
-    }
-    limit.min(0.6)
+    let cap = if far || delta > 0.18 { (limit * 0.75).min(7.5) } else { limit };
+    let beats = (cap / beat).floor() as u32;
+    let beats = if beats >= 4 { beats & !1 } else { beats };
+    if beats == 0 { cap } else { beats as f32 * beat }
 }
 
 // A local beta-binomial estimate of early skips. Three tempo-distance
@@ -58,14 +134,49 @@ fn bucket(bpm: f32, next: Option<f32>, vocals: bool) -> usize {
 }
 
 fn context(current: &Track, next: &Track) -> (Option<f32>, Option<f32>, Option<(AudioProfile, AudioProfile)>) {
-    let a = audio_profile::get(&current.id);
-    let b = audio_profile::get(&next.id);
+    let a = edges(&current.id).tail.and_then(|e| e.profile).or_else(|| audio_profile::get(&current.id));
+    let b = edges(&next.id).head.and_then(|e| e.profile).or_else(|| audio_profile::get(&next.id));
     (tempo(a, current.wave_params.map(|p| p.bpm)), tempo(b, next.wave_params.map(|p| p.bpm)), a.zip(b))
 }
 
 fn group(a: Option<f32>, b: Option<f32>, pair: Option<(AudioProfile, AudioProfile)>) -> Option<usize> {
     let vocal = pair.is_some_and(|(x, y)| x.vocal.unwrap_or(0.) > 0.64 && y.vocal.unwrap_or(0.) > 0.64);
     Some(bucket(a?, b, vocal))
+}
+
+// Keep preference ordering as the main signal. Only neighbouring suggestions
+// in a new personal batch may trade places, once, for a substantially better join.
+fn mismatch(prev: &Track, candidate: &Track) -> Option<f32> {
+    if candidate.remember || candidate.smart_preview || candidate.ugc || candidate.unavailable
+        || candidate.duration.as_secs() < 30 || prev.duration.as_secs() < 30 { return None }
+    let (a, b, pair) = context(prev, candidate);
+    let rhythm = a.zip(b).map(|(x, y)| {
+        let diff = [0.5, 1., 2.].into_iter().map(|factor| (y * factor / x - 1.).abs()).fold(1., f32::min);
+        (diff * 4.).min(1.)
+    });
+    let colour = pair.map(|(x, y)| {
+        let vocals = x.vocal.unwrap_or_default().min(y.vocal.unwrap_or_default());
+        (x.distance(&y) + (vocals - 0.60).max(0.)).min(1.)
+    }).or_else(|| prev.wave_params.zip(candidate.wave_params).map(|(x,y)| (x.energy - y.energy).abs().min(1.)));
+    match (rhythm, colour) {
+        (Some(t), Some(c)) => Some(0.55 * t + 0.45 * c),
+        (t, c) => t.or(c),
+    }
+}
+
+pub fn rank(batch: &mut [Track], previous: Option<&Track>) {
+    let mut at = usize::from(previous.is_none());
+    while at + 1 < batch.len() {
+        let Some(prev) = at.checked_sub(1).map(|i| &batch[i]).or(previous) else { break };
+        let second = &batch[at + 1];
+        let repeat = !prev.artists.is_empty() && prev.artists == second.artists;
+        if !repeat && mismatch(prev, &batch[at]).zip(mismatch(prev, second)).is_some_and(|(x, y)| x > y + 0.24) {
+            batch.swap(at, at + 1);
+            at += 2;
+        } else {
+            at += 1;
+        }
+    }
 }
 
 impl Learning {
@@ -145,15 +256,25 @@ pub fn plan(current: &Track, next: &Track, base: FadeWindow, album: bool, model:
         return FadeWindow { out: (end - 0.50, end), fade_in: (0.0, 0.0) };
     }
     let (current_bpm, next_bpm, profiles) = context(current, next);
-    let limit = (base.out.1 - base.out.0).min(base.fade_in.1 - base.fade_in.0);
-    let base_span = length(current_bpm, next_bpm, profiles, limit);
+    // Provider fades are often 0.4 s safety ramps. Use their end/start
+    // anchors but reserve a musical overlap independently of those ramps.
+    let tail = edges(&current.id).tail;
+    let head = edges(&next.id).head;
+    let end = tail.map_or(base.out.1, |e| current.duration.as_secs_f32() - e.padding);
+    let start = head.map_or(base.fade_in.0, |e| e.padding);
+    // Unknown or silent stretches must not turn into a long fade to silence.
+    // Skip only measured padding and keep the mix inside the analysed music.
+    let usable = |edge: Option<Edge>| edge.map_or(OVERLAP, |e| WINDOW - e.padding);
+    let limit = (end * 0.22).min((next.duration.as_secs_f32() - start) * 0.22)
+        .min(usable(tail)).min(usable(head)).clamp(2.5, OVERLAP);
+    let base_span = length(current_bpm, next_bpm, profiles, limit).max(2.5);
     let span = match (current_bpm, group(current_bpm, next_bpm, profiles)) {
         (Some(bpm), Some(class)) => model.adjust(class, bpm, base_span),
         _ => base_span,
-    };
+    }.max(2.0);
     FadeWindow {
-        out: (base.out.1 - span, base.out.1),
-        fade_in: (base.fade_in.0, base.fade_in.0 + span),
+        out: (end - span, end),
+        fade_in: (start, start + span),
     }
 }
 
@@ -261,13 +382,67 @@ mod tests {
     fn compatible_half_tempo_keeps_bars_but_overlapping_vocals_shorten_them() {
         let a = AudioProfile { energy: 0.5, bass: 0.7, brightness: 0.3, tempo: 120., pulse: 0.4, mood: audio_profile::Mood::Active, vocal: Some(0.8), timbre: None };
         assert_eq!(length(Some(120.), Some(60.), None, 4.), 4.);
-        assert_eq!(length(Some(120.), Some(60.), Some((a,a)), 4.), 1.);
-        assert_eq!(length(Some(120.), Some(78.), None, 4.), 1.);
+        assert_eq!(length(Some(120.), Some(60.), Some((a,a)), 4.), 3.);
+        assert_eq!(length(Some(120.), Some(78.), None, 4.), 3.);
+        assert_eq!(length(Some(120.), Some(60.), None, 8.), 8.);
+        assert_eq!(length(None, None, None, 8.), 8.);
+        assert_eq!(length(Some(120.), Some(120.), None, 15.), 15.);
+        assert_eq!(length(None, None, None, 15.), 15.);
         assert_eq!(length(Some(120.), Some(120.), None, 1.2), 1.);
         assert_eq!(tempo(Some(a), None), Some(120.));
         assert_eq!(tempo(Some(AudioProfile {pulse: 0.01, ..a}), Some(130.)), Some(130.));
         assert_eq!(tempo(None, Some(f32::NAN)), None);
     }
+    #[test]
+    fn short_provider_ramps_do_not_hide_a_dj_transition_but_albums_stay_dry() {
+        let track = Track { duration: Duration::from_secs(180), ..Track::default() };
+        let base = FadeWindow { out: (177.6, 178.), fade_in: (0.25, 0.65) };
+        let model = Learning::default();
+        let transition = plan(&track, &track, base, false, &model);
+        assert_eq!(transition.out.1 - transition.out.0, 15.);
+        assert_eq!(transition.out.1, 178.);
+        assert_eq!(transition.fade_in.0, 0.25);
+        assert!(((transition.out.1-transition.out.0)-(transition.fade_in.1-transition.fade_in.0)).abs() < 0.001);
+        assert_eq!(plan(&track, &track, base, true, &model).fade_in, (0.,0.));
+        let short = Track { duration: Duration::from_secs(31), ..Track::default() };
+        assert!(plan(&track, &short, base, false, &model).fade_in.1 < 8.);
+    }
+
+    #[test]
+    fn new_wave_batch_swaps_only_adjacent_recommendations_for_a_clear_improvement() {
+        let song = |id: &str, bpm| Track { id: id.into(), duration: Duration::from_secs(180),
+            wave_params: Some(crate::api::WaveTrackParams { bpm, energy: 0.7, hue: None }), ..Track::default() };
+        let initial = [song("dj-test-a", 120.), song("dj-test-b", 87.), song("dj-test-c", 121.)];
+        let mut batch = initial.clone();
+        rank(&mut batch, None);
+        assert_eq!([&batch[0], &batch[1], &batch[2]], [&initial[0], &initial[2], &initial[1]]);
+        let mut first = initial[1..].to_vec();
+        first[0].ugc = true;
+        rank(&mut first, Some(&initial[0]));
+        assert!(first[0].ugc);
+    }
+
+    #[test]
+    fn pcm_windows_measure_a_real_intro_and_a_different_outro_without_changing_the_playhead() {
+        let rate = 11_025;
+        let samples: Vec<_> = (0..rate * 60).map(|i| {
+            let t = i as f32 / rate as f32;
+            if !(2.0..57.0).contains(&t) { return 0.; }
+            let hz = if t < 30. { 58. } else { 3500. };
+            (std::f32::consts::TAU * hz * t).sin() * 0.65
+        }).collect();
+        let mut decoder = rodio::buffer::SamplesBuffer::new(ChannelCount::new(1).unwrap(), SampleRate::new(rate).unwrap(), samples);
+        let id = "dj-test-pcm-window";
+        analyze(id, &mut decoder, Duration::from_secs(60), false);
+        analyze(id, &mut decoder, Duration::from_secs(60), true);
+        let e = edges(id);
+        let (head, tail) = (e.head.unwrap(), e.tail.unwrap());
+        assert!((head.padding - 1.9).abs() < 0.1);
+        assert!((tail.padding - 2.9).abs() < 0.1);
+        assert!(head.profile.unwrap().bass > tail.profile.unwrap().bass);
+        assert!(tail.profile.unwrap().brightness > head.profile.unwrap().brightness);
+    }
+
     #[test]
     fn handoff_starts_on_a_full_stereo_frame_and_does_not_consume_first_note() {
         let source = || rodio::buffer::SamplesBuffer::new(ChannelCount::new(2).unwrap(), SampleRate::new(44100).unwrap(), vec![0.4, 0.5]);

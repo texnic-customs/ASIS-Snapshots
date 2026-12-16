@@ -408,8 +408,24 @@ const PLAYLIST_COVER: &str = "playlist:";
 fn visible_rows(offset: f32, height: f32, len: usize) -> Range<usize> {
     let first = (offset.max(0.0) / ROW) as usize;
     let last = ((offset.max(0.0) + height) / ROW).ceil() as usize;
-    let end = (last + ROW_MARGIN).min(len);
+    let end = last.saturating_add(ROW_MARGIN).min(len);
     first.saturating_sub(ROW_MARGIN).min(end)..end
+}
+
+/// При движении окна одного размера новые строки появляются с одного края.
+/// При скачке или расширении с обеих сторон проверяем всё новое окно.
+fn entered_rows(old: Range<usize>, new: Range<usize>) -> Range<usize> {
+    if new.start >= old.start {
+        new.start.max(old.end).min(new.end)..new.end
+    } else if new.end <= old.end {
+        new.start..new.end.min(old.start)
+    } else {
+        new
+    }
+}
+
+fn near_page_end(shown_end: usize, loaded: usize) -> bool {
+    shown_end.saturating_add(ROW_MARGIN) >= loaded
 }
 
 /// Случайный порядок: выбранный трек становится первым, остальные перемешиваются.
@@ -1327,6 +1343,8 @@ struct App {
     history_tracks: Vec<Track>,
     /// Дни и места, откуда слушали: строки `history_tracks` по порядку.
     history_blocks: Vec<api::HistoryBlock>,
+    /// Границы строк разной высоты обновляются при загрузке страницы истории.
+    history_lines: Vec<HistoryLine>,
     /// Ещё не загруженная часть истории.
     history_rest: Vec<api::HistoryPart>,
     history_paging: bool,
@@ -1439,6 +1457,7 @@ struct App {
     dj: bool,
     dj_learning: dj::Learning,
     dj_prepared: Option<String>,
+    dj_scanned: Option<u64>,
     /// Выравнивать громкость треков по R128.
     normalize: bool,
     /// Облегчённая версия: плеер на весь экран без живого фона.
@@ -2314,6 +2333,7 @@ impl App {
             uc_pick: None,
             history_tracks: Vec::new(),
             history_blocks: Vec::new(),
+            history_lines: Vec::new(),
             history_rest: Vec::new(),
             history_paging: false,
             history_loading: false,
@@ -2487,6 +2507,7 @@ impl App {
             dj: dj::enabled(),
             dj_learning: dj::Learning::load(),
             dj_prepared: None,
+            dj_scanned: None,
             normalize: saved.normalize,
             lite: saved.lite,
             vibe_time: 0.0,
@@ -2897,6 +2918,7 @@ impl App {
             p.set_strict(self.playback_quality() == Quality::OnlyFlac);
             p.set_pitch(!self.studio.pure && self.speed_control && self.pitch);
             if self.studio.pure {
+                p.cancel_transition();
                 p.set_reverb(0.);
                 p.set_eight_d(Default::default());
                 return;
@@ -2948,9 +2970,8 @@ impl App {
             Section::Wave => 0..0,
             Section::Collection => 0..self.liked.len().min(8),
             Section::History => {
-                let rows = self.history_rows();
-                let (shown, _, _) = self.history_window(&rows);
-                let mut tracks = rows[shown].iter().filter_map(|(row, _)| match row {
+                let (shown, _, _) = self.history_window();
+                let mut tracks = self.history_lines[shown].iter().filter_map(|line| match &line.row {
                     HistoryRow::Track(index) => Some(*index),
                     _ => None,
                 });
@@ -2986,37 +3007,8 @@ impl App {
         self.fetch_cover_jobs(jobs, "100x100")
     }
 
-    /// Строки истории по порядку и их высота: день, откуда слушали, треки.
-    fn history_rows(&self) -> Vec<(HistoryRow, f32)> {
-        let mut rows = Vec::new();
-        for (at, block) in self.history_blocks.iter().enumerate() {
-            if at == 0 || self.history_blocks[at - 1].date != block.date {
-                rows.push((HistoryRow::Day(at), HISTORY_DAY));
-            }
-            rows.push((HistoryRow::Head(at), HISTORY_HEAD));
-            rows.extend(block.tracks.clone().map(|index| (HistoryRow::Track(index), ROW)));
-        }
-        rows
-    }
-
-    /// Какие строки истории строятся сейчас, с запасом, и сколько места до них и после.
-    fn history_window(&self, rows: &[(HistoryRow, f32)]) -> (Range<usize>, f32, f32) {
-        let margin = ROW_MARGIN as f32 * ROW;
-        let (from, to) = (self.list_offset - margin, self.list_offset + WINDOW.lock().unwrap().1 + margin);
-        let (mut top, mut y, mut first, mut last) = (0.0, 0.0, rows.len(), 0);
-        for (index, (_, height)) in rows.iter().enumerate() {
-            if y + height > from && y < to {
-                if first == rows.len() {
-                    first = index;
-                    top = y;
-                }
-                last = index + 1;
-            }
-            y += height;
-        }
-        let first = first.min(last);
-        let shown: f32 = rows[first..last].iter().map(|(_, height)| height).sum();
-        (first..last, top, (y - top - shown).max(0.0))
+    fn history_window(&self) -> (Range<usize>, f32, f32) {
+        history_range(&self.history_lines, self.list_offset, WINDOW.lock().unwrap().1)
     }
 
     /// Сколько карточек помещается в строку главной.
@@ -3053,10 +3045,14 @@ impl App {
         Task::batch([self.fetch_cover_jobs(cards.collect(), "200x200"), self.fetch_cover_jobs(tracks.collect(), "100x100")])
     }
 
-    fn visible_covers(&self) -> Task<Message> {
-        let range = self.visible();
+    fn list_covers(&self, range: Range<usize>) -> Task<Message> {
+        if range.is_empty() { return Task::none() }
         let jobs = self.list(self.section).iter().skip(range.start).take(range.len()).filter_map(|t| Some((t.id.clone(), t.cover.clone()?))).collect();
-        let list = self.fetch_cover_jobs(jobs, "100x100");
+        self.fetch_cover_jobs(jobs, "100x100")
+    }
+
+    fn visible_covers(&self) -> Task<Message> {
+        let list = self.list_covers(self.visible());
         let similar = if self.section == Section::Playlists { self.similar.iter().filter_map(|item| Some((home_item_key(item), home_item_cover(item)?))).collect() } else { Vec::new() };
         let similar = self.fetch_cover_jobs(similar, "200x200");
         let block = match (&self.block, self.section) {
@@ -3133,6 +3129,7 @@ impl App {
         self.results.clear();
         self.history_tracks.clear();
         self.history_blocks.clear();
+        self.history_lines.clear();
         self.disliked_list.clear();
         self.liked_lists.clear();
         self.playlist_likes.clear();
@@ -3601,8 +3598,9 @@ impl App {
             return Task::none();
         }
         let (tx, rx) = mpsc::unbounded();
+        let workers = COVER_WORKERS.min(jobs.len());
         let jobs = Arc::new(Mutex::new(jobs));
-        for _ in 0..COVER_WORKERS {
+        for _ in 0..workers {
             let uid = self.uid.clone();
             let (tx, jobs) = (tx.clone(), jobs.clone());
             std::thread::spawn(move || loop {
@@ -3673,7 +3671,7 @@ impl App {
         let wheel = self.wheel.iter().flat_map(|(_, items)| items);
         cards.extend(wheel.flat_map(|item| [format!("{WHEEL_COVER}{}", item.id), format!("{WHEEL_BLUR}{}", item.id)]));
         self.covers.retain(|id, _| id == AVATAR_COVER || id.starts_with(PLAYLIST_COVER) || id.starts_with(PIN_COVER_PREFIX) || cards.contains(id) || keep.contains(id));
-        self.requested.borrow_mut().retain(|id| self.covers.contains_key(id));
+        // Запросы в пути остаются помеченными до ответа, иначе очистка запускает их повторно.
     }
 
     /// Волне важно знать, что с треком стало. Ошибка здесь музыке не мешает.
@@ -4547,7 +4545,7 @@ impl App {
         self.sound = None;
         // Переход: играющий трек затихает сам, новый нарастает поверх него.
         let (generation, start_pos) = match plan {
-            Some(plan) => (player.crossfade(plan.out, plan.fade_in), Duration::from_secs_f32(plan.fade_in.0)),
+            Some(plan) => (player.crossfade(plan.out, plan.fade_in, adaptive), Duration::from_secs_f32(plan.fade_in.0)),
             None => (player.stop(), resume.unwrap_or(Duration::ZERO)),
         };
         player.set_speed(self.speed_for(&track));
@@ -4638,7 +4636,8 @@ impl App {
             mix,
         )?;
         if !self.dj || mix { return Some(base); }
-        let album = !self.wave_queue && !self.shuffle && current.album.is_some() && current.album == next.album;
+        let album = !self.wave_queue && !self.shuffle && current.album.as_ref().is_some_and(|id| !id.is_empty())
+            && current.album == next.album;
         Some(dj::plan(current, next, base, album, &self.dj_learning))
     }
 
@@ -4689,13 +4688,33 @@ impl App {
         if !self.active || self.starting || (self.repeat == Repeat::One && !self.wave_queue) {
             return;
         }
+        // Начало следующего трека читаем из предзагрузки. К концу текущего
+        // обращаемся независимым декодером, когда все байты уже на диске.
+        let scan = self.dj && !self.studio.pure && !(self.wave_queue && is_mix(&self.wave_base));
+        if scan && self.dj_scanned != Some(self.play_id) {
+            if let Some(recording) = player.recording().filter(|r| r.complete()) {
+                self.dj_scanned = Some(self.play_id);
+                if let Some(track) = self.current_track().filter(|t| !t.remember && !t.smart_preview && t.duration.as_secs() >= 30) {
+                    let (id, duration) = (track.id.clone(), track.duration);
+                    if !dj::has_tail(&id) || !dj::has_head(&id) {
+                        std::thread::spawn(move || {
+                            if let Ok(mut source) = recording.open() {
+                                if !dj::has_head(&id) { dj::analyze(&id, &mut *source, duration, false); }
+                                if recording.current() && !dj::has_tail(&id) { dj::analyze(&id, &mut *source, duration, true); }
+                            }
+                        });
+                    }
+                }
+            }
+        }
         let Some(next) = self.next_index().and_then(|i| self.queue.get(i)) else { return };
         if next.smart_preview { return; }
         let (id, quality) = (next.id.clone(), self.playback_quality());
         let key = preload_key(&id, quality);
         let local = personal_song::is_local(&id) || self.download_ids.contains(&id);
-        let analyze = self.dj && !self.studio.pure && !next.remember
-            && self.dj_prepared.as_ref() != Some(&key) && audio_profile::get(&id).is_none();
+        let duration = next.duration;
+        let analyze = scan && !next.remember && duration.as_secs() >= 30
+            && self.dj_prepared.as_ref() != Some(&key) && !dj::has_head(&id);
         if analyze && (local || self.preloaded.as_ref() == Some(&key)) {
             let uid = self.uid.clone();
             let saved = self.downloads.iter().find(|s| s.track.id == id).map(|s| (s.path(), s.codec.clone()));
@@ -4704,7 +4723,7 @@ impl App {
                 let file = if personal_song::is_local(&id) {
                     uid.and_then(|uid| personal_song::playback(&uid, &id)).map(|(p, c, _)| (p,c))
                 } else { saved };
-                player.profile_next(&id, &key, file);
+                player.profile_next(&id, &key, duration, file);
             });
             return;
         }
@@ -4717,7 +4736,7 @@ impl App {
         if analyze { self.dj_prepared = Some(key.clone()); }
         std::thread::spawn(move || {
             if let Ok(info) = api::file_info(&id, quality.code(), &token) {
-                if player.preload(&key, &info).is_ok() && analyze { player.profile_next(&id, &key, None); }
+                if player.preload(&key, &info).is_ok() && analyze { player.profile_next(&id, &key, duration, None); }
             }
         });
     }
@@ -5517,7 +5536,46 @@ impl App {
         }
     }
 
+    /// Общая проверка и для прокрутки, и для ответа с очередной страницей.
+    /// Второй случай нужен при перетаскивании ползунка далеко за загруженные лайки.
+    fn load_more_visible(&mut self, shown_end: usize) -> Task<Message> {
+        match self.section {
+            Section::Likes if !self.filtering() && near_page_end(shown_end, self.liked.len())
+                && !matches!(self.retry, Some(Message::LikesMore)) => self.likes_more(),
+            Section::History if !self.filtering() && near_page_end(shown_end, self.history_tracks.len()) => self.history_more(),
+            _ => Task::none(),
+        }
+    }
+
+    fn scroll_update(&mut self, offset: f32) -> Task<Message> {
+        if !offset.is_finite() || self.list_offset == offset { return Task::none() }
+        let previous = self.visible();
+        // Запоминаем точную позицию даже внутри строки для возврата по кнопке «Назад».
+        self.list_offset = offset;
+        let shown = self.visible();
+        if previous == shown { return Task::none() }
+        let more = self.load_more_visible(shown.end);
+        let entered = entered_rows(previous, shown);
+        if entered.is_empty() || !caption::visible() { return more }
+        Task::batch([more, self.list_covers(entered)])
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
+        // Прокрутка не меняет воспроизведение. Ожидающее восстановление позиции
+        // оставляем общему пути, где после загрузки страницы выполняется scroll_to.
+        if self.scroll_wait.is_none() {
+            if let Message::Scrolled(offset) = message {
+                return self.scroll_update(offset);
+            }
+            // По ответу с миниатюрой достаточно обновить кэш и запустить её проявление.
+            // Большая обложка меняет также цвет подсветки клавиатуры.
+            if matches!(&message, Message::CoverFailed(_))
+                || matches!(&message, Message::Cover(id, _) if !id.starts_with(WAVE_BIG)) {
+                let task = self.handle(message);
+                if self.covers.len() > COVERS_LIMIT { self.prune_covers() }
+                return task;
+            }
+        }
         // Локальные часы подсветки не запускают сетевые задачи обычного Tick.
         if matches!(message, Message::LyricsPulse) {
             self.lyrics_follow();
@@ -5636,7 +5694,7 @@ impl App {
                 }
             }
             self.last_frame = Some(now).filter(|_| self.animating());
-            return Task::batch([queue, edge, self.visible_covers(), clip]);
+            return Task::batch([queue, edge, clip]);
         }
         let place = self.list_place();
         let offset = self.list_offset;
@@ -5729,14 +5787,9 @@ impl App {
         self.sync_overlays();
         let lyrics = self.lyrics_sync();
         self.lyrics_follow();
-        // Лайки и история догружаются, когда до конца загруженного остаётся немного.
-        let more = if self.section == Section::Likes && !self.filtering() && self.visible().end + ROW_MARGIN >= self.liked.len() && !matches!(self.retry, Some(Message::LikesMore)) {
-            self.likes_more()
-        } else if self.section == Section::History && !self.filtering() && self.visible().end + ROW_MARGIN >= self.history_tracks.len() {
-            self.history_more()
-        } else {
-            Task::none()
-        };
+        let more = if matches!(self.section, Section::Likes | Section::History) {
+            self.load_more_visible(self.visible().end)
+        } else { Task::none() };
         if self.covers.len() > COVERS_LIMIT {
             self.prune_covers();
         }
@@ -7909,6 +7962,7 @@ impl App {
                         self.queue = wave.tracks;
                         if self.wave_base == [api::MY_WAVE] {
                             smart_wave::sort(&mut self.queue,&self.liked_set,None);
+                            if self.dj && !self.studio.pure { dj::rank(&mut self.queue, None); }
                             taste::mark_played(&self.wave_base, self.queue.iter().filter(|t| t.ugc));
                         }
                         self.wave_queue = true;
@@ -7958,6 +8012,9 @@ impl App {
                         let extra = self.restored_pick(&fresh).or_else(|| self.own_wave_pick(&fresh));
                         let personal = self.wave_base == [api::MY_WAVE];
                         if personal {smart_wave::sort(&mut fresh,&self.liked_set,self.queue.last());}
+                        if personal && self.dj && !self.studio.pure {
+                            dj::rank(&mut fresh, extra.as_ref().or_else(|| self.queue.last()));
+                        }
                         taste::mark_played(&self.wave_base, extra.iter().chain(fresh.iter().filter(|t| personal && t.ugc)));
                         if let Some(track) = extra {
                             fresh.insert(0, track);
@@ -8445,6 +8502,7 @@ impl App {
                     Ok(history) => {
                         self.history_tracks = history.tracks;
                         self.history_blocks = history.blocks;
+                        self.history_lines = history_index(&self.history_blocks);
                         self.history_rest = history.rest;
                         if let Some(Preview::HistoryAt(y)) = self.preview {
                             self.preview = None;
@@ -8541,6 +8599,7 @@ impl App {
                                 _ => self.history_blocks.push(api::HistoryBlock { tracks, ..block }),
                             }
                         }
+                        self.history_lines = history_index(&self.history_blocks);
                         self.history_rest = more.rest;
                         return self.visible_covers();
                     }
@@ -8851,6 +8910,9 @@ impl App {
                 if self.studio.pure { return Task::none(); }
                 if !dj::save(!self.dj) { return self.notify_quick("Не удалось сохранить режим DJ".into()); }
                 self.dj = !self.dj;
+                if !self.dj {
+                    if let Some(player) = &self.player { player.cancel_transition(); }
+                }
                 self.dj_prepared = None;
                 self.preload_next();
             }
@@ -9620,6 +9682,7 @@ impl App {
                 self.cover_failed.borrow_mut().insert(id, Instant::now());
             }
             Message::Cover(id, handle) => {
+                self.requested.borrow_mut().remove(&id);
                 self.cover_failed.borrow_mut().remove(&id);
                 // Крупная обложка заменяет уже видную мелкую, ей проявляться не нужно.
                 if let Some(track) = id.strip_prefix(WAVE_BIG) {
@@ -10680,7 +10743,7 @@ impl App {
     fn view_wave_tune(&self) -> Element<'_, Message> {
         let alpha = self.dialog_fade.shown();
         let mut body = column![text("Настроить волну").size(20).font(ui::font_medium()).color(ui::c().text.scale_alpha(alpha))].spacing(16);
-        body=body.push(button(row![text("Умный подбор · эксперимент").width(Length::Fill),view_switch(Some(smart_wave::enabled()))].align_y(Alignment::Center))
+        body=body.push(button(row![text("Умная волна · эксперимент").width(Length::Fill),view_switch(Some(smart_wave::enabled()))].align_y(Alignment::Center))
             .padding(8).style(ui::row).on_press(Message::SmartWave(false)));
         for (group, (title, options)) in settings::WAVE_GROUPS.iter().enumerate() {
             let chips = options.iter().enumerate().fold(row![].spacing(8), |chips, (choice, (name, _))| {
@@ -11086,8 +11149,8 @@ impl App {
         let passed = (passed + elapsed / QUEUE_SCROLL).min(1.0);
         self.queue_scroll = (passed < 1.0).then_some((from, passed));
         let y = from * (1.0 - smooth_step(passed));
-        self.list_offset = y;
-        operation::scroll_to(Id::new(LIST), scrollable::AbsoluteOffset { x: 0.0, y })
+        let covers = self.scroll_update(y);
+        Task::batch([covers, operation::scroll_to(Id::new(LIST), scrollable::AbsoluteOffset { x: 0.0, y })])
     }
 
     /// Откуда играет очередь. Название ведёт обратно к источнику.
@@ -12108,11 +12171,10 @@ impl App {
             let center = if self.history_loading { skeleton_list() } else { placeholder("Пока пусто", Some("Тут найдётся всё, что вы слушали в последнее время")) };
             return column![title, self.area(center)].spacing(16).height(Length::Fill).into();
         }
-        let rows = self.history_rows();
-        let (shown, top, bottom) = self.history_window(&rows);
+        let (shown, top, bottom) = self.history_window();
         let today = local_today();
         let mut list = column![Space::new().height(top)].padding(Padding::ZERO.right(SCROLLBAR));
-        for (row, height) in &rows[shown] {
+        for HistoryLine { row, height, .. } in &self.history_lines[shown] {
             list = list.push(match row {
                 HistoryRow::Day(at) => {
                     let day = text(history_day(&self.history_blocks[*at].date, today)).size(24).font(ui::font_headline()).color(ui::c().text).wrapping(Wrapping::None);
@@ -12221,7 +12283,7 @@ impl App {
                     .spacing(12),
                     column![toggle("Включить lite-версию", "Визуальные эффекты и анимации будут загружаться в облегчённом формате", Some(self.lite), Some(Message::LiteToggle))].spacing(12),
                     self.bridge_settings(),
-                    column![toggle("Умный подбор · эксперимент", "Только для Моей волны. На этом ПК учитываются реакции, время дня, близкие артисты, жанры и звучание.", Some(smart_wave::enabled()), self.uid.is_some().then_some(Message::SmartWave(false))),
+                    column![toggle("Умная волна · эксперимент", "Только для Моей волны. На этом ПК учитываются реакции, время дня, близкие артисты, жанры и звучание.", Some(smart_wave::enabled()), self.uid.is_some().then_some(Message::SmartWave(false))),
                         link("Сбросить обучение эксперимента",Message::SmartWave(true))].spacing(8),
                     group("Боковая панель", vec![
                         toggle("Книги и подкасты", "Пункт «Книги и подкасты» в боковой панели: аудиокниги, подкасты и выпуски", Some(self.books_tab), Some(Message::BooksToggle)),
@@ -12292,7 +12354,7 @@ impl App {
                 };
                 let mut lyrics = column![
                     title("Текст песен"),
-                    toggle("Синхронный текст из LRCLIB и NetEase", "Если у Яндекса нет текста с метками времени, ASIS ищет его по названию и исполнителю", Some(sources.enabled), set(|s| s.enabled = !s.enabled)),
+                    toggle("Автопоиск текста", "Если у Яндекса нет синхронных строк, LRCLIB получает название и имена исполнителей. NetEase можно включить отдельно.", Some(sources.enabled), set(|s| s.enabled = !s.enabled)),
                 ]
                 .spacing(8);
                 if sources.enabled {
@@ -12422,8 +12484,11 @@ impl App {
                     group("Воспроизведение", vec![
                         toggle("Умный DJ",
                             if self.studio.pure { "Для переходов выключите Pure Audio." }
-                            else { "Подбирает длину сведения по темпу, тембру и вокалу. Учитывает ранние пропуски и дослушивания на этом ПК. В альбоме играет без наложения." },
+                            else { "Сравнивает концовку и вступление. До 15 секунд плавно убирает бас уходящей песни (HPF) и раскрывает верх новой (LPF). Внутри альбома треки идут без наложения." },
                             Some(self.dj && !self.studio.pure), (!self.studio.pure).then_some(Message::DjToggle)),
+                        toggle("Умная волна · эксперимент",
+                            "Только для Моей волны. На этом ПК учитываются реакции, время дня, близкие артисты, жанры и звучание.",
+                            Some(smart_wave::enabled()), self.uid.is_some().then_some(Message::SmartWave(false))),
                         toggle("Плавные переходы между треками",
                             if self.studio.pure { "В режиме Pure Audio переходы отключены." }
                             else if self.dj { "Сейчас переходами управляет умный DJ." }
@@ -14546,6 +14611,39 @@ enum HistoryRow {
     Track(usize),
 }
 
+struct HistoryLine {
+    row: HistoryRow,
+    height: f32,
+    bottom: f32,
+}
+
+fn history_index(blocks: &[api::HistoryBlock]) -> Vec<HistoryLine> {
+    let mut rows = Vec::new();
+    let mut bottom = 0.0;
+    let mut push = |row, height| {
+        bottom += height;
+        rows.push(HistoryLine { row, height, bottom });
+    };
+    for (at, block) in blocks.iter().enumerate() {
+        if at == 0 || blocks[at - 1].date != block.date {
+            push(HistoryRow::Day(at), HISTORY_DAY);
+        }
+        push(HistoryRow::Head(at), HISTORY_HEAD);
+        for index in block.tracks.clone() {
+            push(HistoryRow::Track(index), ROW);
+        }
+    }
+    rows
+}
+
+fn history_range(rows: &[HistoryLine], offset: f32, height: f32) -> (Range<usize>, f32, f32) {
+    let margin = ROW_MARGIN as f32 * ROW;
+    let first = rows.partition_point(|line| line.bottom <= offset - margin);
+    let end = rows.partition_point(|line| line.bottom - line.height < offset + height + margin);
+    let boundary = |n: usize| if n == 0 { 0.0 } else { rows[n - 1].bottom };
+    (first..end, boundary(first), boundary(rows.len()) - boundary(end))
+}
+
 /// Сегодняшняя дата на компьютере: год, месяц, день.
 fn local_today() -> (i32, u32, u32) {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
@@ -15452,6 +15550,38 @@ mod lyrics_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scroll_requests_only_rows_entering_the_view_and_keeps_likes_placeholders() {
+        use super::{entered_rows, near_page_end, visible_rows, ROW, ROW_MARGIN};
+        assert!(entered_rows(10..30, 10..30).is_empty());
+        assert!(entered_rows(10..30, 11..30).is_empty());
+        assert_eq!(entered_rows(10..30, 12..32), 30..32);
+        assert_eq!(entered_rows(10..30, 8..28), 8..10);
+        assert_eq!(entered_rows(10..30, 70..90), 70..90);
+        assert_eq!(entered_rows(70..90, 0..15), 0..15);
+        let jumped = visible_rows(800.0 * ROW, 600.0, 1000);
+        assert!(near_page_end(jumped.end, 200));
+        assert!(near_page_end(200 - ROW_MARGIN, 200));
+        assert!(!near_page_end(199 - ROW_MARGIN, 200));
+        assert_eq!(jumped.start, 800 - ROW_MARGIN);
+    }
+
+    #[test]
+    fn history_binary_search_preserves_headers_and_virtual_height() {
+        use super::{api, history_index, history_range, HISTORY_DAY, HISTORY_HEAD, ROW, ROW_MARGIN};
+        let block = |date: &str, tracks| api::HistoryBlock { date: date.into(), from: api::HistoryFrom::Other, tracks };
+        let rows = history_index(&[block("a", 0..40), block("a", 40..56), block("b", 56..95)]);
+        let total = 2.0 * HISTORY_DAY + 3.0 * HISTORY_HEAD + 95.0 * ROW;
+        let margin = ROW * ROW_MARGIN as f32;
+        for offset in [0.0, margin + HISTORY_DAY, 2200.5, 3350.0, total - 600.0, total + margin] {
+            let (shown, top, bottom) = history_range(&rows, offset, 600.0);
+            let reference = rows.iter().enumerate().filter(|(_, line)| line.bottom > offset - margin
+                && line.bottom - line.height < offset + 600.0 + margin).map(|(i, _)| i);
+            assert!(shown.clone().eq(reference));
+            assert_eq!(top + bottom + rows[shown].iter().map(|line| line.height).sum::<f32>(), total);
+        }
+    }
+
     #[test]
     fn player_toggle_follows_physical_w_and_ignores_repeat_and_modifiers() {
         use super::{Message, hotkey};

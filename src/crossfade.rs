@@ -2,7 +2,7 @@
 //! от `inStart` до `inStop`, старый затихает от `outStart` до `outStop` и там кончается.
 
 use std::f32::consts::FRAC_PI_2;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -100,19 +100,41 @@ pub fn anchor_out(out: (f32, f32), live_position: f32) -> (f32, f32) {
     (start, stop)
 }
 
+pub fn late_in(window: (f32, f32), out: (f32, f32), now: f32, audible: bool) -> Option<(f32, f32)> {
+    if !audible { return None; }
+    let (start, stop) = anchor_out(out, now);
+    Some((window.0, window.1.min(window.0 + stop - start)))
+}
+
 /// Затухание играющего трека. Пока его не включили, трек играет до конца как обычно.
+#[derive(Default)]
+struct Envelope {
+    window: AtomicU64,
+    sweep: AtomicBool,
+    cancel_in: AtomicBool,
+}
+
 #[derive(Clone, Default)]
-pub struct FadeOut(Arc<AtomicU64>);
+pub struct FadeOut(Arc<Envelope>);
 
 impl FadeOut {
     /// Начало и конец затухания в секундах от начала трека.
     pub fn arm(&self, start: f32, stop: f32) {
+        self.arm_mix(start, stop, false);
+    }
+
+    pub fn arm_mix(&self, start: f32, stop: f32, sweep: bool) {
+        self.0.sweep.store(sweep, Ordering::Relaxed);
         // Старший бит отмечает, что затухание включено: точки всегда неотрицательные.
-        self.0.store(1 << 63 | (start.max(0.0).to_bits() as u64) << 32 | stop.max(0.0).to_bits() as u64, Ordering::Release);
+        self.0.window.store(1 << 63 | (start.max(0.0).to_bits() as u64) << 32 | stop.max(0.0).to_bits() as u64, Ordering::Release);
+    }
+
+    pub fn cancel_in(&self) {
+        self.0.cancel_in.store(true, Ordering::Release);
     }
 
     fn get(&self) -> Option<(f32, f32)> {
-        let bits = self.0.load(Ordering::Acquire);
+        let bits = self.0.window.load(Ordering::Acquire);
         (bits != 0).then(|| (f32::from_bits((bits >> 32) as u32 & 0x7fff_ffff), f32::from_bits(bits as u32)))
     }
 }
@@ -134,6 +156,39 @@ pub fn gain(position: f32, fade_in: Option<(f32, f32)>, fade_out: Option<(f32, f
     rise * fall
 }
 
+// Incoming highs gradually open while the outgoing bass is handed to
+// the new deck. Keep one state per channel, and no allocations on playback.
+#[derive(Default)]
+struct Sweep {
+    low: [f32; 8],
+    alpha: f32,
+    wet: f32,
+    incoming: bool,
+}
+
+impl Sweep {
+    fn update(&mut self, incoming: bool, t: f32, rate: u32) -> f32 {
+        self.incoming = incoming;
+        let (hz, wet) = if incoming {
+            (360. * 40.0_f32.powf(t), ((1. - t) * 3.).clamp(0., 1.))
+        } else {
+            (30. * 36.0_f32.powf(t), (t * 4.).clamp(0., 1.))
+        };
+        self.wet = wet * wet * (3. - 2. * wet);
+        self.alpha = 1. - (-std::f32::consts::TAU * hz / rate as f32).exp();
+        // Complementary gains. Both tracks are audible through more of
+        // the overlap than with the regular squared fade.
+        let (rise, fall) = (t * FRAC_PI_2).sin_cos();
+        (if incoming { rise } else { fall }) / (rise + fall)
+    }
+
+    fn apply(&mut self, channel: u16, sample: f32) -> f32 {
+        let Some(low) = self.low.get_mut(channel as usize) else { return sample; };
+        *low += self.alpha * (sample - *low);
+        if self.incoming { sample + (*low - sample) * self.wet } else { sample - *low * self.wet }
+    }
+}
+
 pub struct Faded<S: Source> {
     source: S,
     fade_in: Option<(f32, f32)>,
@@ -143,11 +198,19 @@ pub struct Faded<S: Source> {
     offset: f32,
     channel: u16,
     gain: f32,
+    incoming_dj: bool,
+    sweep: Sweep,
 }
 
 impl<S: Source> Faded<S> {
     pub fn new(source: S, fade_in: Option<(f32, f32)>, fade_out: FadeOut) -> Self {
-        Self { source, fade_in, fade_out, frames: 0, offset: 0.0, channel: 0, gain: 1.0 }
+        Self { source, fade_in, fade_out, frames: 0, offset: 0.0, channel: 0, gain: 1.0,
+            incoming_dj: false, sweep: Sweep::default() }
+    }
+
+    pub fn with_dj(mut self, enabled: bool) -> Self {
+        self.incoming_dj = enabled;
+        self
     }
 
     fn place(&self) -> f32 {
@@ -166,9 +229,20 @@ impl<S: Source> Iterator for Faded<S> {
             if fade_out.is_some_and(|(_, stop)| position >= stop) {
                 return None;
             }
-            self.gain = gain(position, self.fade_in, fade_out);
+            if self.fade_in.is_some_and(|(_, end)| position >= end || self.fade_out.0.cancel_in.load(Ordering::Acquire)) {
+                self.fade_in = None;
+                self.sweep = Sweep::default();
+            }
+            if let Some(window) = fade_out.filter(|_| self.fade_out.0.sweep.load(Ordering::Relaxed)) {
+                self.gain = self.sweep.update(false, part(position, window), self.source.sample_rate().get());
+            } else if let Some(window) = self.fade_in.filter(|_| self.incoming_dj) {
+                self.gain = self.sweep.update(true, part(position, window), self.source.sample_rate().get());
+            } else {
+                self.gain = gain(position, self.fade_in, fade_out);
+            }
         }
-        let sample = self.source.next()?;
+        let mut sample = self.source.next()?;
+        if self.sweep.wet > 0. { sample = self.sweep.apply(self.channel, sample); }
         self.channel += 1;
         if self.channel >= self.source.channels().get() {
             self.channel = 0;
@@ -200,6 +274,7 @@ impl<S: Source> Source for Faded<S> {
         self.offset = position.as_secs_f32();
         self.frames = 0;
         self.channel = 0;
+        self.sweep = Sweep::default();
         Ok(())
     }
 }
@@ -207,6 +282,75 @@ impl<S: Source> Source for Faded<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dj_hands_over_the_bass_and_opens_incoming_treble() {
+        let response = |incoming: bool, t: f32, hz: f32| {
+            let mut s = Sweep::default();
+            s.update(incoming, t, 48_000);
+            let mut power = 0.;
+            for frame in 0..9600 {
+                let x = (std::f32::consts::TAU * hz * frame as f32 / 48000.).sin();
+                let y = s.apply(0, x);
+                assert_eq!(s.apply(1, 0.), 0.);
+                if frame >= 4800 { power += y * y; }
+            }
+            (power / 4800.0_f32).sqrt()
+        };
+        assert!(response(false, 0.75, 50.) < response(false, 0.75, 4000.) * 0.25);
+        assert!(response(true, 0.25, 8000.) < response(true, 0.25, 100.) * 0.25);
+        assert!((response(true, 1., 8000.) - 0.5_f32.sqrt()).abs() < 0.001);
+        let mut a = Sweep::default();
+        let mut b = Sweep::default();
+        for i in 0..=100 {
+            let t = i as f32 / 100.;
+            assert!(close(a.update(true, t, 44100) + b.update(false, t, 44100), 1.));
+        }
+    }
+
+    #[test]
+    fn dj_retimes_late_decoding_and_can_cancel_a_running_fade() {
+        assert_eq!(late_in((1., 6.), (115.,120.), 117.5, true), Some((1., 3.5)));
+        assert_eq!(late_in((1., 6.), (115.,120.), 120., false), None);
+        let control = FadeOut::default();
+        let data = vec![0.4, -0.5, 0.25, -0.75];
+        let pcm = rodio::buffer::SamplesBuffer::new(ChannelCount::new(2).unwrap(), SampleRate::new(44100).unwrap(), data);
+        let mut next = Faded::new(pcm, Some((0.,4.)), control.clone()).with_dj(true);
+        assert_eq!(next.next(), Some(0.));
+        assert_eq!(next.next(), Some(0.));
+        control.cancel_in();
+        assert_eq!(next.collect::<Vec<_>>(), vec![0.25, -0.75]);
+    }
+
+    #[test]
+    fn two_decks_actually_overlap_in_the_rodio_mixer_and_the_next_track_returns_to_dry() {
+        use crate::dj::{End, Joined};
+        let channels = ChannelCount::new(2).unwrap();
+        let rate = SampleRate::new(16000).unwrap();
+        let signal = |channel: usize, hz: f32| {
+            let mut data = vec![0.; 3 * 16_000 * 2];
+            for frame in 0_usize..(16_000 * 3) {
+                data[frame * 2 + channel] = (std::f32::consts::TAU * hz * frame as f32 / 16000.).sin() * 0.6;
+            }
+            rodio::buffer::SamplesBuffer::new(channels, rate, data)
+        };
+        let (mixer, mut mix) = rodio::mixer::mixer(channels, rate);
+        let fall = FadeOut::default();
+        fall.arm_mix(0., 2., true);
+        let old = Faded::new(signal(0_usize, 3000.), None, fall);
+        let new = Faded::new(signal(1_usize, 100.), Some((0., 2.)), FadeOut::default()).with_dj(true);
+        mixer.add(Joined::new(old, None, End::default()));
+        mixer.add(Joined::new(new, None, End::default()));
+        let samples: Vec<_> = mix.by_ref().take(3*16_000*2).collect();
+        assert_eq!(samples.len(), 3*16_000*2);
+        let mean = |start: usize, channel: usize| {
+            samples[(2*start)..(2*start+3200)].chunks_exact(2).map(|p| p[channel].abs()).sum::<f32>() / 1600.
+        };
+        assert!(mean(0, 0) > 0.30 && mean(0, 1) < 0.025);
+        assert!(mean(15200, 0) > 0.14 && mean(15200, 1) > 0.14);
+        assert_eq!(mean(36000, 0), 0.);
+        assert!(mean(36000, 1) > 0.35);
+    }
 
     #[test]
     fn gain_follows_points() {

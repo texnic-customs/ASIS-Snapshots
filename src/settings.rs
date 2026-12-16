@@ -530,13 +530,16 @@ fn parse(v: &Value) -> Settings {
         lyrics: {
             let base = crate::lyrics::Sources::default();
             let l = &v["lyrics"];
-            crate::lyrics::Sources {
+            // Older clients saved the complete factory preset even if the
+            // settings pane was never opened. Only migrate that exact preset.
+            let legacy = json!({"enabled":false,"always":false,"lrclib":true,"netease":true,"neteaseFirst":false});
+            if *l == legacy { base } else { crate::lyrics::Sources {
                 enabled: l["enabled"].as_bool().unwrap_or(base.enabled),
                 always: l["always"].as_bool().unwrap_or(base.always),
                 lrclib: l["lrclib"].as_bool().unwrap_or(base.lrclib),
                 netease: l["netease"].as_bool().unwrap_or(base.netease),
                 netease_first: l["neteaseFirst"].as_bool().unwrap_or(base.netease_first),
-            }
+            } }
         },
         lyrics_size: v["lyricsSize"].as_u64().map(|x| x as u8).filter(|x| LYRICS_SIZES.contains(x)).unwrap_or(26),
         volume_step: v["volumeStep"].as_u64().map(|step| step as u8).filter(|step| (1..=VOLUME_STEP_MAX).contains(step)).unwrap_or(5),
@@ -648,7 +651,7 @@ fn as_json(settings: Settings) -> Value {
     let eq = settings.eq;
     let equalizer = json!({ "enabled": eq.enabled, "preset": eq.preset, "preamp": eq.preamp, "gains": eq.gains });
     let l = settings.lyrics;
-    let lyrics = json!({ "enabled": l.enabled, "always": l.always, "lrclib": l.lrclib, "netease": l.netease, "neteaseFirst": l.netease_first });
+    let lyrics = json!({ "defaultsVersion": 2, "enabled": l.enabled, "always": l.always, "lrclib": l.lrclib, "netease": l.netease, "neteaseFirst": l.netease_first });
     let w = settings.window;
     let window = json!({ "autostart": w.autostart, "startMinimized": w.start_minimized, "closeToTray": w.close_to_tray, "trackInTitle": w.track_title, "trackInTaskbar": w.track_taskbar, "yandexLinks": w.yandex_links, "render": w.render.code() });
     let s8 = settings.eight_d;
@@ -695,6 +698,18 @@ mod tests {
         let json = as_json(s);
         assert_eq!(json["trackMenuCounts"][Action::Next as usize], 1);
         assert_eq!(parse(&json).menu_usage, s.menu_usage);
+    }
+
+    #[test]
+    fn lyric_preset_migration_is_one_time_and_does_not_opt_in_to_netease() {
+        let mut config = json!({"lyrics":{"enabled":false,"always":false,"lrclib":true,"netease":true,"neteaseFirst":false}});
+        let mut settings = parse(&config);
+        assert!(settings.lyrics.enabled && settings.lyrics.lrclib && !settings.lyrics.netease);
+        config["lyrics"]["lrclib"] = json!(false);
+        assert!(!parse(&config).lyrics.enabled);
+        settings.lyrics.enabled = false;
+        settings.lyrics.netease = true;
+        assert_eq!(parse(&as_json(settings)).lyrics, settings.lyrics);
     }
 
     #[test]

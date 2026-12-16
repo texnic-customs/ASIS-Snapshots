@@ -313,7 +313,7 @@ pub struct Player {
     /// Затухание играющего трека и нарастание следующего.
     fade_out: Arc<Mutex<Option<FadeOut>>>,
     pending_fade_out: Arc<Mutex<Option<(u64, FadeOut, Option<Clock>, (f32, f32))>>>,
-    fade_in: Arc<Mutex<Option<(f32, f32)>>>,
+    fade_in: Arc<Mutex<Option<((f32, f32), bool)>>>,
     /// Загрузка и файл трека, который затихает после перехода.
     fading: Arc<Mutex<Option<(Option<Arc<Progress>>, Option<PathBuf>)>>>,
     current: Arc<Mutex<Option<Arc<Progress>>>>,
@@ -411,12 +411,14 @@ impl Bands {
     }
 }
 
-/// 16-полосный анализатор спектра на БПФ (512 отсчётов с окном Ханна) без аллокаций в аудиопотоке.
+/// 16 полос, окно Ханна из 1024 отсчётов с шагом 512, один БПФ на оба канала.
 struct Spectrum {
     channels: u16,
     channel: u16,
     frame: f32,
+    side: f32,
     samples: [f32; FFT_SIZE],
+    sides: [f32; FFT_SIZE],
     pos: usize,
     window: [f32; FFT_SIZE],
     re: [f32; FFT_SIZE],
@@ -454,7 +456,9 @@ impl Spectrum {
             channels: channels.get().max(1),
             channel: 0,
             frame: 0.0,
+            side: 0.0,
             samples: [0.0; FFT_SIZE],
+            sides: [0.0; FFT_SIZE],
             pos: 0,
             window,
             re: [0.0; FFT_SIZE],
@@ -467,6 +471,7 @@ impl Spectrum {
 
     fn push(&mut self, sample: f32) {
         self.frame += sample;
+        if self.channels == 2 { self.side += if self.channel == 0 { sample } else { -sample }; }
         self.channel += 1;
         if self.channel < self.channels {
             return;
@@ -476,12 +481,15 @@ impl Spectrum {
         self.channel = 0;
 
         self.samples[self.pos] = mono;
+        self.sides[self.pos] = self.side * 0.5;
+        self.side = 0.;
         self.pos += 1;
         if self.pos < FFT_SIZE {
             return;
         }
         self.compute();
         self.samples.copy_within(FFT_HOP..FFT_SIZE, 0);
+        self.sides.copy_within(FFT_HOP..FFT_SIZE, 0);
         self.pos = FFT_SIZE - FFT_HOP;
     }
 
@@ -493,6 +501,7 @@ impl Spectrum {
         self.pos = 0;
         self.channel = 0;
         self.frame = 0.0;
+        self.side = 0.;
         self.smoothed.fill(0.0);
         for band in self.out.iter() {
             band.store(0, Ordering::Relaxed);
@@ -502,7 +511,7 @@ impl Spectrum {
     fn compute(&mut self) {
         for i in 0..FFT_SIZE {
             self.re[i] = self.samples[i] * self.window[i];
-            self.im[i] = 0.0;
+            self.im[i] = self.sides[i] * self.window[i];
         }
         fft_in_place(&mut self.re, &mut self.im);
 
@@ -511,14 +520,15 @@ impl Spectrum {
         for (band, &(start, end)) in self.band_ranges.iter().enumerate() {
             let mut sum_sq = 0.0f32;
             for bin in start..=end {
-                let r = self.re[bin];
-                let im = self.im[bin];
-                let mag = (r * r + im * im).sqrt() / norm;
-                sum_sq += mag * mag;
+                // Mid in the real component, side in the imaginary one.
+                // Averaging mirror-bin powers cancels the cross term, so a
+                // wide or antiphase stereo signal no longer looks silent.
+                let power = |i: usize| self.re[i] * self.re[i] + self.im[i] * self.im[i];
+                sum_sq += (power(bin) + power(FFT_SIZE - bin)) * 0.5;
             }
             // Суммарная энергия полосы по Парсевалю (без деления на число бинов, чтобы не давить верха).
             let tilt = 1.0 + (band as f32 / (SPECTRUM_BANDS - 1) as f32) * 0.8;
-            let energy = sum_sq.sqrt() * tilt;
+            let energy = sum_sq.sqrt() / norm * tilt;
             self.smoothed[band] += SMOOTH * (energy - self.smoothed[band]);
             self.out[band].store(self.smoothed[band].to_bits(), Ordering::Relaxed);
         }
@@ -940,7 +950,7 @@ impl Player {
 
     /// Начинает переход: играющий трек затихает между `out` и там кончается, следующий
     /// запуск нарастает между `fade_in` на другом выводе. Вернёт номер нового запуска.
-    pub fn crossfade(&self, out: (f32, f32), fade_in: (f32, f32)) -> u64 {
+    pub fn crossfade(&self, out: (f32, f32), fade_in: (f32, f32), dj: bool) -> u64 {
         self.clear_fading();
         let old_fade = self.fade_out.lock().unwrap().take();
         let old_clock = self.clock.lock().unwrap().clone();
@@ -950,7 +960,7 @@ impl Player {
         *self.fading.lock().unwrap() = Some((progress, Some(file)));
         self.active.fetch_xor(1, Ordering::AcqRel);
         self.output().clear();
-        *self.fade_in.lock().unwrap() = Some(fade_in);
+        *self.fade_in.lock().unwrap() = Some((fade_in, dj && fade_in.1 > fade_in.0));
         self.hold.store(false, Ordering::Release);
         let new_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         *self.pending_fade_out.lock().unwrap() = old_fade.map(|fade| (new_gen, fade, old_clock, out));
@@ -998,10 +1008,8 @@ impl Player {
 
     // Reuse the preloaded bytes, including streamed and personal files. No
     // second network request, no reading or decoding on the UI thread.
-    pub fn profile_next(&self, id: &str, key: &str, local: Option<(PathBuf, String)>) {
-        static ANALYZE: Mutex<()> = Mutex::new(());
-        let Ok(_guard) = ANALYZE.try_lock() else { return };
-        if crate::audio_profile::get(id).is_some() { return; }
+    pub fn profile_next(&self, id: &str, key: &str, duration: Duration, local: Option<(PathBuf, String)>) {
+        if crate::dj::has_head(id) { return; }
         let (path, codec, len, progress) = if let Some((path, codec)) = local {
             let Ok(meta) = path.metadata() else { return };
             let progress = Arc::new(Progress::default());
@@ -1013,8 +1021,13 @@ impl Player {
             let Some(song) = slot.as_ref().filter(|s| s.key == key) else { return };
             (song.path.clone(), song.codec.clone(), song.len, song.progress.clone())
         };
-        if let Ok(profile) = analyze_local_file(&path, progress.clone(), len, &codec) {
-            if !progress.cancelled.load(Ordering::Acquire) { crate::audio_profile::put(id, profile); }
+        if let Ok(mut source) = open_analysis(&path, progress.clone(), len, &codec) {
+            crate::dj::analyze(id, &mut *source, duration, false);
+        }
+        if !progress.cancelled.load(Ordering::Acquire) && crate::audio_profile::get(id).is_none() {
+            if let Ok(profile) = analyze_local_file(&path, progress.clone(), len, &codec) {
+                if !progress.cancelled.load(Ordering::Acquire) { crate::audio_profile::put(id, profile); }
+            }
         }
     }
 
@@ -1080,7 +1093,24 @@ impl Player {
             });
         }
         *self.checked.lock().unwrap() = verified.map(|s|(generation,s.label));
-        let fade_in = self.fade_in.lock().unwrap().take();
+        let incoming = self.fade_in.lock().unwrap().take();
+        let dj = incoming.is_some_and(|(_, dj)| dj);
+        let mut fade_in = incoming.map(|(window, _)| window);
+        let pending_out = {
+            let mut slot = self.pending_fade_out.lock().unwrap();
+            if slot.as_ref().is_some_and(|(gen, _, _, _)| *gen == generation) { slot.take() } else { None }
+        };
+        // Decoder startup and a stalled download can shorten a transition.
+        // The two envelopes must still end together. If the old deck has
+        // already run dry, let the new one start immediately at full level.
+        if dj {
+            let other = &self.outputs[1 - self.active.load(Ordering::Acquire)];
+            fade_in = fade_in.and_then(|window| {
+                let (_, _, clock, out) = pending_out.as_ref()?;
+                let now = clock.as_ref().map_or(out.0, |c| c.get().as_secs_f32());
+                crate::crossfade::late_in(window, *out, now, !other.empty())
+            });
+        }
         let fade_out = FadeOut::default();
         *self.fade_out.lock().unwrap() = Some(fade_out.clone());
         let deck = self.active.load(Ordering::Acquire);
@@ -1099,7 +1129,8 @@ impl Player {
             Some(id) => Box::new(ProfileTap::new(decoder, id.to_string())),
             None => decoder,
         };
-        let stretched = Stretched::new(Faded::new(Equalized::new(tapped, self.eq.clone()), fade_in, fade_out), self.speed.clone(), clock);
+        let faded = Faded::new(Equalized::new(tapped, self.eq.clone()), fade_in, fade_out.clone()).with_dj(dj);
+        let stretched = Stretched::new(faded, self.speed.clone(), clock);
         let spatial = crate::spatial::Spatial::new(stretched, self.eight_d.clone());
         let album_join = fade_in == Some((0.0, 0.0));
         let end = crate::dj::End::default();
@@ -1107,17 +1138,15 @@ impl Player {
         let rendered = crate::sq::Pan::new(crate::reverb::Reverb::new(spatial, self.reverb.clone()), self.pan.clone());
         output.append(crate::dj::Joined::new(rendered, previous, end));
         // Если переход начинается не с нуля, новый трек сразу встаёт на свою точку.
-        if let Some((start, _)) = fade_in.filter(|(start, _)| *start >= 0.08) {
-            let _ = output.try_seek(Duration::from_secs_f32(start));
-        }
-        let pending_out = {
-            let mut slot = self.pending_fade_out.lock().unwrap();
-            if slot.as_ref().is_some_and(|(gen, _, _, _)| *gen == generation) { slot.take() } else { None }
-        };
+        let seek_failed = fade_in.is_some_and(|(start, _)| start >= 0.08 &&
+            output.try_seek(Duration::from_secs_f32(start)).is_err());
+        if dj && seek_failed { fade_out.cancel_in(); }
         if let Some((_, old_fade, old_clock, out)) = pending_out.filter(|_| !album_join) {
             let live = old_clock.as_ref().map_or(out.0, |c| c.get().as_secs_f32());
-            let anchored = crate::crossfade::anchor_out(out, live);
-            old_fade.arm(anchored.0, anchored.1);
+            let anchored = if dj && seek_failed { (live, live + 0.4) }
+                else { crate::crossfade::anchor_out(out, live) };
+            if dj { old_fade.arm_mix(anchored.0, anchored.1, true); }
+            else { old_fade.arm(anchored.0, anchored.1); }
         }
         if self.hold.swap(false, Ordering::AcqRel) {
             output.pause();
@@ -1224,8 +1253,16 @@ impl Player {
         self.output().volume()
     }
 
+    pub fn cancel_transition(&self) {
+        self.fade_in.lock().unwrap().take();
+        self.pending_fade_out.lock().unwrap().take();
+        if let Some(control) = self.fade_out.lock().unwrap().as_ref() { control.cancel_in(); }
+        if self.fading() { self.clear_fading(); }
+    }
+
     /// Ждёт, пока докачается нужное место, поэтому зовётся в фоне.
     pub fn seek(&self, position: Duration) -> Result<(), String> {
+        self.cancel_transition();
         self.output().try_seek(position).map_err(|e| format!("Не удалось перемотать: {e}"))
     }
 }
@@ -1382,6 +1419,24 @@ Content-Length: 1000
         assert!(bands[peak_band] > 0.3, "expected strong peak, got {}", bands[peak_band]);
         assert!(bands[0] < 0.05, "expected low band near zero, got {}", bands[0]);
         assert!(bands[SPECTRUM_BANDS - 1] < 0.05, "expected high band near zero, got {}", bands[SPECTRUM_BANDS - 1]);
+    }
+
+    #[test]
+    fn stereo_spectrum_preserves_energy_for_opposite_polarity() {
+        let render = |polarity: f32| {
+            let out: Arc<[AtomicU32; SPECTRUM_BANDS]> = Arc::default();
+            let mut analyzer = Spectrum::new(ChannelCount::new(2).unwrap(), SampleRate::new(48_000).unwrap(), out.clone());
+            for i in 0..FFT_SIZE * 3 {
+                let sample = (std::f32::consts::TAU * 750.0 * i as f32 / 48_000.0).sin();
+                analyzer.push(sample);
+                analyzer.push(sample * polarity);
+            }
+            out.iter().map(|b| f32::from_bits(b.load(Ordering::Relaxed))).fold(0., f32::max)
+        };
+        let center = render(1.);
+        assert!(center > 0.3);
+        assert!((render(-1.) - center).abs() < 0.0001);
+        assert!((render(0.) / center - 0.5_f32.sqrt()).abs() < 0.001);
     }
 
     #[test]

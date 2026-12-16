@@ -206,9 +206,9 @@ fn news_between(since: &str, current: &str) -> Vec<(String, Vec<String>)> {
     changes().into_iter().filter(|(version, items)| !items.is_empty() && newer(version, since) && !newer(version, current)).collect()
 }
 
-/// Изменения запущенной версии: для кнопки «Что нового» в настройках.
+/// История выпусков ASIS для Windows, начиная с первого порта.
 pub fn news_current() -> Vec<(String, Vec<String>)> {
-    changes().into_iter().filter(|(version, _)| version == VERSION).collect()
+    news_between("1.1.4", VERSION)
 }
 
 #[cfg(test)]
@@ -250,6 +250,11 @@ mod tests {
 
     #[test]
     fn changes_are_listed() {
+        let releases = news_current();
+        assert_eq!(releases.first().unwrap().0, VERSION);
+        assert!(releases.windows(2).all(|pair| newer(&pair[0].0, &pair[1].0)));
+        assert!(releases.iter().any(|(version,_)| version=="1.1.5"));
+        assert!(releases.iter().all(|(_,items)|items.iter().all(|item| !item.trim().is_empty())));
         assert!(changes().iter().any(|(version, items)| version == VERSION && !items.is_empty()), "в CHANGES.md нет пунктов для {VERSION}");
     }
 

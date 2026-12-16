@@ -10,6 +10,14 @@
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rerun-if-changed=CHANGES.md");
+    let history = include_str!("CHANGES.md");
+    let latest = history.split("## ").nth(1).expect("В CHANGES.md нет выпусков");
+    let mut changes = latest.lines();
+    assert_eq!(changes.next().map(str::trim), Some(env!("CARGO_PKG_VERSION")),
+        "Добавьте новую версию в начало CHANGES.md");
+    assert!(changes.any(|line| line.starts_with("- ") && !line[2..].trim().is_empty()),
+        "В CHANGES.md нужна сводка для раздела «Что нового»");
     for face in ["text", "strong", "display", "lyrics"] {
         face_for_iced(face);
     }

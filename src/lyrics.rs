@@ -28,8 +28,8 @@ pub struct Sources {
 
 impl Default for Sources {
     fn default() -> Self {
-        // The two providers are preselected only after the user enables external search.
-        Self { enabled: false, always: false, lrclib: true, netease: true, netease_first: false }
+        // Only query LRCLIB for missing timecodes. NetEase remains optional.
+        Self { enabled: true, always: false, lrclib: true, netease: false, netease_first: false }
     }
 }
 
@@ -716,7 +716,7 @@ mod tests {
         assert_eq!(catalogue_id("123:765"), Some("123"));
         assert_eq!(catalogue_id("local:song"), None);
         let mut calls = Vec::new();
-        let first = lookup(Sources::default(), |service| {
+        let first = lookup(Sources { enabled: false, ..Default::default() }, |service| {
             calls.push(service);
             Err("timeout".into())
         });
@@ -797,11 +797,12 @@ mod tests {
     }
 
     #[test]
-    fn external_lyrics_require_opt_in() {
+    fn missing_yandex_timing_uses_only_lrclib_by_default() {
         let sources = Sources::default();
-        assert!(!sources.enabled);
-        assert!(!sources.always);
-        assert!(find(&Track::default(), sources, "").unwrap().is_none());
+        assert!(sources.enabled && sources.lrclib && !sources.netease && !sources.always);
+        let mut calls = Vec::new();
+        let _ = lookup(sources, |service| { calls.push(service); Ok(None) }).unwrap();
+        assert_eq!(calls, [Provider::Yandex, Provider::Lrc]);
     }
 
     #[test]
