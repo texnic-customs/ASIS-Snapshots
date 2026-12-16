@@ -1744,7 +1744,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun searchBar(): View = ui.row().apply {
         setPadding(ui.dp(16), ui.dp(6), ui.dp(16), ui.dp(6))
         val field = EditText(this@MainActivity).apply {
-            hint = searchHint()
+            hint = searchHint(this)
+            addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+                if (right - left != oldRight - oldLeft) {
+                    val fitted = searchHint(this)
+                    if (hint?.toString() != fitted) hint = fitted
+                }
+            }
             setText(searchDraft)
             setSingleLine()
             setTextColor(ui.palette.text)
@@ -1813,7 +1819,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
         syncActions()
     }
 
-    private fun searchHint() = if (FILTERS[searchFilter].second == "lyrics") "Строка из песни" else "Трек, альбом, исполнитель"
+    private fun searchHint(field: EditText): String {
+        val lyrics = FILTERS[searchFilter].second == "lyrics"
+        val full = if (lyrics) "Строка из песни" else "Трек, альбом, исполнитель"
+        val available = field.width - field.compoundPaddingLeft - field.compoundPaddingRight - ui.dp(3)
+        if (field.width == 0 || field.paint.measureText(full) <= available) return full
+        val short = if (lyrics) "По тексту" else "Трек, артист"
+        return if (field.paint.measureText(short) <= available) short else "Поиск"
+    }
 
     private fun submitSearch(value: String) {
         searchDraft = value
@@ -2044,7 +2057,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (index == searchFilter) return
         saveSearchPosition()
         searchFilter = index
-        searchField?.hint = searchHint()
+        searchField?.let { it.hint = searchHint(it) }
         loadSearch()
         updateSuggestions(searchText)
     }
@@ -5268,8 +5281,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 val next = if (selected) prefs.examples.filterNot { it.id == track.id } else listOf(track) + prefs.examples
                 if (next.size > WAVE_HINTS) toast("Уже выбрано $WAVE_HINTS треков. Измените их в настройках волны")
                 else {
-                    store.saveWavePrefs(prefs.copy(examples = next))
-                    toast(if (selected) "Трек убран из калибровки" else "Волна учтёт этот трек при следующем подборе")
+                    store.saveWavePrefs(prefs.withExamples(next))
+                    toast(when {
+                        selected -> "Трек убран из калибровки"
+                        prefs.enabled -> "Волна учтёт этот трек при следующем подборе"
+                        else -> "Трек сохранён. Включите «Подбор на телефоне» в настройках волны"
+                    })
                 }
             }
         }
@@ -5713,10 +5730,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 normalization(prefs)
                 settingsPicker("При прослушивании", store.streamQuality, qualities) { store.streamQuality = it; settings(loadAi = false, force = true) }
                 settingsPicker("При скачивании", store.downloadQuality, qualities) { store.downloadQuality = it; settings(loadAi = false, force = true) }
-                settingsPicker("Формат волны", store.waveFormatMode, waveFormatModes) {
-                    store.waveFormatMode = it
-                    settings(loadAi = false, force = true)
-                }
                 line("Мои FLAC", icon = Symbol.NOTE, chevron = true) { showDownloadAudit() }
             })
             add(directory.section("Устройства", Symbol.OUTPUT, "Яндекс Музыка, часы и ПК",
@@ -5725,9 +5738,52 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 line("Часы Galaxy Watch", icon = Symbol.CLOCK, chevron = true, keywords = "wearplay wear os самсунг установка") { showWatchLink() }
                 line("Обмен с ПК", icon = Symbol.OUTPUT, chevron = true, keywords = "windows синхронизация компьютер wifi") { libraryExchange() }
             })
-            add(directory.section("Моя волна", Symbol.WAVE, "Калибровка и подбор",
-                "В калибровке можно включить умный подбор, скрыть песни с меткой ИИ и выбрать ориентиры. Настройка «Меньше ИИ» меняет рекомендации аккаунта Яндекса. Личные файлы появляются в онлайн-волне не чаще раза в неделю каждый.") {
-                line("Калибровка Моей волны", chevron = true, keywords = "умная волна обучение подбор фильтр пропускать ии-треки ориентиры меньше повторов рекомендации жанры артисты") { waveSettings(true) }
+            val tuning = store.wavePrefs()
+            add(directory.section("Моя волна", Symbol.WAVE, "Подбор, формат и калибровка",
+                "Подбор на телефоне учитывает выбранные песни. При обучении дослушивания повышают шансы похожих треков, а ранний пропуск скрывает песню из новых подборок на 48 часов. Умная волна сравнивает темп, энергию, тембр, язык и год. Фильтр ИИ действует по известным меткам. «Меньше ИИ» меняет рекомендации аккаунта Яндекса. В режиме Pure Audio волна играет только FLAC.",
+                keywords = "жанры артисты рекомендации") {
+                fun updateTuning(change: (WavePreferences) -> WavePreferences) {
+                    if (store.profile.value?.uid != account.uid) return
+                    store.saveWavePrefs(change(store.wavePrefs()))
+                    if (route.screen == Screen.SETTINGS) settings(loadAi = false, force = true)
+                }
+                line("Калибровка", "${tuning.examples.size} / $WAVE_HINTS", icon = Symbol.NOTE,
+                    chevron = true, keywords = "выбрать песни треки ориентиры отрывки") { waveCalibration() }
+                toggle("Подбор на телефоне", tuning.enabled,
+                    if (tuning.enabled) "" else "Включите, чтобы учитывать выбранные песни и настраивать подбор",
+                    keywords = "локальная настройка рекомендаций умная волна обучение свежие релизы повторы".takeUnless { tuning.enabled }.orEmpty()) { value ->
+                    updateTuning { it.copy(enabled = value) }
+                }
+                if (tuning.enabled) {
+                    toggle("Учитывать, как я слушаю", tuning.learn, keywords = "обучение пропуски дослушивания") { value ->
+                        updateTuning { it.copy(learn = value) }
+                    }
+                    toggle("Умная волна · эксперимент", tuning.smart, keywords = "подбор по звучанию темп жанры") { value ->
+                        updateTuning { it.withSmart(value) }
+                    }
+                    toggle("Больше свежих релизов", tuning.freshReleases, keywords = "новинки") { value ->
+                        updateTuning { it.copy(freshReleases = value) }
+                    }
+                    toggle("Меньше повторов", tuning.spacing, keywords = "реже повторять") { value ->
+                        updateTuning { it.copy(spacing = value) }
+                    }
+                }
+                toggle("Пропускать ИИ-треки", tuning.skipAi, keywords = "фильтр нейросети ai") { value ->
+                    updateTuning { it.copy(skipAi = value) }
+                }
+                settingsPicker("Формат волны", store.waveFormatMode, waveFormatModes) {
+                    store.waveFormatMode = it
+                    settings(loadAi = false, force = true)
+                }
+                line("Сбросить обучение", color = destructive, keywords = "очистить историю подбора") {
+                    tuneConfirm("Сбросить обучение?", "Сбросить",
+                        "Удалятся сигналы за последние 14 дней на этом устройстве. Лайки и выбранные песни сохранятся.", destructive = true) {
+                        if (store.profile.value?.uid == account.uid) {
+                            store.clearWaveLearning()
+                            toast("История обучения очищена")
+                        }
+                    }
+                }
                 toggle("Файлы с телефона", prefs.getBoolean("personalWave",true), keywords = "личные локальные добавленные песни") {
                     prefs.edit().putBoolean("personalWave",it).apply()
                 }
@@ -6398,15 +6454,20 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
-    internal fun waveSettings(calibration: Boolean = false) {
-        showWaveStudio(calibration, home?.recent.orEmpty(), onSearch = {
+    internal fun waveSettings() {
+        showWaveFilters { launch ->
+            waveHead?.bindHero()
+            if (launch) startWave(listOf(MY_WAVE), "Моя волна")
+        }
+    }
+
+    private fun waveCalibration() {
+        showWaveCalibration(home?.recent.orEmpty(), onSearch = {
             closePlayer()
             switchTab(Tab.SEARCH)
             searchField?.requestFocus()
-        }) { launch ->
-            waveHead?.bindHero()
+        }) {
             if (route.screen == Screen.SETTINGS) settings(loadAi = false, force = true)
-            if (launch) startWave(listOf(MY_WAVE), "Моя волна")
         }
     }
 

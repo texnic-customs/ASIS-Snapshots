@@ -18,6 +18,9 @@ internal data class WavePreferences(
     val freshReleases: Boolean = false,
     val smart: Boolean = false,
 ) {
+    fun withExamples(tracks: Collection<Track>) =
+        copy(examples = tracks.distinctBy { it.id }.take(WAVE_HINTS))
+
     fun withSmart(on: Boolean) = copy(enabled = enabled || on, smart = on)
 
     fun encode(): String = JSONObject().put("spacing",spacing).put("skipAi",skipAi).put("enabled",enabled)

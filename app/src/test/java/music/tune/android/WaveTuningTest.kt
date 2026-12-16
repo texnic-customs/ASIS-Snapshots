@@ -12,6 +12,27 @@ class WaveTuningTest {
     private val c=song("3","C")
     private val p=WavePreferences()
 
+    @Test fun changingExamplesPreservesAllPlaybackAndLearningSwitches() {
+        val before = p.copy(enabled=false, learn=false, smart=true, freshReleases=true,
+            spacing=false, skipAi=false, examples=listOf(a))
+        val changed = before.withExamples(listOf(c,b,c))
+        assertEquals(before.copy(examples=listOf(c,b)), changed)
+        assertEquals(before.copy(examples=emptyList()), changed.withExamples(emptyList()))
+        val restored = WavePreferences.read(changed.encode())
+        assertEquals(changed.copy(examples=emptyList()), restored.copy(examples=emptyList()))
+        assertEquals(changed.examples.map { Triple(it.id,it.title,it.artistText) },
+            restored.examples.map { Triple(it.id,it.title,it.artistText) })
+    }
+
+    @Test fun tenDistinctSongsRemainInSelectionOrderAcrossChanges() {
+        val all = (1..12).map { song("$it","X") }
+        val first = p.withExamples(listOf(all.first()) + all)
+        assertEquals(all.take(10), first.examples)
+        val second = first.copy(learn=false, spacing=false, enabled=false).withSmart(true)
+        assertEquals(first.examples, second.examples)
+        assertEquals(all.drop(1).take(10), second.withExamples(second.examples.drop(1) + all[10]).examples)
+    }
+
     @Test fun djPicksCompatibleIntroOnlyAmongComparableSongs() {
         val anchor = song("10","X")
         val input = listOf(a,b,c)
