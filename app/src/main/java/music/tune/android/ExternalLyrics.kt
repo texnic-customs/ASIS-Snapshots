@@ -100,8 +100,9 @@ internal class ExternalLyrics(private val store: MusicStore) {
     private val netEase get() = enabled && prefs.getBoolean("lyricsNetEase", false)
     private val lrclib get() = enabled && prefs.getBoolean("lyricsLRCLIB", true)
     private val configuredMirror get() = prefs.getString("lyricsMirror", null)?.let(::lyricsMirror)
+    private val mogText get() = enabled && prefs.getBoolean("lyricsMogText",false)
     private val always get() = enabled && prefs.getBoolean("lyricsAlways", false)
-    val cacheKey get() = listOf(netEase, if (lrclib) "words-1" else "false", prefs.getBoolean("lyricsNetEaseFirst", false), configuredMirror, always).joinToString(":")
+    val cacheKey get() = listOf(netEase, if (lrclib) "words-1" else "false", prefs.getBoolean("lyricsNetEaseFirst", false), configuredMirror, always).joinToString(":") + if (mogText) ":mogtext" else ""
 
     // A previous custom mirror needs its own explicit activation in Settings.
     // A tap on the LRCLIB prompt must never activate another destination.
@@ -115,10 +116,10 @@ internal class ExternalLyrics(private val store: MusicStore) {
         edit.putBoolean("lyricsExternal", true).putBoolean("lyricsLRCLIB", true).apply()
     }
 
-    val hasSources get() = lrclib || netEase
+    val hasSources get() = lrclib || netEase || mogText
     fun allowLookup(inPlayer: Boolean) = hasSources && !store.offline && (inPlayer || prefs.getBoolean("lyricsOnDownload", false))
 
-    fun find(track: Track, inPlayer: Boolean, current: () -> Boolean, retry: Boolean = false, yandex: () -> LyricsText): LyricsText {
+    fun find(track: Track, inPlayer: Boolean, current: () -> Boolean, retry: Boolean = false, missing: Boolean = true, yandex: () -> LyricsText): LyricsText {
         val query = lyricsQuery(track)
         val sources = buildList<() -> LyricsText> {
             add(yandex)
@@ -132,7 +133,16 @@ internal class ExternalLyrics(private val store: MusicStore) {
             if (lrclib) add { LyricsText(lrclib(track, query, retry) { allowed() && lrclib }, source = LyricsSource.LRCLIB) }
             if (!preferNetEase && netEase) add(fromNetEase)
         }
-        return selectLyrics(sources, always)
+        val result = runCatching { selectLyrics(sources, always) }
+        result.exceptionOrNull()?.let { error ->
+            if (error !is Exception || error is kotlinx.coroutines.CancellationException ||
+                error is MusicError && error.status == 401) throw error
+        }
+        if ((missing || retry) && result.getOrNull()?.lines.isNullOrEmpty() && query != null && mogText && current() && allowLookup(inPlayer)) {
+            val backup = MogText.find(track) { current() && mogText && allowLookup(inPlayer) }
+            if (backup.lines.isNotEmpty()) return backup
+        }
+        return result.getOrThrow()
     }
 
     fun personalDraft(query: LyricsQuery, duration: Long, uid: String): String? {
@@ -266,7 +276,7 @@ internal fun lookupPreferredLrclib(track: Track, query: LyricsQuery, retry: Bool
 internal fun lookupLrclib(track: Track, query: LyricsQuery, retry: Boolean, fetch: (String) -> JSONArray?): List<LyricsLine> {
     val queries = lyricsQueries(track)
     if (queries.firstOrNull() != query) return emptyList()
-    val paths = queries.map { it.lrclibPath } + listOfNotNull(query.retryPath.takeIf { retry })
+    val paths = queries.map { it.lrclibPath } + listOfNotNull(query.retryPath.takeIf { retry || queries.size > 1 || MogText.isAlbumTrack(track) })
     var best = LyricsText()
     for (path in paths.distinct()) {
         val result = fetch(path) ?: break // respect network errors and Retry-After

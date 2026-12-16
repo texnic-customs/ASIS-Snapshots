@@ -190,7 +190,7 @@ internal class SoundProcessor(
         val channels = outputAudioFormat.channelCount
         if (publish()) AudioMeter.sample(output, channels)
         if (publish() && !BuildConfig.IS_WATCH && inputTimestampUs != null) {
-            PlayedSpectrum.sample(output, inputAudioFormat.sampleRate, channels, inputTimestampUs)
+            PlayedSpectrum.sample(output, inputAudioFormat.sampleRate, channels, publish, inputTimestampUs)
         }
         val beatSink = onHapticBeat
         val textureSink = onHapticTexture

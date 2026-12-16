@@ -1104,7 +1104,7 @@ internal class MusicStore(val context: Context) {
             val raw = org.json.JSONTokener(cache.readFully().toString(Charsets.UTF_8)).nextValue()
             when (raw) {
                 is JSONObject -> HomePage(decodeShelves(raw.arr("personal")), decodeShelves(raw.arr("trends")),
-                    raw.arr("recent").objects().mapNotNull { Track.parse(it) })
+                    raw.arr("recent").objects().mapNotNull { Track.parse(it) }, cachedChart(raw.arr("chart")))
                 is JSONArray -> HomePage(decodeShelves(raw))
                 else -> HomePage()
             }
@@ -1155,14 +1155,18 @@ internal class MusicStore(val context: Context) {
         val uid = requireUser().uid
         val sources = online { homeSources() }
         val personal = async { loadShelves(sources.getOrNull(0).orEmpty()) }
-        val trends = async { loadShelves(sources.getOrNull(1).orEmpty()) }
+        val trends = async { loadShelves(sources.getOrNull(1).orEmpty().filterNot { (_, path) ->
+            path.substringBefore('?').trim('/') in setOf("landing3/chart", "landing/block/chart")
+        }) }
+        val chart = async { optional { online { musicChart() } }.orEmpty() }
         val recent = async { optional { online { history(limit = 8) } }.orEmpty() }
         val fresh = async { optional { online { newAlbums() } }.orEmpty() }
-        val page = HomePage(albumShelves(personal.await(), trends.await(), fresh.await()), trends.await(), recent.await())
+        val page = HomePage(albumShelves(personal.await(), trends.await(), fresh.await()), trends.await(), recent.await(), chart.await())
         if (page.hasContent) withContext(Dispatchers.IO) {
             optional {
                 homeFile(uid).writeText(JSONObject().put("personal", encodeShelves(page.personal)).put("trends", encodeShelves(page.trends))
-                    .put("recent", JSONArray(page.recent.map(Track::stored))).toString())
+                    .put("recent", JSONArray(page.recent.map(Track::stored)))
+                    .put("chart", JSONArray(page.chart.map(ChartEntry::stored))).toString())
             }
         }
         page
@@ -1216,7 +1220,7 @@ internal class MusicStore(val context: Context) {
         // A replacement may not have reported its length yet. Use the catalogue
         // length only to reject other editions, never to synchronize that file.
         val candidate = if (duration > 0) track.copy(duration = duration) else track
-        fun lookup() = externalLyrics.find(candidate, inPlayer, retry = retry, current = {
+        fun lookup() = externalLyrics.find(candidate, inPlayer, retry = retry, missing = previous.lines.isEmpty(), current = {
             allowExternal && current()
         }) {
             if (!current() || AlternateVersions.isSyntheticTrackId(track.id)) LyricsText()

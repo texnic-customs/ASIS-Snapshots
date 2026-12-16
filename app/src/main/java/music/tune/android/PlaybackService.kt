@@ -175,6 +175,31 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     @Volatile private var forceFile: String? = null
     @Volatile private var onePlay: Pair<Uri, AudioChoice>? = null
     @Volatile private var activeTrackId: String? = null
+    // Keep only the most recent playback resolutions. Album analysis can then
+    // reuse the exact edition prebuffered by Media3, including local FLAC,
+    // without calling the resolver a second time just to learn its URI.
+    private val openedAudio = object : LinkedHashMap<Uri, Uri>(8, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Uri, Uri>?) = size > 6
+    }
+
+    private fun localDjOnly() = store.offline || store.trafficLimit != null ||
+        optional { connectivity.isActiveNetworkMetered } != false
+
+    private suspend fun djSource(item: MediaItem, uid: String, track: Track, album: Boolean, keep: () -> Boolean): Uri? {
+        val key = item.localConfiguration?.uri ?: return null
+        if (album || localDjOnly()) {
+            // The caller cancels this wait at the preparation deadline.
+            while (keep() && uid == store.profile.value?.uid) {
+                val uri = synchronized(openedAudio) { openedAudio[key] }
+                if (uri != null) return uri
+                if (!album) return null
+                delay(160)
+            }
+            return null
+        }
+        return resolveAudio(uid, track.id, QueueItems.context(item).kind,
+            onePlay?.takeIf { it.first == key }?.second, analysis = true)
+    }
     private lateinit var musicHaptics: MusicHaptics
     private val pureAudio get() = store.preferences.getBoolean("pureAudio", false)
     private var flacSkips = 0
@@ -298,8 +323,10 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         val resolving = ResolvingDataSource.Factory(upstream) { spec ->
             val (uid, track) = spec.uri.pathSegments.takeIf { it.size == 2 }
                 ?: throw MusicError("Не удалось открыть трек")
-            spec.withUri(resolveAudio(uid, track, spec.uri.getQueryParameter("source"),
-                onePlay?.takeIf { it.first == spec.uri }?.second))
+            val uri = resolveAudio(uid, track, spec.uri.getQueryParameter("source"),
+                onePlay?.takeIf { it.first == spec.uri }?.second)
+            synchronized(openedAudio) { openedAudio[spec.uri] = uri }
+            spec.withUri(uri)
         }
         val probed = DataSource.Factory { StreamProbe(resolving.createDataSource(), store.files::streamProof) }
         val mediaSources = DefaultMediaSourceFactory(probed).setLoadErrorHandlingPolicy(
@@ -339,22 +366,32 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             restoreGain = { volume(QueueItems.track(player.currentMediaItem)) },
             analyzeEdges = { a, b -> !pureAudio && store.preferences.getBoolean("smartDj", false) &&
                 !skipAlbumBlend(a, b, store.preferences.getBoolean("gaplessAlbums", false)) },
-            warm = { item, head, keep ->
+            warm = warm@{ item, head, album, keep ->
                 val uid = activeUser
                 val track = QueueItems.track(item)
                 if (uid != null && track != null) {
                     // A background scan must not replace the format proof for
                     // the audible source with an unverified service label.
-                    val uri = resolveAudio(uid, track.id, QueueItems.context(item).kind,
-                        onePlay?.takeIf { it.first == item.localConfiguration?.uri }?.second, analysis = true)
-                    if (head != null && keep()) store.scanDjEdge(uid, track, uri, head, keep)
+                    val uri = djSource(item, uid, track, album, keep) ?: return@warm
+                    if (head != null && keep() && allowDjScan(uri.scheme == "file", store.offline,
+                            store.trafficLimit != null, optional { connectivity.isActiveNetworkMetered } != false)) {
+                        var checkAt = SystemClock.elapsedRealtime() + 1_000L
+                        var allowed = true
+                        store.scanDjEdge(uid, track, uri, head) {
+                            if (uri.scheme != "file" && SystemClock.elapsedRealtime() >= checkAt) {
+                                allowed = !localDjOnly()
+                                checkAt = SystemClock.elapsedRealtime() + 1_000L
+                            }
+                            allowed && keep()
+                        }
+                    }
                 }
             },
-            refine = { a, b, w ->
+            refine = { a, b, w, albumDuration ->
                 when {
                     pureAudio || skipAlbumBlend(a, b, store.preferences.getBoolean("gaplessAlbums", false)) -> null
                     store.preferences.getBoolean("smartDj", false) -> withContext(Dispatchers.IO) {
-                        store.adaptiveFade(a, b, w)?.copy(dj = true)
+                        store.adaptiveFade(a, b, w, albumDuration)?.copy(dj = true)
                     }
                     else -> w
                 }
@@ -392,6 +429,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 lastLibrarySearch = null
                 snapshot?.cancel()
                 activeUser = null
+                synchronized(openedAudio) { openedAudio.clear() }
                 activeTrackId = null
                 player.stop()
                 player.clearMediaItems()
@@ -817,6 +855,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        if (!BuildConfig.IS_WATCH) PlayedSpectrum.flush()
         clearAudioChoice()
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) flacSkips = 0
         cancelAlbumRequest()
@@ -866,6 +905,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         session?.setMediaButtonPreferences(listOf(like, dislike))
     }
     override fun onPositionDiscontinuity(old: Player.PositionInfo, new: Player.PositionInfo, reason: Int) {
+        if (!BuildConfig.IS_WATCH) PlayedSpectrum.flush()
         listen?.position = old.positionMs
         if (reason == Player.DISCONTINUITY_REASON_SEEK) {
             cancelAlbumRequest()
@@ -901,18 +941,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     private fun confirmFormat() {
-        if (player.playbackState != Player.STATE_READY) return
         val id = player.currentMediaItem?.mediaId ?: return
-        for (group in player.currentTracks.groups) {
-            if (group.type != C.TRACK_TYPE_AUDIO) continue
-            for (i in 0 until group.length) {
-                if (!group.isTrackSelected(i)) continue
-                val format = group.getTrackFormat(i)
-                store.files.confirmPlayingFormat(id, format.sampleMimeType, format.sampleRate, format.channelCount,
-                    format.averageBitrate, format.initializationData, player.duration)
-                return
-            }
-        }
+        store.files.formatReport(id, player, remember = true)
     }
 
     override fun onTracksChanged(tracks: androidx.media3.common.Tracks) = confirmFormat()
@@ -1437,6 +1467,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         optional { connectivity.unregisterNetworkCallback(networkCallback) }
         store.setSleepState(SleepState())
         crossfade?.release()
+        synchronized(openedAudio) { openedAudio.clear() }
         musicHaptics.release()
         scope.cancel()
         player.removeListener(this)

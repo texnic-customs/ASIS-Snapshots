@@ -426,6 +426,14 @@ class WatchActivity : ComponentActivity() {
                     options()
                 }
                 note("При поиске LRCLIB получает название песни и исполнителей.")
+                if (autoText) {
+                    val mog = store.preferences.getBoolean("lyricsMogText",false)
+                    row("MogText", Symbol.LYRICS, if (mog) "Включён" else "Выключен", active=mog) {
+                        store.preferences.edit().putBoolean("lyricsMogText", !mog).apply()
+                        options()
+                    }
+                    note("Если текста нет, MogText получит название и имена исполнителей. Без временных меток.")
+                }
                 val uid = store.profile.value?.uid
                 if (uid != null) {
                     val current = store.wavePrefs()

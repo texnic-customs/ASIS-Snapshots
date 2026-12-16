@@ -45,14 +45,23 @@ internal data class DjFeedback(val completed: Int = 0, val skipped: Int = 0) {
     }
 }
 
-internal fun MusicStore.adaptiveFade(a: Track, b: Track, base: FadeWindow): FadeWindow? {
+internal fun MusicStore.adaptiveFade(a: Track, b: Track, base: FadeWindow, albumDuration: Long? = null): FadeWindow? {
     val tail = djEdge(a.id,false)
     val head = djEdge(b.id,true)
+    if (albumDuration != null) {
+        when (val join = albumJoin(tail, head, albumDuration)) {
+            AlbumJoin.Native -> return null
+            AlbumJoin.Regular -> Unit
+            is AlbumOverlap -> return FadeWindow(albumDuration - join.spanMs, albumDuration, 0,
+                join.spanMs, albumOverlap = join)
+        }
+    }
     val cues = djCues(base,tail,head) ?: return null
     val from = tail?.profile ?: audioProfiles.get(a.id)
     val to = head?.profile ?: audioProfiles.get(b.id)
     val raw = smartDjWindow(a,b,cues,from,to)
-    val planned = timeDjMix(raw,tail,head)
+    val automatic = albumDuration != null || base.end - base.start > 15_000L
+    val planned = timeDjMix(raw,tail,head,automatic)
     val uid = profile.value?.uid ?: return planned
     if (!learningEnabled()) return planned
     val tempo = from?.tempo?.takeIf { from.pulse >= .15f } ?: a.waveBpm ?: return planned
@@ -61,7 +70,7 @@ internal fun MusicStore.adaptiveFade(a: Track, b: Track, base: FadeWindow): Fade
     val group = (if (distance > .055f) 2 else 0) + (if (voices) 1 else 0)
     val memory = DjFeedback.read(preferences.getInt(djKey(uid, group), 0))
     val learned = memory.shorten(raw, tempo)
-    return (if (learned == raw) planned else timeDjMix(learned,tail,head)).copy(djGroup = group)
+    return (if (learned == raw) planned else timeDjMix(learned,tail,head,automatic)).copy(djGroup = group)
 }
 
 /** Never move a cue outside the selected fade or stretch either recording. */

@@ -114,7 +114,7 @@ internal fun MainActivity.showRecordingDetails(track:Track) {
     val sheet=ui.column().apply { setPadding(ui.dp(20),ui.dp(20),ui.dp(20),ui.dp(25)) }
     val dlg=bottomSheet(sheet)
     sheet.addView(ui.text("Спектр и формат",22,bold=true))
-    val source=ui.text(store.files.playingFormat(track.id) ?: "Формат не определён",17,ui.palette.accentText,true)
+    val source=ui.text(store.files.formatReport(track.id, controller)?.label ?: "Формат не определён",17,ui.palette.accentText,true)
     sheet.addView(source.apply { setPadding(0,ui.dp(14),0,ui.dp(8)) })
     sheet.addView(ui.text(track.artistText+" · "+track.title,15))
     if (!BuildConfig.IS_WATCH) {
@@ -129,17 +129,19 @@ internal fun MainActivity.showRecordingDetails(track:Track) {
             val profile = withContext(Dispatchers.IO) { store.audioProfiles.get(track.id) }
             // Metadata can arrive after this sheet opens, especially for streams
             // and after changing the quality while the same track is selected.
-            while (store.profile.value?.uid == uid) {
-                val info = store.files.playingFormat(track.id)
+            while (store.profile.value?.uid == uid && controller?.currentMediaItem?.mediaId == track.id) {
+                val report = store.files.formatReport(track.id, controller)
+                val info = report?.label
                 val decoded = controller?.decoderInfo(track.id)
                 val title = info ?: decoded?.let { "$it · данные декодера" } ?: "Формат не определён"
                 if (source.text != title) source.text = title
                 val signalLabel = listOfNotNull(
                     store.files.playingSource(track.id)?.let { "Запись · $it" },
-                    store.files.formatEvidence(track.id),
+                    report?.evidence?.takeIf { it.isNotBlank() },
                     store.trafficLimit?.let { "Лимит для сети · $it кбит/с" },
                     decoded?.takeIf { info != null }?.let { "Декодер · $it" },
-                    spectrumPcmLabel(spectrum.measuredFormat)
+                    spectrumPcmLabel(spectrum.measuredFormat),
+                    if (spectrum.buffered) "Спектр по буферу PCM · возможен сдвиг во времени" else null
                 ).joinToString("\n")
                 if (signal.text != signalLabel) signal.text = signalLabel
                 signal.visibility = if (signalLabel.isEmpty()) View.GONE else View.VISIBLE

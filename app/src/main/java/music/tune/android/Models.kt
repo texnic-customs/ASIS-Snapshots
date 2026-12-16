@@ -256,8 +256,10 @@ internal fun formatConcertDate(value: String): String? {
         .takeIf { candidate -> optional { java.time.LocalTime.parse(candidate) } != null }
     return if (time == null) date else "$date · $time"
 }
-internal data class HomePage(val personal: List<Shelf> = emptyList(), val trends: List<Shelf> = emptyList(), val recent: List<Track> = emptyList()) {
-    val hasContent get() = personal.isNotEmpty() || trends.isNotEmpty() || recent.isNotEmpty()
+internal data class HomePage(val personal: List<Shelf> = emptyList(), val trends: List<Shelf> = emptyList(),
+                             val recent: List<Track> = emptyList(), val chart: List<ChartEntry> = emptyList()) {
+    val hasTrends get() = trends.isNotEmpty() || chart.isNotEmpty()
+    val hasContent get() = personal.isNotEmpty() || hasTrends || recent.isNotEmpty()
 }
 internal data class MusicPage(
     val card: Card,
@@ -304,7 +306,7 @@ internal data class WaveRoom(val id: String, val name: String, val status: Strin
 internal data class LyricsLine(val position: Long?, val text: String, val words: List<LyricsWord> = emptyList())
 
 internal enum class LyricsSource(val label: String?) {
-    LOCAL("Личный файл"), EMBEDDED("Из аудиофайла"), YANDEX(null), LRCLIB("LRCLIB"), NETEASE("NetEase")
+    LOCAL("Личный файл"), EMBEDDED("Из аудиофайла"), YANDEX(null), LRCLIB("LRCLIB"), NETEASE("NetEase"), MOGTEXT("MogText")
 }
 
 internal data class LyricsText(

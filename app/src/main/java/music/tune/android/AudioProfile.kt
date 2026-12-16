@@ -204,9 +204,10 @@ private data class FrameStat(
     val zcrHz: Float,
 )
 
-internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int) {
+internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int, edgeHead: Boolean? = null) {
     private val chCount = channels.coerceAtLeast(1)
     private val rate = sampleRate.coerceAtLeast(8_000)
+    private val envelope = edgeHead?.let { DjEnvelope(rate, it) }
     private val frameSamples = (rate / FRAMES_PER_SEC).coerceAtLeast(1)
     private val alphaLp = (1.0 - exp(-2.0 * PI * 180.0 / rate)).toFloat()
     private val alphaHp = (1.0 - exp(-2.0 * PI * 2000.0 / rate)).toFloat()
@@ -264,6 +265,7 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int) {
         val vAfterHp = x - vHpLp
         vLp += alphaVLp * (vAfterHp - vLp)
         val vocal = vLp
+        envelope?.push(bass, vocal, high)
 
         if ((prevX < 0f) != (x < 0f)) zcrCount++
         prevX = x
@@ -324,7 +326,7 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int) {
     fun edge(head: Boolean, durationMs: Long) =
         measureDjEdge(FloatArray(frames.size) { frames[it].rms }, head, durationMs, finalizeProfile(),
             FloatArray(frames.size) { frames[it].bassRms }, 1000.0 * frameSamples / rate, peak,
-            1000.0 * curCount / rate)
+            1000.0 * curCount / rate)?.copy(signature = envelope?.finish())
 
     private fun finalizeTimbre(): FloatArray? {
         if (timbreBlocks < 8) return null
@@ -535,7 +537,7 @@ internal class AudioProfileStore(
             }
             var rate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 44_100
             var channels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 2
-            var analyzer = StreamingAudioAnalyzer(channels, rate)
+            var analyzer = StreamingAudioAnalyzer(channels, rate, head)
 
             codec = MediaCodec.createDecoderByType(mime)
             codec.configure(format, null, null, 0)
@@ -571,7 +573,7 @@ internal class AudioProfileStore(
                         if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
                             outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING) != android.media.AudioFormat.ENCODING_PCM_16BIT) return null
                         maxSamples = rate.toLong() * channels.coerceAtLeast(1) * seconds
-                        analyzer = StreamingAudioAnalyzer(channels, rate)
+                        analyzer = StreamingAudioAnalyzer(channels, rate, head)
                     }
                     outIdx >= 0 -> {
                         val outBuf = codec.getOutputBuffer(outIdx)

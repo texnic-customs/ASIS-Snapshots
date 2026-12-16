@@ -108,6 +108,48 @@ class DjTimingTest {
         assertTrue(guard.mixScale(.707f,.707f) * 1.414f <= 1.00001f)
     }
 
+    @Test fun differentTemposCanShareAMiddleBeatAtNormalSpeed() {
+        val base = FadeWindow(172_821,179_500,165,6844)
+        val out = edge(180.0,90.0)
+        val incoming = edge(168.1,20.0)
+        val result = timeDjMix(base,out,incoming,true)
+        assertNull(result.mixPlan)
+        assertTrue(result.start > base.start && result.end == base.end)
+        val span = result.end-result.start
+        assertEquals(span,result.incomingEnd-result.incomingStart)
+        val a = requireNotNull(out.grid)
+        val b = requireNotNull(incoming.grid)
+        val hits = (0..50).map { it*b.beatMs+b.phaseMs-result.incomingStart }
+        assertTrue(hits.any { hit ->
+            val elapsed = result.start + hit - a.phaseMs
+            hit/span in .39..0.61 && abs(elapsed - kotlin.math.round(elapsed/a.beatMs)*a.beatMs) < .51
+        })
+    }
+
+    @Test fun shorterAutomaticMixRespectsTheGridAndBothCutPoints() {
+        val short = FadeWindow(171_100,179_500,380,8_780)
+        for ((bpm,target) in listOf(120.0 to 119.0,120.0 to 121.0,90.0 to 180.0)) {
+            val a=edge(bpm,110.0)
+            val b=edge(target,230.0)
+            val aligned=timeDjMix(short,a,b,true)
+            assertTrue(aligned.start >= short.start && aligned.end == short.end)
+            assertTrue(aligned.incomingStart == short.incomingStart && aligned.incomingEnd <= short.incomingEnd)
+            val plan=requireNotNull(aligned.mixPlan)
+            assertFalse(plan.tailEffect)
+            assertTrue(abs(plan.phaseError(aligned.start,aligned.incomingStart)) <= .51)
+            assertEquals(short,timeDjMix(short,a,b))
+        }
+        val stable = edge(120.0)
+        val vocal = timeDjMix(short,stable,edge(120.0,voice=.85f),true)
+        assertNull(vocal.mixPlan)
+        assertEquals(short.incomingStart,vocal.incomingStart)
+        assertTrue(vocal.start >= short.start && vocal.incomingEnd <= short.incomingEnd)
+        for (unsafe in listOf(edge(90.0),stable.copy(grid=null),
+            stable.copy(activeRatio=.40f),stable.copy(audibleMs=1_200))) {
+            assertEquals(short,timeDjMix(short,stable,unsafe,true))
+        }
+    }
+
     @Test fun limitsHoldForDifferentTemposDurationsAndTrimPoints() {
         for (length in listOf(16_000L,32_000L,46_000L,78_000L,90_000L,160_000L)) {
             val song = Track("101","Test",duration=length)

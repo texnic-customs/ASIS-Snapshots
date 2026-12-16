@@ -18,6 +18,28 @@ internal class StreamProof {
 internal data class ConfirmedStream(val label: String, val evidence: String)
 internal data class FlacHeader(val rate: Int, val depth: Int, val channels: Int, val samples: Long)
 
+/** Re-evaluate the *selected* format, even after a range request replaced
+ * the proof object without a corresponding Media3 tracks-changed event. */
+internal fun playingReport(declared: String?, selected: ConfirmedStream?): ConfirmedStream? {
+    if (declared == null) return selected
+    val provider = declared.endsWith("по данным сервиса")
+    val localFlac = !provider && declared.startsWith("FLAC · ")
+    if (selected != null) {
+        if (!localFlac || !selected.label.startsWith("FLAC")) return selected
+        val saved = declared.split(" · ")
+        val current = selected.label.split(" · ")
+        if (saved.any { value ->
+                (value.endsWith("кГц") && selected.label.contains("кГц") ||
+                    value.endsWith(" бит") && selected.label.contains(" бит")) && value !in current
+            }) return selected
+    }
+    return ConfirmedStream(declared, when {
+        provider -> "* Формат пока не подтверждён плеером"
+        localFlac -> "Проверены заголовок и первый кадр FLAC"
+        else -> ""
+    })
+}
+
 // Native FLAC and Media3's FLAC-in-MP4 decoder configuration both start
 // with fLaC, the STREAMINFO block header and 34 bytes of stream parameters.
 internal fun flacHeader(data: ByteArray): FlacHeader? {

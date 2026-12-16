@@ -965,6 +965,12 @@ internal class MusicApi(
         }
     }
 
+    fun musicChart(): List<ChartEntry> = chartEntries(
+        get("landing3/chart").objectValue(),
+        parse = { track(it) },
+        hydrate = { ids -> optional { tracks(ids) }.orEmpty() }
+    )
+
     fun newAlbums(): List<Card> {
         val ids = get("landing3/new-releases").objectValue().arr("newReleases").items()
             .mapNotNull { it.asId() }.filter { it.length in 1..12 && it.all(Char::isDigit) }.distinct().take(40)

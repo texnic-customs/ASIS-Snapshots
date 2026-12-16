@@ -841,24 +841,20 @@ internal class MusicFiles(private val store: MusicStore) {
 
     fun streamProof(uid: String, id: String) = synchronized(formats) { formats[uid to id]?.proof }
     fun playingFormat(id: String) = playing(id)?.let { it.proof.confirmed?.label ?: it.format }
-    fun formatEvidence(id: String) = playing(id)?.let { source ->
-        source.proof.confirmed?.evidence ?: when {
-            source.format?.endsWith("по данным сервиса") == true -> "* Формат пока не подтверждён плеером"
-            source.format?.startsWith("FLAC · ") == true -> "Проверены заголовок и первый кадр FLAC"
-            else -> null
+    fun formatReport(id: String, player: androidx.media3.common.Player?, remember: Boolean = false): ConfirmedStream? {
+        if (player == null || player.currentMediaItem?.mediaId != id) return null
+        val source = playing(id)
+        val proof = source?.proof
+        val selected = player.selectedAudio(id)?.let { format ->
+            val header = format.initializationData.firstNotNullOfOrNull(::flacHeader) ?: proof?.header
+            confirmStream(format.sampleMimeType, format.sampleRate, format.channelCount, format.averageBitrate,
+                header, proof?.totalBytes ?: 0L, player.duration)
         }
-    }
-
-    fun confirmPlayingFormat(id: String, mime: String?, rate: Int, channels: Int, bitrate: Int,
-                             init: List<ByteArray>, durationMs: Long) {
-        val source = playing(id) ?: return
-        val proof = source.proof
-        val header = proof.header ?: init.firstNotNullOfOrNull(::flacHeader)
-        val result = confirmStream(mime, rate, channels, bitrate, header, proof.totalBytes, durationMs) ?: return
-        // Retain the more precise frame-validated file metrics when available.
-        if (source.format?.startsWith("FLAC · ") == true && !source.format.endsWith("по данным сервиса") &&
-            result.label.startsWith("FLAC")) return
-        proof.confirmed = result
+        // A controller snapshot must never write decoder state into a
+        // different deck. Only the service remembers a ready selection.
+        val report = playingReport(source?.format, selected)
+        if (remember) proof?.confirmed = report.takeIf { selected != null }
+        return report
     }
     fun playingSource(id: String) = playing(id)?.label
     fun playingReplacement(id: String) = when (playing(id)?.edition) {

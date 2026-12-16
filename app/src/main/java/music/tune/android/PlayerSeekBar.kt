@@ -171,8 +171,9 @@ private class PositionWave(private val host: View, preview: TrackScale? = null) 
             val capture = PlayedSpectrum.request(spectrumToken, saving)
             val elapsed = if (lastTime == 0L) 40L else (now - lastTime).coerceIn(0L, 120L)
             val decay = exp(-elapsed / 85f)
-            val positionMs = AudioClockSink.spectrumPositionMs(now, player.currentPosition)
-            if (!capture.read(positionMs, measured)) measured.fill(0f)
+            val pos = player.currentPosition
+            val positionMs = AudioClockSink.spectrumPositionMs(now, pos)
+            if (capture.readPlayback(positionMs, pos, measured) == SpectrumSignal.NONE) measured.fill(0f)
             for (i in levels.indices) {
                 val value = measured[i]
                 levels[i] = if (value >= levels[i]) value else value + (levels[i] - value) * decay

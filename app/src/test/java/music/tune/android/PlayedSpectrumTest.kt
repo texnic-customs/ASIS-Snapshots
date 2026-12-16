@@ -167,4 +167,73 @@ class PlayedSpectrumTest {
         assertEquals(.5f, spectrumBar(values, 1, 7), .0001f)
         assertEquals(.7f, spectrumBar(values, 6, 7), .0001f)
     }
+
+    @Test fun flacBlocksWithTimestampJitterSurviveEightHundredMsOfDecoderLead() {
+        val offsetUs = 1_000_000_000_000L
+        for (rate in listOf(44_100, 48_000)) for (saving in listOf(false, true)) {
+            val capture = SpectrumCapture().apply { this.saving = saving }
+            val frames = 4096
+            val block = ByteBuffer.allocate(frames * 4).order(ByteOrder.LITTLE_ENDIAN)
+            repeat(4) { block.put(tone(1500, rate, stereo = true)) }
+            block.flip()
+            val values = FloatArray(SpectrumCapture.BANDS)
+            repeat(49) { i ->
+                val pcmUs = i * frames * 1_000_000L / rate
+                val pts = pcmUs + if (i % 2 == 0) 0L else 62_000L
+                val nowNs = 10_000_000_000L + pcmUs * 1000
+                capture.accept(block, rate, 2, offsetUs + pts, nowNs)
+                if (i > 12) {
+                    val playing = pcmUs / 1000 - 800
+                    assertEquals(SpectrumSignal.CLOCK, capture.readPlayback(offsetUs / 1000 + playing, playing, values, nowNs))
+                    assertTrue(values.max() > .70f)
+                    assertEquals(SpectrumFormat(rate, 2), capture.format)
+                }
+            }
+        }
+    }
+
+    @Test fun onlyFreshPcmMaySupplyTheFallbackWhenRendererClockIsInAnotherTimebase() {
+        for (rate in listOf(44_100, 48_000)) {
+            val capture = SpectrumCapture()
+            val values = FloatArray(SpectrumCapture.BANDS)
+            val offset = 1_000_000_000_000L
+            val now = 23_000_000_000L
+            val block = tone(750, rate, stereo = true)
+            repeat(94) { i ->
+                val elapsed = i * PcmFft.SIZE * 1_000_000L / rate
+                capture.accept(block, rate, 2, offset + elapsed, now + 1000L * elapsed)
+            }
+            val end = now + 94 * PcmFft.SIZE * 1_000_000_000L / rate
+            assertEquals(SpectrumSignal.BUFFER, capture.readPlayback(999, 999, values, end))
+            assertTrue(values.max() > .70f)
+            assertEquals(SpectrumSignal.NONE, capture.readPlayback(999, 999, values, end + 1_000_000_000L))
+            capture.reset()
+            assertEquals(SpectrumSignal.NONE, capture.readPlayback(999, 999, values, end))
+            capture.accept(tone(0, rate, true), rate, 2, 0, end)
+            assertEquals(SpectrumSignal.CLOCK, capture.readPlayback(offset / 1000 + 15, 15, values, end))
+            assertTrue(values.all { it == 0f })
+        }
+    }
+
+    @Test fun decoderFromOldSongCannotPublishAfterSeekOrDeckHandoff() {
+        val token = Any()
+        try {
+            val previous = PlayedSpectrum.request(token, false)
+            PlayedSpectrum.sample(tone(94, 44_100), 44_100, 1) { 0L }
+            assertTrue(previous.at(17).max() > .7f)
+            PlayedSpectrum.flush()
+            val next = PlayedSpectrum.request(token, false)
+            assertNotSame(previous, next)
+            previous.accept(tone(250), 48_000, 1, 0)
+            assertNull(previous.format)
+            PlayedSpectrum.sample(tone(94, 44_100), 44_100, 1, { false }) { fail("old deck"); 0L }
+            assertNull(next.format)
+            PlayedSpectrum.sample(tone(9_000, 48_000, true), 48_000, 2) { 0L }
+            assertEquals(SpectrumFormat(48_000, 2), next.format)
+            assertTrue(next.at(17).takeLast(8).max() > .7f)
+            assertTrue(next.at(17).take(5).all { it < .05f })
+        } finally {
+            PlayedSpectrum.release(token)
+        }
+    }
 }

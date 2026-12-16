@@ -74,7 +74,7 @@ private enum class Screen(val label: String) {
     WAVE_ROOMS("Моя волна на двоих"), STATIONS("Все волны"), KIDS("Детям"), STATS("Статистика"), DEVICES("Устройства"),
     PODCASTS("Подкасты"), BOOKS("Аудиокниги"), HIDDEN_ARTISTS("Скрытые исполнители"), STORAGE("Занятое место"),
     REPLACEMENT("Подмена"), ARTIST_COLLECTION("У вас в коллекции"), ARTIST_WAVE("Слушали в Волне"),
-    CHANGES("Что нового"), ERROR_LOG("Журнал ошибок")
+    CHANGES("Что нового"), ERROR_LOG("Журнал ошибок"), CHART("Чарт Яндекс Музыки")
 }
 
 private data class ReplacementTarget(val kind: String, val id: String, val title: String, val track: Track? = null)
@@ -137,6 +137,7 @@ private sealed interface Row {
         val number: Int? = null,
         val reorderIndex: Int? = null,
         val trailingLabel: String? = null,
+        val chartPosition: Int? = null,
     ) : Row
     class Entry(val card: Card, val open: () -> Unit) : Row
     data object WaveHead : Row
@@ -2226,6 +2227,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
             Screen.ARTIST_COLLECTION, Screen.ARTIST_WAVE -> current.card?.let { artist -> artistFamiliar(artist, current.screen == Screen.ARTIST_WAVE) }
             Screen.SHELF -> rows(gridRows(current.shelf?.cards.orEmpty()))
+            Screen.CHART -> {
+                val entries = home?.chart.orEmpty()
+                if (entries.isNotEmpty()) rows(chartRows(entries))
+                else loadRows { chartRows(store.online { musicChart() }) }
+            }
             Screen.CLIPS -> loadRows { store.online { clips() }.map(::entry).ifEmpty { listOf(note("Клипов пока нет")) } }
             Screen.CONCERTS -> loadConcerts()
             Screen.WAVE_ROOMS -> loadRooms()
@@ -2263,7 +2269,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 if (store.offline) return@action
                 val loaded = store.home()
                 if (loaded.hasContent || home?.hasContent != true) home = loaded
-                if (home?.trends.isNullOrEmpty()) trending = false
+                if (home?.hasTrends != true) trending = false
                 homeLoaded = true
                 homeError = null
             } finally {
@@ -2331,7 +2337,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             } else {
                 add(Row.Layout { View(this@MainActivity).apply { minimumHeight = systemInsets.top + ui.dp(54) } })
             }
-            if (page.trends.isNotEmpty()) {
+            if (page.hasTrends) {
                 add(Row.Layout(cache = true) {
                     ui.row().apply {
                         setPadding(ui.dp(16),0,ui.dp(12),0)
@@ -2377,7 +2383,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                                 addView(ui.space(4))
                                 addView(ui.line(track.artistText, 12, ui.palette.muted))
                                 background = ui.touch()
-                                setOnClickListener { playTracks(page.recent, index, PlayContext(name = "История")) }
+                                setOnClickListener { openRecent(page.recent, index, PlayContext(name = Screen.HISTORY.label)) }
                                 isFocusable = true
                             }
                         }
@@ -2387,7 +2393,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     })
                 }
             }
-            addAll(shelfRows(shelves.map { it.copy(cards = it.cards.filterNot { card -> card.kind == Kind.WAVE }) }))
+            val visible = shelves.map { it.copy(cards = it.cards.filterNot { card -> card.kind == Kind.WAVE }) }
+                .filter { it.cards.isNotEmpty() }
+            if (trending && page.chart.isNotEmpty()) {
+                addAll(shelfRows(visible.take(2)))
+                add(section(Screen.CHART.label, "Все") { push(Screen.CHART) })
+                addAll(chartRows(page.chart, preview = true))
+                addAll(shelfRows(visible.drop(2)))
+            } else addAll(shelfRows(visible))
             if (loadingHome && shelves.isEmpty() && !store.offline) add(Row.Layout(make = ::homeSkeleton))
             if (homeError != null && !store.offline) add(shortcut(Symbol.REPEAT, "Обновить главную") { homePage(force = true) })
         }
@@ -2395,6 +2408,29 @@ class MainActivity : ComponentActivity(), Player.Listener {
         cachedHomeRows = built
         rows(built, keepScroll)
 
+    }
+
+    private fun openRecent(tracks: List<Track>, index: Int, source: PlayContext) = withPlayer {
+        openRecentTrack(tracks[index], currentTrack(), ::showPlayer) { playTracks(tracks, index, source) }
+    }
+
+    private fun chartRows(entries: List<ChartEntry>, preview: Boolean = false): List<Row> = buildList {
+        if (entries.isEmpty()) {
+            add(note("Чарт пока недоступен"))
+            return@buildList
+        }
+        val queue = ChartQueue(entries)
+        val source = PlayContext(name = Screen.CHART.label)
+        fun play(index: Int) = queue.play(index) { tracks, start, shuffle -> playTracks(tracks, start, source, shuffle) }
+        if (!preview) add(shortcut(Symbol.PLAY, "Слушать по порядку", trackCount(entries.size)) {
+            val first = queue.tracks.indexOfFirst { store.canPlay(it) }
+            if (first < 0) toast("Нет доступных треков") else play(first)
+        })
+        val displayed = if (preview) queue.ranked.take(5) else queue.ranked
+        displayed.forEachIndexed { index, entry ->
+            add(Row.Music(entry.track, { play(index) }, { trackMenu(entry.track, anchor = it) },
+                chartPosition = entry.position))
+        }
     }
 
     private fun shelfRows(shelves: List<Shelf>) = buildList {
@@ -4236,7 +4272,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         trailingLabels: List<String>? = null,
     ) =
         tracks.mapIndexed { index, track ->
-            Row.Music(track, { playTracks(tracks, index, context) }, { anchor -> trackMenu(track, playlist, anchor = anchor) },
+            Row.Music(track, {
+                if (route.screen == Screen.HISTORY) openRecent(tracks, index, context)
+                else playTracks(tracks, index, context)
+            }, { anchor -> trackMenu(track, playlist, anchor = anchor) },
                 number = (index + 1).takeIf { numbered },
                 reorderIndex = index.takeIf { reordering && playlist != null && tracks.size > 1 },
                 trailingLabel = trailingLabels?.getOrNull(index))
@@ -4431,11 +4470,16 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun stationRows(index: GenreSearch): List<Row> {
         val shelves = index.filter(trackFilter)
-        if (shelves.isEmpty()) return listOf(Row.Layout {
+        val shared = if (trackFilter.isBlank()) listOf(
+            shortcut(Symbol.WAVE, Screen.WAVE_ROOMS.label, "Пригласить друга или открыть общую волну") {
+                push(Screen.WAVE_ROOMS)
+            }
+        ) else emptyList()
+        if (shelves.isEmpty()) return shared + listOf(Row.Layout {
             if (trackFilter.isBlank()) ui.pagePlaceholder(Symbol.WAVE, "Пока нет подборок", "Потяните вниз, чтобы обновить список.")
             else ui.pagePlaceholder(Symbol.SEARCH, "Жанр не найден", "Попробуйте другое название или очистите поиск.")
         })
-        return shelves.flatMap { listOf(heading(it.title)) + waveGridRows(it.cards) }
+        return shared + shelves.flatMap { listOf(heading(it.title)) + waveGridRows(it.cards) }
     }
 
     private fun genreSearchBar(page: Route): View {
@@ -5763,6 +5807,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     store.saveWavePrefs(change(store.wavePrefs()))
                     if (route.screen == Screen.SETTINGS) settings(loadAi = false, force = true)
                 }
+                line(Screen.WAVE_ROOMS.label, "Пригласить друга", icon = Symbol.WAVE,
+                    chevron = true, keywords = "друзья участники приглашение ссылка вместе общая волна") {
+                    push(Screen.WAVE_ROOMS)
+                }
                 line("Калибровка", "${tuning.examples.size} / $WAVE_HINTS", icon = Symbol.NOTE,
                     chevron = true, keywords = "выбрать песни треки ориентиры отрывки") { waveCalibration() }
                 toggle("Подбор на телефоне", tuning.enabled,
@@ -5832,7 +5880,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val lyricsActive = store.externalLyrics.enabled
             val lrclibActive = prefs.getBoolean("lyricsLRCLIB",true)
             val neteaseActive = prefs.getBoolean("lyricsNetEase",false)
-            val providers = listOfNotNull("LRCLIB".takeIf { lrclibActive }, "NetEase".takeIf { neteaseActive })
+            val providers = listOfNotNull("LRCLIB".takeIf { lrclibActive }, "NetEase".takeIf { neteaseActive },
+                "MogText".takeIf { prefs.getBoolean("lyricsMogText",false) })
             val lyricSummary = when {
                 !lyricsActive -> "Автопоиск выключен"
                 providers.isEmpty() -> "Выберите источник"
@@ -6073,11 +6122,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
         toggle("NetEase Cloud Music", state.netEase, keywords = if (!state.netEase) "сначала netease" else "") {
             update("lyricsNetEase", it)
         }
+        toggle("MogText", prefs.getBoolean("lyricsMogText",false),
+            "Если текста нет у других источников, сайт получит название песни и имена исполнителей. Без временных меток.") {
+            update("lyricsMogText", it)
+        }
         if (state.priority) toggle("Сначала NetEase", prefs.getBoolean("lyricsNetEaseFirst", false),
                 keywords = "приоритет порядок источников") {
             prefs.edit().putBoolean("lyricsNetEaseFirst", it).apply()
         }
-        if (state.canSearch) {
+        if (state.canSearch || prefs.getBoolean("lyricsMogText",false)) {
             toggle("Искать при скачивании", prefs.getBoolean("lyricsOnDownload", false)) {
                 prefs.edit().putBoolean("lyricsOnDownload", it).apply()
             }
@@ -6979,6 +7032,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private inner class ItemRow(track: Boolean) {
+        private var rank: TextView? = null
         private val art = ui.art(null, 200, corner = if (track) 8 else 10)
         private val number = ui.text("", 16, ui.palette.muted).apply {
             gravity = Gravity.CENTER
@@ -7079,6 +7133,17 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
         fun bind(row: Row.Music) {
             val track = row.track
+            if (row.chartPosition == null) rank?.visibility = View.GONE else {
+                val label = rank ?: ui.line("", 15, ui.palette.accentText, bold = true).apply {
+                    gravity = Gravity.CENTER
+                    fontFeatureSettings = "tnum"
+                    minWidth = ui.dp(26)
+                    view.addView(this, 0, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = ui.dp(8) })
+                    rank = this
+                }
+                label.text = row.chartPosition.toString()
+                label.visibility = View.VISIBLE
+            }
             boundId = track.id
             art.bind(track.cover, 200)
             title.bind(track)

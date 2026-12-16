@@ -20,28 +20,30 @@ class WatchReleaseTest {
         .put("assets",JSONArray().apply { files.forEach { put(it) } })
 
     @Test fun twoDigitPatchSelectsTheRightApkForBothDevices() {
-        val next = "1.1.19"
+        val next = "1.1.20"
         val phoneName = "ASIS-$next.apk"
         val watchName = "ASIS-Watch-$next.apk"
         val root = base.replace(version, next)
         val json = feed(
             asset(watchName).put("browser_download_url", root + watchName),
             asset(phoneName).put("browser_download_url", root + phoneName)
-        ).put("tag_name", "v$next").put("body", "<!-- asis:$pkg:134 -->")
+        ).put("tag_name", "v$next").put("body", "<!-- asis:$pkg:135 -->")
         val mobile = AppUpdates.parse(json, pkg, 126)!!
         val wearable = AppUpdates.parse(json, pkg, 126, watchSelf = true)!!
-        assertEquals(mobile, AppUpdates.parse(json, pkg, 133))
-        assertEquals(wearable, AppUpdates.parse(json, pkg, 133, watchSelf = true))
-        assertTrue(UpdateInstaller.acceptTarget(mobile, false, 133, next))
-        assertTrue(UpdateInstaller.acceptTarget(wearable, true, 133, next, onWatch = true))
+        for (previous in listOf(133L, 134L)) {
+            assertEquals(mobile, AppUpdates.parse(json, pkg, previous.toInt()))
+            assertEquals(wearable, AppUpdates.parse(json, pkg, previous.toInt(), watchSelf = true))
+            assertTrue(UpdateInstaller.acceptTarget(mobile, false, previous, next))
+            assertTrue(UpdateInstaller.acceptTarget(wearable, true, previous, next, onWatch = true))
+        }
         assertEquals(root + phoneName, mobile.downloadUrl)
         assertEquals(root + watchName, wearable.downloadUrl)
-        assertEquals(134L, wearable.archiveCode)
+        assertEquals(135L, wearable.archiveCode)
         assertTrue(UpdateInstaller.acceptTarget(mobile, false, 126, "1.1.12"))
         assertTrue(UpdateInstaller.acceptTarget(wearable, true, 126, "1.1.12", onWatch = true))
-        assertEquals(wearable, AppUpdates.parse(json, pkg, 134, next))
-        assertNull(AppUpdates.parse(json, pkg, 134, watchSelf = true))
-        assertNull(AppUpdates.parse(json, pkg, 134))
+        assertEquals(wearable, AppUpdates.parse(json, pkg, 135, next))
+        assertNull(AppUpdates.parse(json, pkg, 135, watchSelf = true))
+        assertNull(AppUpdates.parse(json, pkg, 135))
     }
 
     @Test fun watchFirstInTheListNeverBecomesPhoneUpdate() {

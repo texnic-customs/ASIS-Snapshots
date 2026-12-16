@@ -1,6 +1,7 @@
 package music.tune.android
 
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.pow
@@ -14,6 +15,7 @@ internal fun spectrumClockMs(mediaMs: Long, audibleUs: Long?, streamOffsetUs: Lo
 }
 
 internal data class SpectrumFormat(val rate: Int, val channels: Int)
+internal enum class SpectrumSignal { CLOCK, BUFFER, NONE }
 
 /** Preserve peaks if only a few columns fit, interpolate between bands on wide screens. */
 internal fun spectrumBar(levels: FloatArray, index: Int, columns: Int): Float {
@@ -33,7 +35,7 @@ internal fun spectrumBar(levels: FloatArray, index: Int, columns: Int): Float {
 /** One audio-thread writer. Only a visible, playing phone scale requests data.
  * The deadline also stops work when a window becomes invisible without a final draw. */
 internal object PlayedSpectrum {
-    @Volatile private var capture: SpectrumCapture? = null
+    private val capture = AtomicReference<SpectrumCapture?>()
     @Volatile private var requestedNs = 0L
     // Both the seek bar and the inspector can be visible. Closing one must
     // not throw away buffered measurements still needed by the other.
@@ -48,7 +50,7 @@ internal object PlayedSpectrum {
         val owner = readers.firstOrNull { it.token === token }
         if (owner == null) readers.add(Reader(token,now)) else owner.lastNs = now
         requestedNs = now
-        val current = capture ?: SpectrumCapture().also { capture = it }
+        val current = capture.get() ?: SpectrumCapture().also { capture.set(it) }
         current.saving = saving
         return current
     }
@@ -57,15 +59,18 @@ internal object PlayedSpectrum {
         val i = readers.indexOfFirst { it.token === token }
         if (i < 0) return
         readers.removeAt(i)
-        if (readers.isEmpty()) capture = null
+        if (readers.isEmpty()) flush()
     }
 
     fun flush() {
-        capture?.reset()
+        // A seek or a DJ handoff can race an FFT in progress. Do not clear
+        // arrays the renderer is still writing or let it publish into the new deck.
+        capture.getAndSet(null)?.retire()
     }
 
-    fun sample(pcm: ByteBuffer, rate: Int, channels: Int, stamp: () -> Long) {
-        val current = capture ?: return
+    fun sample(pcm: ByteBuffer, rate: Int, channels: Int, foreground: (() -> Boolean)? = null, stamp: () -> Long) {
+        val current = capture.get() ?: return
+        if (foreground?.invoke() == false) return
         if (System.nanoTime() - requestedNs !in 0L..250_000_000L) return
         current.accept(pcm, rate, channels, stamp())
     }
@@ -82,6 +87,7 @@ internal class SpectrumCapture {
 
     private class Frame {
         @Volatile var at = -1L
+        @Volatile var queuedNs = 0L
         val levels = FloatArray(BANDS)
     }
 
@@ -98,9 +104,17 @@ internal class SpectrumCapture {
     private var originUs = 0L
     private var inputFrames = 0L
     private var lastHintUs = -1L
+    private var firstNs = 0L
+    @Volatile private var latestNs = 0L
+    @Volatile private var retired = false
     @Volatile var saving = false
     @Volatile var format: SpectrumFormat? = null
         private set
+
+    fun retire() {
+        retired = true
+        format = null
+    }
 
     fun reset() {
         format = null
@@ -109,9 +123,13 @@ internal class SpectrumCapture {
         skip = 0
         inputFrames = 0
         lastHintUs = -1L
+        latestNs = 0L
+        firstNs = 0L
     }
 
-    fun accept(pcm: ByteBuffer, sampleRate: Int, channelCount: Int, hintUs: Long) {
+    fun accept(pcm: ByteBuffer, sampleRate: Int, channelCount: Int, hintUs: Long,
+               nowNs: Long = System.nanoTime()) {
+        if (retired) return
         if (sampleRate !in 8_000..384_000 || channelCount !in 1..32) return
         if (sampleRate != rate || channelCount != channels) {
             reset()
@@ -126,9 +144,16 @@ internal class SpectrumCapture {
         }
         val expected = originUs + inputFrames * 1_000_000L / rate
         if (hintUs >= 0L && hintUs != lastHintUs) {
-            if (lastHintUs == -1L || abs(hintUs - expected) > 40_000L) {
+            // A FLAC packet of 4096 samples is 85-93 ms at 48/44.1 kHz.
+            // Android can split or coalesce packets. Clearing all frames on
+            // each shifted timestamp erases them before the 520-800 ms
+            // AudioTrack buffer drains. Count samples within a continuous run.
+            val drift = hintUs - expected
+            if (lastHintUs == -1L || abs(drift) > 1_000_000L) {
                 reset()
                 originUs = hintUs
+            } else if (abs(drift) > 120_000L) {
+                originUs += drift.coerceIn(-4_000L, 4_000L)
             }
             lastHintUs = hintUs
         }
@@ -153,7 +178,7 @@ internal class SpectrumCapture {
             index++
             if (++used == N) {
                 val centerUs = originUs + (inputFrames + index - N / 2) * 1_000_000L / rate
-                publish(centerUs / 1000)
+                publish(centerUs / 1000, nowNs - (count - index + N / 2) * 1_000_000_000L / rate)
                 used = 0
                 skip = (rate / (if (saving) 10 else 25) - N).coerceAtLeast(0)
             }
@@ -161,7 +186,7 @@ internal class SpectrumCapture {
         inputFrames += count
     }
 
-    private fun publish(centerMs: Long) {
+    private fun publish(centerMs: Long, queuedNs: Long) {
         PcmFft.transform(re, im)
         val dst = frames[next]
         dst.at = -1L
@@ -175,12 +200,16 @@ internal class SpectrumCapture {
             val power = energy * (8f / (3f * N * N))
             dst.levels[band] = if (power <= 1e-6f) 0f else (1f + log10(power) / 6f).coerceIn(0f, 1f)
         }
+        dst.queuedNs = queuedNs
         dst.at = centerMs
+        if (firstNs == 0L) firstNs = queuedNs
+        latestNs = queuedNs
         next = (next + 1) % frames.size
     }
 
     /** Never block the audio thread or show future audio. Discard a concurrent overwrite. */
     fun read(positionMs: Long, into: FloatArray): Boolean {
+        if (retired) return false
         var selected: Frame? = null
         var latest = -1L
         for (frame in frames) {
@@ -192,6 +221,34 @@ internal class SpectrumCapture {
         }
         if (selected == null || positionMs - latest > 180L) return false
         selected.levels.copyInto(into)
-        return selected.at == latest
+        return selected.at == latest && !retired
+    }
+
+    /** Prefer the audible clock, then track-relative PTS (some decoders
+     * expose these directly). If both clocks stay unavailable, show actual
+     * buffered PCM with a visible approximation label, never invented bars.
+     * Account for the configured maximum PCM queue and reject stale captures. */
+    fun readPlayback(rendererMs: Long, mediaMs: Long, into: FloatArray,
+                     nowNs: Long = System.nanoTime()): SpectrumSignal {
+        if (retired) return SpectrumSignal.NONE
+        if (read(rendererMs, into) || (rendererMs != mediaMs && read(mediaMs, into))) return SpectrumSignal.CLOCK
+        val recent = latestNs
+        if (recent == 0L || nowNs - recent !in 0L..400_000_000L ||
+            nowNs - firstNs < 1_100_000_000L) return SpectrumSignal.NONE
+        val target = nowNs - 800_000_000L
+        var best: Frame? = null
+        var age = 240_000_000L
+        for (frame in frames) {
+            if (frame.at < 0L) continue
+            val gap = target - frame.queuedNs
+            if (gap in 0L until age) {
+                best = frame
+                age = gap
+            }
+        }
+        val selected = best ?: return SpectrumSignal.NONE
+        selected.levels.copyInto(into)
+        return if (!retired && selected.at >= 0L && selected.queuedNs == target - age) SpectrumSignal.BUFFER
+        else SpectrumSignal.NONE
     }
 }

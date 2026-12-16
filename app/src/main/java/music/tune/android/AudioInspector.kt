@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.view.View
 import androidx.media3.common.C
 import androidx.media3.common.DeviceInfo
+import androidx.media3.common.Format
 import androidx.media3.common.Player
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -46,17 +47,21 @@ internal fun decoderLabel(mime: String?, sampleRate: Int, channels: Int, bitrate
 
 /** Some source paths (temporary files, explicit downloads, streamed audio)
  * have no complete file header available to the format resolver. */
-internal fun Player.decoderInfo(trackId: String): String? {
-    if (currentMediaItem?.mediaId != trackId || !isCommandAvailable(Player.COMMAND_GET_TRACKS)) return null
+internal fun Player.selectedAudio(trackId: String): Format? {
+    if (playbackState != Player.STATE_READY || playerError != null ||
+        currentMediaItem?.mediaId != trackId || !isCommandAvailable(Player.COMMAND_GET_TRACKS)) return null
     for (group in currentTracks.groups) {
         if (group.type != C.TRACK_TYPE_AUDIO) continue
         for (i in 0 until group.length) {
             if (!group.isTrackSelected(i)) continue
-            val format = group.getTrackFormat(i)
-            return decoderLabel(format.sampleMimeType,format.sampleRate,format.channelCount,format.averageBitrate)
+            return group.getTrackFormat(i)
         }
     }
     return null
+}
+
+internal fun Player.decoderInfo(trackId: String): String? = selectedAudio(trackId)?.let {
+    decoderLabel(it.sampleMimeType, it.sampleRate, it.channelCount, it.averageBitrate)
 }
 
 internal fun missingSignalLabel(elapsedMs: Long, gotPcm: Boolean): String = when {
@@ -77,6 +82,9 @@ internal class TrackSpectrum(private val host: MainActivity, private val trackId
     private var waitingSince = -1L
     var measuredFormat: SpectrumFormat? = null
         private set
+    var buffered = false
+        private set
+    private var previousCapture: SpectrumCapture? = null
 
     init {
         contentDescription = "Спектр записи от низких частот к высоким. 32 полосы."
@@ -112,8 +120,17 @@ internal class TrackSpectrum(private val host: MainActivity, private val trackId
             PlayedSpectrum.release(token)
             null
         }
-        val measured = capture != null && player != null &&
-            capture.read(AudioClockSink.spectrumPositionMs(now, player.currentPosition), fft)
+        if (previousCapture !== capture) {
+            bars.fill(0f)
+            waitingSince = -1L
+            previousCapture = capture
+        }
+        val signal = if (capture != null && player != null) {
+            val pos = player.currentPosition
+            capture.readPlayback(AudioClockSink.spectrumPositionMs(now, pos), pos, fft)
+        } else SpectrumSignal.NONE
+        val measured = signal != SpectrumSignal.NONE
+        buffered = signal == SpectrumSignal.BUFFER
         if (measured || !playing) waitingSince = -1L else if (waitingSince < 0L) waitingSince = now
         measuredFormat = capture?.format
         val step = width.toFloat() / fft.size

@@ -633,7 +633,8 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         val speedChanged = abs(speed - 1f) > 0.001f
         val sleep = store.sleepTimer.value
         val sleepMinutes = SleepTimer.remaining(sleep, SystemClock.elapsedRealtime())?.let { (it + 59_999L) / 60_000L }
-        val details = store.files.playingFormat(track.id)
+        val report = store.files.formatReport(track.id, player)
+        val details = report?.label
         val cap = activity.trafficLabel(track.id)
         val sig = "${track.id}:$hasUncensor:$uncensored:$canSwitch:$hasLocal:$soundActive:$speed:$sleepMinutes:${sleep.afterTrack}:$details:$cap"
         if (sig == lastStatusSignature) return
@@ -643,7 +644,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         if (details != null || cap != null) {
             val short = cap ?: (details.orEmpty().substringBefore(" · ").take(14) + if (details?.endsWith("по данным сервиса") == true) "*" else "")
             val color = if (short == "FLAC") Palette.accent else subdued
-            val explanation = store.files.formatEvidence(track.id).orEmpty()
+            val explanation = report?.evidence.orEmpty()
             statusRow.addView(ui.line(short, 10, color, bold = true).apply {
                 gravity = Gravity.CENTER
                 setPadding(ui.dp(7),0,ui.dp(7),0)

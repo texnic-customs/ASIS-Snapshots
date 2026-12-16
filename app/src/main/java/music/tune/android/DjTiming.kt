@@ -49,6 +49,9 @@ internal fun FadeWindow.fitDjWindow(position: Long, speed: Float): FadeWindow? {
     val lead = (left * .30f).coerceIn(900f * speed, 3_000f * speed).roundToLong().coerceAtLeast(750L)
     val earliest = position + lead
     if (earliest <= start) return this
+    // A duplicated passage has exactly one valid offset. After a late seek
+    // let the original timeline run instead of shifting its alignment.
+    if (albumOverlap != null) return null
     if (end - earliest < maxOf(500L, (750f * speed).roundToLong())) return null
     val plan = mixPlan
     if (plan != null) {
@@ -180,20 +183,73 @@ private fun FadeWindow.limitMix(ms: Long): FadeWindow {
     return copy(start = end - span, incomingEnd = incomingStart + span)
 }
 
-internal fun timeDjMix(base: FadeWindow, tail: DjEdge?, head: DjEdge?): FadeWindow {
+// With slightly different tempos, align one real transient near the centre
+// instead of trying to force two incompatible clocks to run at the same speed.
+private fun alignCrossover(base: FadeWindow, a: DjGrid, b: DjGrid): FadeWindow {
+    val available = minOf(base.end - base.start, base.incomingEnd - base.incomingStart)
+    val start = base.end - available
+    val first = round((base.incomingStart + available * .5 - b.phaseMs) / b.beatMs)
+    var best = base
+    var cost = Double.MAX_VALUE
+    for (offset in -2..2) {
+        val inBeat = b.phaseMs + (first + offset) * b.beatMs - base.incomingStart
+        val outBeat = a.phaseMs + kotlin.math.ceil((start + inBeat - a.phaseMs) / a.beatMs) * a.beatMs
+        val shift = (outBeat - start - inBeat).roundToLong()
+        val span = available - shift
+        if (shift !in 0..750L || span < 2_400L || inBeat / span !in 0.39..0.61) continue
+        val score = abs(inBeat - span / 2.0) + .22 * shift
+        if (score < cost) {
+            cost = score
+            best = base.copy(start = start + shift, incomingEnd = base.incomingStart + span)
+        }
+    }
+    return best
+}
+
+// After silence and vocals shrink an automatic mix, it can be shorter than
+// the manual limit. Still align the attack on compatible grids, moving only
+// the outgoing cue later. Do not cut into the incoming phrase.
+private fun alignShortMix(base: FadeWindow, tail: DjEdge?, head: DjEdge?): FadeWindow {
+    val a = tail?.grid ?: return base
+    val b = head?.grid ?: return base
+    if (minOf(a.confidence,b.confidence) < .26 ||
+        minOf(tail.activeRatio,head.activeRatio) < .6f) return base
+    val vocal = maxOf(tail.profile?.vocal ?: 0f,head.profile?.vocal ?: 0f) > .70f
+    val period = listOf(.5,1.0,2.0).map { b.beatMs * it }.minBy { abs(it - a.beatMs) }
+    val drift = abs(a.beatMs / period - 1.0)
+    if (drift > .105 || minOf(tail.audibleMs,head.audibleMs) < base.end - base.start) return base
+    if (vocal || drift > .012 || minOf(a.confidence,b.confidence) < .30) return alignCrossover(base,a,b)
+    val plan = DjPlan(a.beatMs,period,a.phaseMs,b.phaseMs,tail.peak,head.peak,false)
+    val start = maxOf(base.start,base.end - ((base.incomingEnd-base.incomingStart)*plan.speed).toLong())
+    val error = plan.phaseError(start,base.incomingStart)
+    val aligned = start + (if (error < -.5) error + a.beatMs else error).roundToLong().coerceAtLeast(0L)
+    val span = base.end - aligned
+    val incoming = (span / plan.speed.toDouble()).roundToLong()
+    if (span < maxOf(2400.0,4*a.beatMs) || incoming > base.incomingEnd - base.incomingStart ||
+        aligned - base.start > 850L || minOf(tail.audibleMs,head.audibleMs) < maxOf(span,incoming)) return base
+    return base.copy(start=aligned,incomingEnd=base.incomingStart+incoming,mixPlan=plan)
+}
+
+internal fun timeDjMix(base: FadeWindow, tail: DjEdge?, head: DjEdge?, automatic: Boolean = false): FadeWindow {
     val limit = base.end - base.start
-    if (limit <= 15_000L) return base
+    if (limit <= 15_000L) return if (automatic) alignShortMix(base,tail,head) else base
     if (tail == null || head == null) return base.limitMix(12_000)
     val a = tail.grid
     val b = head.grid
     val voice = maxOf(tail.profile?.vocal ?: 0f, head.profile?.vocal ?: 0f)
     val crowded = (tail.profile?.vocal ?: 0f) > .5f && (head.profile?.vocal ?: 0f) > .5f
-    if (crowded) return base.limitMix(7_500)
+    if (crowded) {
+        val short = base.limitMix(7_500)
+        return if (automatic) alignShortMix(short,tail,head) else short
+    }
     val usable = minOf(limit, tail.audibleMs, head.audibleMs)
     if (a == null || b == null) return base.limitMix(minOf(usable, if (voice < .5f) 18_000L else 10_000L))
     val targetBeat = listOf(.5, 1.0, 2.0).map { it * b.beatMs }.minBy { abs(it - a.beatMs) }
     val drift = abs(a.beatMs / targetBeat - 1)
-    if (drift > .02) return base.limitMix(if (drift > .06) 6_000 else 9_000)
+    if (drift > .02) {
+        val short = base.limitMix(if (drift > .06) 6_000 else 9_000)
+        return if (automatic) alignShortMix(short,tail,head) else short
+    }
     val confidence = minOf(a.confidence,b.confidence)
     val maxSpan = minOf(usable, when {
         confidence < .24 || voice >= .75f -> 16_000L
