@@ -28,16 +28,16 @@ internal object AppUpdates {
     @Volatile private var last: Cached? = null
     val configured get() = BuildConfig.UPDATE_FEED_URL == ENDPOINT
 
-    suspend fun check(): AppUpdate? = request(false)
+    suspend fun check(): AppUpdate? = request(companion = false)
 
     // Fetch the matching companion even if a newer, phone-only release is now latest.
     suspend fun companionApk(): AppUpdate = request(true)
         ?: throw MusicError("Версия ASIS Watch для этой сборки пока недоступна.")
 
-    private suspend fun request(watch: Boolean): AppUpdate? = withContext(Dispatchers.IO) {
+    private suspend fun request(companion: Boolean): AppUpdate? = withContext(Dispatchers.IO) {
         if (!configured) throw invalidFeed()
-        val previous = if (watch) null else last
-        val endpoint = if (watch) ENDPOINT.removeSuffix("latest") + "tags/v" + BuildConfig.VERSION_NAME else ENDPOINT
+        val previous = if (companion) null else last
+        val endpoint = if (companion) ENDPOINT.removeSuffix("latest") + "tags/v" + BuildConfig.VERSION_NAME else ENDPOINT
         val request = Request.Builder().url(endpoint)
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "ASIS-Android-Updater")
@@ -47,7 +47,7 @@ internal object AppUpdates {
                 when (response.code) {
                     304 -> if (previous != null) return@withContext previous.release else throw invalidFeed()
                     403, 429 -> throw MusicError("GitHub ограничил запросы. Попробуйте позже.")
-                    404 -> if (watch) return@withContext null
+                    404 -> if (companion) return@withContext null
                            else throw MusicError("Публичных выпусков ASIS пока нет или репозиторий недоступен.")
                     200 -> Unit
                     else -> throw invalidFeed()
@@ -55,9 +55,10 @@ internal object AppUpdates {
                 val source = response.body?.source() ?: throw invalidFeed()
                 if (source.request(MAX_FEED_BYTES + 1)) throw invalidFeed()
                 val json = JSONObject(source.readUtf8())
-                if (watch) return@withContext parse(json, BuildConfig.APPLICATION_ID,
+                if (companion) return@withContext parse(json, BuildConfig.APPLICATION_ID,
                     BuildConfig.VERSION_CODE, BuildConfig.VERSION_NAME)
-                val value = parse(json, BuildConfig.APPLICATION_ID, BuildConfig.VERSION_CODE)
+                val value = parse(json, BuildConfig.APPLICATION_ID, BuildConfig.VERSION_CODE,
+                    watchSelf = BuildConfig.IS_WATCH)
                 last = response.header("ETag")?.takeIf { it.length in 1..160 }?.let { Cached(it, value) }
                 value
             }
@@ -69,7 +70,8 @@ internal object AppUpdates {
     /** Only the exact APK published with a stable release is eligible. GitHub's
      * digest is checked again after download, and Android verifies the signer. */
     fun parse(feed: JSONObject, applicationId: String, installedVersionCode: Int,
-              companionVersion: String? = null): AppUpdate? {
+              companionVersion: String? = null, watchSelf: Boolean = false): AppUpdate? {
+        if (watchSelf && companionVersion != null) throw invalidFeed()
         if (feed.opt("draft") != false || feed.opt("prerelease") != false) return null
         val tag = feed.opt("tag_name") as? String ?: throw invalidFeed()
         if (!tag.matches(Regex("""v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}"""))) throw invalidFeed()
@@ -78,14 +80,16 @@ internal object AppUpdates {
         val info = marker.findAll(body).singleOrNull() ?: throw invalidFeed()
         if (info.groupValues[1] != applicationId) throw invalidFeed()
         val code = info.groupValues[2].toIntOrNull() ?: throw invalidFeed()
-        val watch = companionVersion != null
-        if (watch) {
+        val watch = watchSelf || companionVersion != null
+        if (companionVersion != null) {
             if (version != companionVersion || code != installedVersionCode) return null
         } else if (code <= installedVersionCode) return null
         val filename = if (watch) "ASIS-Watch-$version.apk" else "ASIS-$version.apk"
         val assets = feed.optJSONArray("assets") ?: throw invalidFeed()
-        val apk = (0 until assets.length()).mapNotNull { assets.optJSONObject(it) }
-            .singleOrNull { it.optString("name") == filename } ?: throw invalidFeed()
+        val matches = (0 until assets.length()).mapNotNull { assets.optJSONObject(it) }
+            .filter { it.optString("name") == filename }
+        if (watchSelf && matches.isEmpty()) return null
+        val apk = matches.singleOrNull() ?: throw invalidFeed()
         if (apk.optString("state") != "uploaded") throw invalidFeed()
         val size = when (val number = apk.opt("size")) {
             is Int -> number.toLong()
@@ -99,7 +103,8 @@ internal object AppUpdates {
             .filter { it.isNotBlank() && !it.startsWith("ASIS ") && !it.contains("://") }
             .take(6).joinToString("\n").take(640)
         return AppUpdate(version, apk.optString("browser_download_url"), notes, code, digest.drop(7), size, watch)
-            .takeIf(UpdateInstaller::allowed) ?: throw invalidFeed()
+            .also { if (!UpdateInstaller.allowed(it)) throw invalidFeed() }
+            .takeIf { !watchSelf || it.archiveCode > installedVersionCode }
     }
 
     private fun invalidFeed() = MusicError("Не удалось подтвердить данные выпуска ASIS на GitHub.")

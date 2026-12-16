@@ -144,16 +144,21 @@ internal object UpdateInstaller {
         }
         if (candidate.packageName != context.packageName || candidate.versionName != update.version ||
             candidate.code() != update.archiveCode ||
-            !acceptTarget(update, watchOnly, installed.code(), installed.versionName)) invalidFile()
+            !acceptTarget(update, watchOnly, installed.code(), installed.versionName, BuildConfig.IS_WATCH)) invalidFile()
         val trusted = installed.signers()
         if (trusted.isEmpty() || trusted != candidate.signers()) {
             throw MusicError("У обновления другая подпись. Установка отменена.")
         }
     }
 
-    internal fun acceptTarget(update: AppUpdate, watchOnly: Boolean, code: Long, version: String?): Boolean =
+    internal fun acceptTarget(update: AppUpdate, watchOnly: Boolean, code: Long, version: String?,
+                              onWatch: Boolean = false): Boolean =
         allowed(update) && update.watch == watchOnly &&
-            if (watchOnly) update.code.toLong() == code && update.version == version else update.code > code
+            when {
+                onWatch -> watchOnly && update.archiveCode > code
+                watchOnly -> update.code.toLong() == code && update.version == version
+                else -> update.code > code
+            }
 
     suspend fun download(context: Context, update: AppUpdate, progress: (Int) -> Unit = {}): File =
         verifiedFile(context, update, false, progress)
@@ -169,7 +174,10 @@ internal object UpdateInstaller {
     private suspend fun verifiedFile(context: Context, update: AppUpdate, watch: Boolean,
                                      progress: (Int) -> Unit): File = withContext(Dispatchers.IO) {
         mutex.withLock {
-            if (!acceptTarget(update,watch,BuildConfig.VERSION_CODE.toLong(),BuildConfig.VERSION_NAME)) invalidFile()
+            // Exporting a companion on a phone and installing a newer watch APK are distinct operations.
+            if (watch && BuildConfig.IS_WATCH) invalidFile()
+            if (!acceptTarget(update,watch || BuildConfig.IS_WATCH,BuildConfig.VERSION_CODE.toLong(),
+                    BuildConfig.VERSION_NAME,BuildConfig.IS_WATCH)) invalidFile()
             try {
                 val folder = File(context.cacheDir, if (watch) WATCH_DIRECTORY else DIRECTORY)
                 if (!folder.isDirectory && !folder.mkdirs()) throw IOException()

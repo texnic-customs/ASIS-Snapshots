@@ -4,10 +4,11 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal enum class WatchSkin(val title: String) {
-    COMET("Комета"), PULSE("Импульс"), CONTOUR("Контур");
+    RIBBON("Лента"), COMET("Комета"), PULSE("Импульс"),
+    ORBITS("Орбиты"), METRONOME("Метроном"), CONTOUR("Контур");
 
     companion object {
-        fun read(key: String?) = entries.firstOrNull { it.name == key } ?: COMET
+        fun read(key: String?) = entries.firstOrNull { it.name == key } ?: RIBBON
     }
 }
 

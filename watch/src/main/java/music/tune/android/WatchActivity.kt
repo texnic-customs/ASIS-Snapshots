@@ -68,11 +68,20 @@ class WatchActivity : ComponentActivity() {
     private var remoteHint = ""
     private var sending = false
     private var lastStep = 0L
-    private var skin = WatchSkin.COMET
+    private var skin = WatchSkin.RIBBON
     private var scrub: WatchScrub? = null
     private var scrubJob: Job? = null
     private var feedback: Toast? = null
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    private val updates by lazy {
+        WatchUpdates(this, ::options, ::player, ::message,
+            { title, previous, body -> screen(title, previous, body) },
+            { page === it }, {
+                val local = engine.state
+                page == null && !pairing && !phone && !sending && scrub == null &&
+                    (!local.signedIn || local.ready) && !local.busy && !local.playing
+            })
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -88,6 +97,7 @@ class WatchActivity : ComponentActivity() {
             if (previous == null) finish() else previous()
         }
         player()
+        updates.observe()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 launch { store.messages.collect { if (!phone) message(it) } }
@@ -110,6 +120,7 @@ class WatchActivity : ComponentActivity() {
             intro(if (engine.state.signedIn) "Вы вошли. Подключите пульт" else "Запрос отменён. Подключитесь снова.")
         }
         pollAt = 0L
+        updates.onStart()
     }
 
     override fun onPause() {
@@ -310,6 +321,7 @@ class WatchActivity : ComponentActivity() {
     private fun menu() {
         val local = engine.state
         screen("ASIS") {
+            if (updates.available) row("Обновить ASIS",Symbol.DOWNLOAD,active=true) { updates.open() }
             if (!local.signedIn) row("Подключить",Symbol.LINK,active=true) { intro() }
             if (local.signedIn) row("Моя волна",Symbol.WAVE,active=true) {
                 player()
@@ -376,6 +388,7 @@ class WatchActivity : ComponentActivity() {
         val s = engine.state
         screen("Настройки",::menu) {
             row("Оформление",Symbol.GRID,skin.title+" · "+AppAccents.current.name) { appearance() }
+            row("Обновления",Symbol.DOWNLOAD,updates.label,active=updates.available) { updates.open() }
             row("Качество",Symbol.NOTE,if (s.economy) "Экономия" else "Обычное") {
                 screen("Звук",::options) {
                     row("Экономия",Symbol.NOTE,"Меньше трафика",active=s.economy) { engine.economy(true); options() }
@@ -416,8 +429,11 @@ class WatchActivity : ComponentActivity() {
             row("Цвет",Symbol.CIRCLE,AppAccents.current.name) { colors() }
             for (style in WatchSkin.entries) {
                 val (symbol,detail) = when (style) {
-                    WatchSkin.COMET -> Symbol.WAVE to "Сияние и волна"
-                    WatchSkin.PULSE -> Symbol.STATS to "Диск и деления"
+                    WatchSkin.RIBBON -> Symbol.WAVE to "Двойная волна"
+                    WatchSkin.COMET -> Symbol.NOTE to "Светящийся хвост"
+                    WatchSkin.PULSE -> Symbol.STATS to "Эквалайзер"
+                    WatchSkin.ORBITS -> Symbol.CIRCLE to "Спутники"
+                    WatchSkin.METRONOME -> Symbol.CLOCK to "Бегущие точки"
                     WatchSkin.CONTOUR -> Symbol.MOON to "Тонкая линия"
                 }
                 row(style.title,if (skin == style) Symbol.CHECK else symbol,detail,active=skin == style) {

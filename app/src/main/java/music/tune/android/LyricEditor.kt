@@ -1,6 +1,7 @@
 package music.tune.android
 
 import android.content.ClipboardManager
+import android.content.Intent
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -10,6 +11,38 @@ import android.widget.EditText
 import androidx.core.widget.doAfterTextChanged
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+// Only consume the explicit text payload. Never resolve a supplied URI or return a
+// result that could replace selected text in the sending app.
+internal fun Intent.lyricPayload(): String? = runCatching {
+    val key = when (action) {
+        Intent.ACTION_SEND -> Intent.EXTRA_TEXT
+        Intent.ACTION_PROCESS_TEXT -> Intent.EXTRA_PROCESS_TEXT
+        else -> return@runCatching null
+    }
+    if (type != "text/plain" || data != null || hasExtra(Intent.EXTRA_STREAM) ||
+        (flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return@runCatching null
+    val value = getCharSequenceExtra(key) ?: return@runCatching null
+    if (value.length !in 1..80_000) return@runCatching null
+    value.toString()
+}.getOrNull()
+
+private val lyricLink = Regex("""(?i)^(?:[a-z][a-z0-9+.-]*://|www\.|(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[/?#]|$)|(?:data|intent|mailto|tel):)""")
+
+internal fun plainLyricInput(text: String): String? {
+    if (text.length !in 1..80_000 || text.any { it == '\ufffd' || it.isISOControl() && it !in "\r\n\t" }) return null
+    val normalized = text.removePrefix("\ufeff").replace("\r\n", "\n").replace('\r', '\n').trim()
+    var lines = 0
+    var hasWords = false
+    for (line in normalized.lineSequence()) {
+        lines++
+        if (line.length > 600 || lines > 800) return null
+        if (!hasWords) hasWords = line.split(' ', '\t').any { word ->
+            word.any(Char::isLetterOrDigit) && !lyricLink.containsMatchIn(word.trimStart('(', '[', '<', '«'))
+        }
+    }
+    return normalized.takeIf { hasWords }
+}
 
 // Never coerce URIs or intents to text. Only read the clipboard after an explicit paste action.
 private fun MainActivity.clipboardLyrics(): String? {
@@ -23,16 +56,18 @@ private fun MainActivity.clipboardLyrics(): String? {
         toast("Нужен обычный текст до 80 000 символов")
         return null
     }
-    return value.toString()
+    return plainLyricInput(value.toString()).also {
+        if (it == null) toast("Выделите слова песни. До 800 строк, максимум 600 символов в строке")
+    }
 }
 
-internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, applied: () -> Unit) {
+internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, incoming: String? = null, applied: () -> Unit) {
     val uid = store.profile.value?.uid ?: return
     fun stillHere() = !isFinishing && !isDestroyed && store.profile.value?.uid == uid &&
         (!fromPlayer || currentTrack()?.id == track.id)
     if (!stillHere()) return
     val editing = store.hasOwnLyrics(track)
-    val paste = if (!editing) clipboardLyrics() else null
+    val paste = if (incoming == null && !editing) clipboardLyrics() else null
     action {
         val original = store.lyricDraft(track, uid)
         val recording = withContext(Dispatchers.IO) { store.files.lyricsRecording(uid, track.id, fromPlayer) }
@@ -48,6 +83,7 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, app
             imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING or EditorInfo.IME_FLAG_NO_EXTRACT_UI
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             gravity = Gravity.TOP or Gravity.START
+            typeface = ui.regular
             textSize = 16f
             setTextColor(ui.palette.text)
             setHintTextColor(ui.palette.muted)
@@ -60,12 +96,13 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, app
             }
             hint = "Введите слова или вставьте текст с метками LRC"
             contentDescription = "Текст песни"
-            setText(original ?: paste.orEmpty())
+            setText(incoming ?: original ?: paste.orEmpty())
             setSelection(0)
         }
         val height = (resources.displayMetrics.heightPixels / resources.displayMetrics.density * .34f).toInt().coerceIn(112,300)
         content.addView(input,ui.full(height))
-        val hint = "Проверьте текст. Он сохранится только на этом устройстве."
+        val hint = if (incoming != null && original != null) "Сохранение заменит ваш текст этой песни. Отмена оставит прежний вариант."
+            else "Проверьте текст. Он сохранится только на этом устройстве."
         val info = ui.text(hint,13,ui.palette.muted)
         content.addView(info,ui.full().apply { topMargin=ui.dp(8); bottomMargin=ui.dp(8) })
         val save = ui.button("Сохранить",true) {}

@@ -6,6 +6,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TrackScaleTest {
+    @Test fun batterySaverKeepsTheProgressEffectAtALowerCadence() {
+        val normal = progressFrameDelay(true, true, saving = false, animatorsEnabled = true)
+        assertTrue(normal > 0)
+        for (animators in listOf(true, false)) {
+            assertTrue(progressFrameDelay(true, true, saving = true, animatorsEnabled = animators) > normal)
+        }
+    }
+
+    @Test fun explicitMotionOptOutAndStoppedViewsAlwaysWin() {
+        for (saving in listOf(true, false)) {
+            for (animators in listOf(true, false)) {
+                assertEquals(0L, progressFrameDelay(false, true, saving, animators))
+                assertEquals(0L, progressFrameDelay(true, false, saving, animators))
+            }
+        }
+        assertEquals(0L, progressFrameDelay(true, true, saving = false, animatorsEnabled = false))
+    }
+
     @Test fun oldPreferencesRemainValidAndCometIsTheFallback() {
         assertEquals(TrackScale.COMET, TrackScale.from(null))
         assertEquals(TrackScale.COMET, TrackScale.from("unknown"))

@@ -94,6 +94,17 @@
                 <data android:mimeType="text/plain" />
             </intent-filter>
         </activity>
+        <activity-alias
+            android:name=".SelectedLyrics"
+            android:targetActivity=".MainActivity"
+            android:label="В ASIS"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity-alias>
         <activity android:name=".OpenAudioActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />

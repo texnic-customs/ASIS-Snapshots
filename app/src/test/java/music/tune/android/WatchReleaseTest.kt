@@ -39,6 +39,29 @@ class WatchReleaseTest {
         assertFalse(UpdateInstaller.allowed(companion.copy(watch=false)))
     }
 
+    @Test fun watchUpdatesSelectOnlyANewerWatchPackage() {
+        val json = feed(asset(phone), asset(watch))
+        val update = AppUpdates.parse(json, pkg, 120, watchSelf = true)!!
+        assertEquals(base + watch, update.downloadUrl)
+        assertTrue(UpdateInstaller.acceptTarget(update, true, 120, "1.1.7", onWatch = true))
+        assertFalse(UpdateInstaller.acceptTarget(update, true, 121, version, onWatch = true))
+        assertFalse(UpdateInstaller.acceptTarget(update, false, 120, version, onWatch = true))
+        assertFalse(UpdateInstaller.acceptTarget(AppUpdates.parse(json, pkg, 120)!!, false, 120,
+            "1.1.7", onWatch = true))
+        assertNull(AppUpdates.parse(json, pkg, 121, watchSelf = true))
+        assertNull(AppUpdates.parse(json.put("body", "<!-- asis:$pkg:122 -->"), pkg, 121, watchSelf = true))
+        assertNull(AppUpdates.parse(feed(asset(phone)), pkg, 120, watchSelf = true))
+        assertNull(AppUpdates.parse(feed(asset(watch)).put("prerelease",true), pkg, 120, watchSelf = true))
+    }
+
+    @Test fun aWatchRejectsAmbiguousOrMisdirectedDownloads() {
+        for (json in listOf(feed(asset(watch),asset(watch)), feed(asset(watch).put("digest","")),
+                feed(asset(watch).put("browser_download_url", base+phone)),
+                feed(asset(watch).put("browser_download_url","https://example.org/"+watch)))) {
+            assertThrows(MusicError::class.java) { AppUpdates.parse(json, pkg, 120, watchSelf = true) }
+        }
+    }
+
     @Test fun phoneOnlyAndAmbiguousReleasesAreRejectedForWatch() {
         for (release in listOf(feed(asset(phone)),feed(asset(watch),asset(watch)),
             feed(asset(watch).put("browser_download_url",base+phone)),

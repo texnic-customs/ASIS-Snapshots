@@ -6,9 +6,9 @@ import android.animation.ValueAnimator
 import android.app.Dialog
 import android.content.res.ColorStateList
 import android.graphics.Color
-import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.os.SystemClock
+import android.text.Layout
 import android.text.Spannable
 import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
@@ -30,6 +30,11 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.media3.common.Player
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import androidx.core.animation.doOnEnd
 import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.Insets
@@ -162,8 +167,11 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     private var rhythm: RhythmLyrics? = null
     private var rhythmShift = 0L
     private var rhythmBpm = 0
+    private var rhythmBeatAt: Long? = null
     private var rhythmLabel: TextView? = null
-    private var activeLine = -1
+    @Volatile private var activeLine = -1
+    private var wordJob: Job? = null
+    private var listening = false
     private var activeWord = -1
     private var wordInk = ForegroundColorSpan(Palette.accent)
     private var lastAnchor = -1
@@ -371,8 +379,9 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     }
 
     init {
-        lyricScroll.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
-            if (bottom - top != oldBottom - oldTop) {
+        lyricScroll.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            // Resizing a Fold pane can reflow the lyrics without changing the viewport height.
+            if (bottom - top != oldBottom - oldTop || right - left != oldRight - oldLeft) {
                 lyricScroll.setFadingEdgeLength((lyricScroll.height * .16f).toInt())
                 if (lyricRows.isNotEmpty()) {
                     padLyrics()
@@ -662,7 +671,8 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                 if (bpm in 65..180 && ago != null) {
                     // Lock one grid per song so small BPM variations cannot make words jump.
                     rhythmBpm = bpm
-                    lyrics = plan.timeline(bpm, player.currentPosition - (ago * player.playbackParameters.speed).toLong())
+                    rhythmBeatAt = player.currentPosition - (ago * player.playbackParameters.speed).toLong()
+                    lyrics = plan.timeline(bpm, rhythmBeatAt)
                     updateRhythmLabel()
                 }
             }
@@ -860,6 +870,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             timedLyrics = text.timing != LyricsTiming.PLAIN
             wordLyrics = text.timing == LyricsTiming.WORDS
             lyrics = lines
+            var startLocal: (() -> Unit)? = null
             if (text.source == LyricsSource.LOCAL && store.hasOwnLyrics(track)) {
                 lyricBody.addView(ui.row().apply {
                     addView(ui.line("Мой текст", 15, subdued, true), ui.weight())
@@ -875,7 +886,44 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                     prompt.addView(ui.button("По ритму", primary = true) {
                         if (showingLyrics && activity.currentTrack()?.id == track.id) startRhythm(track.id, plan, prompt)
                     })
-                    prompt.addView(ui.text("Примерная подсветка на телефоне", 13, subdued).apply {
+                    if (!BuildConfig.IS_WATCH) {
+                        val recognize = ui.button("Распознавать слова") {}
+                        fun valid() = showingLyrics && rhythm == null && activity.currentTrack()?.id == track.id &&
+                            store.profile.value?.uid == uid && prompt.isAttachedToWindow
+                        fun begin() {
+                            if (!valid()) return
+                            store.preferences.edit().putBoolean("syncWords",true).apply()
+                            startRhythm(track.id,plan,prompt,recognize = true)
+                        }
+                        if (PhoneWordSync.installed(activity,plan) && store.preferences.getBoolean("syncWords",false))
+                            startLocal = ::begin
+                        recognize.setOnClickListener {
+                            if (PhoneWordSync.installed(activity,plan)) begin()
+                            else activity.choose("Распознавание на телефоне",listOf(
+                                "Скачать Vosk с GitHub · "+PhoneWordSync.label(plan),
+                                "Отмена"
+                            )) { option ->
+                                if (option != 0 || !valid()) return@choose
+                                recognize.isEnabled = false
+                                wordJob = activity.lifecycleScope.launch {
+                                    try {
+                                        recognize.text = "Загрузка модели…"
+                                        PhoneWordSync.fetch(activity,plan) { pct ->
+                                            activity.runOnUiThread { recognize.text = "Загрузка · $pct %" }
+                                        }
+                                        begin()
+                                    } catch (e: CancellationException) { throw e }
+                                    catch (_: Exception) { activity.toast("Не удалось загрузить модель. Проверьте сеть и свободное место.") }
+                                    finally {
+                                        recognize.isEnabled = true
+                                        recognize.text = "Распознавать слова"
+                                    }
+                                }
+                            }
+                        }
+                        prompt.addView(recognize,ui.full().apply { topMargin = ui.dp(6) })
+                    }
+                    prompt.addView(ui.text("Примерная подсветка. Удерживайте строку, когда она звучит.", 13, subdued).apply {
                         gravity = Gravity.CENTER
                     }, ui.full().apply { topMargin = ui.dp(6) })
                 }
@@ -894,8 +942,8 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                     pivotX = 0f
                     scaleX = if (timedLyrics) .97f else 1f
                     scaleY = if (timedLyrics) .97f else 1f
-                    typeface = Typeface.DEFAULT_BOLD
-                    letterSpacing = -.015f
+                    // Inherit the app's display font for both plain and timed lyrics.
+                    hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
                     setLineSpacing(ui.dp(2).toFloat(), 1f)
                     setPadding(ui.dp(4), ui.dp(6), ui.dp(4), ui.dp(6))
                     line.position?.takeIf { timedLyrics }?.let { time ->
@@ -929,12 +977,14 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                 lyricBody.animate().alpha(1f).setDuration(220).start()
             }
             progress()
-            lyricScroll.post { progress() }
+            lyricScroll.post { startLocal?.invoke(); progress() }
         }
     }
 
-    private fun startRhythm(id: String, plan: RhythmLyrics, prompt: View) {
+    private fun startRhythm(id: String, plan: RhythmLyrics, prompt: View, recognize: Boolean = false) {
         if (timedLyrics || !showingLyrics) return
+        if (!recognize) wordJob?.cancel()
+        listening = recognize
         rhythm = plan
         BeatClock.setEnabled(id)
         lyrics = plan.timeline()
@@ -942,8 +992,80 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         wordLyrics = true
         prompt.visibility = View.GONE
         lyricScroll.resetManualScroll()
+        val hint = ui.text("Удерживайте строку в начале фразы", 12, subdued).apply {
+            gravity = Gravity.CENTER
+        }
+        val edits = ui.row().apply { gravity = Gravity.CENTER_VERTICAL }
+        val count = ui.text("", 12, subdued)
+        val undo = ui.button("Отменить") {}.apply {
+            setPadding(ui.dp(8), 0, ui.dp(8), 0)
+            textSize = 13f
+            background = ui.touch()
+        }
+        fun applyMarks() {
+            lyrics = plan.timeline(rhythmBpm, rhythmBeatAt)
+            (lyricRows.getOrNull(activeLine)?.text as? Spannable)?.removeSpan(wordInk)
+            activeWord = -1
+            hint.visibility = if (plan.anchorCount == 0) View.VISIBLE else View.GONE
+            edits.visibility = if (plan.anchorCount == 0) View.GONE else View.VISIBLE
+            count.text = "Меток · " + plan.anchorCount
+            undo.visibility = if (plan.canUndo) View.VISIBLE else View.GONE
+            lyricScroll.resetManualScroll()
+            recenterLyrics = true
+            updateRhythmLabel()
+            progress()
+        }
+        if (recognize) wordJob = activity.lifecycleScope.launch {
+            try {
+                activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    PhoneWordSync.follow(activity, plan, { activeLine }) { line, time ->
+                        if (showingLyrics && rhythm === plan && activity.currentTrack()?.id == id &&
+                            plan.detected(line,time - rhythmShift)) {
+                            lyrics = plan.timeline(rhythmBpm,rhythmBeatAt)
+                            (lyricRows.getOrNull(activeLine)?.text as? Spannable)?.removeSpan(wordInk)
+                            activeWord = -1
+                            updateRhythmLabel()
+                            progress()
+                        }
+                    }
+                }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Throwable) {
+                if (e !is Exception && e !is LinkageError) throw e
+                listening = false
+                updateRhythmLabel()
+                activity.toast("Распознавание недоступно. Оставлена подсветка по ритму.")
+            }
+        }
+        edits.visibility = View.GONE
+        edits.addView(count, ui.weight())
+        undo.setOnClickListener {
+            plan.undo()
+            applyMarks()
+        }
+        edits.addView(undo)
+        edits.addView(ui.button("Сбросить") {
+            plan.reset()
+            rhythmShift = 0L
+            applyMarks()
+        }.apply {
+            setPadding(ui.dp(8), 0, ui.dp(8), 0)
+            textSize = 13f
+            background = ui.touch()
+        })
         lyricRows.forEachIndexed { index, row ->
             row.alpha = .57f
+            if (plan.canAnchor(index)) row.setOnLongClickListener {
+                val current = player
+                if (current != null && rhythm === plan && showingLyrics && activity.currentTrack()?.id == id) {
+                    if (plan.anchor(index, current.currentPosition - rhythmShift)) {
+                        applyMarks()
+                    } else {
+                        activity.toast("Время не подходит для этой строки. Проверьте сдвиг и соседние метки.")
+                    }
+                }
+                true
+            }
             row.setOnClickListener {
                 val at = lyrics.getOrNull(index)?.position ?: return@setOnClickListener
                 lyricScroll.resetManualScroll()
@@ -973,6 +1095,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             addView(adjust("−", "Показать текст на полсекунды раньше", -500L), ui.dp(46), ui.dp(48))
             addView(adjust("+", "Показать текст на полсекунды позже", 500L), ui.dp(46), ui.dp(48))
             addView(ui.icon(Symbol.CLOSE, "Отключить примерную подсветку") {
+                if (recognize) store.preferences.edit().putBoolean("syncWords",false).apply()
                 stopRhythm()
                 prompt.visibility = View.VISIBLE
                 padLyrics()
@@ -980,8 +1103,13 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             })
         }
         updateRhythmLabel()
-        lyricStatus.addView(controls, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-        controls.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+        val tools = ui.column().apply {
+            addView(controls, ui.full())
+            addView(hint, ui.full().apply { bottomMargin = ui.dp(6) })
+            addView(edits, ui.full())
+        }
+        lyricStatus.addView(tools, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        tools.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
             if (rhythm != null) rhythmInset(bottom - top)
         }
         rhythmInset(ui.dp(48))
@@ -1000,14 +1128,20 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     private fun updateRhythmLabel() {
         val shift = String.format(Locale.forLanguageTag("ru"), "%+.1f с", rhythmShift / 1000.0)
         val bpm = if (rhythmBpm > 0) " · $rhythmBpm BPM" else ""
-        rhythmLabel?.text = "Примерно\n$shift$bpm"
+        val title = if (listening) "По словам · ${rhythm?.detectedCount ?: 0}" else "Примерно"
+        rhythmLabel?.text = "$title\n$shift$bpm"
     }
 
     private fun stopRhythm() {
+        wordJob?.cancel()
+        wordJob = null
+        listening = false
         val plan = rhythm ?: return
         BeatClock.setEnabled(null)
+        plan.reset()
         rhythm = null
         rhythmBpm = 0
+        rhythmBeatAt = null
         rhythmShift = 0L
         rhythmLabel = null
         scrollAnimator?.cancel()
@@ -1028,6 +1162,8 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             row.scaleX = 1f
             row.scaleY = 1f
             row.setOnClickListener(null)
+            row.setOnLongClickListener(null)
+            row.isLongClickable = false
             row.isClickable = false
         }
     }

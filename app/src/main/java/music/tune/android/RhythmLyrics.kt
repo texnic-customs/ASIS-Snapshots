@@ -11,6 +11,60 @@ internal class RhythmLyrics private constructor(
     private data class Token(val start: Int, val end: Int, val weight: Double, val pause: Double)
     private data class Row(val tokens: List<Token>, val weight: Double)
 
+    // Marks belong to this temporary guide only, never to the source recording or LRC.
+    private val anchors = java.util.TreeMap<Int, Long>()
+    private val heard = java.util.TreeMap<Int, Long>()
+    val detectedCount get() = heard.size
+    private val history = ArrayDeque<Pair<Int, Long?>>()
+    val anchorCount get() = anchors.size
+    val canUndo get() = history.isNotEmpty()
+    fun canAnchor(index: Int) = rows.getOrNull(index)?.tokens?.isNotEmpty() == true
+
+    fun anchor(index: Int, at: Long): Boolean {
+        if (!canAnchor(index)) return false
+        val left = anchors.lowerEntry(index)
+        val right = anchors.higherEntry(index)
+        // Reserve at least one millisecond per row, including instrumental breaks.
+        val earliest = left?.let { it.value + (index - it.key) } ?: index.toLong()
+        val latest = right?.let { it.value - (it.key - index) } ?: duration - (rows.size - index)
+        if (at !in earliest..latest) return false
+        if (anchors[index] != at) {
+            // Explicit corrections take precedence over a recognition hypothesis.
+            heard.entries.removeAll { (i, t) ->
+                i == index || (i < index && t + index - i > at) || (i > index && t - i + index < at)
+            }
+            if (history.size >= 64) history.removeFirst()
+            history.addLast(index to anchors.put(index, at))
+        }
+        return true
+    }
+
+    fun undo() {
+        val (index, previous) = history.removeLastOrNull() ?: return
+        heard.clear()
+        if (previous == null) anchors.remove(index) else anchors[index] = previous
+    }
+
+    fun reset() {
+        heard.clear()
+        anchors.clear()
+        history.clear()
+    }
+
+    fun detected(index: Int, at: Long): Boolean {
+        if (!canAnchor(index) || index in anchors || index in heard || at < index ||
+            at > duration - (rows.size - index)) return false
+        // Even a confident match must leave room for the phrases on each side.
+        for (marks in listOf(anchors,heard)) {
+            val lower = marks.lowerEntry(index)
+            val upper = marks.higherEntry(index)
+            if (lower != null && at - lower.value < 180L * (index - lower.key)) return false
+            if (upper != null && upper.value - at < 180L * (upper.key - index)) return false
+        }
+        heard[index] = at
+        return true
+    }
+
     /**
      * Keep the vocal window stable when the first tempo estimate arrives. Each word
      * can move towards a subdivision, never across its neighbours. Explicit punctuation
@@ -28,21 +82,53 @@ internal class RhythmLyrics private constructor(
             val limit = minOf(135.0, span * .24)
             return (value + (closest - value).coerceIn(-limit, limit)).roundToLong()
         }
-        var cursor = edge
-        var lastPosition = -1L
-        return rows.mapIndexed { i, row ->
-            val stop = cursor + row.weight * unit
-            val latest = duration - (rows.size - i)
-            val start = stamp(cursor, beat, stop - cursor).coerceIn(lastPosition + 1, latest)
-            lastPosition = start
-            val words = row.tokens.mapIndexedNotNull { index, token ->
-                val span = token.weight * unit
-                val at = if (index == 0) start else stamp(cursor, beat / 4, span).coerceAtLeast(start)
-                val end = (cursor + span).roundToLong().coerceAtMost(duration)
-                cursor += (token.weight + token.pause) * unit
-                if (end > at) LyricsWord(at, token.start, token.end, end) else null
+        // Interpolate in syllable-weighted time, including the intro and outro.
+        // The two virtual boundaries keep the extrapolated rows inside the recording.
+        val base = DoubleArray(rows.size + 1)
+        base[0] = edge
+        rows.forEachIndexed { i, row -> base[i + 1] = base[i] + row.weight * unit }
+        val times = LongArray(rows.size + 1)
+        var sourceStart = 0.0
+        var targetStart = 0L
+        var first = 0
+        fun segment(next: Int, sourceEnd: Double, targetEnd: Long) {
+            val rate = (targetEnd - targetStart) / (sourceEnd - sourceStart)
+            for (i in first until next) {
+                val value = targetStart + (base[i] - sourceStart) * rate
+                val min = if (i == 0) 0L else times[i - 1] + 1
+                val max = targetEnd - (next - i)
+                times[i] = stamp(value, beat, rows[i].weight * unit * rate).coerceIn(min, max)
             }
-            cursor = stop
+            times[next] = targetEnd
+            sourceStart = sourceEnd
+            targetStart = targetEnd
+            first = next + 1
+        }
+        val marks = if (heard.isEmpty()) anchors else java.util.TreeMap(heard).apply { putAll(anchors) }
+        for ((i, at) in marks) segment(i, base[i], at)
+        val tailRate = (duration - targetStart) / (duration - sourceStart)
+        segment(rows.size, duration.toDouble(), duration)
+        // Preserve the tail in proportion to any stretch after the last mark.
+        times[rows.size] = (duration - (duration - base.last()) * tailRate).roundToLong()
+            .coerceIn(times[rows.lastIndex] + 1, duration)
+        return rows.mapIndexed { i, row ->
+            val start = times[i]
+            val stop = times[i + 1]
+            val scale = (stop - start) / row.weight
+            var cursor = start.toDouble()
+            val words = ArrayList<LyricsWord>(row.tokens.size)
+            for ((index, token) in row.tokens.withIndex()) {
+                val span = token.weight * scale
+                val at = if (index == 0) start else stamp(cursor, beat / 4, span).coerceAtLeast(start)
+                val end = (cursor + span).roundToLong().coerceAtMost(stop)
+                cursor += (token.weight + token.pause) * scale
+                val prev = words.lastOrNull()
+                if (at >= end || (prev != null && at <= prev.position)) continue
+                if (prev != null && at < requireNotNull(prev.until)) {
+                    words[words.lastIndex] = prev.copy(until = at)
+                }
+                words.add(LyricsWord(at, token.start, token.end, end))
+            }
             LyricsLine(start, plain[i].text, words)
         }
     }

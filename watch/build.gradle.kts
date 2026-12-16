@@ -13,11 +13,12 @@ android {
         applicationId = "ru.texnic.music"
         minSdk = 30
         targetSdk = 35
-        versionCode = 121
-        versionName = "1.1.8"
+        buildConfigField("boolean", "IS_WATCH", "true")
+        versionCode = 123
+        versionName = "1.1.9"
         buildConfigField("String", "ASIS_ADMIN_VERIFIER", "\"\"")
         buildConfigField("String", "ASIS_HQ_VERIFIER", "\"\"")
-        buildConfigField("String", "UPDATE_FEED_URL", "\"\"")
+        buildConfigField("String", "UPDATE_FEED_URL", "\"https://api.github.com/repos/texnic-customs/ASIS/releases/latest\"")
     }
     sourceSets["main"].apply {
         java.srcDir("../app/src/main/java")

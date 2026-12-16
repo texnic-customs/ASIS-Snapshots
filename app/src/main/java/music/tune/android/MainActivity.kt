@@ -173,6 +173,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var restorePosition: TrackListPosition? = null
     private var pageHasRows = false
     private var pendingLink: Uri? = null
+    // Kept only in this activity until the controller connects. Never persist shared words.
+    private data class IncomingLyrics(val uid: String, val trackId: String?, val text: String)
+    private var incomingLyrics: IncomingLyrics? = null
+    private var geniusReturn: Pair<String, String>? = null
     private var pendingShortcut: String? = null
     private var pendingVoiceSearch: String? = null
     private var openPlayerOnConnect = false
@@ -395,6 +399,56 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     internal fun editLyrics(track: Track, fromPlayer: Boolean = false) {
         openLyricEditor(track, fromPlayer) { playerPanel?.refreshLyrics(track) }
+    }
+
+    private fun receiveLyrics(intent: Intent) {
+        val source = geniusReturn
+        geniusReturn = null
+        incomingLyrics = null
+        val text = intent.lyricPayload()
+        // Drop the incoming extras, including styled spans or attachments, after extraction.
+        setIntent(Intent(this, MainActivity::class.java))
+        if (intent.action == Intent.ACTION_SEND && text != null) {
+            SHARED_LINK.find(text)?.value?.takeIf { it.length <= 2048 }?.let {
+                pendingLink = Uri.parse(it)
+                applyPendingLink()
+                return
+            }
+        }
+        val value = text?.let(::plainLyricInput)
+        val uid = store.profile.value?.uid
+        if (value == null || uid == null) {
+            root.post { toast(if (uid == null) "Сначала войдите в ASIS и включите песню"
+                else "Выделите слова песни. Нужен текст до 80 000 символов без вложений") }
+            return
+        }
+        incomingLyrics = IncomingLyrics(source?.first ?: uid, source?.second ?: currentTrack()?.id, value)
+        root.post { offerLyricImport() }
+    }
+
+    private fun offerLyricImport() {
+        if (isFinishing || isDestroyed || controller == null || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        val track = currentTrack()
+        val uid = store.profile.value?.uid
+        val received = incomingLyrics
+        if (received != null) {
+            incomingLyrics = null
+            if (track == null || received.uid != uid || (received.trackId != null && received.trackId != track.id)) {
+                toast("Откройте нужную песню и отправьте текст ещё раз")
+                return
+            }
+            openLyricEditor(track, fromPlayer = true, incoming = received.text) { playerPanel?.refreshLyrics(track) }
+            return
+        }
+        val (owner, id) = geniusReturn ?: return
+        geniusReturn = null
+        if (track == null || owner != uid || track.id != id || playerPanel?.lyricsVisible != true || store.hasOwnLyrics(track)) return
+        tuneConfirm("Вставить слова песни?", "Вставить",
+            track.title + " · " + track.artistText + "\n\nЕсли скопировали текст, проверьте его перед сохранением.",
+            negative = "Позже") {
+            if (owner == store.profile.value?.uid && currentTrack()?.id == id) editLyrics(track, fromPlayer = true)
+            else toast("Трек или аккаунт сменился")
+        }
     }
 
     internal fun chooseLyrics(track: Track) {
@@ -725,9 +779,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         } else if (intent.action == Intent.ACTION_VIEW) {
             pendingLink = intent.data
             applyPendingLink()
-        } else if (intent.action == Intent.ACTION_SEND) {
-            pendingLink = SHARED_LINK.find(intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty())?.value?.let(Uri::parse)
-            if (pendingLink == null) toast("В сообщении нет ссылки на Яндекс Музыку") else applyPendingLink()
+        } else if (intent.action == Intent.ACTION_SEND || intent.action == Intent.ACTION_PROCESS_TEXT) {
+            receiveLyrics(intent)
         } else if (intent.action in SHORTCUTS) {
             pendingShortcut = intent.action
             applyShortcut()
@@ -802,8 +855,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 pendingPlayback = null
                 updatePlaying()
                 updateWaveContent()
+                root.post { offerLyricImport() }
             } catch (_: Exception) {
                 controllerFuture = null
+                incomingLyrics = null
                 pendingPlayback = null
                 toast("Не удалось подключить плеер")
             }
@@ -812,6 +867,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun showAccount(account: Profile?) {
         if (userId != null && userId != account?.uid) {
+            incomingLyrics = null
+            geniusReturn = null
             closeVideo()
             closePlayer()
             pageJob?.cancel()
@@ -5417,6 +5474,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
         try {
             startActivity(Intent.createChooser(Intent(Intent.ACTION_VIEW, Uri.parse(url)), null)
                 .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(ComponentName(this, MainActivity::class.java))))
+            if (playerPanel?.lyricsVisible == true && url.startsWith("https://genius.com/search?")) {
+                val track = currentTrack()
+                val uid = store.profile.value?.uid
+                if (track != null && uid != null && url == geniusSearchUrl(track)) geniusReturn = uid to track.id
+            }
         } catch (_: android.content.ActivityNotFoundException) { toast("Браузер не найден") }
     }
 
@@ -6516,6 +6578,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         waveHead?.refreshVolume()
         store.files.resumeForegroundQueue()
         root.post {
+            if (incomingLyrics != null || geniusReturn != null) {
+                offerLyricImport()
+                return@post
+            }
             if (!isFinishing && !isDestroyed && userId != null && !store.offline &&
                 lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
                 store.preferences.getBoolean("updatesAtStart", true)) {

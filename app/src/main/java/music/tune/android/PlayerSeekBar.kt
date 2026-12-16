@@ -10,6 +10,7 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.drawable.ColorDrawable
 import android.os.SystemClock
+import android.view.Display
 import android.view.View
 import android.view.animation.DecelerateInterpolator
 import android.widget.SeekBar
@@ -51,7 +52,7 @@ internal fun seekCenter(width: Int, inset: Int, tick: Int, limit: Int, rtl: Bool
 private class PositionWave(private val host: View) :
     View.OnAttachStateChangeListener {
     private val unit = host.resources.displayMetrics.density
-    private val motion = (host.context as? MainActivity)?.playbackMotion
+    private val motion = PlaybackMotion.forProgress(host)
     private val preferences = (host.context.applicationContext as? TuneApp)?.store?.preferences
     private var scale = TrackScale.COMET
     private val styleListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
@@ -87,7 +88,6 @@ private class PositionWave(private val host: View) :
         }
 
     init {
-        motion?.observe(host)
         host.addOnAttachStateChangeListener(this)
     }
 
@@ -116,8 +116,9 @@ private class PositionWave(private val host: View) :
     }
 
     private fun advance() {
-        if (!playing || covered || motion?.enabled == false || !ValueAnimator.areAnimatorsEnabled() ||
-            !host.isShown || host.windowVisibility != View.VISIBLE || !host.getLocalVisibleRect(bounds)) {
+        val delayMs = motion.progressDelayMs
+        if (!playing || covered || delayMs == 0L || !host.isShown || host.windowVisibility != View.VISIBLE ||
+            host.display?.state != Display.STATE_ON || !host.getLocalVisibleRect(bounds)) {
             hold()
             return
         }
@@ -127,7 +128,7 @@ private class PositionWave(private val host: View) :
         // Never queue multiple ticks when the player also sends progress events.
         if (!posted) {
             posted = true
-            host.postOnAnimationDelayed(tick, 25L)
+            host.postOnAnimationDelayed(tick, delayMs)
         }
     }
 

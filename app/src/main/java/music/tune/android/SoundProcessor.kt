@@ -125,7 +125,10 @@ internal class SoundProcessor(
     }
 
     override fun onFlush() {
-        if (inputTimestampUs != null) BeatClock.flush()
+        if (inputTimestampUs != null) {
+            BeatClock.flush()
+            LocalWordClock.flush()
+        }
         val size = outputAudioFormat.channelCount.coerceAtLeast(0)
         frame = FloatArray(size)
         streamMediaUs = C.TIME_UNSET
@@ -152,6 +155,7 @@ internal class SoundProcessor(
         if (!inputBuffer.hasRemaining()) return
         if (inputTimestampUs != null) {
             BeatClock.sample(inputBuffer, inputAudioFormat.sampleRate, inputAudioFormat.channelCount)
+            LocalWordClock.sample(inputBuffer, inputAudioFormat.sampleRate, inputAudioFormat.channelCount, inputTimestampUs)
         }
         val mono = inputAudioFormat.channelCount == 1
         val output = replaceOutputBuffer(if (mono) inputBuffer.remaining() * 2 else inputBuffer.remaining())

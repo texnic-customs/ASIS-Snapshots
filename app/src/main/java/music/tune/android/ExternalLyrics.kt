@@ -5,7 +5,10 @@ import org.json.JSONObject
 import org.json.JSONTokener
 import java.net.URI
 import java.net.URLEncoder
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 internal data class LyricsHit(val id: String?, val title: String, val artist: String, val seconds: Int)
@@ -33,14 +36,27 @@ internal fun lyricsQuery(track: Track): LyricsQuery? {
 internal fun geniusSearchUrl(track: Track): String? =
     lyricsQuery(track)?.let { "https://genius.com/search?q=" + encode(it.words) }
 
+// Back off without sleeping in the player's lookup coroutine. Never retry
+// automatically, and keep a mirror's cooldown separate from lrclib.net.
+internal fun lrclibRetryAt(header: String?, now: Long): Long {
+    val value = header?.trim().orEmpty()
+    val seconds = value.toLongOrNull()?.takeIf { it >= 0 }
+    if (seconds != null) return now + seconds.coerceIn(1L, 86_400L) * 1000
+    val date = if (value.length in 1..96) runCatching {
+        ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+    }.getOrNull() else null
+    return date?.coerceIn(now + 1000, now + 86_400_000) ?: (now + 60_000)
+}
+
 internal class ExternalLyrics(private val store: MusicStore) {
+    private val retryAt = ConcurrentHashMap<String, Long>()
     private val prefs get() = store.preferences
     private val enabled get() = prefs.getBoolean("lyricsExternal", false)
     private val netEase get() = enabled && prefs.getBoolean("lyricsNetEase", false)
     private val lrclib get() = enabled && prefs.getBoolean("lyricsLRCLIB", true)
     private val configuredMirror get() = prefs.getString("lyricsMirror", null)?.let(::lyricsMirror)
     private val always get() = enabled && prefs.getBoolean("lyricsAlways", false)
-    val cacheKey get() = listOf(netEase, lrclib, prefs.getBoolean("lyricsNetEaseFirst", false), configuredMirror, always).joinToString(":")
+    val cacheKey get() = listOf(netEase, if (lrclib) "words-1" else "false", prefs.getBoolean("lyricsNetEaseFirst", false), configuredMirror, always).joinToString(":")
 
     // A previous custom mirror needs its own explicit activation in Settings.
     // A tap on the LRCLIB prompt must never activate another destination.
@@ -80,15 +96,21 @@ internal class ExternalLyrics(private val store: MusicStore) {
     private fun get(hosts: List<String>, path: String, netease: Boolean = false, allowed: () -> Boolean): Any? {
         for (host in hosts) {
             if (!allowed()) return null
+            if (!netease && (retryAt[host] ?: 0L) > System.currentTimeMillis()) continue
             val connection = optional { secureConnection(host + path) } ?: continue
             try {
                 connection.instanceFollowRedirects = false
                 connection.connectTimeout = 5_000
                 connection.readTimeout = 6_000
-                connection.setRequestProperty("User-Agent", "ASIS Android/${BuildConfig.VERSION_NAME} (https://github.com/tune-music/tune-android)")
+                connection.setRequestProperty("User-Agent", "ASIS Android/${BuildConfig.VERSION_NAME} (https://github.com/texnic-customs/ASIS)")
                 if (netease) connection.setRequestProperty("Referer", "https://music.163.com/")
-                if (connection.responseCode in setOf(403, 429) || connection.responseCode >= 500) continue
-                if (connection.responseCode !in 200..299) return null
+                val code = connection.responseCode
+                if (!netease && (code == 429 || code == 503)) {
+                    retryAt[host] = lrclibRetryAt(connection.getHeaderField("Retry-After"), System.currentTimeMillis())
+                    continue
+                }
+                if (code == 403 || code == 429 || code >= 500) continue
+                if (code !in 200..299) return null
                 val text = connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                     val buffer = CharArray(8192)
                     val out = StringBuilder()
@@ -190,16 +212,25 @@ internal fun matchLrclib(track: Track, results: JSONArray): List<LyricsLine> {
         if (seconds > 0) abs(track.duration - seconds * 1000L) else Long.MAX_VALUE
     }
     var plain = emptyList<LyricsLine>()
+    var lines = emptyList<LyricsLine>()
     for (match in matches) {
+        val sameRecording = lyricsTimingsMatch(track.duration, match.optInt("duration"))
+        if (sameRecording && match.optBoolean("hasWordSync", true)) {
+            val words = match.text("lyricsfile")?.let { lyricsfileWords(track, it) }.orEmpty().filterNot { isCredit(it.text) }
+            if (words.any { it.words.isNotEmpty() }) return words
+        }
         val timed = externalLines(match.text("syncedLyrics"))
         val stamped = timed.any { it.position != null && it.text.isNotBlank() }
-        if (stamped && lyricsTimingsMatch(track.duration, match.optInt("duration"))) return timed
+        if (stamped && sameRecording) {
+            if (timed.any { it.words.isNotEmpty() }) return timed
+            if (lines.isEmpty()) lines = timed
+        }
         if (plain.isEmpty()) {
             val unverified = externalLines(match.text("plainLyrics")).ifEmpty { if (stamped) timed else emptyList() }
             plain = LyricsText(unverified).withoutTiming().lines
         }
     }
-    return plain
+    return lines.ifEmpty { plain }
 }
 
 // A loose duration match is useful for search, but not safe for synchronization.

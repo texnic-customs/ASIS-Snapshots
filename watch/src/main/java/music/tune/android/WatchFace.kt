@@ -37,7 +37,7 @@ internal class WatchFace(context: Context, private val onAction: (Action) -> Uni
         val phone: Boolean = false,
         val busy: Boolean = false,
         val hint: String = "",
-        val skin: WatchSkin = WatchSkin.COMET,
+        val skin: WatchSkin = WatchSkin.RIBBON,
         val scrubbing: Boolean = false,
     )
 
@@ -133,9 +133,9 @@ internal class WatchFace(context: Context, private val onAction: (Action) -> Uni
             brand.imageTintList = if (AppAccents.current == AppAccents.choices.first()) null
                 else ColorStateList.valueOf(accent)
             cover.background = ui.shape(0xff211c25.toInt(), when (state.skin) {
-                WatchSkin.PULSE -> 500
+                WatchSkin.PULSE, WatchSkin.ORBITS -> 500
                 WatchSkin.CONTOUR -> 3
-                WatchSkin.COMET -> 9
+                else -> 9
             })
         }
         val home = idle
@@ -203,7 +203,8 @@ internal class WatchFace(context: Context, private val onAction: (Action) -> Uni
                 elapsed.label(timeLabel(state.positionMs))
             if (switched || last.durationMs != state.durationMs)
                 total.label(if (state.durationMs > 0) timeLabel(state.durationMs) else "···")
-            progress.update(state.positionMs, state.durationMs, accent, state.skin)
+            progress.update(state.positionMs, state.durationMs, accent, state.skin,
+                playing = state.playing && !state.scrubbing && !state.busy)
         }
         first = false
     }

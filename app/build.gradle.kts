@@ -11,11 +11,13 @@ android {
     buildToolsVersion = "35.0.0"
 
     defaultConfig {
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86") }
         applicationId = "ru.texnic.music"
         minSdk = 26
         targetSdk = 35
-        versionCode = 122
-        versionName = "1.1.8"
+        buildConfigField("boolean", "IS_WATCH", "false")
+        versionCode = 123
+        versionName = "1.1.9"
         for (field in listOf("ASIS_ADMIN_VERIFIER", "ASIS_HQ_VERIFIER")) {
             val verifier = providers.environmentVariable(field).orElse("").get()
             require(verifier.isEmpty() || verifier.matches(Regex("[a-f0-9]{32}:[a-f0-9]{64}")))
@@ -30,6 +32,8 @@ android {
     }
 
     buildFeatures { buildConfig = true }
+    // Keep multi-ABI speech libraries compressed in the universal APK.
+    packaging { jniLibs.useLegacyPackaging = true }
     // Optional local reference tracks are excluded from standard builds.
     val sqAssets = providers.environmentVariable("ASIS_SQ_ASSETS").orNull
     if (!sqAssets.isNullOrBlank()) {
@@ -41,6 +45,8 @@ android {
 kotlin { jvmToolchain(21); compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
 
 dependencies {
+    implementation("com.alphacephei:vosk-android:0.3.75@aar")
+    implementation("net.java.dev.jna:jna:5.18.1@aar")
     implementation("com.google.android.gms:play-services-wearable:20.0.1")
     // The transitively requested Fragment 1.0 predates Activity Result callbacks.
     constraints { implementation("androidx.fragment:fragment:1.8.6") }

@@ -6,16 +6,31 @@ param([Parameter(Mandatory)][string]$Page)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $gradle = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../app/build.gradle.kts') -Raw
-$versions = [regex]::Matches($gradle, '(?m)^[ \t]*versionName[ \t]*=[ \t]*"(\d+\.\d+\.\d+)"')
+$versionPattern = '(?m)^[ \t]*versionName[ \t]*=[ \t]*"(\d+\.\d+\.\d+)"'
+$versions = [regex]::Matches($gradle, $versionPattern)
 if ($versions.Count -ne 1) { throw 'Expected a single versionName X.Y.Z in app/build.gradle.kts.' }
 $version = $versions[0].Groups[1].Value
+$watchGradle = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../watch/build.gradle.kts') -Raw
+$watchVersions = [regex]::Matches($watchGradle, $versionPattern)
+if ($watchVersions.Count -ne 1 -or $watchVersions[0].Groups[1].Value -cne $version) {
+    throw "Expected watch/build.gradle.kts to declare versionName $version."
+}
 $releaseUrl = 'https://github.com/texnic-customs/ASIS/releases'
+$downloadUrl = "$releaseUrl/download/v$version"
+$downloads = @("$downloadUrl/ASIS-$version.apk", "$downloadUrl/ASIS-Watch-$version.apk",
+    "$downloadUrl/ASIS-$version-Windows-x64.exe")
+$snapshotUrl = 'https://github.com/texnic-customs/ASIS-Snapshots/tree'
+$snapshots = @("$snapshotUrl/v$version", "$snapshotUrl/windows-v$version")
 $documents = @('README.md', 'PRIVACY.md', 'CHANGELOG.md')
 $media = @('docs/banner.png', 'docs/guide.pdf',
     'docs/home.jpg', 'docs/player.jpg', 'docs/lyrics.jpg',
     'docs/feed.jpg', 'docs/trends.jpg', 'docs/calibration.jpg',
     'docs/collection.jpg', 'docs/likes.jpg', 'docs/artist.jpg',
-    'docs/windows-home.jpg', 'docs/windows-player.jpg', 'docs/windows-report.jpg')
+    'docs/widgets-akane.png', 'docs/widgets-eclipse.png', 'docs/widgets-winter.png',
+    'docs/watch-player.png', 'docs/watch-volume.png', 'docs/watch-colors.png', 'docs/watch-ribbon.png',
+    'docs/windows-home.jpg', 'docs/windows-player.jpg', 'docs/windows-report.jpg',
+    'docs/windows-lyrics-118.png', 'docs/windows-winter-118.png',
+    'docs/windows-lyrics-119.png', 'docs/windows-settings-119.png')
 $templates = @{'.github/ISSUE_TEMPLATE/censorship.md'='цензура'; '.github/ISSUE_TEMPLATE/lyrics.md'='текст'}
 $allowed = $documents + $media + 'docs/asis.svg' + @($templates.Keys)
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
@@ -75,10 +90,11 @@ function Test-AsisDocument([string]$Name, [string]$Text) {
                     $remote -cmatch '/releases/(?:tag|download)/v(\d+\.\d+\.\d+)(?:[/?#]|$)' -and $Matches[1] -cne $version) {
                     throw "Release tag in $Name differs from v$version."
                 }
-                if ($Name -cne 'CHANGELOG.md' -and $remote -cmatch '/ASIS-([^/?#]+)\.apk(?:[?#]|$)' -and $Matches[1] -cne $version) {
-                    throw "APK link in $Name differs from ASIS-$version.apk."
+                if ($Name -cne 'CHANGELOG.md' -and $remote -match '\.(?:apk|exe)(?:[?#]|$)' -and $remote -cnotin $downloads) {
+                    throw "Unexpected ASIS download in $Name -> $remote"
                 }
             }
+            if ($remote -cin $downloads -or $remote -cin $snapshots) { [void]$found.Add($remote) }
             continue
         }
         if ($url.StartsWith('#') -or $url.StartsWith('mailto:')) { continue }
@@ -87,7 +103,7 @@ function Test-AsisDocument([string]$Name, [string]$Text) {
         [void]$found.Add($target)
     }
     if ($Name -ceq 'README.md') {
-        foreach ($target in ($media + 'PRIVACY.md' + 'CHANGELOG.md')) {
+        foreach ($target in ($media + 'PRIVACY.md' + 'CHANGELOG.md' + $downloads + $snapshots)) {
             if (!$found.Contains($target)) { throw "Missing README link to $target" }
         }
         if (!$hasRelease) { throw "README must link to $releaseUrl" }

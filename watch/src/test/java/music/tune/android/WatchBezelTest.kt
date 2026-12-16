@@ -41,9 +41,12 @@ class WatchBezelTest {
         assertEquals(Long.MAX_VALUE-1,WatchScrub.turn(null,true,"track",Long.MAX_VALUE,Long.MAX_VALUE,1f)!!.positionMs)
     }
 
-    @Test fun existingInstallationsKeepTheOriginalStyleAndAllThemesRoundTrip() {
-        assertEquals(WatchSkin.COMET,WatchSkin.read(null))
-        assertEquals(WatchSkin.COMET,WatchSkin.read("missing"))
+    @Test fun ribbonByDefaultAndSavedStylesSurviveUpgrades() {
+        assertEquals(WatchSkin.RIBBON,WatchSkin.read(null))
+        assertEquals(WatchSkin.RIBBON,WatchSkin.read("missing"))
+        assertEquals(WatchSkin.COMET,WatchSkin.read("COMET"))
+        assertEquals(WatchSkin.CONTOUR,WatchSkin.read("CONTOUR"))
+        assertEquals(WatchSkin.PULSE,WatchSkin.read("PULSE"))
         for (skin in WatchSkin.entries) assertEquals(skin,WatchSkin.read(skin.name))
     }
 }
