@@ -239,6 +239,13 @@ impl App {
             route
         };
         let local=route.saved();
+        let album=scan && !self.wave_queue && !self.shuffle && !next.remember &&
+            self.current_track().is_some_and(|t| !t.remember && !t.smart_preview && dj::same_album(t,next));
+        if album && !personal && duration.as_secs() >= 10 && self.current_track().is_some_and(|t|
+            t.duration.as_secs() >= 10 && t.id != id) {
+            let file = if local { plan.saved.as_ref().map(|s| (s.path(), s.codec.clone())) } else { None };
+            player.probe_album(&key,file);
+        }
         let analyze=scan && !next.remember && duration.as_secs()>=30 && self.dj_prepared.as_ref()!=Some(&key) && !dj::has_head(&id);
         if analyze && (local || self.preloaded.as_ref()==Some(&key)) {
             let uid=self.uid.clone();
@@ -253,6 +260,13 @@ impl App {
             return;
         }
         if local || self.preloaded.as_ref()==Some(&key) {return;}
+        if scan && plan.cap.is_some() && self.current_track().is_some_and(|t|
+            !dj::preload_due(player.recording_duration().unwrap_or(t.duration), self.position, album)) {
+            // A new queue or quality can invalidate a pending reservation
+            // before the next network request is due.
+            if self.preloaded.take().is_some() { player.invalidate_preload(); self.dj_prepared=None; }
+            return;
+        }
         let Some(token)=self.token() else{return};
         self.preloaded=Some(key.clone());
         if analyze {self.dj_prepared=Some(key.clone());}

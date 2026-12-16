@@ -22,6 +22,8 @@ pub struct Sources {
     pub always: bool,
     pub lrclib: bool,
     pub netease: bool,
+    /// Использовать только в отсутствие текста у всех остальных источников.
+    pub mogtext: bool,
     /// NetEase раньше LRCLIB.
     pub netease_first: bool,
 }
@@ -29,13 +31,13 @@ pub struct Sources {
 impl Default for Sources {
     fn default() -> Self {
         // Only query LRCLIB for missing timecodes. NetEase remains optional.
-        Self { enabled: true, always: false, lrclib: true, netease: false, netease_first: false }
+        Self { enabled: true, always: false, lrclib: true, netease: false, mogtext: false, netease_first: false }
     }
 }
 
 const THROTTLED: &str = "Источник текста занят. Повторите поиск позже.";
 
-fn unavailable(status: u16) -> Result<Option<Value>, String> {
+fn unavailable<T>(status: u16) -> Result<Option<T>, String> {
     match status {
         404 => Ok(None),
         429 | 503 => Err(THROTTLED.into()),
@@ -43,7 +45,7 @@ fn unavailable(status: u16) -> Result<Option<Value>, String> {
     }
 }
 
-fn get(url: &str, headers: &[(&str, &str)]) -> Result<Option<Value>, String> {
+fn get_text(url: &str, headers: &[(&str, &str)], limit: u64) -> Result<Option<String>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10)))
         .https_only(true).max_redirects(0).max_redirects_will_error(false).http_status_as_error(false).build().into();
     let mut request = agent.get(url).header("User-Agent", UA);
@@ -54,7 +56,12 @@ fn get(url: &str, headers: &[(&str, &str)]) -> Result<Option<Value>, String> {
     if !response.status().is_success() {
         return unavailable(response.status().as_u16());
     }
-    let text = response.body_mut().with_config().limit(4 * 1024 * 1024).read_to_string().map_err(|e| e.to_string())?;
+    response.body_mut().with_config().limit(limit).read_to_string().map(Some)
+        .map_err(|_| "Не удалось прочитать ответ источника".into())
+}
+
+fn get(url: &str, headers: &[(&str, &str)]) -> Result<Option<Value>, String> {
+    let Some(text) = get_text(url, headers, 4 * 1024 * 1024)? else { return Ok(None) };
     serde_json::from_str(&text).map(Some).map_err(|_| "Не удалось прочитать ответ источника".into())
 }
 
@@ -114,9 +121,12 @@ fn credited(track: &Track) -> String {
 }
 
 fn credits(artist: &str) -> Vec<String> {
+    if artist.len() > 1024 { return Vec::new(); }
     let mut list = artist.replace([';', '&', '+', '/'], ",");
-    for delim in [" feat. ", " feat ", " ft. ", " ft ", " x ", " X ", " × ", " Feat. "] {
-        list = list.replace(delim, ",");
+    for delim in [" feat. ", " feat ", " ft. ", " ft ", " x ", " × ", " featuring "] {
+        while let Some(i) = list.to_ascii_lowercase().find(delim) {
+            list.replace_range(i..i + delim.len(), ",");
+        }
     }
     let mut artists = Vec::new();
     for name in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -130,19 +140,45 @@ fn title_key(title: &str) -> String {
     words_key(title).split_whitespace().map(|s| if s == "пять" { "5" } else { s }).collect::<Vec<_>>().join(" ")
 }
 
+fn artist_key(name: &str) -> String {
+    let key = words_key(name);
+    match key.as_str() {
+        "endshpil" | "endspiel" => "эндшпиль".to_owned(),
+        _ => key,
+    }
+}
+
+fn credit_keys(artists: &str) -> Vec<String> {
+    credits(artists).into_iter().map(|s| artist_key(&s)).collect()
+}
+
+// Keep edition suffixes intact. Guest lists can be in either metadata field.
+fn title_guests(title: &str) -> (&str, Vec<String>) {
+    let lower = title.to_ascii_lowercase();
+    for marker in ["feat. ", "feat ", "ft. ", "ft ", "featuring "] {
+        let Some((i, _)) = lower.match_indices(marker).find(|(i, _)| {
+            title[..*i].ends_with([' ', '(', '[', '（'])
+        }) else { continue };
+        let base = title[..i].trim_end_matches([' ', '(', '[', '（']);
+        let guests = title[i + marker.len()..].trim_end_matches([' ', ')', ']', '）']);
+        let guests = credit_keys(&guests.replace(" и ", ",").replace(" and ", ","));
+        if !guests.is_empty() { return (base, guests); }
+    }
+    (title, Vec::new())
+}
+
 // Do not strip edition suffixes such as live, sped up or remix. Only move
 // a feat. credit out of the title if it names a known collaborator.
 fn credit_score(expected: &str, title: &str, artist: &str, candidate: &str) -> Option<usize> {
-    let known = credits(expected).into_iter().map(|s| words_key(&s)).collect::<Vec<_>>();
-    let mut got = credits(artist).into_iter().map(|s| words_key(&s)).collect::<Vec<_>>();
-    if known.is_empty() || got.is_empty() || title.trim().is_empty() { return None; }
-    let want = title_key(title);
-    let key = title_key(candidate);
-    if key != want {
-        let (base, guest) = key.split_once(" feat ").or_else(|| key.split_once(" ft "))?;
-        if base != want || !known.iter().any(|s| s == guest) { return None; }
-        got.push(guest.into());
-    }
+    if title.len() > 1024 || candidate.len() > 1024 { return None; }
+    let mut known = credit_keys(expected);
+    let mut got = credit_keys(artist);
+    let (wanted, guests) = title_guests(title);
+    let (base, returned) = title_guests(candidate);
+    if known.is_empty() || got.is_empty() || wanted.trim().is_empty() || title_key(wanted) != title_key(base) { return None; }
+    for guest in guests { if !known.contains(&guest) { known.push(guest); } }
+    if returned.iter().any(|s| !known.contains(s)) { return None; }
+    got.extend(returned);
     // A lone artist credit is common for collaborative releases. Prefer
     // both names, reject unrelated joint releases and substring lookalikes.
     if known.len() > 1 && got.iter().any(|s| !known.contains(s)) { return None; }
@@ -325,12 +361,188 @@ fn search_lrc(artist: &str, title: &str, duration: Duration,
     Ok(selected)
 }
 
-/// Текст из LRCLIB. Сначала точное совпадение, затем поиск по каждому исполнителю.
-fn lrclib(track: &Track) -> Result<Option<Lyrics>, String> {
+// Public release metadata only. The site has no duration and sometimes
+// attributes the page to a guest. Match the local recording before lookup.
+struct Recording {
+    title: &'static str,
+    artist: &'static str,
+    millis: u64,
+    slug: &'static str,
+}
+
+const SUSPENSE: &[Recording] = &[
+    Recording { title:"Туча", artist:"Miyagi", millis:184615, slug:"miyagi-tucha" },
+    Recording { title:"Promises", artist:"Miyagi, onna badvibes", millis:203077, slug:"miyagi-onna-badvibes-promises" },
+    Recording { title:"Дорога", artist:"Miyagi, Mav-d, TumaniYO", millis:240000, slug:"miyagi-mav-d-tumaniyo-doroga" },
+    Recording { title:"Zatoichi", artist:"Miyagi, PAPILLON", millis:237419, slug:"miyagi-papillon-zatoichi" },
+    Recording { title:"Руины", artist:"Miyagi, Эндшпиль, TumaniYO", millis:192000, slug:"endshpil-ruiny" },
+    Recording { title:"Бездна", artist:"Miyagi, Эндшпиль, Mav-d", millis:240000, slug:"miyagi-endshpil-mav-d-bezdna" },
+    Recording { title:"Нутро", artist:"Miyagi, Ollane, TumaniYO", millis:259385, slug:"miyagi-ollane-tumaniyo-nutro" },
+    Recording { title:"LaRusso", artist:"Miyagi, onna badvibes", millis:187846, slug:"miyagi-onna-badvibes-larusso" },
+    Recording { title:"Плотный", artist:"Miyagi, Mav-d, Bufo", millis:183692, slug:"miyagi-mav-d-bufo-plotnyy" },
+    Recording { title:"Donations", artist:"Miyagi, onna badvibes, badta", millis:195692, slug:"miyagi-onna-badvibes-badta-donations" },
+    Recording { title:"Сети", artist:"Miyagi, даена, Hloy", millis:182769, slug:"miyagi-daena-hloy-seti" },
+    Recording { title:"Stalker", artist:"Miyagi, KADI", millis:162231, slug:"miyagi-kadi-stalker" },
+    Recording { title:"Костры", artist:"Miyagi, Castle", millis:241615, slug:"miyagi-castle-kostry" },
+    Recording { title:"На дне", artist:"Miyagi, Эндшпиль", millis:215538, slug:"miyagi-endshpil-na-dne" },
+    Recording { title:"15", artist:"Miyagi, Эндшпиль, MATRANG", millis:270923, slug:"miyagi-endshpil-matrang-15" },
+    Recording { title:"Память", artist:"Miyagi", millis:167889, slug:"miyagi-pamyat" },
+];
+
+fn suspense(track: &Track) -> Option<&'static Recording> {
+    let album = track.album_title.trim();
+    if !album.is_empty() && !album.eq_ignore_ascii_case("SUSPENSE") { return None; }
+    let (title, guests) = title_guests(&track.title);
+    let mut keys = credit_keys(&credited(track));
+    if !keys.iter().any(|k| k == "miyagi") { return None; }
+    keys.extend(guests);
+    let title = title.trim().to_lowercase();
+    SUSPENSE.iter().find(|r| {
+        if title != r.title.to_lowercase()
+            || track.duration.abs_diff(Duration::from_millis(r.millis)) > Duration::from_secs(3) { return false; }
+        let expected = credit_keys(r.artist);
+        keys.iter().all(|k| expected.contains(k)) && (!album.is_empty() || expected.iter().all(|k| keys.contains(k)))
+    })
+}
+
+fn catalogue_lrc(track: &Track, mut fetch: impl FnMut(&str) -> Result<Option<Value>, String>) -> Result<Option<String>, String> {
     if track.ugc || crate::personal_song::is_local(&track.id) { return Ok(None); }
     let artist = credited(track);
-    Ok(search_lrc(&artist, &track.title, track.duration, |url| get(url, &[LRCLIB_HEADER]))?
-        .map(|s| external(&s, "LRCLIB")))
+    if query_fields(&artist, &track.title).is_err() { return Ok(None); }
+    let release = suspense(track);
+    let (artist, title) = release.map_or((artist.as_str(), track.title.as_str()), |r| (r.artist, r.title));
+    let selected = search_lrc(artist, title, track.duration, &mut fetch)?;
+    if selected.is_some() || release.is_none() { return Ok(selected); }
+    // The full-text index can find collaborations missed by artist_name.
+    let url = format!("https://lrclib.net/api/search?q=Miyagi+{}", enc(title).replace("%20", "+"));
+    let Some(Value::Array(hits)) = fetch(&url)? else { return Ok(None) };
+    Ok(choose_lrc(artist, title, track.duration, &hits))
+}
+
+fn lrclib(track: &Track) -> Result<Option<Lyrics>, String> {
+    Ok(catalogue_lrc(track, |url| get(url, &[LRCLIB_HEADER]))?.map(|s| external(&s, "LRCLIB")))
+}
+
+// Never use a URL from a page. For an unknown catalogue release, make at
+// most one guess and only with unmodified, public metadata from Yandex.
+fn slug_part(field: &str) -> Option<String> {
+    let mut out = String::new();
+    for c in field.to_lowercase().chars() {
+        let part = match c {
+            'а'=>"a", 'б'=>"b", 'в'=>"v", 'г'=>"g", 'д'=>"d", 'е'|'ё'=>"e", 'ж'=>"zh",
+            'з'=>"z", 'и'=>"i", 'й'=>"y", 'к'=>"k", 'л'=>"l", 'м'=>"m", 'н'=>"n",
+            'о'=>"o", 'п'=>"p", 'р'=>"r", 'с'=>"s", 'т'=>"t", 'у'=>"u", 'ф'=>"f",
+            'х'=>"h", 'ц'=>"ts", 'ч'=>"ch", 'ш'=>"sh", 'щ'=>"sch", 'ы'=>"y",
+            'ъ'|'ь'|'\''|'’'=>"", 'э'=>"e", 'ю'=>"yu", 'я'=>"ya",
+            'a'..='z' | '0'..='9' => { out.push(c); continue; }
+            ' '|'-'|','|'&'|'.'|'!'|'?'|'(' | ')' => {
+                if !out.is_empty() && !out.ends_with('-') { out.push('-'); }
+                continue;
+            }
+            _ => return None,
+        };
+        out.push_str(part);
+    }
+    if out.ends_with('-') { out.pop(); }
+    (!out.is_empty() && out.len() <= 160).then_some(out)
+}
+
+fn mog_url(track: &Track) -> Option<String> {
+    if track.ugc || track.remember || track.smart_preview || track.duration.is_zero()
+        || crate::personal_song::is_local(&track.id) || catalogue_id(&track.id).is_none() {
+        return None;
+    }
+    let artist = credited(track);
+    query_fields(&artist, &track.title).ok()?;
+    let slug = if let Some(record) = suspense(track) {
+        record.slug.to_owned()
+    } else {
+        if track.album_title.trim().is_empty() || track.album_title.trim().eq_ignore_ascii_case("SUSPENSE")
+            || track.unavailable || track.share_proof? != crate::sharing::public_fingerprint(track) {
+            return None;
+        }
+        format!("{}-{}", slug_part(&artist)?, slug_part(&track.title)?)
+    };
+    Some(format!("https://mogtext.com/song/{slug}/"))
+}
+
+fn decode_pre(raw: &str) -> Option<String> {
+    if raw.contains(['<','>']) { return None; }
+    let mut result = String::with_capacity(raw.len());
+    let mut tail = raw;
+    while let Some((before, after)) = tail.split_once('&') {
+        result.push_str(before);
+        let Some(end) = after.bytes().take(12).position(|b| b == b';') else {
+            result.push('&');
+            tail = after;
+            continue;
+        };
+        let code = &after[..end];
+        let c = match code {
+            "amp" => '&', "quot" => '"', "apos" => '\'', "lt" => '<', "gt" => '>',
+            "nbsp" => ' ', "hellip" => '…', "ndash" => '–', "mdash" => '—',
+            "laquo" => '«', "raquo" => '»', "rsquo" => '’', "lsquo" => '‘',
+            "ldquo" => '“', "rdquo" => '”',
+            _ if code.starts_with("#x") || code.starts_with("#X") => char::from_u32(u32::from_str_radix(&code[2..],16).ok()?)?,
+            _ if code.starts_with('#') => char::from_u32(code[1..].parse().ok()?)?,
+            _ => { result.push('&'); tail = after; continue; }
+        };
+        result.push(c);
+        tail = &after[end+1..];
+    }
+    result.push_str(tail);
+    Some(result)
+}
+
+// JSON-LD contains only a 500-character teaser. Use it for identity,
+// never for song text. No script execution, links, cookies or web view.
+fn mog_page(track: &Track, url: &str, page: &str) -> Option<Lyrics> {
+    if page.len() > 1024 * 1024 { return None; }
+    let record = suspense(track);
+    let artist = credited(track);
+    let expected = record.map_or(artist.as_str(), |r| r.artist);
+    let album = record.map_or(track.album_title.trim(), |_| "SUSPENSE");
+    let title = record.map_or(track.title.trim(), |r| r.title);
+    let mut keys = credit_keys(expected);
+    keys.sort();
+    if keys.is_empty() { return None; }
+    let verified = page.split(r#"<script type="application/ld+json">"#).skip(1).take(8).any(|script| {
+        let Some((json,_)) = script.split_once("</script>") else { return false; };
+        let Ok(Value::Array(items)) = serde_json::from_str::<Value>(json) else { return false; };
+        items.iter().any(|o| {
+            if o["@type"] != "MusicRecording" || o["url"] != url
+                || !o["name"].as_str().is_some_and(|s| s.trim().to_lowercase() == title.to_lowercase())
+                || !o["inAlbum"]["name"].as_str().is_some_and(|s| s.trim().to_lowercase() == album.to_lowercase()) {
+                return false;
+            }
+            let mut found = credit_keys(o["byArtist"]["name"].as_str().unwrap_or_default());
+            found.sort();
+            found == keys
+        })
+    });
+    if !verified { return None; }
+    let (_, original) = page.split_once(r#"<pre class="lyrics-text" id="lyrics-pre-original""#)?;
+    let (section, _) = original.split_once("</section>")?;
+    let mut lyrics = String::new();
+    for (i, part) in section.split(r#"<pre class="lyrics-text""#).enumerate() {
+        let (attrs, rest) = part.split_once('>')?;
+        if i > 0 && attrs.contains(" id=") { break; }
+        let (pre, _) = rest.split_once("</pre>")?;
+        let decoded = decode_pre(pre)?;
+        if !lyrics.is_empty() { lyrics.push('\n'); }
+        lyrics.push_str(decoded.trim());
+    }
+    if !suitable_text(&lyrics) || lyrics.contains(['\u{fffd}', '\u{202e}']) { return None; }
+    let lines: Vec<Line> = lyrics.lines().map(str::trim).filter(|l| !l.is_empty())
+        .map(|s| (None, s.to_owned())).collect();
+    if lines.len() < 2 { return None; }
+    Some(Lyrics { lines, source:"MogText", authors:Vec::new(), view:None })
+}
+
+fn mogtext(track: &Track) -> Result<Option<Lyrics>, String> {
+    let Some(url) = mog_url(track) else { return Ok(None); };
+    let Some(page) = get_text(&url, &[], 1024 * 1024)? else { return Ok(None); };
+    Ok(mog_page(track, &url, &page))
 }
 
 /// Синхронный текст из NetEase, если там именно этот трек.
@@ -527,7 +739,7 @@ fn catalogue_id(id: &str) -> Option<&str> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Provider { Yandex, Lrc, Net }
+enum Provider { Yandex, Lrc, Net, Mog }
 
 fn lookup(sources: Sources, mut fetch: impl FnMut(Provider) -> Result<Option<Lyrics>, String>) -> Result<Option<Lyrics>, String> {
     use Provider::*;
@@ -548,6 +760,9 @@ fn lookup(sources: Sources, mut fetch: impl FnMut(Provider) -> Result<Option<Lyr
             Err(_) => failed = true,
         }
     }
+    if fallback.is_none() && sources.enabled && sources.mogtext {
+        fallback = fetch(Mog)?;
+    }
     if failed && fallback.is_none() { return Err("Не все источники текста ответили".into()); }
     Ok(fallback)
 }
@@ -562,6 +777,7 @@ pub fn find(track: &Track, mut sources: Sources, token: &str) -> Result<Option<L
         },
         Provider::Lrc => lrclib(track),
         Provider::Net => netease(track),
+        Provider::Mog => mogtext(track),
     })
 }
 
@@ -729,6 +945,7 @@ mod tests {
             Provider::Yandex => Err("offline".into()),
             Provider::Lrc => Ok(Some(external("Обычный текст", "LRCLIB"))),
             Provider::Net => Err("timeout".into()),
+            Provider::Mog => panic!("MogText is off by default"),
         }).unwrap().unwrap();
         assert_eq!(found.source, "LRCLIB");
     }
@@ -799,10 +1016,116 @@ mod tests {
     #[test]
     fn missing_yandex_timing_uses_only_lrclib_by_default() {
         let sources = Sources::default();
-        assert!(sources.enabled && sources.lrclib && !sources.netease && !sources.always);
+        assert!(sources.enabled && sources.lrclib && !sources.netease && !sources.always && !sources.mogtext);
         let mut calls = Vec::new();
         let _ = lookup(sources, |service| { calls.push(service); Ok(None) }).unwrap();
         assert_eq!(calls, [Provider::Yandex, Provider::Lrc]);
+    }
+
+    fn release_track(i: usize) -> Track {
+        let r = &SUSPENSE[i];
+        Track { id:"12345".into(), artists:r.artist.into(), title:r.title.into(),
+            album_title:"SUSPENSE".into(), duration:Duration::from_millis(r.millis), ..Track::default() }
+    }
+
+    #[test]
+    fn album_query_finds_multi_guest_titles_without_adding_mogtext_or_sending_ids() {
+        let track = release_track(5);
+        let mut calls = vec![];
+        let found = catalogue_lrc(&track, |url| {
+            calls.push(url.to_owned());
+            if url.contains("?q=") {
+                assert_eq!(url, format!("https://lrclib.net/api/search?q=Miyagi+{}", enc("Бездна")));
+                return Ok(Some(Value::Array(vec![
+                    minutes(2, "Miyagi", "Бездна (feat. Endshpil & Someone)", 240),
+                    minutes(42542835, "Miyagi", "Бездна (feat. Endshpil & Mav-d)", 240),
+                ])));
+            }
+            Ok(None)
+        }).unwrap().unwrap();
+        assert!(found.contains("42542835"));
+        assert!(calls.iter().all(|u| u.starts_with("https://lrclib.net/api/") && !u.contains("12345")));
+        assert_eq!(calls.iter().filter(|u| u.contains("?q=")).count(), 1);
+        assert_eq!(credit_score("Miyagi, Mav-d, TumaniYO", "Дорога", "Miyagi", "Дорога (Feat. Mav-d и TumaniYO)"), Some(3));
+        assert_eq!(credit_score("Miyagi, PAPILLON", "Zatoichi", "Miyagi FEAT. PAPILLON", "Zatoichi"), Some(2));
+        for mut t in [release_track(5), release_track(6)] {
+            t.duration = Duration::from_secs(228);
+            assert!(catalogue_lrc(&t, |url| { assert!(!url.contains("?q=")); Ok(None) }).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn mogtext_is_an_opt_in_last_resort_even_with_external_priority() {
+        for always in [false, true] {
+            let sources = Sources { mogtext:true, netease:true, always, ..Default::default() };
+            for existing in [Provider::Yandex, Provider::Net, Provider::Lrc, Provider::Mog] {
+                let mut calls = Vec::new();
+                let result = lookup(sources, |service| {
+                    calls.push(service);
+                    Ok((service == existing).then(|| external("Тестовая строка", "Проверка")))
+                }).unwrap();
+                assert!(result.is_some());
+                assert_eq!(calls.contains(&Provider::Mog), existing == Provider::Mog);
+                if existing == Provider::Mog { assert_eq!(calls.last(), Some(&Provider::Mog)); }
+            }
+            let _ = lookup(Sources { enabled:false, ..sources }, |service| {
+                assert_eq!(service, Provider::Yandex);
+                Ok(None)
+            }).unwrap();
+        }
+    }
+
+    #[test]
+    fn only_a_public_recording_can_generate_one_fixed_origin_request() {
+        for (i, r) in SUSPENSE.iter().enumerate() {
+            let mut t = release_track(i);
+            assert_eq!(mog_url(&t).unwrap(), format!("https://mogtext.com/song/{}/", r.slug));
+            t.duration += Duration::from_millis(3000);
+            assert!(mog_url(&t).is_some());
+            t.duration += Duration::from_millis(1);
+            assert!(mog_url(&t).is_none());
+        }
+        let mut t = release_track(4);
+        t.ugc = true;
+        assert!(mog_url(&t).is_none());
+        t.ugc = false;
+        t.id = "local:private".into();
+        assert!(mog_url(&t).is_none());
+        let mut public = Track { id:"12345".into(), artists:"Artist".into(), title:"Тест".into(),
+            album_title:"Record".into(), duration:Duration::from_secs(100), ..Track::default() };
+        assert!(mog_url(&public).is_none());
+        public.share_proof = Some(crate::sharing::public_fingerprint(&public));
+        assert_eq!(mog_url(&public).as_deref(), Some("https://mogtext.com/song/artist-test/"));
+        public.title.push('!');
+        assert!(mog_url(&public).is_none());
+        public.title = "https://example.org".into();
+        public.share_proof = Some(crate::sharing::public_fingerprint(&public));
+        assert!(mog_url(&public).is_none());
+    }
+
+    #[test]
+    fn mogtext_validates_identity_joins_original_parts_and_ignores_scripts_and_ads() {
+        let t = release_track(4);
+        let url = mog_url(&t).unwrap();
+        let data = serde_json::json!([{"@type":"MusicRecording", "url":url, "name":"Руины",
+            "byArtist":{"name":"Miyagi, Эндшпиль & TumaniYO"}, "inAlbum":{"name":"SUSPENSE"},
+            "recordingOf":{"lyrics":{"text":"Не брать обрывок"}}}]);
+        let page = format!(r#"<script type="application/ld+json">{data}</script>
+            <section><pre class="lyrics-text" id="lyrics-pre-original" data-astro-cid-test>А &amp; Б
+Первая &#x41f;</pre>
+            <div>Реклама</div><script src="https://invalid"></script>
+            <pre class="lyrics-text" data-astro-cid-test>Тест &#39;два&#39;</pre></section>
+            <section><pre class="lyrics-text">Посторонний текст</pre></section>"#);
+        let result = mog_page(&t, &url, &page).unwrap();
+        assert_eq!(result.source, "MogText");
+        assert_eq!(result.lines, vec![(None,"А & Б".into()),(None,"Первая П".into()),(None,"Тест 'два'".into())]);
+        for bad in ["SUSPENSE", "Руины", "TumaniYO", "MusicRecording", "endshpil-ruiny", "lyrics-pre-original"] {
+            assert!(mog_page(&t, &url, &page.replace(bad, "other")).is_none());
+        }
+        for bad in ["&#0;", "&#xD800;", "<iframe>", "<script>"] {
+            assert!(mog_page(&t, &url, &page.replace("&amp;", bad)).is_none());
+        }
+        assert!(mog_page(&t, &url, &(page + &" ".repeat(1024*1024))).is_none());
     }
 
     #[test]

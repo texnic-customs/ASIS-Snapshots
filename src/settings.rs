@@ -545,6 +545,7 @@ fn parse(v: &Value) -> Settings {
                 always: l["always"].as_bool().unwrap_or(base.always),
                 lrclib: l["lrclib"].as_bool().unwrap_or(base.lrclib),
                 netease: l["netease"].as_bool().unwrap_or(base.netease),
+                mogtext: l["mogtext"].as_bool().unwrap_or(base.mogtext),
                 netease_first: l["neteaseFirst"].as_bool().unwrap_or(base.netease_first),
             } }
         },
@@ -658,7 +659,7 @@ fn as_json(settings: Settings) -> Value {
     let eq = settings.eq;
     let equalizer = json!({ "enabled": eq.enabled, "preset": eq.preset, "preamp": eq.preamp, "gains": eq.gains });
     let l = settings.lyrics;
-    let lyrics = json!({ "defaultsVersion": 2, "enabled": l.enabled, "always": l.always, "lrclib": l.lrclib, "netease": l.netease, "neteaseFirst": l.netease_first });
+    let lyrics = json!({ "defaultsVersion": 2, "enabled": l.enabled, "always": l.always, "lrclib": l.lrclib, "netease": l.netease, "neteaseFirst": l.netease_first, "mogtext": l.mogtext });
     let w = settings.window;
     let window = json!({ "autostart": w.autostart, "startMinimized": w.start_minimized, "closeToTray": w.close_to_tray, "trackInTitle": w.track_title, "trackInTaskbar": w.track_taskbar, "yandexLinks": w.yandex_links, "render": w.render.code() });
     let s8 = settings.eight_d;
@@ -712,10 +713,13 @@ mod tests {
         let mut config = json!({"lyrics":{"enabled":false,"always":false,"lrclib":true,"netease":true,"neteaseFirst":false}});
         let mut settings = parse(&config);
         assert!(settings.lyrics.enabled && settings.lyrics.lrclib && !settings.lyrics.netease);
+        assert!(!settings.lyrics.mogtext);
+        assert!(!parse(&json!({"lyrics":{"enabled":true,"mogtext":"true"}})).lyrics.mogtext);
         config["lyrics"]["lrclib"] = json!(false);
         assert!(!parse(&config).lyrics.enabled);
         settings.lyrics.enabled = false;
         settings.lyrics.netease = true;
+        settings.lyrics.mogtext = true;
         assert_eq!(parse(&as_json(settings)).lyrics, settings.lyrics);
     }
 

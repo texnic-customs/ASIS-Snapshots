@@ -2670,6 +2670,8 @@ pub struct HomeBlock {
     pub title: String,
     pub items: Vec<HomeItem>,
     pub tracks: Vec<Track>,
+    /// Server ranks, kept separately so a missing recording leaves a gap.
+    pub chart: Option<Vec<usize>>,
     /// Вкладки внутри блока («топ», «настроение»…) с их карточками; `items` — выбранная.
     pub tabs: Vec<(String, Vec<HomeItem>)>,
     /// Куда ведёт «Все»: полный список жанра (`/genre/<id>/albums`) или страница из блоков.
@@ -3075,7 +3077,58 @@ fn parse_home_block(title: &str, v: &Value) -> HomeBlock {
     }
     let list = v["tracks"].as_array().or(chart["tracks"].as_array());
     let tracks = list.into_iter().flatten().filter_map(|t| parse_track(if t["track"].is_object() { &t["track"] } else { t })).collect();
-    HomeBlock { title: title.to_string(), items, tracks, tabs, more: None }
+    HomeBlock { title: title.to_string(), items, tracks, tabs, more: None, chart: None }
+}
+
+pub const CHART_TITLE: &str = "Чарт Яндекс Музыки";
+
+fn chart_rows(v: &Value, resolve: impl FnOnce(&[String]) -> Result<Vec<Track>, String>) -> Result<HomeBlock, String> {
+    let v = result(v);
+    let chart = if v["chart"].is_object() { &v["chart"] } else { v };
+    let rows = chart["tracks"].as_array().ok_or("Чарт пока недоступен")?;
+    let mut missing = Vec::new();
+    let mut ordered = Vec::new();
+    for (index,row) in rows.iter().enumerate() {
+        let track = if row["track"].is_object() { &row["track"] } else { row };
+        let rank = [&row["chartPosition"]["position"], &row["chart"]["position"], &row["position"]]
+            .into_iter().filter_map(id_text).filter_map(|s| s.parse::<usize>().ok()).find(|&n| n > 0)
+            .unwrap_or(index + 1);
+        let Some(id) = id_text(&track["id"]).or_else(|| id_text(&row["id"])) else { continue };
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { continue; }
+        let item = parse_track(track).filter(|t| !t.title.trim().is_empty());
+        if item.is_none() { missing.push(id.clone()); }
+        ordered.push((rank,id,item));
+    }
+    let details = if missing.is_empty() { Vec::new() } else { resolve(&missing)? };
+    ordered.sort_by_key(|r| r.0);
+    let mut seen = HashSet::new();
+    let (positions, tracks): (Vec<_>, Vec<_>) = ordered.into_iter().filter_map(|(rank,id,item)| {
+        let track = item.or_else(|| details.iter().find(|t| t.id == id).cloned())?;
+        seen.insert(id).then_some((rank,track))
+    }).unzip();
+    if tracks.is_empty() { return Err("Чарт пока недоступен".into()); }
+    Ok(HomeBlock { title: CHART_TITLE.into(), tracks, chart: Some(positions), ..HomeBlock::default() })
+}
+
+pub fn chart(token: &str) -> Result<HomeBlock, String> {
+    let data = get("landing3/chart", &[], token)?;
+    let mut full = chart_rows(&data, |ids| tracks_by_ids(ids, token))?;
+    full.more = Some("/chart".into());
+    Ok(full)
+}
+
+// Keep the chart below editorial shelves. Never use a similarly named
+// playlist, personalised ranking or local favourites in its place.
+fn chart_last(blocks: &mut Vec<HomeBlock>, current: Option<HomeBlock>) {
+    let mut preview = None;
+    blocks.retain_mut(|block| {
+        if block.chart.is_none() { return true; }
+        if preview.is_none() { preview = Some(std::mem::take(block)); }
+        false
+    });
+    blocks.push(current.or(preview).unwrap_or_else(|| HomeBlock {
+        title: CHART_TITLE.into(), chart: Some(Vec::new()), ..HomeBlock::default()
+    }));
 }
 
 /// Страница из блоков: главная (`main`) или книги и подкасты (`non_music`). Скелет страницы
@@ -3104,6 +3157,9 @@ pub fn landing(skeleton: &str, tab: usize, token: &str) -> Result<Home, String> 
             Some((data["title"].as_str().unwrap_or_default().to_string(), data["source"]["uri"].as_str()?.trim_start_matches('/').to_string(), more))
         })
         .collect();
+    let show_chart = skeleton_id == "main" && (tab == 0
+        || tabs[tab]["title"].as_str().is_some_and(|s| s.trim().to_lowercase() == "тренды")
+        || sources.iter().any(|(_, uri, _)| uri.trim_end_matches('/') == "landing3/chart"));
     let mut blocks = Vec::new();
     for part in sources.chunks(HOME_PARALLEL) {
         let handles: Vec<_> = part
@@ -3113,6 +3169,17 @@ pub fn landing(skeleton: &str, tab: usize, token: &str) -> Result<Home, String> 
                 let token = token.to_string();
                 std::thread::spawn(move || match uri.as_str() {
                     KIDS_FAVOURITE => kids_favourite(&token),
+                    _ if show_chart && uri.trim_end_matches('/') == "landing3/chart" => Vec::new(),
+                    _ if show_chart => get(&uri, &[], &token).ok().map(|v| {
+                        let data = result(&v);
+                        if data["chart"].is_object() && (title.trim().to_lowercase() == "чарт"
+                            || title.trim().eq_ignore_ascii_case(CHART_TITLE)
+                            || (id_text(&data["chart"]["uid"]).as_deref()==Some("414787002")
+                                && id_text(&data["chart"]["kind"]).as_deref()==Some("1076"))) {
+                            if let Ok(preview) = chart_rows(data, |_| Ok(Vec::new())) { return preview; }
+                        }
+                        HomeBlock { more, ..parse_home_block(&title, data) }
+                    }).into_iter().collect(),
                     _ => get(&uri, &[], &token).ok().map(|v| HomeBlock { more, ..parse_home_block(&title, result(&v)) }).into_iter().collect(),
                 })
             })
@@ -3121,6 +3188,7 @@ pub fn landing(skeleton: &str, tab: usize, token: &str) -> Result<Home, String> 
         let plain = |item: &HomeItem| item.is_shortcut() || matches!(item, HomeItem::Wave { .. } | HomeItem::Landing { cover: None, .. });
         blocks.extend(handles.into_iter().filter_map(|h| h.join().ok()).flatten().filter(|b| (!b.title.is_empty() || b.items.iter().all(plain)) && (!b.items.is_empty() || !b.tracks.is_empty())));
     }
+    if show_chart { chart_last(&mut blocks, None); }
     if skeleton_id == "non_music" {
         let podcasts = tabs[tab]["id"].as_str() == Some("podcasts");
         let mut shelf = shelf_blocks(podcasts, token);
@@ -5309,6 +5377,43 @@ mod tests {
         let lists = parse_tag_playlists(&json!([{"uid":103372440,"kind":2620,"title":"Лоу-фай","trackCount":247},{"kind":1}]));
         assert_eq!(lists.len(), 1);
         assert_eq!((lists[0].owner.as_str(), lists[0].kind.as_str(), lists[0].count), ("103372440", "2620", 247));
+    }
+
+    #[test]
+    fn chart_combines_both_rank_formats_and_resolves_only_missing_ids() {
+        let payload = json!({"result":{"chart":{"tracks":[
+            {"chartPosition":{"position":"7"},"track":{"id":17,"title":"Seven","durationMs":61000}},
+            {"chart":{"position":1},"track":{"id":"11","title":"One","durationMs":61000}},
+            {"position":3,"id":13},
+            {"position":6,"id":16},
+            {"position":4,"track":{"id":"14","title":"Four","available":false}},
+            {"position":8,"track":{"id":"11","title":"Duplicate"}},
+            {"id":"../other"}
+        ]}}});
+        let chart = chart_rows(&payload, |ids| {
+            assert_eq!(ids, ["13","16"]);
+            Ok(vec![Track { id:"13".into(), title:"Three".into(), ..Track::default() }])
+        }).unwrap();
+        assert_eq!(chart.chart,Some(vec![1,3,4,7]));
+        assert_eq!(chart.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),["11","13","14","17"]);
+        assert!(chart.tracks[2].unavailable);
+    }
+
+    #[test]
+    fn chart_is_last_and_full_list_does_not_inherit_the_home_preview_limit() {
+        let rows: Vec<_> = (1..=100).map(|id| json!({"track":{"id":id,"title":"T"}})).collect();
+        let full = chart_rows(&json!({"tracks":rows}), |_| panic!("unexpected lookup")).unwrap();
+        let preview = HomeBlock { chart:Some(vec![1]), ..HomeBlock::default() };
+        let mut blocks = vec![preview, HomeBlock{title:"Новые альбомы".into(), ..HomeBlock::default()}];
+        chart_last(&mut blocks, Some(full));
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].title, "Новые альбомы");
+        assert_eq!(blocks[1].tracks.len(), 100);
+        assert_eq!(blocks[1].chart.as_ref().unwrap().last(), Some(&100));
+        let mut unavailable = vec![];
+        chart_last(&mut unavailable, None);
+        assert!(unavailable[0].tracks.is_empty());
+        assert!(chart_rows(&json!({"playlist":{"tracks":[{"id":"11","title":"List"}]}}), |_| panic!()).is_err());
     }
 
     #[test]

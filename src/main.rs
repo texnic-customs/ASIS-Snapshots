@@ -1261,6 +1261,7 @@ struct App {
     home: Home,
     home_tab: usize,
     home_loading: bool,
+    chart_loading: bool,
     /// Чья страница из блоков сейчас загружена: главная или книги и подкасты.
     home_page: Section,
     /// Последняя открытая вкладка главной и книг с подкастами.
@@ -1833,6 +1834,8 @@ enum Message {
     HomeLoaded(String, usize, Result<Home, String>),
     /// «Все» у блока, который ведёт дальше: на полный список жанра или другую страницу.
     HomeMore(usize),
+    ChartRetry,
+    ChartLoaded(Result<HomeBlock, String>),
     /// Полный список жанра или подборка редакции: название и карточки.
     CardsLoaded(String, Result<Vec<HomeItem>, String>),
     HomeTab(usize),
@@ -2295,6 +2298,7 @@ impl App {
             home: Home::default(),
             home_tab: 0,
             home_loading: false,
+            chart_loading: false,
             home_page: Section::Home,
             landing_tabs: [0; 4],
             wizard: Wizard::default(),
@@ -4574,6 +4578,9 @@ impl App {
 
     fn cross_plan_between(&self, current: &Track, next: &Track) -> Option<crossfade::FadeWindow> {
         let mix = self.wave_queue && is_mix(&self.wave_base);
+        if self.dj && !self.wave_queue && !self.shuffle && dj::same_album(current, next) {
+            return dj::album_handoff(current, next, self.player.as_ref().and_then(Player::recording_duration));
+        }
         let base = crossfade::plan(
             current.duration.as_secs_f32(),
             current.fade.map(fade_marks),
@@ -4586,9 +4593,7 @@ impl App {
             mix,
         )?;
         if !self.dj || mix { return Some(base); }
-        let album = !self.wave_queue && !self.shuffle && current.album.as_ref().is_some_and(|id| !id.is_empty())
-            && current.album == next.album;
-        Some(dj::plan(current, next, base, album, &self.dj_learning))
+        Some(dj::plan(current, next, base, &self.dj_learning))
     }
 
     fn dispatch_seek(&self, player: Player, position: Duration) -> Task<Message> {
@@ -5455,7 +5460,8 @@ impl App {
             Section::Likes | Section::Collection => &self.liked,
             Section::Playlists => &self.playlist_tracks,
             Section::Artist => self.artist.as_ref().map_or(&[], |a| a.popular.as_slice()),
-            Section::Albums | Section::Artists | Section::Home | Section::Books | Section::Kids | Section::Landing | Section::Discography | Section::Tag | Section::Block => &[],
+            Section::Block => self.block.as_ref().map_or(&[], |b| b.tracks.as_slice()),
+            Section::Albums | Section::Artists | Section::Home | Section::Books | Section::Kids | Section::Landing | Section::Discography | Section::Tag => &[],
             // На странице очереди список — то, что будет после играющего трека.
             Section::History => &self.history_tracks,
             Section::Dislikes => &self.disliked_list,
@@ -6767,6 +6773,13 @@ impl App {
                                 *title = home.title.clone();
                             }
                             self.home = home;
+                            // Do not block the rest of the landing page on the chart.
+                            if self.home.blocks.last().is_some_and(|b| b.chart.is_some()) && !self.chart_loading {
+                                if let Some(token) = self.token() {
+                                    self.chart_loading = true;
+                                    return Task::perform(background(move || api::chart(&token)), Message::ChartLoaded);
+                                }
+                            }
                         }
                         Err(e) => return self.fail_retry(e, Message::HomeTab(tab)),
                     }
@@ -6788,6 +6801,16 @@ impl App {
             }
             Message::HomeMore(index) => {
                 let Some(block) = self.home.blocks.get(index) else { return Task::none() };
+                if block.chart.is_some() {
+                    let chart = block.clone();
+                    let refresh = chart.more.is_none();
+                    self.remember();
+                    self.block = Some(chart);
+                    self.section = Section::Block;
+                    self.error = None;
+                    self.retry = None;
+                    return if refresh { self.handle(Message::ChartRetry) } else { self.visible_covers() };
+                }
                 let (title, more) = (block.title.clone(), block.more.clone().unwrap_or_default());
                 if let Some(page) = more.strip_prefix("/landing/") {
                     return self.landing_open(page.trim_matches('/').to_string(), title);
@@ -6800,6 +6823,31 @@ impl App {
                     return Task::perform(background(move || api::genre_list(&genre, &kind, &token)), move |r| Message::CardsLoaded(title.clone(), r));
                 }
                 return self.update(Message::ShowAll(Shelf::Home(index)));
+            }
+            Message::ChartRetry => {
+                if self.chart_loading || self.section != Section::Block || !self.block.as_ref().is_some_and(|b| b.chart.is_some()) {
+                    return Task::none();
+                }
+                let Some(token) = self.token() else { return Task::none() };
+                self.error = None;
+                self.chart_loading = true;
+                return Task::perform(background(move || api::chart(&token)), Message::ChartLoaded);
+            }
+            Message::ChartLoaded(result) => {
+                self.chart_loading = false;
+                let opened = self.section == Section::Block && self.block.as_ref().is_some_and(|b| b.chart.is_some());
+                match result {
+                    Ok(chart) => {
+                        if let Some(home) = self.home.blocks.iter_mut().find(|b| b.chart.is_some()) { *home = chart.clone(); }
+                        if opened {
+                            self.block = Some(chart);
+                            return self.visible_covers();
+                        }
+                        return self.home_covers();
+                    }
+                    Err(error) if opened => return self.fail_retry(error, Message::ChartRetry),
+                    Err(_) => {}
+                }
             }
             Message::CardsLoaded(title, result) => {
                 // Пока грузилось, могли уйти на другую страницу.
@@ -6836,6 +6884,9 @@ impl App {
             }
             Message::HomePlay(block, index) => {
                 if let Some(block) = self.home.blocks.get(block) {
+                    if opens_current(self.active || self.starting, self.current_track(), block.tracks.get(index)) {
+                        return self.handle(Message::FullToggle);
+                    }
                     let (tracks, title) = (block.tracks.clone(), block.title.clone());
                     self.queue_from = QueueFrom::Unknown;
                     return self.play_list(tracks, title, index);
@@ -9707,6 +9758,10 @@ impl App {
                 self.covers.insert(id, handle);
             }
             Message::Play(section, index) => {
+                if matches!(section,Section::History | Section::Block)
+                    && opens_current(self.active || self.starting, self.current_track(), self.list(section).get(index)) {
+                    return self.handle(Message::FullToggle);
+                }
                 if section == Section::Wave {
                     // Выбрали трек в очереди волны: сессия продолжается.
                     self.skip_feedback();
@@ -9722,6 +9777,7 @@ impl App {
                         Section::Artist => self.artist.as_ref().map_or_else(String::new, |a| a.name.clone()),
                         Section::Concert => self.concert.as_ref().map_or_else(String::new, |page| page.artist_name.clone()),
                         Section::History => "История".to_string(),
+                        Section::Block => api::CHART_TITLE.into(),
                         Section::Dislikes => "Дизлайки".to_string(),
                         Section::Downloads => "Скачанное".to_string(),
                         _ => "Мне нравится".to_string(),
@@ -9732,6 +9788,7 @@ impl App {
                         Section::Concert => self.concert.as_ref().and_then(|page| page.artist.clone()).map_or(QueueFrom::Unknown, QueueFrom::Artist),
                         Section::Search => QueueFrom::Search,
                         Section::History => QueueFrom::History,
+                        Section::Block => QueueFrom::Unknown,
                         Section::Dislikes => QueueFrom::Dislikes,
                         Section::Downloads => QueueFrom::Downloads,
                         _ => QueueFrom::Likes,
@@ -12481,7 +12538,8 @@ impl App {
                 if sources.enabled {
                     lyrics = lyrics
                         .push(toggle("LRCLIB", "Открытая база синхронных текстов", Some(sources.lrclib), set(|s| s.lrclib = !s.lrclib)))
-                        .push(toggle("NetEase Cloud Music", "Много синхронных текстов, в том числе русских", Some(sources.netease), set(|s| s.netease = !s.netease)));
+                        .push(toggle("NetEase Cloud Music", "Много синхронных текстов, в том числе русских", Some(sources.netease), set(|s| s.netease = !s.netease)))
+                        .push(toggle("MogText", "Если других текстов нет, сайт получит имена исполнителей и название песни", Some(sources.mogtext), set(|s| s.mogtext = !s.mogtext)));
                     if sources.lrclib && sources.netease {
                         lyrics = lyrics.push(toggle("Сначала NetEase", "Иначе первым будет LRCLIB.", Some(sources.netease_first), set(|s| s.netease_first = !s.netease_first)));
                     }
@@ -13623,6 +13681,17 @@ impl App {
             return page.push(self.area(if self.home_loading { skeleton_home(self.cards_in_row(), self.card_side()) } else { placeholder("Пока здесь пусто", None) })).into();
         }
         let blocks = self.home.blocks.iter().enumerate().fold(column![].spacing(12).padding(Padding::ZERO.right(SCROLLBAR)), |blocks, (index, block)| {
+            if let Some(positions) = &block.chart {
+                let open = Message::HomeMore(index);
+                let action = if positions.is_empty() { "Открыть чарт" } else { "Все" };
+                let head = row![more_title(api::CHART_TITLE, open.clone()), Space::new().width(Length::Fill),
+                    shine(button(text(action).size(15).font(ui::font_medium()).color(ui::c().accent))
+                        .padding([6,14]).style(ui::secondary).on_press(open), 18.)].align_y(Alignment::Center);
+                let chart = block.tracks.iter().zip(positions).take(HOME_TRACKS).enumerate()
+                    .fold(column![head].spacing(4), |list,(at,(track,rank))|
+                        list.push(self.chart_row(Message::HomePlay(index, at), track, *rank)));
+                return blocks.push(chart).push(Space::new().height(16));
+            }
             // Список страниц без обложек, как «Все жанры», — кнопками в несколько строк.
             if !block.items.is_empty() && block.items.iter().all(|item| matches!(item, HomeItem::Landing { cover: None, .. })) {
                 let chips = block.items.iter().fold(row![].spacing(8), |chips, item| {
@@ -13853,6 +13922,20 @@ impl App {
         let back = back_button();
         let Some(block) = &self.block else { return column![back].into() };
         let head = row![back, fit(&block.title).size(36).font(ui::font_headline()).color(ui::c().text)].spacing(12).align_y(Alignment::Center);
+        if block.chart.is_some() {
+            let mut page = column![head].spacing(16).height(Length::Fill);
+            if self.chart_loading && block.tracks.is_empty() {
+                return page.push(skeleton_list()).into();
+            }
+            if block.more.is_none() && !self.chart_loading {
+                let refresh = shine(button(text("Обновить").size(14)).style(ui::secondary)
+                    .padding([6,14]).on_press(Message::ChartRetry),18.);
+                let label = if block.tracks.is_empty() { "Чарт пока не загружен" } else { "Показаны треки с главной" };
+                page = page.push(row![text(label).color(ui::c().muted),refresh].spacing(10).align_y(Alignment::Center));
+            }
+            if !block.tracks.is_empty() { page = page.push(self.view_list(Section::Block,None)); }
+            return page.into();
+        }
         let cards = container(grid(self.home_cards(&block.items))).padding(Padding::ZERO.right(SCROLLBAR));
         let center = ui::scroll(cards).id(LIST).on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y)).width(Length::Fill).height(Length::Fill);
         column![head, center].spacing(16).height(Length::Fill).into()
@@ -14081,6 +14164,11 @@ impl App {
     }
 
     fn view_track<'a>(&'a self, section: Section, index: usize, track: &'a Track) -> Element<'a, Message> {
+        if section == Section::Block {
+            if let Some(&rank) = self.block.as_ref().and_then(|b| b.chart.as_ref()).and_then(|ranks| ranks.get(index)) {
+                return self.chart_row(Message::Play(section,index), track, rank);
+            }
+        }
         let number = self.album_place(section, index).map(|(_, number)| number);
         // Свой плейлист без поиска внутри можно переставлять.
         if section == Section::Playlists && !self.filtering() && self.playlist.as_ref().is_some_and(|list| self.is_own(list)) {
@@ -14092,6 +14180,13 @@ impl App {
 
     fn view_track_row<'a>(&'a self, play: Message, track: &'a Track) -> Element<'a, Message> {
         self.view_numbered_row(play, track, None, None)
+    }
+
+    fn chart_row<'a>(&'a self, play: Message, track: &'a Track, rank: usize) -> Element<'a, Message> {
+        let tint = if rank <= 3 { ui::c().accent } else { ui::c().muted };
+        let number = text(rank.to_string()).font(ui::font_medium()).size(17).color(tint);
+        row![container(number).width(40).align_x(Alignment::Center), self.view_track_row(play,track)]
+            .align_y(Alignment::Center).height(ROW).into()
     }
 
     /// Открыт альбом без поиска внутри: у трека есть диск и номер на диске, с единицы.
@@ -14453,6 +14548,11 @@ fn landing_index(section: Section) -> usize {
         Section::Landing => 3,
         _ => 0,
     }
+}
+
+/// A paused player stays active. Opening the existing deck must not rebuild its queue.
+fn opens_current(active: bool, current: Option<&Track>, selected: Option<&Track>) -> bool {
+    active && current.zip(selected).is_some_and(|(a,b)| !a.id.is_empty() && a.id == b.id)
 }
 
 /// Скелет страницы из блоков у Яндекса.
@@ -15688,6 +15788,18 @@ fn main() -> iced::Result {
 #[cfg(test)]
 mod lyrics_tests {
     use super::*;
+
+    #[test]
+    fn recent_uses_the_active_id_even_when_paused_and_ignores_titles() {
+        let track = Track { id:"19".into(), title:"Track".into(), ..Track::default() };
+        let same = Track { id:"19".into(), title:"Updated".into(), ..Track::default() };
+        let different = Track { id:"20".into(), ..track.clone() };
+        assert!(opens_current(true,Some(&track),Some(&same)));
+        assert!(!opens_current(true,Some(&track),Some(&different)));
+        assert!(!opens_current(false,Some(&track),Some(&track)));
+        assert!(!opens_current(true,None,Some(&track)));
+        assert!(!opens_current(true,Some(&Track::default()),Some(&Track::default())));
+    }
 
     #[test]
     fn counts_disks() {

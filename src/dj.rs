@@ -7,6 +7,9 @@ const OVERLAP: f32 = 40.0;
 const WINDOW: f32 = 45.0;
 const ENVELOPE_HZ: usize = 200;
 
+#[path = "dj_seam.rs"]
+pub mod seam;
+
 // A beat is a time in the untrimmed file. Keeping phase as well as tempo
 // avoids aligning a kick on one deck with the gap between kicks on the other.
 #[derive(Clone, Copy, Debug)]
@@ -365,17 +368,48 @@ pub fn brake(current: &Track, next: &Track) -> f32 {
         && a.active > 0.50 { change.min(0.055) } else { 0. }
 }
 
-pub fn plan(current: &Track, next: &Track, base: FadeWindow, album: bool, model: &Learning) -> FadeWindow {
-    if album {
-        // A zero length fade-in requests a handoff at actual decoded EOF.
-        let end = current.duration.as_secs_f32();
-        return FadeWindow { out: (end - 0.50, end), fade_in: (0.0, 0.0) };
-    }
+pub fn same_album(current: &Track, next: &Track) -> bool {
+    current.album.as_ref().is_some_and(|id| !id.is_empty()) && current.album == next.album
+}
+
+// Only delay speculative network requests on a capped connection. Allow
+// time for the maximum possible DJ overlap plus 20 s to prime the decoder.
+pub fn preload_due(duration: Duration, position: Duration, album: bool) -> bool {
+    let remaining = duration.saturating_sub(position).as_secs_f32();
+    remaining <= 20. + if album { 0. } else { OVERLAP.min(duration.as_secs_f32() / 3.) }
+}
+
+// An album intro or interlude can be much shorter than the minimum safe
+// crossfade length. No overlap is needed for a handoff at decoded EOF.
+pub fn album_handoff(current: &Track, next: &Track, decoded: Option<Duration>) -> Option<FadeWindow> {
+    let length = decoded.filter(|d| !d.is_zero()).unwrap_or(current.duration);
+    if current.remember || next.remember || current.smart_preview || next.smart_preview
+        || length.as_secs() < 1 || next.duration.as_secs() < 1 { return None; }
+    let end = length.as_secs_f32();
+    Some(FadeWindow { out: (end - 0.50, end), fade_in: (0., 0.) })
+}
+
+// In a shuffled queue or radio station only protect a same-album join
+// when the actual pulse, level and timbre all continue across the cut.
+fn continuous(a: Edge, b: Edge) -> bool {
+    let Some((x,y)) = a.grid.zip(b.grid) else { return false };
+    let Some((p,q)) = a.profile.zip(b.profile) else { return false };
+    if a.padding > 0. || b.padding > 0. || a.active.min(b.active) < 0.65
+        || (a.rms_db - b.rms_db).abs() > 3. || p.distance(&q) > 0.09
+        || (x.period / y.period - 1.).abs() > 0.005 { return false; }
+    let phase = (a.file_end - x.phase) / x.period + y.phase / y.period;
+    (phase - phase.round()).abs() * x.period <= 0.018
+}
+
+pub fn plan(current: &Track, next: &Track, base: FadeWindow, model: &Learning) -> FadeWindow {
     let (current_bpm, next_bpm, profiles) = context(current, next);
     // Provider fades are often 0.4 s safety ramps. Use their end/start
     // anchors but reserve a musical overlap independently of those ramps.
     let tail = edges(&current.id).tail;
     let head = edges(&next.id).head;
+    if same_album(current, next) && tail.zip(head).is_some_and(|(a,b)| continuous(a,b)) {
+        return album_handoff(current, next, tail.map(|e| Duration::from_secs_f32(e.file_end))).unwrap_or(base);
+    }
     let mut end = tail.map_or(base.out.1, |e| e.file_end - e.padding);
     let start = head.map_or(base.fade_in.0, |e| e.padding);
     // Unknown or silent stretches must not turn into a long fade to silence.
@@ -484,6 +518,52 @@ impl<S: Source> Source for Joined<S> {
 mod tests {
     use super::*;
     #[test]
+    fn interludes_keep_the_authored_cut_but_previews_and_podcasts_never_join() {
+        let track = Track { duration: Duration::from_secs(155), album: Some("dj-seam".into()), ..Track::default() };
+        let mut intro = Track { duration: Duration::from_secs(5), ..track.clone() };
+        assert!(same_album(&intro, &track));
+        let join = album_handoff(&intro,&track,None).unwrap();
+        assert_eq!(join.out, (4.5, 5.));
+        assert_eq!(join.fade_in, (0.,0.));
+        let replacement = album_handoff(&track,&intro,Some(Duration::from_secs(158))).unwrap();
+        assert_eq!(replacement.fade_in, (0.,0.));
+        assert_eq!(replacement.out, (157.5, 158.));
+        intro.remember=true;
+        assert!(album_handoff(&track,&intro,None).is_none());
+        intro.remember=false;
+        intro.smart_preview=true;
+        assert!(album_handoff(&intro,&track,None).is_none());
+        intro.album=None;
+        assert!(!same_album(&intro, &intro));
+    }
+
+    #[test]
+    fn capped_preloading_defers_speculation_but_leaves_the_whole_dj_window() {
+        let duration = Duration::from_secs(180);
+        assert!(!preload_due(duration,Duration::ZERO,false));
+        assert!(!preload_due(duration,Duration::from_secs(119),false));
+        assert!(preload_due(duration,Duration::from_secs(120),false));
+        assert!(!preload_due(duration,Duration::from_secs(159),true));
+        assert!(preload_due(duration,Duration::from_secs(160),true));
+        assert!(preload_due(duration,Duration::from_secs(190),true));
+        assert!(preload_due(Duration::from_secs(9),Duration::ZERO,true));
+    }
+
+    #[test]
+    fn aligned_album_beats_in_radio_are_protected_only_when_the_sound_also_continues() {
+        let profile = AudioProfile { energy: 0.6, bass: 0.7, brightness: 0.35, tempo: 120., pulse: 0.65,
+            mood: audio_profile::Mood::Active, vocal: None, timbre: None };
+        let edge = Edge { profile: Some(profile), padding: 0., grid: Some(Grid { period: 0.5, phase: 0.13 }),
+            rms_db: -13., active: 0.84, file_end: 175., seconds: 45. };
+        assert!(continuous(edge,edge));
+        assert!(!continuous(edge,Edge { rms_db: -18., ..edge }));
+        assert!(!continuous(edge,Edge { padding: 0.2, ..edge }));
+        assert!(!continuous(edge,Edge { grid: None, ..edge }));
+        assert!(!continuous(edge,Edge { grid: Some(Grid { period: 0.5, phase: 0.20 }), ..edge }));
+        assert!(!continuous(edge,Edge { profile: Some(AudioProfile { bass: 0.1, ..profile }), ..edge }));
+    }
+
+    #[test]
     fn skips_reduce_only_similar_transitions_in_whole_beats_and_finishes_restore_them() {
         let mut model = Learning::default();
         let class = bucket(120., Some(60.), false);
@@ -547,14 +627,14 @@ mod tests {
         let track = Track { duration: Duration::from_secs(180), ..Track::default() };
         let base = FadeWindow { out: (177.6, 178.), fade_in: (0.25, 0.65) };
         let model = Learning::default();
-        let transition = plan(&track, &track, base, false, &model);
+        let transition = plan(&track, &track, base, &model);
         assert_eq!(transition.out.1 - transition.out.0, 12.);
         assert_eq!(transition.out.1, 178.);
         assert_eq!(transition.fade_in.0, 0.25);
         assert!(((transition.out.1-transition.out.0)-(transition.fade_in.1-transition.fade_in.0)).abs() < 0.001);
-        assert_eq!(plan(&track, &track, base, true, &model).fade_in, (0.,0.));
+        assert_eq!(album_handoff(&track, &track, None).unwrap().fade_in, (0.,0.));
         let short = Track { duration: Duration::from_secs(31), ..Track::default() };
-        assert!(plan(&track, &short, base, false, &model).fade_in.1 < 8.);
+        assert!(plan(&track, &short, base, &model).fade_in.1 < 8.);
     }
 
     #[test]
@@ -581,14 +661,14 @@ mod tests {
             assert!((60. / g.period - 124.).abs() < 0.12, "{g:?}");
         }
         let base = FadeWindow { out: (149.6, 150.), fade_in: (0., 0.4) };
-        let mix = plan(&a, &b, base, false, &Learning::default());
+        let mix = plan(&a, &b, base, &Learning::default());
         assert!((30.8..31.1).contains(&(mix.out.1 - mix.out.0)), "{mix:?}");
         let phase = (mix.out.0 + 0.038 - 0.341) * 124. / 60.;
         assert!((phase - phase.round()).abs() < 0.025, "{mix:?} {phase}");
         assert_eq!(brake(&a,&b),0.);
         let c = song("test-in-114", false, 0.10, 114.);
         assert!((0.02..=0.055).contains(&brake(&a,&c)));
-        assert!(plan(&a,&c,base,false,&Learning::default()).fade_in.1 < 8.);
+        assert!(plan(&a,&c,base,&Learning::default()).fade_in.1 < 8.);
         assert!(beat_grid(&vec![0.01; 8_000], 0.).is_none());
     }
 

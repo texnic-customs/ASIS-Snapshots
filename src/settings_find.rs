@@ -54,6 +54,7 @@ const SETTINGS: &[(SettingsTab, &str, &str)] = &[
     (Player, "Автопоиск текста", "текст текстов песен песни поиск слова синхронизация лирика субтитры lyrics источники"),
     (Player, "LRCLIB", "источник текст песни лрклиб лрслиб лирика lyrics lrc lib"),
     (Player, "NetEase Cloud Music", "источник текст песни нетиз нетис нетеасе lyrics net ease"),
+    (Player, "MogText", "источник текст песни могтекст могтэкст lyrics mog text"),
     (Player, "Сначала NetEase", "приоритет порядок источников текста lrclib нетиз"),
     (Player, "Искать и там, где у Яндекса есть свой текст", "автопоиск всегда замена текста песен источники"),
     (Player, "Размер текста", "шрифт шрифта слова песни текст песен крупный мелкий субтитры lyrics"),
@@ -214,7 +215,7 @@ impl Operation<f32> for Locate {
 
 fn lyrics_gate(name: &str, source: lyrics::Sources) -> Option<(&'static str, &'static str)> {
     match name {
-        "LRCLIB" | "NetEase Cloud Music" | "Сначала NetEase" | "Искать и там, где у Яндекса есть свой текст" if !source.enabled =>
+        "LRCLIB" | "NetEase Cloud Music" | "MogText" | "Сначала NetEase" | "Искать и там, где у Яндекса есть свой текст" if !source.enabled =>
             Some(("Автопоиск текста", "Сначала включите автопоиск текста.")),
         "Сначала NetEase" if !source.netease || !source.lrclib =>
             Some((if !source.lrclib { "LRCLIB" } else { "NetEase Cloud Music" }, "Для выбора порядка нужны оба источника.")),
@@ -406,7 +407,8 @@ mod tests {
         for enabled in [true,false] {
             for lrclib in [true,false] {
                 for netease in [true,false] {
-                    let source = lyrics::Sources { enabled, lrclib, netease, netease_first:true, always:true };
+                    let source = lyrics::Sources { enabled, lrclib, netease, mogtext:false, netease_first:true, always:true };
+                    assert_eq!(lyrics_gate("MogText", source).is_none(), enabled);
                     let blocked = lyrics_gate("Сначала NetEase",source).map(|p|p.0);
                     assert_eq!(blocked, if !enabled {Some("Автопоиск текста")} else if !lrclib {
                         Some("LRCLIB")

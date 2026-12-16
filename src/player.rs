@@ -287,7 +287,13 @@ impl PlaybackLevels {
     }
 }
 
-/// Устройство вывода и плеер. Клонируется в фоновые задачи.
+#[derive(Default)]
+struct AlbumProbe {
+    key: String,
+    repeated: Option<(PathBuf, crate::dj::seam::Repeat)>,
+    inside_tail: bool,
+}
+
 // A second independent reader follows the same progressive download. It cannot
 // seek, pause or otherwise disturb the playback decoder.
 #[derive(Clone)]
@@ -306,6 +312,7 @@ pub struct Recording {
     duration: Option<Duration>,
     origin: &'static str,
     reported_kbps: Option<u64>,
+    seam: Arc<Mutex<AlbumProbe>>,
 }
 
 impl Recording {
@@ -324,6 +331,7 @@ impl Recording {
     }
 }
 
+/// Устройство вывода и плеер. Клонируется в фоновые задачи.
 #[derive(Clone)]
 pub struct Player {
     /// Два вывода: на переходе старый трек доигрывает на одном, новый начинается на другом.
@@ -1034,6 +1042,46 @@ impl Player {
     pub fn recording(&self) -> Option<Recording> {
         self.recording.lock().ok()?.as_ref().filter(|r| r.current()).cloned()
     }
+
+    pub fn recording_duration(&self) -> Option<Duration> {
+        self.recording.lock().ok()?.as_ref().filter(|r| r.current())?.duration
+    }
+
+    // Called on ticks. A change of queue, quality or source supersedes the
+    // previous job. Both decoders are independent readers of complete files.
+    pub fn probe_album(&self, key: &str, local: Option<(PathBuf, String)>) {
+        let Some(old) = self.recording().filter(Recording::complete) else { return };
+        let mut probe = old.seam.lock().unwrap();
+        if probe.inside_tail || probe.key == key { return; }
+        let (path, codec, ready) = if let Some((path, codec)) = local {
+            (path, codec, None)
+        } else {
+            let slot = self.prepared.lock().unwrap();
+            let Some(song) = slot.as_ref().filter(|s| s.key == key
+                && s.len > 0 && s.progress.written.load(Ordering::Acquire) >= s.len) else { return };
+            (song.path.clone(), song.codec.clone(), Some((song.progress.clone(), song.len)))
+        };
+        let key = key.to_owned();
+        probe.key = key.clone();
+        probe.repeated = None;
+        drop(probe);
+        std::thread::spawn(move || {
+            let (progress, len) = if let Some(ready) = ready { ready } else {
+                let Ok(meta) = path.metadata() else { return };
+                let progress = Arc::new(Progress::default());
+                progress.written.store(meta.len(), Ordering::Release);
+                progress.finished.store(true, Ordering::Release);
+                (progress, meta.len())
+            };
+            let Ok(mut a) = old.open() else { return };
+            let Ok(mut b) = open_analysis(&path, progress.clone(), len, &codec) else { return };
+            let Some(repeated) = crate::dj::seam::detect(&mut *a, &mut *b) else { return };
+            let mut probe = old.seam.lock().unwrap();
+            if old.current() && !progress.cancelled.load(Ordering::Acquire) && !probe.inside_tail && probe.key == key {
+                probe.repeated = Some((path, repeated));
+            }
+        });
+    }
     pub fn reference_playing(&self)->bool { !self.reference.empty() }
     pub fn play_excerpt(&self, audio: rodio::buffer::SamplesBuffer, volume: f32) {
         self.end_reference();
@@ -1264,9 +1312,15 @@ impl Player {
             }
             return Ok(());
         }
-        {
+        let incoming = *self.fade_in.lock().unwrap();
+        let repeat = {
             let mut slot = self.recording.lock().unwrap();
             if self.generation.load(Ordering::Acquire) != generation { return Ok(()); }
+            let repeat = slot.as_ref().filter(|old| old.generation.wrapping_add(1) == generation
+                && incoming.is_some_and(|(span, _, _)| span == (0., 0.))
+                && !old.progress.cancelled.load(Ordering::Acquire))
+                .and_then(|old| old.seam.lock().unwrap().repeated.take())
+                .filter(|(candidate, _)| candidate == path);
             *slot = Some(Recording {
                 path: path.to_owned(), progress: progress.clone(), generation,
                 player_generation: self.generation.clone(), len, codec: codec.to_owned(),
@@ -1279,16 +1333,22 @@ impl Player {
                     .or_else(|| track.map(|t| t.duration)),
                 origin: origin.name,
                 reported_kbps: origin.reported_kbps,
+                seam: Arc::default(),
             });
-        }
+            repeat
+        };
         *self.checked.lock().unwrap() = verified.map(|s|(generation,s.label));
-        let mut offset = self.fade_in.lock().unwrap().map_or(0., |(w, _, _)| w.0).max(0.);
+        let mut offset = incoming.map_or(0., |(w, _, _)| w.0).max(0.);
         drop(access);
         // Seek and prime the PCM queue on the startup thread. Preloading
         // compressed bytes alone does not protect the mixer from decode
         // bursts, disk writes or analysis on two decks at the same time.
         let seek_failed = offset >= 0.08 && decoder.try_seek(Duration::from_secs_f32(offset)).is_err();
         if seek_failed || offset < 0.08 { offset = 0.; }
+        if let Some((_, repeat)) = repeat {
+            if let Some(seconds) = repeat.consume(&mut *decoder) { offset = seconds; }
+            else { decoder = decode_source(open()?, len, codec)?; }
+        }
         let tapped: Box<dyn Source + Send> = match track.map(|t| t.id.as_str()).filter(|id| crate::audio_profile::get(id).is_none()) {
             Some(id) => Box::new(ProfileTap::new(decoder, id.to_string())),
             None => decoder,
@@ -1464,6 +1524,16 @@ impl Player {
             return Ok(());
         }
         self.cancel_transition();
+        if let Some(recording) = self.recording() {
+            let mut probe = recording.seam.lock().unwrap();
+            // Seeking into the duplicate means the listener might have
+            // missed part of it. Earlier seeks still leave a complete outro.
+            probe.inside_tail = !crate::dj::seam::full_tail(recording.duration, position);
+            if probe.inside_tail {
+                probe.key.clear();
+                probe.repeated = None;
+            }
+        }
         self.output().try_seek(position).map_err(|e| format!("Не удалось перемотать: {e}"))
     }
 }
@@ -1566,6 +1636,51 @@ mod tests {
                 assert!(frames[dry..48_000].iter().all(|x| *x == [0.99, 0.5]));
             }
         }
+    }
+
+    #[test]
+    fn flac_album_bridge_primes_from_the_first_unheard_frame() {
+        // Optional external fixture: 48 kHz stereo FLAC pair (20 s each)
+        // with 96,197 identical varying frames at the cut.
+        let Some(folder) = std::env::var_os("ASIS_TEST_DJ_SEAM").map(PathBuf::from) else { return };
+        let rate = SampleRate::new(48_000).unwrap();
+        let channels = ChannelCount::new(2).unwrap();
+        let (mixer, source) = rodio::mixer::mixer(channels,rate);
+        let mut relay = Relay {
+            source: Arc::new(Mutex::new((source,Bands::new(channels,rate,Default::default()),
+                Spectrum::new(channels,rate,Default::default())))),
+            channels, rate, want_levels: Arc::default(), want_spectrum: Arc::default()
+        };
+        let player = Player::connected(&mixer,&relay,Default::default(),mpsc::channel().0);
+        let run = Arc::new(AtomicBool::new(true));
+        let running = run.clone();
+        let pump = std::thread::spawn(move || {
+            while running.load(Ordering::Acquire) {
+                for _ in 0..960 { let _ = relay.next(); }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        player.play_file(0,&folder.join("left.flac"),"flac").unwrap();
+        let ticket = player.reserve_preload("album-next");
+        let path = folder.join("right.flac");
+        let file = crate::api::alternative_info(format!("{}{}",crate::uncensor::LOCAL,path.display()),"flac".into());
+        player.preload(ticket,"album-next",||Some(file)).unwrap();
+        let old = player.recording().unwrap();
+        for _ in 0..200 {
+            player.probe_album("album-next",None);
+            if old.seam.lock().unwrap().repeated.is_some() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(old.seam.lock().unwrap().repeated.is_some());
+        player.seek(0,Duration::from_secs(12)).unwrap();
+        let generation = player.crossfade((19.5,20.),(0.,0.),true,0.);
+        player.play_prepared_for(generation,None,"album-next").unwrap().unwrap();
+        let offset = player.position().as_secs_f32();
+        assert!((offset - 96_197. / 48_000.).abs() < 0.00001,"offset {offset}");
+        player.stop();
+        drop(player);
+        run.store(false,Ordering::Release);
+        pump.join().unwrap();
     }
 
     #[test]

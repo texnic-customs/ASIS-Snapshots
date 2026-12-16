@@ -243,6 +243,37 @@ mod tests {
     }
 
     #[test]
+    fn windows_120_is_a_verified_upgrade_from_119_with_its_own_notes() {
+        let name = "ASIS-1.1.20-Windows-x64.exe";
+        let url = format!("{DOWNLOADS}v1.1.20/{name}");
+        let digest = "f1".repeat(32);
+        let mut release = json!({
+            "tag_name": "v1.1.20", "draft": false, "prerelease": false,
+            "assets": [
+                {"name":"ASIS-1.1.20.apk"},
+                {"name":"ASIS-1.1.20-Watch.apk"},
+                {"name":name, "browser_download_url":url, "size":30_000_000,
+                 "state":"uploaded","digest":format!("sha256:{digest}")}
+            ]
+        });
+        let win = parse_release(&release, "1.1.19").unwrap().unwrap();
+        assert_eq!(win.version, "1.1.20");
+        assert_eq!(win.url, url);
+        assert_eq!(win.sha256, Some(digest));
+        assert!(parse_release(&release, "1.1.20").unwrap().is_none());
+        let news = news_between("1.1.19","1.1.20");
+        assert_eq!(news.len(), 1);
+        assert_eq!(news[0].0, "1.1.20");
+        assert!(news[0].1.iter().any(|t| t.contains("DJ")));
+        assert!(news[0].1.iter().any(|t| t.contains("MogText")));
+        release["draft"] = json!(true);
+        assert!(parse_release(&release, "1.1.19").unwrap().is_none());
+        release["draft"] = json!(false);
+        release["assets"][2]["digest"] = Value::Null;
+        assert!(parse_release(&release, "1.1.19").is_err());
+    }
+
+    #[test]
     fn refuses_foreign_links() {
         let release = json!({ "tag_name": "v9.0.0", "assets": [{ "name": "ASIS-9.0.0-Windows-x64.exe", "browser_download_url": "https://example.com/x-Windows-x64.exe", "size": 1 }] });
         assert!(parse_release(&release, "0.1.0").is_err());
