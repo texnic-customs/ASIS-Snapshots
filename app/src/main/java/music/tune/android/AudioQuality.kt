@@ -31,7 +31,7 @@ internal fun parseOriginalAudio(info: JSONObject): Stream {
     fun format(field: String) = (info.opt(field) as? String)?.trim()?.lowercase()?.takeIf(formatName::matches)
     val key = info.text("key")
     if (key != null && !validAudioKey(key)) throw MusicError("Яндекс прислал неподдерживаемый ключ аудиофайла", 200)
-    return Stream(urls, key, format("codec"), format("quality"))
+    return Stream(urls, key, format("codec"), format("quality"), reportedKbps(info))
 }
 
 private val losslessCodecs = setOf("flac", "flac-mp4", "alac", "alac-mp4")

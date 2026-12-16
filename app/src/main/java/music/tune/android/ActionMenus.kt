@@ -16,7 +16,7 @@ internal data class MenuAction(val title: String, val icon: Symbol, val destruct
     val artist: Card? = null, val usage: TrackAction = TrackAction.OTHER, val run: () -> Unit)
 
 private fun TuneUi.actionRow(action: MenuAction, sheet: Boolean, click: () -> Unit) = row().apply {
-    minimumHeight = dp(if (sheet) 49 else 45)
+    minimumHeight = dp(if ((context as? MainActivity)?.carMode == true) 56 else if (sheet) 49 else 45)
     setPadding(dp(if (sheet) 20 else 15), dp(8), dp(if (sheet) 20 else 14), dp(8))
     background = touch(radius = 5)
     val color = if (action.destructive) {
@@ -108,7 +108,7 @@ internal fun MainActivity.trackActionsSheet(track: Track, actions: List<MenuActi
     val frame = Rect().also { window.decorView.getWindowVisibleDisplayFrame(it) }
     val medium = (frame.height() * .56f).toInt()
     val expanded = (frame.height() * .86f).toInt()
-    var full = false
+    var full = carMode
     fun resize() {
         sheet.window?.setLayout(-1, if (full) expanded else medium)
     }

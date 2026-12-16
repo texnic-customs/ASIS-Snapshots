@@ -84,6 +84,7 @@ internal class MusicFiles(private val store: MusicStore) {
         context.assets.open("pins.tsv").bufferedReader().use { AudioPin.read(it.readLines()) }
     }
     private val _status = MutableStateFlow<Map<String, DownloadStatus>>(emptyMap())
+    val audioConflict = MutableStateFlow<AudioConflict?>(null)
     val status = _status.asStateFlow()
     private val _revision = MutableStateFlow(0)
     val revision = _revision.asStateFlow()
@@ -98,8 +99,9 @@ internal class MusicFiles(private val store: MusicStore) {
     private val activeAssets = mutableSetOf<Pair<String, String>>()
     private val forcedReplace = ConcurrentHashMap.newKeySet<String>()
     private val streamCache = ConcurrentHashMap<String, Pair<Long, Stream>>()
-    private val formats = object : LinkedHashMap<Pair<String, String>, String>() {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, String>, String>?) = size > 32
+    private data class PlayingSource(val format: String?, val edition: AudioEdition?, val label: String?)
+    private val formats = object : LinkedHashMap<Pair<String, String>, PlayingSource>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, String>, PlayingSource>?) = size > 32
     }
     private data class PreparedFlac(val uid: String, val track: String, val file: File)
     private val preparedFlac = java.util.concurrent.atomic.AtomicReference<PreparedFlac?>(null)
@@ -386,28 +388,13 @@ internal class MusicFiles(private val store: MusicStore) {
         existing(streamDirectory(uid), key(id, "alternate:${store.versions.audioCacheTag(id)}"))?.delete()
     }
 
-    private fun isDownloadedAudioStale(uid: String, id: String, row: JSONObject, oldTrack: Track): Boolean {
-        if (local(uid, id) != null || !store.allowsPluginAudio(uid, id) || selectedVersion(uid, id) != "auto") {
-            return false
-        }
-        val currentUrl = store.versions.canonicalAudioUrl(id) ?: return false
-        val currentRev = store.versions.canonicalAudioRev(id)
-        val currentDur = store.versions.canonicalAudioDurationMs(id)
-        val savedEdition = row.text("audioEdition")
-        val savedUrl = row.text("audioSourceUrl")
-        val savedRev = row.text("audioRev")
-        val savedDur = row.optLong("audioDurationMs", 0L).takeIf { it > 0 } ?: oldTrack.duration
-        return savedEdition != AudioEdition.ALTERNATE.name ||
-            (savedUrl != null && savedUrl != currentUrl) ||
-            (savedUrl == null && store.versions.isCatalogTrack(id) && !oldTrack.catalog) ||
-            (currentRev != null && savedRev != currentRev) ||
-            (savedDur > 0 && currentDur != null && currentDur > 0 && kotlin.math.abs(savedDur - currentDur) > 2_000L)
-    }
+    private fun isCurrentReplacement(id: String, row: JSONObject) = currentReplacement(
+        row, store.versions.canonicalAudioUrl(id), store.versions.canonicalAudioRev(id),
+        store.versions.canonicalAudioDurationMs(id), row.optLong("durationMs"))
 
     fun syncReplacements() {
         val uid = user ?: store.profile.value?.uid ?: return
         var metaChanged = false
-        var queued = false
         synchronized(this) {
             val entries = downloadEntries(uid)
             if (entries.isEmpty()) return
@@ -431,31 +418,8 @@ internal class MusicFiles(private val store: MusicStore) {
                         if (preservedDuration > 0) put("audioDurationMs", preservedDuration)
                     }
                 } else row
-                val currentUrl = store.versions.canonicalAudioUrl(track.id)
-                val allowed = currentUrl != null && !store.personal.hasBundled(track.id) && store.allowsPluginAudio(uid, track.id) &&
-                    selectedVersion(uid, track.id) == "auto" && local(uid, track.id) == null
-                if (allowed) {
-                    val savedEdition = row.text("audioEdition")
-                    val savedUrl = row.text("audioSourceUrl")
-                    val needsAudio = isDownloadedAudioStale(uid, track.id, row, track)
-                    if (needsAudio) {
-                        deleteAlternateStreamCache(uid, track.id)
-                        if (!store.offline && forcedReplace.add(track.id)) {
-                            pending.putIfAbsent(track.id, refreshed)
-                            setStatus(refreshed, null)
-                            queued = true
-                        }
-                    } else if (savedEdition == AudioEdition.ALTERNATE.name) {
-                        if (savedUrl == null) {
-                            nextRow.put("audioSourceUrl", currentUrl)
-                            metaChanged = true
-                        }
-                        if (row.optLong("audioDurationMs", 0L) <= 0L && preservedDuration > 0L) {
-                            nextRow.put("audioDurationMs", preservedDuration)
-                            metaChanged = true
-                        }
-                    }
-                }
+                // Refresh display metadata only. A replacement lives in the revisioned
+                // playback cache and must never overwrite a user's saved edition.
                 updatedRows.add(nextRow)
             }
             if (metaChanged) {
@@ -464,10 +428,6 @@ internal class MusicFiles(private val store: MusicStore) {
             }
         }
         if (metaChanged) _revision.value++
-        if (queued) {
-            saveQueue()
-            startQueue()
-        }
     }
 
     fun enqueue(tracks: List<Track>, forExport: Boolean = false) {
@@ -490,6 +450,8 @@ internal class MusicFiles(private val store: MusicStore) {
         if (user == uid) return
         stopQueue()
         cancelFlacExport()
+        audioConflict.value = null
+        synchronized(lyricsRecordings) { lyricsRecordings.clear() }
         synchronized(formats) { formats.clear() }
         pending.clear()
         forcedReplace.clear()
@@ -526,7 +488,8 @@ internal class MusicFiles(private val store: MusicStore) {
             val queue = optional { JSONArray(store.preferences.getString("downloadsQueue:$uid", "[]")).objects() }.orEmpty()
             queue.forEach { row ->
                 val track = Track.parse(row.obj("track")) ?: return@forEach
-                val replace = row.optBoolean("replace", false)
+                // Do not resume a legacy automatic replacement over a saved file.
+                val replace = row.optBoolean("replaceForExport", false)
                 if (replace || downloaded(uid, track.id) == null) {
                     val error = row.text("error")
                     if (replace && error == null) forcedReplace.add(track.id)
@@ -593,6 +556,7 @@ internal class MusicFiles(private val store: MusicStore) {
                 var updatedTrack = track
                 try {
                     setStatus(track, 0)
+                    val limit = store.trafficLimit
                     val quality = store.downloadQuality
                     val context = currentCoroutineContext()
                     withContext(Dispatchers.IO) {
@@ -610,10 +574,12 @@ internal class MusicFiles(private val store: MusicStore) {
                             else -> AudioEdition.ORIGINAL
                         }
                         val stream = when (edition) {
-                            AudioEdition.ORIGINAL -> originalSource(uid, track.id, quality)
-                            AudioEdition.ALTERNATE -> Stream(alternatives)
+                            AudioEdition.ORIGINAL -> originalSource(uid, track.id, quality, limit)
+                            AudioEdition.ALTERNATE -> replacementStream(track.id, alternatives, limit)
                             AudioEdition.LOCAL -> null
                         }
+                        context.ensureActive()
+                        if (limit != store.trafficLimit) throw MusicError("Изменился лимит трафика")
                         val saved = if (replacement != null) {
                             install(target, id) { out -> replacement.inputStream().use { it.copyTo(out) } }
                         } else {
@@ -623,7 +589,7 @@ internal class MusicFiles(private val store: MusicStore) {
                             }
                         }
                         deleteAlternateStreamCache(uid, track.id)
-                        existing(streamDirectory(uid), key(track.id, quality))?.delete()
+                        existing(streamDirectory(uid), key(track.id, limit?.let { "cap:$it" } ?: quality))?.delete()
                         updatedTrack = store.versions.refreshTrackMetadata(track)
                         val canonUrl = if (edition == AudioEdition.ALTERNATE) store.versions.canonicalAudioUrl(track.id) else null
                         val canonRev = if (edition == AudioEdition.ALTERNATE) store.versions.canonicalAudioRev(track.id) else null
@@ -633,7 +599,7 @@ internal class MusicFiles(private val store: MusicStore) {
                             updatedTrack.duration
                         }
                         // Keep a complete file and its index entry even if cancellation races with the final move.
-                        val format = SavedAudioFormat.of(saved.extension, edition, quality, stream)
+                        val format = SavedAudioFormat.of(saved.extension, edition, limit?.let { "cap:$it" } ?: quality, stream)
                         updateIndex(uid, updatedTrack, edition, canonUrl, canonRev, canonDur, format,
                             clearAudioExport = stream?.key == null)
                     }
@@ -686,7 +652,7 @@ internal class MusicFiles(private val store: MusicStore) {
         val queue = pending.values.map { DownloadStatus(it) } + failed
         store.preferences.edit().putString("downloadsQueue:$uid", JSONArray(queue.map { entry ->
             JSONObject().put("track", entry.track.stored()).put("error", entry.error)
-                .put("replace", entry.track.id in forcedReplace)
+                .put("replaceForExport", entry.track.id in forcedReplace)
         }).toString()).apply()
     }
 
@@ -867,15 +833,30 @@ internal class MusicFiles(private val store: MusicStore) {
         return (local ?: exportDownload(uid, track.id, preference))?.extension
     }
 
-    fun playingFormat(id: String): String? {
+    private fun playing(id: String): PlayingSource? {
         val uid = store.profile.value?.uid ?: return null
         return synchronized(formats) { formats[uid to id] }
     }
 
-    fun recordFormat(uid: String, id: String, details: String?) {
+    fun playingFormat(id: String) = playing(id)?.format
+    fun playingSource(id: String) = playing(id)?.label
+    fun playingReplacement(id: String) = when (playing(id)?.edition) {
+        AudioEdition.ALTERNATE, AudioEdition.LOCAL -> true
+        else -> false
+    }
+
+    fun recordFormat(uid: String, id: String, details: String?, edition: AudioEdition? = null, origin: String? = null) {
         synchronized(formats) {
             formats.remove(uid to id)
-            if (details != null && store.profile.value?.uid == uid) formats[uid to id] = details
+            if (store.profile.value?.uid == uid && (details != null || edition != null || origin != null)) {
+                val version = when (edition) {
+                    AudioEdition.ALTERNATE -> if (store.versions.isCatalogTrack(id)) "Каталог Tune" else "Без цензуры"
+                    AudioEdition.LOCAL -> "Личная запись"
+                    AudioEdition.ORIGINAL -> "Яндекс Музыка"
+                    null -> null
+                }
+                formats[uid to id] = PlayingSource(details, edition, listOfNotNull(version, origin).joinToString(" · "))
+            }
         }
     }
 
@@ -900,7 +881,7 @@ internal class MusicFiles(private val store: MusicStore) {
         val file = downloaded(uid, track) ?: throw flacUnavailable()
         val details = inspectAudio(file)?.takeIf { it.flac } ?: throw flacUnavailable()
         if (store.profile.value?.uid != uid) throw MusicError("Аккаунт изменился", 401)
-        recordFormat(uid, track, details.label)
+        recordFormat(uid, track, details.label, downloadEdition(uid, track), "скачано")
         rememberLyricsRecording(uid, track, downloadLyricsRecording(uid, track) ?: LyricsRecording.fromFile(file))
         return Uri.fromFile(file)
     }
@@ -918,7 +899,8 @@ internal class MusicFiles(private val store: MusicStore) {
         val temp = File.createTempFile("audio-", ".part", folder)
         val source = File(folder, UUID.randomUUID().toString())
         try {
-            val result = findFlac(uid, track.id, effectiveVersion(uid, track.id), exportSource = source, check = ::checkUser)
+            val result = findFlac(uid, track.id, effectiveVersion(uid, track.id), exportSource = source,
+                limit = store.trafficLimit, check = ::checkUser)
             checkUser()
             temp.outputStream().buffered().use { writeFlac(result.file, it, ::checkUser) }
             if (inspectAudio(temp)?.flac != true) throw flacUnavailable()
@@ -938,84 +920,122 @@ internal class MusicFiles(private val store: MusicStore) {
         }
     }
 
-    // Called by ExoPlayer on its loader thread, including when it preloads a new item.
-    fun resolve(uid: String, track: String, forceFile: Boolean, preview: Boolean = false, wave: Boolean = false): Uri {
+    // The main player, preloaded neighbour and crossfade deck share this policy.
+    fun resolve(
+        uid: String, track: String, forceFile: Boolean, preview: Boolean = false, wave: Boolean = false,
+        choice: AudioChoice? = null,
+    ): Uri {
         if (store.profile.value?.uid != uid) throw MusicError("Войдите через Яндекс", 401)
-        val preference = effectiveVersion(uid, track)
+        val policy = PlaybackPolicy.resolve(effectiveVersion(uid, track), store.trafficLimit,
+            flacMode(wave, store.preferences.getString("waveFlac", "any"), store.preferences.getBoolean("pureAudio", false)),
+            choice)
+        val preference = policy.preference
         val offline = store.offline
-        fun resolved(uri: Uri, recording: LyricsRecording, label: String? = null): Uri {
+        val limit = policy.limit
+        val manual = localAudio(uid, track, preference)
+        val alternatives = if (manual != null || preference == "original") emptyList() else alternateSources(uid, track)
+        val edition = policy.edition(manual != null, alternatives.isNotEmpty())
+        fun resolved(
+            uri: Uri, recording: LyricsRecording, origin: String, label: String? = null,
+            actual: AudioEdition? = recording.edition,
+        ): Uri {
             if (!preview) {
                 val details = label ?: if (uri.scheme == "file") uri.path?.let { inspectAudio(File(it))?.label } else null
-                recordFormat(uid, track, details)
+                recordFormat(uid, track, details, actual, origin)
                 rememberLyricsRecording(uid, track, recording)
             }
             return uri
         }
-        val policy = flacMode(wave, store.preferences.getString("waveFlac", "any"),
-            store.preferences.getBoolean("pureAudio", false))
-        if (policy != FlacMode.ANY) {
+        fun incompatible() = MusicError("Для выбранной версии не подтверждён FLAC", NON_FLAC_REPLACEMENT)
+        if (manual != null) {
+            val details = inspectAudio(manual)
+            if (policy.flac == FlacMode.STRICT && details?.flac != true) throw incompatible()
+            return resolved(Uri.fromFile(manual), LyricsRecording.fromFile(manual), "на устройстве", details?.label)
+        }
+        // Never allow a verified original FLAC, on disk or online, to win over an active replacement.
+        if (policy.probeFlac(edition)) {
             val result = try {
-                findFlac(uid, track, preference)
+                findFlac(uid, track, if (edition == AudioEdition.ALTERNATE) "alternate" else preference)
             } catch (error: IOException) {
-                if (policy == FlacMode.STRICT || error is MusicError && error.status in listOf(401, 429)) throw error
+                if (error is MusicError && error.status in listOf(401, 429)) throw error
+                if (edition == AudioEdition.ALTERNATE) throw incompatible()
+                if (policy.flac == FlacMode.STRICT) throw error
                 null
             }
-            if (result != null) return resolved(Uri.fromFile(result.file), result.recording, result.details.label)
+            if (result != null) {
+                val saved = result.file == downloaded(uid, track)
+                return resolved(Uri.fromFile(result.file), result.recording, if (saved) "скачано" else "FLAC",
+                    result.details.label, if (saved) downloadEdition(uid, track) else result.recording.edition)
+            }
         }
-        localAudio(uid, track, preference)?.let { return resolved(Uri.fromFile(it), LyricsRecording.fromFile(it)) }
-        val alternatives = if (preference == "original") emptyList() else alternateSources(uid, track)
-        val edition = if (preference == "alternate" || alternatives.isNotEmpty()) AudioEdition.ALTERNATE else AudioEdition.ORIGINAL
-        downloaded(uid, track)?.takeIf {
-            val matching = matchingDownload(edition, downloadEdition(uid, track),
-                automatic = preference != "original" && preference != "alternate", offline = offline)
-            if (!matching) return@takeIf false
-            if (!offline && edition == AudioEdition.ALTERNATE) {
-                if (track in forcedReplace) return@takeIf false
+        val download = downloaded(uid, track)
+        val savedEdition = if (download != null) downloadEdition(uid, track) else null
+        fun saved(file: File) = resolved(Uri.fromFile(file),
+            downloadLyricsRecording(uid, track) ?: LyricsRecording.fromFile(file), "скачано", actual = savedEdition)
+        if (download != null && matchingDownload(edition, savedEdition, automatic = false, offline = offline)) {
+            val current = if (edition != AudioEdition.ALTERNATE) true else {
                 val row = downloadEntries(uid).firstOrNull { it.text("id") == track }
-                val oldTrack = row?.let { Track.parse(it) }
-                if (row != null && oldTrack != null && isDownloadedAudioStale(uid, track, row, oldTrack)) {
-                    return@takeIf false
+                row != null && isCurrentReplacement(track, row)
+            }
+            if (current) return saved(download)
+        }
+        val directory = streamDirectory(uid)
+        val quality = store.streamQuality
+        val originalId = key(track, limit?.let { "cap:$it" } ?: quality)
+        val alternateId = key(track, "alternate:${store.versions.audioCacheTag(track)}")
+        fun cached(id: String, binding: LyricsRecording): Uri? = existing(directory, id)?.let {
+            it.setLastModified(System.currentTimeMillis())
+            resolved(Uri.fromFile(it), binding, "кэш")
+        }
+        val alternate = edition == AudioEdition.ALTERNATE
+        if (alternate) {
+            cached(alternateId, alternateLyricsRecording(track))?.let { return it }
+        } else {
+            // Complete files incur no network traffic and are exempt from the cap.
+            if (limit != null) {
+                for (variant in listOf("verified-flac", "lossless", "hq", "nq", "lq")) {
+                    cached(key(track, variant), LyricsRecording.original)?.let { return it }
                 }
             }
-            true
-        }?.let { return resolved(Uri.fromFile(it), downloadLyricsRecording(uid, track) ?: LyricsRecording.fromFile(it)) }
-        var binding = if (edition == AudioEdition.ALTERNATE) alternateLyricsRecording(track) else LyricsRecording.original
-        val quality = store.streamQuality
-        val directory = streamDirectory(uid)
-        val id = key(track, if (edition == AudioEdition.ALTERNATE) "alternate:${store.versions.audioCacheTag(track)}" else quality)
-        existing(directory, id)?.let {
-            it.setLastModified(System.currentTimeMillis())
-            return resolved(Uri.fromFile(it), binding)
+            cached(originalId, LyricsRecording.original)?.let { return it }
         }
-        if (store.offline) throw MusicError("Включён офлайн-режим")
-        if (edition == AudioEdition.ALTERNATE && alternatives.isEmpty()) throw MusicError("Версия недоступна")
-        val info = if (edition == AudioEdition.ALTERNATE) Stream(alternatives) else originalSource(uid, track, quality)
-        if (!forceFile && info.key == null && edition == AudioEdition.ORIGINAL) {
-            val address = info.urls.firstOrNull { it.startsWith("https://") } ?: throw MusicError("Неверная ссылка на трек")
-            return resolved(Uri.parse(address), binding, streamLabel(info.codec))
+        if (offline) {
+            if (download != null && preference == "auto") return saved(download)
+            throw MusicError("Включён офлайн-режим")
         }
-        val file = try {
-            fetch(info, directory, id)
-        } catch (e: IOException) {
-            if (edition != AudioEdition.ALTERNATE || preference != "auto" || store.versions.isSyntheticTrackId(track)) throw e
-            store.message("Замена недоступна. Играет версия Яндекса")
-            binding = LyricsRecording.original
-            val fallback = originalSource(uid,track,quality)
-            if (!forceFile && fallback.key == null) {
-                val url = fallback.urls.firstOrNull { it.startsWith("https://") } ?: throw e
-                return resolved(Uri.parse(url), binding, streamLabel(fallback.codec))
+        if (alternate && alternatives.isEmpty()) throw MusicError("Версия недоступна")
+        fun playOriginal(): Uri {
+            val info = originalSource(uid, track, quality, limit)
+            if (!forceFile && info.key == null) {
+                val url = info.urls.firstOrNull { it.startsWith("https://") } ?: throw MusicError("Неверная ссылка на трек")
+                return resolved(Uri.parse(url), LyricsRecording.original, "поток", info.labelWithRate())
             }
-            fetch(fallback,directory,key(track,quality))
+            val file = fetch(info, directory, originalId)
+            trim(directory, file)
+            return resolved(Uri.fromFile(file), LyricsRecording.original, "поток", inspectAudio(file)?.label ?: info.labelWithRate())
+        }
+        if (!alternate) return playOriginal()
+        // Check a pinned file's byte count before opening any stream. A policy error is not
+        // a transport failure and must never enter the automatic fallback path below.
+        val info = replacementStream(track, alternatives, limit)
+        val file = try {
+            fetch(info, directory, alternateId)
+        } catch (error: IOException) {
+            if (preference != "auto" || store.versions.isSyntheticTrackId(track) || choice == AudioChoice.ALLOW_ONCE) throw error
+            store.message("Замена недоступна. Играет версия Яндекса")
+            if (download != null && savedEdition == AudioEdition.ORIGINAL) return saved(download)
+            return cached(originalId, LyricsRecording.original) ?: playOriginal()
         }
         trim(directory, file)
-        return resolved(Uri.fromFile(file), binding)
+        return resolved(Uri.fromFile(file), alternateLyricsRecording(track), "поток")
     }
 
     private data class Verified(val file: File, val recording: LyricsRecording, val details: AudioDetails)
 
     /** Honour a pinned edition. Never infer FLAC from a cached quality request, suffix or MP4 wrapper. */
     private fun findFlac(
-        uid: String, track: String, preference: String, exportSource: File? = null, check: () -> Unit = {},
+        uid: String, track: String, preference: String, exportSource: File? = null, limit: Int? = null,
+        check: () -> Unit = {},
     ): Verified {
         val forExport = exportSource != null
         fun checkAccount() {
@@ -1034,7 +1054,8 @@ internal class MusicFiles(private val store: MusicStore) {
         if (OpenAudio.temporary(track) || preference == "local" || PersonalSongs.personalId(track)) throw flacUnavailable()
 
         val originalAllowed = preference != "alternate" && !store.versions.isSyntheticTrackId(track)
-        val alternateAllowed = preference != "original" && store.allowsPluginAudio(uid, track)
+        val alternatives = if (preference != "original") alternateSources(uid, track) else emptyList()
+        val alternateAllowed = alternatives.isNotEmpty()
         val cache = streamDirectory(uid)
         val originalKey = key(track, "verified-flac")
         val alternateKey = key(track, "alternate:" + store.versions.audioCacheTag(track))
@@ -1042,9 +1063,7 @@ internal class MusicFiles(private val store: MusicStore) {
             val row = downloadEntries(uid).firstOrNull { it.text("id") == track } ?: return@let
             val current = when (row.text("audioEdition")) {
                 AudioEdition.ORIGINAL.name -> originalAllowed && (!forExport || row.optBoolean("clearAudioExport", false))
-                AudioEdition.ALTERNATE.name -> alternateAllowed &&
-                    row.text("audioSourceUrl") == store.versions.canonicalAudioUrl(track) &&
-                    row.text("audioRev") == store.versions.canonicalAudioRev(track)
+                AudioEdition.ALTERNATE.name -> alternateAllowed && isCurrentReplacement(track, row)
                 AudioEdition.LOCAL.name -> false // The current local recording was checked above.
                 else -> preference == "auto" && !forExport && store.offline
             }
@@ -1053,7 +1072,10 @@ internal class MusicFiles(private val store: MusicStore) {
         }
         // A file export must not borrow a stale streaming response.
         if (!forExport) {
-            if (alternateAllowed) verify(existing(cache, alternateKey)) { alternateLyricsRecording(track) }?.let { return it }
+            if (alternateAllowed) existing(cache, alternateKey)?.let { file ->
+                verify(file) { alternateLyricsRecording(track) }?.let { return it }
+                if (!originalAllowed) throw flacUnavailable()
+            }
             if (originalAllowed) {
                 verify(existing(cache, originalKey)) { LyricsRecording.original }?.let { return it }
                 verify(existing(cache, key(track, "lossless"))) { LyricsRecording.original }?.let { return it }
@@ -1064,6 +1086,7 @@ internal class MusicFiles(private val store: MusicStore) {
         connection.wait?.let { throw MusicError(it.label) }
         fun load(source: Stream, id: String, recording: LyricsRecording): Verified? {
             if (forExport && source.key != null) return null
+            if (limit != null && (source.kbps == null || source.kbps > limit)) throw noCappedAudio(limit)
             checkAccount()
             // Keep this transfer isolated from ExoPlayer replacing its cache concurrently.
             val file = if (exportSource != null) {
@@ -1073,18 +1096,19 @@ internal class MusicFiles(private val store: MusicStore) {
             }
             return verify(file) { recording }
         }
-        val alternatives = if (alternateAllowed) alternateSources(uid, track) else emptyList()
         var networkError: IOException? = null
         fun tryAlternates(urls: List<String>): Verified? {
             for (url in urls) {
                 try {
-                    val id = key(track, "flac:" + pins[url]?.hash)
+                    // This is the exact same pinned file for all formats. Reuse it if
+                    // the listener subsequently accepts the non-FLAC edition once.
+                    val id = alternateKey
                     val existing = if (forExport) null else existing(cache, id)
                     if (existing != null) {
                         verify(existing) { alternateLyricsRecording(track) }?.let { return it }
                         continue
                     }
-                    load(Stream(listOf(url)), id, alternateLyricsRecording(track))?.let { return it }
+                    load(replacementStream(track, listOf(url), limit), id, alternateLyricsRecording(track))?.let { return it }
                 } catch (error: IOException) {
                     if (error is MusicError && error.status in listOf(401, 429)) throw error
                     networkError = error
@@ -1131,14 +1155,18 @@ internal class MusicFiles(private val store: MusicStore) {
         return pinnedAlternatives(id)
     }
 
-    private fun originalSource(uid: String, id: String, quality: String): Stream {
+    private fun replacementStream(track: String, urls: List<String>, limit: Int?) =
+        cappedReplacement(urls, limit, store.versions.canonicalAudioDurationMs(track)) { pins[it]?.size }
+
+    private fun originalSource(uid: String, id: String, quality: String, limit: Int?): Stream {
         if (store.profile.value?.uid != uid) throw MusicError("Войдите через Яндекс", 401)
         if (store.versions.isSyntheticTrackId(id)) throw MusicError("Трек из каталога Tune недоступен")
-        val cacheKey = "$uid:$id:$quality"
+        val cacheKey = "$uid:$id:" + (limit?.let { "cap:$it" } ?: quality)
         val now = SystemClock.elapsedRealtime()
         streamCache[cacheKey]?.takeIf { now - it.first < 90_000L }?.second?.let { return it }
         val api = store.api()
-        val resolved = selectOriginalAudio(quality) { transport -> api.file(id, quality, transport) }
+        val resolved = if (limit == null) selectOriginalAudio(quality) { transport -> api.file(id, quality, transport) }
+        else selectCappedAudio(limit) { tier, transport, mp3 -> api.file(id, tier, transport, onlyMp3 = mp3) }
         streamCache[cacheKey] = SystemClock.elapsedRealtime() to resolved
         return resolved
     }

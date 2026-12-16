@@ -47,7 +47,20 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     private val ui = TuneUi(activity)
     private val margin = ui.dp(geometry.inset)
     private val subdued = 0xcaffffff.toInt()
-    private var restoreLyrics = startWithLyrics
+    private val carMode = geometry.car
+    private val carTop = if (carMode) CarDisplay.mode(activity.store.preferences) else CarDisplay.COVER
+    private val backgroundOnly = carTop == CarDisplay.BACKGROUND
+    private var restoreLyrics = startWithLyrics || carTop == CarDisplay.LYRICS
+    private var quickScene: SqQuickView? = null
+    private val stage = object : FrameLayout(activity) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            // The stage never grows to the full length of the lyrics.
+            val preferred = if (!carMode) 128 else if (geometry.widthDp < 480) 106 else 86
+            val h = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) heightMeasureSpec
+                else MeasureSpec.makeMeasureSpec(ui.dp(preferred), MeasureSpec.EXACTLY)
+            super.onMeasure(widthMeasureSpec, h)
+        }
+    }
     val lyricsVisible get() = showingLyrics || restoreLyrics
     private val store = activity.store
     private val player get() = activity.controller
@@ -130,7 +143,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         pressFeedback(.92f)
         setOnClickListener { toggleLyrics() }
         addView(lyricButton, LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)))
-        if (geometry.controlsWidth >= 276 && resources.configuration.fontScale < 1.3f) {
+        if ((!carMode || geometry.widthDp >= 526) && geometry.controlsWidth >= 276 && resources.configuration.fontScale < 1.3f) {
             addView(lyricLabel, LinearLayout.LayoutParams(-2, -2).apply { marginStart = ui.dp(4) })
         }
     }
@@ -144,7 +157,6 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         gravity = Gravity.CENTER
     }
     private var lastStatusSignature: String? = null
-    private var formatLabel: String? = null
     private var nextFormatCheck = 0L
     private val soundButton = ui.icon(Symbol.SETTINGS, "Настройки звука", click = ::showSound)
     private val sleepButton = ui.icon(Symbol.MOON, "Таймер сна", click = ::sleepTimer)
@@ -207,7 +219,9 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                 setOnClickListener { setSidePanelHidden(false) }
             }, LinearLayout.LayoutParams(-2, ui.dp(44)).apply { gravity = Gravity.CENTER_VERTICAL })
         }
-        addView(ui.icon(Symbol.SHARE, "Отправить трек") {
+        if (carMode && geometry.widthDp >= 526) addView(sleepButton)
+        if (carMode && geometry.widthDp < 526) addView(soundButton)
+        if (!carMode || geometry.widthDp >= 450) addView(ui.icon(Symbol.SHARE, "Отправить трек") {
             activity.currentTrack()?.let(activity::shareTrack)
         }.apply { iconSize = 21 })
         addView(ui.icon(Symbol.MORE, "Ещё") { showTrackActions() })
@@ -229,6 +243,10 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             val inset = (margin - ui.dp(8)).coerceAtLeast(0)
             setPadding(inset, 0, inset, 0)
             addView(down, LayoutParams(ui.dp(48), ui.dp(48), Gravity.START or Gravity.CENTER_VERTICAL))
+            if (carMode && geometry.widthDp >= 526) addView(ui.row().apply {
+                addView(shuffle)
+                addView(repeat)
+            }, LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL).apply { marginStart = ui.dp(48) })
             addView(heading, LayoutParams(-2, -2, Gravity.CENTER))
             addView(toolbarActions, LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
         }
@@ -260,77 +278,147 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         }
         val lyricInset = if (geometry.sidePanel) ui.dp(16) else margin
         lyricPane.setPadding(lyricInset, ui.dp(8), lyricInset, ui.dp(8))
-        val stage = object : FrameLayout(activity) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                // Lyrics may contain hundreds of rows. Their intrinsic height
-                // must never push the transport out of a fillViewport scroller.
-                val h = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) heightMeasureSpec
-                    else MeasureSpec.makeMeasureSpec(ui.dp(128), MeasureSpec.EXACTLY)
-                super.onMeasure(widthMeasureSpec, h)
-            }
+        if (carMode) {
+            lyricPane.setBackgroundColor(0x39000000)
+            art.visibility = if (backgroundOnly) View.INVISIBLE else View.VISIBLE
         }
         stage.addView(art, FrameLayout.LayoutParams(-1, -1))
         if (side == null) stage.addView(lyricPane, FrameLayout.LayoutParams(-1, -1))
         body.addView(stage, if (horizontal) LinearLayout.LayoutParams(0, -1, 1f) else LinearLayout.LayoutParams(-1, 0, 1f))
 
-        val controls = ui.column().apply {
-            clipChildren = false
-            setPadding(margin, 0, margin, ui.dp(if (geometry.short) 4 else if(geometry.tallPhone) 22 else 16))
+        if (carMode) body.addView(carControls(), ui.full()) else {
+            val controls = ui.column().apply {
+                clipChildren = false
+                setPadding(margin, 0, margin, ui.dp(if (geometry.short) 4 else if(geometry.tallPhone) 22 else 16))
+            }
+            val compact = geometry.compact
+            val short = geometry.short
+            controls.addView(ui.row().apply {
+                addView(ui.column().apply {
+                    addView(title, ui.full())
+                    addView(artistLink, ui.full())
+                }, ui.weight())
+                val ratingWidth = if (geometry.controlsWidth < 332) 42 else 48
+                addView(dislike.apply { iconSize = 20 }, LinearLayout.LayoutParams(ui.dp(ratingWidth), ui.dp(48)))
+                addView(like, LinearLayout.LayoutParams(ui.dp(ratingWidth), ui.dp(48)))
+            }, ui.full())
+            if (!short) controls.addView(ui.space(8))
+            controls.addView(seek, ui.full(if (short) 28 else 36))
+            controls.addView(FrameLayout(activity).apply {
+                addView(elapsed, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL))
+                addView(statusRow, FrameLayout.LayoutParams(-2, ui.dp(20), Gravity.CENTER).apply {
+                    leftMargin = ui.dp(46)
+                    rightMargin = ui.dp(46)
+                })
+                addView(duration, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
+            }, ui.full(22))
+            controls.addView(ui.space(if (short) 2 else if(geometry.tallPhone) 14 else 10))
+            val play = geometry.playDiameter
+            val wheel = play + 12
+            controls.addView(ui.row().apply {
+                clipChildren = false
+                fun action(icon: IconView, size: Int) {
+                    icon.iconSize = size
+                    addView(icon, LinearLayout.LayoutParams(0, ui.dp(54), 1f))
+                }
+                action(shuffle, 21)
+                action(skip(Symbol.PREVIOUS, "Предыдущий", -5_000, activity::previous), if (compact) 32 else 36)
+                addView(FrameLayout(activity).apply {
+                    clipChildren = false
+                    addView(bufferRing, FrameLayout.LayoutParams(-1, -1))
+                    addView(toggle, FrameLayout.LayoutParams(ui.dp(play), ui.dp(play), Gravity.CENTER))
+                }, LinearLayout.LayoutParams(ui.dp(wheel), ui.dp(wheel)))
+                action(skip(Symbol.NEXT, "Следующий", 5_000, activity::next), if (compact) 32 else 36)
+                action(repeat, 21)
+            }, ui.full(wheel))
+            controls.addView(ui.space(if (short) 4 else if (geometry.tallPhone) 22 else 16))
+            controls.addView(ui.row().apply {
+                addView(lyricSwitch, LinearLayout.LayoutParams(0, ui.dp(42), if (lyricLabel.parent != null) 1.6f else 1f))
+                listOf<View>(soundButton, sleepButton, downloadSlot, ui.icon(Symbol.QUEUE, "Очередь", click = ::showQueue)).forEach { item ->
+                    (item as? IconView)?.iconSize = 21
+                    addView(item, LinearLayout.LayoutParams(0, ui.dp(48), 1f))
+                }
+            }, ui.full(48))
+            body.addView(controls, if (!horizontal && geometry.supportsSidePanel && !geometry.sidePanel)
+                LinearLayout.LayoutParams(ui.dp(560), -2)
+                else if (!horizontal) ui.full()
+                else if (geometry.widthDp < 572) LinearLayout.LayoutParams(ui.dp(geometry.controlsWidth), -2)
+                else LinearLayout.LayoutParams(0, -2, 1f))
         }
-        val compact = geometry.compact
-        val short = geometry.short
-        controls.addView(ui.row().apply {
+        addView(body, ViewGroup.LayoutParams(-1, -2))
+    }
+
+    private fun carControls() = ui.column().apply {
+        val roomy = geometry.heightDp >= 462
+        val wide = geometry.widthDp >= 526
+        val diameter = if (roomy) 76 else 60
+        val wheel = diameter + 10
+        val touch = if (roomy) 64 else 50
+        clipChildren = false
+        setPadding(margin, 0, margin, ui.dp(if (roomy) 10 else 4))
+        addView(ui.row().apply {
             addView(ui.column().apply {
                 addView(title, ui.full())
                 addView(artistLink, ui.full())
             }, ui.weight())
-            val ratingWidth = if (geometry.controlsWidth < 332) 42 else 48
-            addView(dislike.apply { iconSize = 20 }, LinearLayout.LayoutParams(ui.dp(ratingWidth), ui.dp(48)))
-            addView(like, LinearLayout.LayoutParams(ui.dp(ratingWidth), ui.dp(48)))
-        }, ui.full())
-        if (!short) controls.addView(ui.space(8))
-        controls.addView(seek, ui.full(if (short) 28 else 36))
-        controls.addView(FrameLayout(activity).apply {
-            addView(elapsed, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.CENTER_VERTICAL))
-            addView(statusRow, FrameLayout.LayoutParams(-2, ui.dp(20), Gravity.CENTER).apply {
-                leftMargin = ui.dp(46)
-                rightMargin = ui.dp(46)
+            if (wide) addView(statusRow, LinearLayout.LayoutParams(-2, ui.dp(32)).apply {
+                marginEnd = ui.dp(12)
             })
-            addView(duration, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL))
-        }, ui.full(22))
-        controls.addView(ui.space(if (short) 2 else if(geometry.tallPhone) 14 else 10))
-        val play = geometry.playDiameter
-        val wheel = play + 12
-        controls.addView(ui.row().apply {
+            addView(dislike.apply { iconSize = 25 }, LinearLayout.LayoutParams(ui.dp(touch), ui.dp(touch)))
+            addView(like.apply { iconSize = 31 }, LinearLayout.LayoutParams(ui.dp(touch), ui.dp(touch)).apply {
+                marginStart = ui.dp(if (wide) 32 else 14)
+            })
+        }, ui.full())
+        if (!wide) addView(statusRow, ui.full())
+        addView(ui.row().apply {
+            elapsed.textSize = 14f
+            duration.textSize = 14f
+            addView(elapsed)
+            addView(seek, LinearLayout.LayoutParams(0, -1, 1f))
+            addView(duration)
+        }, ui.full(if (roomy) 54 else 42))
+        addView(ui.row().apply {
             clipChildren = false
-            fun action(icon: IconView, size: Int) {
-                icon.iconSize = size
-                addView(icon, LinearLayout.LayoutParams(0, ui.dp(54), 1f))
+            fun key(button: View, size: Int = 25, weight: Float = 1f) {
+                (button as? IconView)?.iconSize = size
+                addView(button, LinearLayout.LayoutParams(0, ui.dp(touch), weight))
             }
-            action(shuffle, 21)
-            action(skip(Symbol.PREVIOUS, "Предыдущий", -5_000, activity::previous), if (compact) 32 else 36)
+            key(lyricSwitch, weight = if (wide) 1.4f else 1f)
+            if (wide) key(soundButton)
+            key(skip(Symbol.PREVIOUS, "Предыдущий", -5_000, activity::previous), 39, 1.3f)
             addView(FrameLayout(activity).apply {
                 clipChildren = false
                 addView(bufferRing, FrameLayout.LayoutParams(-1, -1))
-                addView(toggle, FrameLayout.LayoutParams(ui.dp(play), ui.dp(play), Gravity.CENTER))
+                addView(toggle, FrameLayout.LayoutParams(ui.dp(diameter), ui.dp(diameter), Gravity.CENTER))
             }, LinearLayout.LayoutParams(ui.dp(wheel), ui.dp(wheel)))
-            action(skip(Symbol.NEXT, "Следующий", 5_000, activity::next), if (compact) 32 else 36)
-            action(repeat, 21)
+            key(skip(Symbol.NEXT, "Следующий", 5_000, activity::next), 39, 1.3f)
+            if (wide) key(downloadSlot)
+            key(ui.icon(Symbol.QUEUE, "Очередь", click = ::showQueue), weight = if (wide) 1.4f else 1f)
         }, ui.full(wheel))
-        controls.addView(ui.space(if (short) 4 else if (geometry.tallPhone) 22 else 16))
-        controls.addView(ui.row().apply {
-            addView(lyricSwitch, LinearLayout.LayoutParams(0, ui.dp(42), if (lyricLabel.parent != null) 1.6f else 1f))
-            listOf<View>(soundButton, sleepButton, downloadSlot, ui.icon(Symbol.QUEUE, "Очередь", click = ::showQueue)).forEach { item ->
-                (item as? IconView)?.iconSize = 21
-                addView(item, LinearLayout.LayoutParams(0, ui.dp(48), 1f))
-            }
-        }, ui.full(48))
-        body.addView(controls, if (!horizontal && geometry.supportsSidePanel && !geometry.sidePanel)
-            LinearLayout.LayoutParams(ui.dp(560), -2)
-            else if (!horizontal) ui.full()
-            else if (geometry.widthDp < 572) LinearLayout.LayoutParams(ui.dp(geometry.controlsWidth), -2)
-            else LinearLayout.LayoutParams(0, -2, 1f))
-        addView(body, ViewGroup.LayoutParams(-1, -2))
+    }
+
+    private fun showScene() {
+        if (quickScene != null || !view.isAttachedToWindow || store.localRole() == null) return
+        lyricMotion?.end()
+        art.visibility = View.INVISIBLE
+        if (side == null) lyricPane.visibility = View.INVISIBLE
+        quickScene = SqQuickView(activity) { hideScene() }.also {
+            stage.addView(it, FrameLayout.LayoutParams(-1, -1).apply {
+                if (carMode) {
+                    val padding = ui.dp(if (geometry.widthDp >= 480) 16 else 6)
+                    setMargins(padding, 0, padding, 0)
+                }
+            })
+        }
+    }
+
+    fun hideScene(): Boolean {
+        val panel = quickScene ?: return false
+        quickScene = null
+        stage.removeView(panel)
+        art.visibility = if (backgroundOnly || showingLyrics && side == null) View.INVISIBLE else View.VISIBLE
+        if (side == null) lyricPane.visibility = if (showingLyrics) View.VISIBLE else View.GONE
+        return true
     }
 
     private val container = ui.row().apply {
@@ -534,16 +622,11 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     private fun updateStatusIcons() {
         val track = activity.currentTrack() ?: return
         val uid = store.profile.value?.uid
-        val edition = uid?.let { store.files.selectedVersion(it, track.id) } ?: "auto"
         val isCatalog = uid != null && store.allowsCatalog(uid, track.id) && store.versions.isCatalogTrack(track.id)
         val isFck = uid != null && !isCatalog && store.allowsAlternate(uid, track.id) && store.versions.hasFckAudio(track.id)
         val hasLocal = store.personal.hasBundled(track.id) || store.files.hasReplacement(track)
         val hasUncensor = isFck || isCatalog || (!store.versions.hasCatalogLoaded() && track.alternate) || hasLocal
-        val uncensored = when (edition) {
-            "original" -> false
-            "alternate", "local" -> hasUncensor
-            else -> hasUncensor
-        }
+        val uncensored = store.files.playingReplacement(track.id) && player?.playbackState == Player.STATE_READY
         val canSwitch = track.originalAvailable != false && !track.unavailable
         val soundActive = soundIsAdjusted(store.preferences)
         val speed = store.preferences.getFloat("speed", 1f).coerceIn(.5f, 2f)
@@ -551,20 +634,20 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         val sleep = store.sleepTimer.value
         val sleepMinutes = SleepTimer.remaining(sleep, SystemClock.elapsedRealtime())?.let { (it + 59_999L) / 60_000L }
         val details = store.files.playingFormat(track.id)
-        formatLabel = details
-        val sig = "${track.id}:$hasUncensor:$uncensored:$canSwitch:$hasLocal:$soundActive:$speed:$sleepMinutes:${sleep.afterTrack}:$details"
+        val cap = activity.trafficLabel(track.id)
+        val sig = "${track.id}:$hasUncensor:$uncensored:$canSwitch:$hasLocal:$soundActive:$speed:$sleepMinutes:${sleep.afterTrack}:$details:$cap"
         if (sig == lastStatusSignature) return
         lastStatusSignature = sig
 
         statusRow.removeAllViews()
-        if (details != null) {
-            val short = details.substringBefore(" · ").take(14) + if (details.endsWith("по данным сервиса")) "*" else ""
+        if (details != null || cap != null) {
+            val short = cap ?: (details.orEmpty().substringBefore(" · ").take(14) + if (details?.endsWith("по данным сервиса") == true) "*" else "")
             val color = if (short == "FLAC") Palette.accent else subdued
             statusRow.addView(ui.line(short, 10, color, bold = true).apply {
                 gravity = Gravity.CENTER
                 setPadding(ui.dp(7),0,ui.dp(7),0)
                 background = ui.touch(ColorUtils.setAlphaComponent(color, 35), 10)
-                contentDescription = "Формат записи. $details"
+                contentDescription = "Формат записи. ${details.orEmpty()} ${cap.orEmpty()}"
                 isFocusable = true
                 setOnClickListener { activity.showRecordingDetails(track) }
             }, LinearLayout.LayoutParams(-2, ui.dp(20)))
@@ -657,8 +740,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         val clock = SystemClock.elapsedRealtime()
         if (clock >= nextFormatCheck) {
             nextFormatCheck = clock + 800L
-            if (store.sleepTimer.value.stopAtMs != null ||
-                activity.currentTrack()?.let { store.files.playingFormat(it.id) } != formatLabel) updateStatusIcons()
+            updateStatusIcons()
         }
         if (!showingLyrics) return
         val id = currentId ?: return
@@ -817,6 +899,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     }
 
     private fun toggleLyrics() {
+        hideScene()
         val track = activity.currentTrack() ?: return
         showingLyrics = !showingLyrics
         view.keepScreenOn = showingLyrics
@@ -824,7 +907,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         if (side != null) {
             side.showLyrics(showingLyrics)
             if (!showingLyrics) clearLyrics()
-        } else if (ValueAnimator.areAnimatorsEnabled()) {
+        } else if (!backgroundOnly && ValueAnimator.areAnimatorsEnabled()) {
             val wasArtHidden = art.visibility != View.VISIBLE
             val wasLyricsHidden = lyricPane.visibility != View.VISIBLE
             art.visibility = View.VISIBLE
@@ -856,6 +939,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         lyricSwitch.contentDescription = when {
             !showingLyrics -> "Текст песни"
             side != null -> "Показать очередь"
+            backgroundOnly -> "Показать фон"
             else -> "Показать обложку"
         }
         if (showingLyrics) loadLyrics(track)
@@ -863,9 +947,9 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     }
 
     private fun finishLyricsTransition() {
-        lyricPane.visibility = if (showingLyrics) View.VISIBLE else View.GONE
+        lyricPane.visibility = if (showingLyrics && quickScene == null) View.VISIBLE else View.GONE
         lyricPane.alpha = if (showingLyrics) 1f else 0f
-        art.visibility = if (showingLyrics) View.INVISIBLE else View.VISIBLE
+        art.visibility = if (showingLyrics || backgroundOnly || quickScene != null) View.INVISIBLE else View.VISIBLE
         art.alpha = if (showingLyrics) 0f else 1f
         art.scaleX = 1f
         art.scaleY = 1f
@@ -1281,6 +1365,13 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     private fun emptyLyrics(track: Track, failed: Boolean = false) {
         if (!showingLyrics || activity.currentTrack()?.id != track.id) return
         lyricStatus.removeAllViews()
+        if (carMode) {
+            lyricBody.removeAllViews()
+            lyricBody.gravity = Gravity.CENTER
+            lyricScroll.isFillViewport = true
+            lyricBody.addView(ui.button("Текст не найден · Повторить") { retryLyrics(track) })
+            return
+        }
         // The text pane can be as short as the remaining space above the
         // controls on the Fold. Use the same scroll target for actions and text.
         lyricScroll.isFillViewport = true
@@ -1378,7 +1469,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
 
     private fun showTrackActions() {
         val track = activity.currentTrack() ?: return
-        activity.trackMenu(track)
+        activity.trackMenu(track, onScene = ::showScene)
     }
 
     private fun showSound() {
@@ -1459,7 +1550,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                 startsInLyrics = showingLyrics && startedIn(lyricScroll)
                 // Hold a lyric to calibrate it, or hold a long credit before scrolling its names.
                 allowHold = startsInLyrics || (artistLink.overflows && startedIn(artistLink))
-                drag = if (PlayerSwipe.childOnly(startedIn(seek), side?.root?.let(::startedIn) == true, startsInLyrics))
+                drag = if (quickScene?.let(::startedIn) == true || PlayerSwipe.childOnly(startedIn(seek), side?.root?.let(::startedIn) == true, startsInLyrics))
                     PlayerDrag.CHILD else null
             }
             val worldX = event.rawX - event.x
@@ -1789,6 +1880,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     }
 
     fun dismiss() {
+        hideScene()
         stopRhythm()
         bufferRing.buffering = false
         lyricJob?.cancel()

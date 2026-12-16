@@ -145,6 +145,16 @@ private sealed interface Row {
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class MainActivity : ComponentActivity(), Player.Listener {
     internal val store get() = (application as TuneApp).store
+    internal val carMode by lazy { store.preferences.getBoolean(CarDisplay.ENABLED, false) }
+    override fun attachBaseContext(base: android.content.Context) = super.attachBaseContext(CarDisplay.wrap(base))
+
+    internal fun applyCarLayout() {
+        reopenSettings = true
+        openSettingsGroups.add("HQ Audio")
+        returnToCarSettings = true
+        recreate()
+    }
+    private var returnToCarSettings = false
     private val appearance: String get() = store.preferences.getString("appearance", "dark") ?: "dark"
     private val lightMode: Boolean get() = AsisThemes.selected(store.preferences) == AsisThemes.STANDARD && when (appearance) {
         "light" -> true
@@ -658,6 +668,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         updateSystemBars()
         tab = savedInstanceState?.getString("tab")?.let { optional { Tab.valueOf(it) } } ?: Tab.HOME
+        returnToCarSettings = savedInstanceState?.getBoolean("returnToCarSettings") == true
         if (savedInstanceState?.getBoolean("reopenSettings") == true) stack.addLast(Route(Screen.SETTINGS))
         savedInstanceState?.getStringArrayList("settingsGroups")?.let(openSettingsGroups::addAll)
         searchDraft = savedInstanceState?.getString("search").orEmpty()
@@ -694,6 +705,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             override fun handleOnBackPressed() {
                 when {
                     videoPanel != null -> closeVideo()
+                    playerPanel?.hideScene() == true -> Unit
                     playerPanel != null -> closePlayer(animate = true)
                     reordering -> setReordering(false)
                     selecting -> endSelection()
@@ -723,6 +735,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     }
                 }
                 launch { store.messages.collect(::toast) }
+                launch { observeAudioConflicts() }
                 launch { observeImport() }
                 launch { personalForm.observe() }
                 launch { store.likes.collect { refreshCollection(); updatePlaying() } }
@@ -846,6 +859,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString("tab", tab.name)
+        outState.putBoolean("returnToCarSettings", returnToCarSettings)
         outState.putBoolean("reopenSettings", reopenSettings)
         if (route.screen == Screen.SETTINGS) outState.putStringArrayList("settingsGroups", ArrayList(openSettingsGroups))
         outState.putString("search", searchField?.text?.toString() ?: searchDraft)
@@ -1051,7 +1065,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private val navHeight: Int get() = with(resources.configuration) {
-        if (isBookWindow(screenWidthDp, screenHeightDp)) 56 else 64
+        if (carMode) 68 else if (isBookWindow(screenWidthDp, screenHeightDp)) 56 else 64
     }
 
     private fun updateDockInsets() {
@@ -1060,7 +1074,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val miniVisible = ::mini.isInitialized && mini.visibility == View.VISIBLE
         val selVisible = selectionBar?.visibility == View.VISIBLE
         val dockH = (if (navVisible) ui.dp(navHeight + 4) else 0) +
-            (if (miniVisible) ui.dp(66) else 0) +
+            (if (miniVisible) ui.dp(if (carMode) 74 else 66) else 0) +
             (if (selVisible) ui.dp(66) else 0)
         val scrollBottom = bottom + dockH + ui.dp(10)
         scene?.bottomSpace = bottom + dockH
@@ -1620,8 +1634,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         when (current.screen) {
             Screen.HOME -> Unit
             Screen.LIBRARY -> {
-                addView(ui.glassCircleIcon(Symbol.GEAR, "Настройки", sizeDp = 40, iconDp = 19) { push(Screen.SETTINGS) }.apply {
-                    layoutParams = LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)).apply { marginEnd = ui.dp(10) }
+                addView(ui.glassCircleIcon(Symbol.GEAR, "Настройки", sizeDp = if (carMode) 52 else 40, iconDp = if (carMode) 25 else 19) { push(Screen.SETTINGS) }.apply {
+                    val size = ui.dp(if (carMode) 52 else 40)
+                    layoutParams = LinearLayout.LayoutParams(size, size).apply { marginEnd = ui.dp(if (carMode) 28 else 10) }
                 })
             }
             Screen.CONCERTS -> addView(ui.button(concertCityLabel(), click = ::chooseCity).apply {
@@ -1719,7 +1734,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         miniPager = MiniTrackPager(miniUi, openPlayer = ::showPlayer, previous = ::previousTrack, next = ::next,
             like = { currentTrack()?.let { rate(it) } }, toggle = ::toggle).apply { visibility = View.GONE }
         mini = miniPager
-        bottomDock!!.addView(miniPager, miniUi.full(58).apply { bottomMargin = miniUi.dp(8) })
+        bottomDock!!.addView(miniPager, miniUi.full(if (carMode) 66 else 58).apply { bottomMargin = miniUi.dp(8) })
     }
 
     private fun addNavigation() {
@@ -2858,7 +2873,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                             LinearLayout.LayoutParams(ui.dp(16), ui.dp(16)).apply { marginEnd = ui.dp(6) })
                         addView(ui.line(title, 14, ui.palette.text, bold = true))
                         setOnClickListener { click() }
-                    }.apply { layoutParams = LinearLayout.LayoutParams(-2, ui.dp(38)) }
+                    }.apply { layoutParams = LinearLayout.LayoutParams(-2, ui.dp(if (carMode) 52 else 38)) }
                 }).apply { setPadding(0, ui.dp(8), 0, ui.dp(2)) }
             })
             add(Row.Layout {
@@ -5192,7 +5207,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         actionMenu(anchor, items)
     }
 
-    internal fun trackMenu(track: Track, playlist: Card? = null, anchor: View? = null) {
+    internal fun trackMenu(track: Track, playlist: Card? = null, anchor: View? = null, onScene: (() -> Unit)? = null) {
         val options = mutableListOf<MenuAction>()
         fun item(title: String, icon: Symbol, destructive: Boolean = false, usage: TrackAction = when (icon) {
             Symbol.WAVE -> TrackAction.RADIO
@@ -5334,7 +5349,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (playlist != null) item("Убрать из плейлиста", Symbol.MINUS_CIRCLE, true) {
             action { store.editPlaylistTracks(playlist, listOf(track), remove = true); loadDetails(playlist) }
         }
-        val ranked = rankTrackActions(store.preferences, userId, options)
+        val ranked = rankTrackActions(store.preferences, userId, options).toMutableList()
+        if (onScene != null && store.localRole() != null && currentTrack()?.id == track.id) {
+            ranked.add(0, MenuAction("Настроить автозвук", Symbol.SPEAKER, run = onScene))
+        }
         if (anchor == null) trackActionsSheet(track, ranked) else actionMenu(anchor, ranked)
     }
 
@@ -5410,7 +5428,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 if (!store.offline) toast("Не удалось загрузить список треков без цензуры")
                 return@action
             }
-            currentTrack()?.let { reloadVersion(it.id) }
         }
     }
 
@@ -5426,7 +5443,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 if (!store.offline) toast("Не удалось загрузить каталог Tune")
                 return@action
             }
-            currentTrack()?.let { reloadVersion(it.id) }
         }
     }
 
@@ -5861,6 +5877,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     prefs.edit().putBoolean("updatesAtStart", enabled).apply()
                     if (enabled) checkForUpdates() else if (!manualUpdatePending) updateCheck?.cancel()
                 }
+                if (carMode && store.localRole() == null) {
+                    line("Выключить режим автомагнитолы", icon = Symbol.CLOSE) {
+                        prefs.edit().putBoolean(CarDisplay.ENABLED, false).apply()
+                        applyCarLayout()
+                    }
+                }
                 line("Что нового", chevron = true) { push(Screen.CHANGES) }
                 if (AppUpdates.configured) line("Проверить обновления") { checkForUpdates(manual = true) }
                 line("Журнал ошибок", chevron = true) { push(Screen.ERROR_LOG) }
@@ -5872,6 +5894,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             })
             store.localRole()?.let { role ->
                 add(directory.section("HQ Audio", Symbol.SPEAKER, "Автозвук и доступ") {
+                    CarDisplay.settings(this@MainActivity, this) { settings(loadAi = false, force = true) }
                     line("Настройка сцены", icon = Symbol.SPEAKER, chevron = true) { showHqAudio() }
                     line("Эталонные записи SQ", icon = Symbol.NOTE, chevron = true) { showSqReferences() }
                     if (role == LocalRole.ADMIN) line("Администратор", icon = Symbol.GEAR, chevron = true) {
@@ -5883,7 +5906,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     line("Заблокировать раздел", icon = Symbol.LOCK) {
                         confirm("Заблокировать раздел?", "Заблокировать") {
                             store.lockLocalAccess()
-                            settings(loadAi = false, force = true)
+                            if (carMode) applyCarLayout() else settings(loadAi = false, force = true)
                         }
                     }
                 })
@@ -5891,7 +5914,19 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }.forEach { group -> body.addView(group, ui.full()) }
         directory.finish()
         pageHasRows = true
-        if (savedScrollY > 0) scroll.post { scroll.scrollTo(0, savedScrollY) }
+        if (returnToCarSettings) {
+            returnToCarSettings = false
+            scroll.post {
+                val rows = arrayListOf<View>()
+                body.findViewsWithText(rows, "Режим автомагнитолы", View.FIND_VIEWS_WITH_TEXT)
+                rows.firstOrNull()?.let { target ->
+                    val rect = android.graphics.Rect()
+                    target.getDrawingRect(rect)
+                    body.offsetDescendantRectToMyCoords(target, rect)
+                    scroll.scrollTo(0, (rect.top - ui.dp(22)).coerceAtLeast(0))
+                }
+            }
+        } else if (savedScrollY > 0) scroll.post { scroll.scrollTo(0, savedScrollY) }
         if (settingsStorage == null && settingsStorageJob?.isActive != true) refreshSettingsStorage()
         if (loadAi && reduceAi == null && !store.offline) {
             val uid = account.uid
@@ -6676,8 +6711,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val config=resources.configuration
         val scale=resources.displayMetrics.density
         val hidden = store.preferences.getBoolean(PlayerGeometry.SIDE_HIDDEN, false)
-        if (root.width<=0 || root.height<=0) return PlayerGeometry(config.screenWidthDp,config.screenHeightDp,hidden)
-        return PlayerGeometry((root.width/scale + .5f).toInt(),(root.height/scale + .5f).toInt(),hidden)
+        if (root.width<=0 || root.height<=0) return PlayerGeometry(config.screenWidthDp,config.screenHeightDp,hidden,carMode)
+        return PlayerGeometry((root.width/scale + .5f).toInt(),(root.height/scale + .5f).toInt(),hidden,carMode)
     }
 
     internal fun adaptOpenPlayer() {

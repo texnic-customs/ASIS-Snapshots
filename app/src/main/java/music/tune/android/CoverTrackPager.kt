@@ -57,7 +57,7 @@ internal class CoverTrackPager(private val ui: TuneUi, insetDp: Int, private val
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
         val h = MeasureSpec.getSize(heightMeasureSpec)
-        coverSize = minOf(w - inset * 2, h - ui.dp(24), ui.dp(536)).coerceAtLeast(0)
+        coverSize = minOf(w - inset * 2, h - ui.dp(24), ui.dp(if ((ui.context as? MainActivity)?.carMode == true) 152 else 536)).coerceAtLeast(0)
         setMeasuredDimension(w, h)
         val exact = MeasureSpec.makeMeasureSpec(coverSize, MeasureSpec.EXACTLY)
         val lift = if (liftArtwork) minOf(ui.dp(16), ((h - coverSize) / 2 - ui.dp(10)).coerceAtLeast(0)) else 0

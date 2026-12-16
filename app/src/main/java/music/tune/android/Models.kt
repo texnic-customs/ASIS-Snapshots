@@ -363,7 +363,8 @@ internal data class LyricsText(
 }
 internal data class Stream(
     val urls: List<String>, val key: String? = null,
-    val codec: String? = null, val quality: String? = null
+    val codec: String? = null, val quality: String? = null,
+    val kbps: Int? = null
 )
 internal data class PlayContext(
     val kind: String = "various",

@@ -4,7 +4,7 @@ package music.tune.android
  * Use the current window, not the physical panel. The same Fold may host a
  * portrait player, a landscape player, or just half of a split-screen window.
  */
-internal data class PlayerGeometry(val widthDp: Int, val heightDp: Int, val panelHidden: Boolean = false) {
+internal data class PlayerGeometry(val widthDp: Int, val heightDp: Int, val panelHidden: Boolean = false, val car: Boolean = false) {
     companion object {
         const val SIDE_HIDDEN = "player.fold.sideHidden"
 
@@ -13,10 +13,10 @@ internal data class PlayerGeometry(val widthDp: Int, val heightDp: Int, val pane
             (available - 2 * maxOf(left, right)).coerceAtLeast(0)
     }
 
-    val supportsSidePanel = widthDp >= 616 && heightDp >= 500
+    val supportsSidePanel = !car && widthDp >= 616 && heightDp >= 500
     val sidePanel = supportsSidePanel && !panelHidden
     val tallPhone = !sidePanel && heightDp >= 730 && 100L * heightDp >= 192L * widthDp
-    val sideBySide = !sidePanel && widthDp >= 470 && widthDp * 10 >= heightDp * 11
+    val sideBySide = !car && !sidePanel && widthDp >= 470 && widthDp * 10 >= heightDp * 11
     val liftArtwork = supportsSidePanel && sideBySide && panelHidden
     val controlsWidth = when {
         sidePanel -> widthDp / 2
@@ -38,6 +38,7 @@ internal data class PlayerGeometry(val widthDp: Int, val heightDp: Int, val pane
         else -> 68
     }
     val typeSize = when {
+        car && widthDp >= 620 -> 24
         tallPhone && widthDp >= 380 -> 26
         compact -> 21
         controlsWidth < 376 -> 23

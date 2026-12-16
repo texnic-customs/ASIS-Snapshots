@@ -1,27 +1,31 @@
 package music.tune.android
 
+import android.app.Dialog
 import android.graphics.Color
-import android.graphics.Rect
 import android.os.SystemClock
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.media3.common.Player
 import java.util.Locale
 import kotlin.math.abs
-import kotlin.math.min
 import kotlin.math.ln
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-internal fun MainActivity.showHqAudio(references: Boolean = false) {
-    if (store.localRole() != null && !isFinishing && !isDestroyed) SqStudio(this, references).show()
+internal fun MainActivity.showHqAudio(references: Boolean = false, startAt: SqPoint? = null) {
+    if (store.localRole() != null && !isFinishing && !isDestroyed) SqStudio(this, references).show(startAt)
 }
 
 private class SqStudio(private val host: MainActivity, private val references: Boolean) {
@@ -31,15 +35,19 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private val player get() = host.hqController()
     private val pure get() = !references && prefs.getBoolean("pureAudio", false)
     private val panel = ui.column().apply { setBackgroundColor(0xff0c0d10.toInt()) }
-    private val sheet = host.bottomSheet(panel, dark = true, scrollContent = false)
+    private val studio = Dialog(host, R.style.TuneTheme).apply {
+        setOwnerActivity(host)
+        window?.let { WindowCompat.setDecorFitsSystemWindows(it, false) }
+    }
     private val content = ui.column().apply {
-        setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(24))
+        setPadding(ui.dp(10), 0, ui.dp(10), ui.dp(24))
     }
     private val signal = SqOutput(host) { failed ->
         if (failed) alert("Не удалось воспроизвести сигнал")
         updateSignal()
     }
-    private var mix = SqMix()
+    private val preview = SqPreview()
+    private val mix get() = preview.mix
     private var automatic = false
     private var autoAt = 0L
     private var a = -1L
@@ -50,11 +58,15 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private var source = SqSignal.TONE
     private var profile = 0
     private var endAt = 0L
-    private val title = ui.line("", 15, bold = true)
-    private val caption = ui.line("", 12, Palette.muted)
+    private val title = ui.line("", 17, bold = true)
+    private val caption = ui.line("", 13, Palette.muted)
     private val car = SqCarView(ui) { setMix(mix.copy(point = it)) }
-    private val stageLabel = ui.text("", 14, bold = true).apply { gravity = Gravity.CENTER }
-    private val play = ui.glassCircleIcon(Symbol.PLAY, "Воспроизведение", 46, 20) {
+    private val stageLabel = ui.line("", 15, Palette.accent, true).apply { gravity = Gravity.CENTER }
+    private val pureNotice = button("Выключить Pure Audio для настройки сцены", ::togglePure).apply {
+        maxLines = 2
+        background = ui.touch(AppAccents.tint(0x26), 16)
+    }
+    private val play = ui.glassCircleIcon(Symbol.PLAY, "Воспроизведение", 52, 23) {
         signal.stop()
         val p = player
         if (p?.currentMediaItem == null) alert("Сначала выберите трек или эталонную запись")
@@ -75,7 +87,8 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private val delay = slider(200, 100) { value ->
         if (pure) itIsPure() else setMix(mix.copy(delay = value - 100), automatic)
     }
-    private val pureButton = button("Pure Audio") {
+    private val pureButton = button("Pure Audio", ::togglePure)
+    private fun togglePure() {
         if (!pure) {
             signal.stop()
             setMix(SqMix())
@@ -132,7 +145,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
             signal.stop()
             if (automatic) setMix(mix)
         }
-        if (event == Lifecycle.Event.ON_STOP) sheet.dismiss()
+        if (event == Lifecycle.Event.ON_STOP) studio.dismiss()
     }
 
     private fun alert(message: String) = Toast.makeText(host, message, Toast.LENGTH_SHORT).show()
@@ -146,17 +159,19 @@ private class SqStudio(private val host: MainActivity, private val references: B
         }
         automatic = cycle
         autoAt = SystemClock.elapsedRealtime() + 3000
-        mix = value
-        SqScene.mix = value
+        preview.apply(value)
         refresh()
     }
 
     private fun refresh() {
+        car.visibility = if (pure) View.GONE else View.VISIBLE
+        pureNotice.visibility = if (pure) View.VISIBLE else View.GONE
         car.setPoint(mix.point)
         stageLabel.text = when {
-            pure -> "Pure Audio · Исходное стерео"
+            pure -> "Pure Audio блокирует обработку"
             automatic -> "Авто · ${mix.point?.title}"
             mix.point != null -> mix.point?.title
+            mix.active -> "Стерео с коррекцией"
             else -> "Стерео · Выберите точку"
         }
         mark(auto, automatic)
@@ -164,7 +179,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
         mark(stereo, !mix.active)
         mark(phase, mix.invertRight)
         mark(pureButton, pure)
-        pureButton.text = if (pure) "Pure Audio включён" else "Включить Pure Audio"
+        pureButton.text = if (pure) "Выключить Pure Audio" else "Включить Pure Audio"
         delay.progress = mix.delay + 100
         delay.isEnabled = !pure
         val side = if (mix.delay < 0) "L" else "R"
@@ -217,16 +232,18 @@ private class SqStudio(private val host: MainActivity, private val references: B
         val name = p?.currentMediaItem?.mediaMetadata?.title?.toString()?.takeIf { it.isNotBlank() }
             ?: if (references) "Эталонная запись" else "Музыка"
         if (title.text != name) title.text = name
-        val label = if (p?.currentMediaItem != null) time(p.currentPosition) + "  /  " + time(p.duration)
-            else "Выберите трек в плеере"
+        val label = if (p?.currentMediaItem != null) {
+            val artist = p.currentMediaItem?.mediaMetadata?.artist?.takeIf { it.isNotBlank() }
+            time(p.currentPosition) + "  /  " + time(p.duration) + (artist?.let { "  ·  $it" } ?: "")
+        } else "Выберите трек в плеере"
         if (caption.text != label) caption.text = label
     }
 
     private val ticker = object : Runnable {
         override fun run() {
-            if (!sheet.isShowing) return
+            if (!studio.isShowing) return
             if (host.store.profile.value?.uid != owner || host.store.localRole() == null) {
-                sheet.dismiss()
+                studio.dismiss()
                 return
             }
             val now = SystemClock.elapsedRealtime()
@@ -264,10 +281,11 @@ private class SqStudio(private val host: MainActivity, private val references: B
     }
 
     private fun button(label: String, action: () -> Unit) = ui.button(label, click = action).apply {
-        textSize = 13f
-        setPadding(ui.dp(4),ui.dp(7),ui.dp(4),ui.dp(7))
+        maxLines = 1
+        setAutoSizeTextTypeUniformWithConfiguration(11, 15, 1, TypedValue.COMPLEX_UNIT_DIP)
+        setPadding(ui.dp(3),ui.dp(6),ui.dp(3),ui.dp(6))
         background = ui.touch(Palette.lifted, 14)
-        minHeight = ui.dp(46)
+        minHeight = ui.dp(50)
     }
     private fun mark(button: TextView, selected: Boolean) {
         if (selected == button.isSelected) return
@@ -297,43 +315,90 @@ private class SqStudio(private val host: MainActivity, private val references: B
         },ui.full().apply { topMargin = ui.dp(7) })
     }
     private fun heading(text: String) {
-        content.addView(ui.text(text, 17, bold = true), ui.full().apply { topMargin = ui.dp(22) })
+        content.addView(ui.text(text, 18, bold = true), ui.full().apply { topMargin = ui.dp(16) })
     }
     private fun note(text: String) {
         content.addView(ui.text(text, 13, Palette.muted).apply { setLineSpacing(ui.dp(2).toFloat(),1f) },
             ui.full().apply { topMargin = ui.dp(6); bottomMargin = ui.dp(5) })
     }
 
-    fun show() {
-        panel.addView(ui.row().apply {
-            setPadding(ui.dp(18),ui.dp(6),ui.dp(6),ui.dp(6))
-            addView(ui.text("HQ Audio", 23, bold = true),ui.weight())
-            addView(ui.line("SQ  /  СЦЕНА", 11, Palette.accent, true))
-            addView(ui.icon(Symbol.CLOSE, "Закрыть студию") { sheet.dismiss() })
-        },ui.full())
-        panel.addView(ScrollView(host).apply {
+    private fun header() = ui.row().apply {
+        setPadding(ui.dp(4), ui.dp(6), 0, ui.dp(6))
+        val wide = resources.configuration.screenWidthDp >= 480
+        addView(ui.line(if (wide) "Сцена SQ" else "SQ", if (wide) 21 else 16, Palette.accent, true).apply {
+            contentDescription = "Настройка сцены SQ"
+            setPadding(0, 0, ui.dp(if (wide) 22 else 12), 0)
+        })
+        addView(ui.column().apply {
+            addView(title, ui.full())
+            addView(ui.space(2))
+            addView(caption, ui.full())
+        }, ui.weight().apply { marginEnd = ui.dp(6) })
+        addView(play)
+        addView(ui.glassCircleIcon(Symbol.CLOSE, "Закрыть студию", 52, 23) { studio.dismiss() },
+            LinearLayout.LayoutParams(ui.dp(52), ui.dp(52)).apply { marginStart = ui.dp(10) })
+    }
+
+    private fun workspace(): View {
+        val stage = ui.column().apply {
+            addView(FrameLayout(host).apply {
+                addView(car, FrameLayout.LayoutParams(-1, -1))
+                addView(pureNotice, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+            }, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(stageLabel, ui.full(32))
+            addView(ui.row().apply {
+                addView(stereo, ui.weight())
+                addView(auto, ui.weight().apply { marginStart = ui.dp(8) })
+            }, ui.full())
+        }
+        val tools = ScrollView(host).apply {
+            background = ui.shape(0xff18191f.toInt(), 18)
+            clipToOutline = true
             addView(content)
-            isVerticalScrollBarEnabled = false
-        }, LinearLayout.LayoutParams(-1,0,1f))
-        content.addView(car, ui.full())
-        content.addView(stageLabel, ui.full().apply { topMargin = ui.dp(6); bottomMargin = ui.dp(4) })
-        group(stereo,auto,phase)
-        note("Коснитесь точки на торпеде или зеркале. Для проверки позиции каналы сводятся в моно. Авто меняет точку каждые 3 секунды.")
-        content.addView(ui.row().apply {
-            background = ui.shape(0xff1b1c22.toInt(),18)
-            setPadding(ui.dp(14),ui.dp(8),ui.dp(9),ui.dp(8))
-            addView(ui.column().apply {
-                addView(title)
-                addView(ui.space(3))
-                addView(caption)
-            }, ui.weight())
-            addView(play)
-        },ui.full().apply { topMargin = ui.dp(8) })
+        }
+        return object : FrameLayout(host) {
+            init {
+                addView(stage)
+                addView(tools)
+            }
+
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val w = MeasureSpec.getSize(widthMeasureSpec)
+                val h = MeasureSpec.getSize(heightMeasureSpec)
+                with(SqLayout(w, h, resources.displayMetrics.density, quick = false)) {
+                    stage.sqBounds(0, 0, stageWidth, stageHeight)
+                    tools.sqBounds(w - controlsWidth, h - controlsHeight, controlsWidth, controlsHeight)
+                }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }
+    }
+
+    fun show(startAt: SqPoint?) {
+        ViewCompat.setOnApplyWindowInsetsListener(panel) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+            val pad = ui.dp(10)
+            view.setPadding(bars.left + pad, bars.top, bars.right + pad, bars.bottom + pad)
+            insets
+        }
+        panel.addView(header(), ui.full())
+        panel.addView(workspace(), LinearLayout.LayoutParams(-1, 0, 1f))
+        heading("Настройка сцены")
+        note("Выберите точку на торпеде или зеркале. Для проверки сцены каналы сводятся в моно. «Авто» меняет точку каждые 3 секунды.")
+        group(phase)
+        content.addView(delayLabel, ui.full().apply { topMargin = ui.dp(14) })
+        delay.contentDescription = "Задержка левого или правого канала"
+        content.addView(delay, ui.full(50))
+        group(button("L +0,1") { setMix(mix.copy(delay = (mix.delay-1).coerceAtLeast(-100))) },
+            button("Сброс") { setMix(mix.copy(delay = 0)) },
+            button("R +0,1") { setMix(mix.copy(delay = (mix.delay+1).coerceAtMost(100))) })
+        note("Коррекция действует до выхода из студии. Отдельные динамики регулируются на процессоре автомобиля.")
+        heading("Повтор отрезка")
         group(start, finish, button("Сброс A-B") { clearLoop() })
         if (!references) {
             group(button("Эталонные записи SQ") {
                 signal.stop()
-                sheet.dismiss()
+                studio.dismiss()
                 host.showSqReferences()
             })
             heading("Чистое воспроизведение")
@@ -343,18 +408,10 @@ private class SqStudio(private val host: MainActivity, private val references: B
             levels.setPadding(0,ui.dp(10),0,0)
             content.addView(levels,ui.full())
         }
-        heading("Задержка каналов")
-        note("Коррекция стереопары действует, пока открыта студия. Отдельные динамики регулируются на процессоре автомобиля.")
-        content.addView(delayLabel,ui.full().apply { topMargin = ui.dp(8) })
-        delay.contentDescription = "Задержка левого или правого канала"
-        content.addView(delay, ui.full(46))
-        group(button("L  +0,1 мс") { setMix(mix.copy(delay = (mix.delay-1).coerceAtLeast(-100))) },
-            button("Сброс") { setMix(mix.copy(delay = 0)) },
-            button("R  +0,1 мс") { setMix(mix.copy(delay = (mix.delay+1).coerceAtMost(100))) })
         heading("Профили автомобилей")
         note("Профиль хранит точку сцены, задержку и инверсию. Выберите номер, настройте звук и сохраните.")
         group(*slots.toTypedArray())
-        group(button("Сохранить в выбранный профиль") {
+        group(button("Сохранить профиль") {
             prefs.edit().putString("sqProfile$profile",mix.encode()).apply()
             alert("Профиль ${profile+1} сохранён")
         })
@@ -364,22 +421,21 @@ private class SqStudio(private val host: MainActivity, private val references: B
         group(signals[2],signals[3])
         content.addView(frequency,ui.full().apply { topMargin = ui.dp(12) })
         frequencyBar.contentDescription = "Частота тона"
-        content.addView(frequencyBar,ui.full(46))
+        content.addView(frequencyBar,ui.full(50))
         group(generate)
         note("Сигнал остановится сам или при закрытии студии. Режим инверсии меняет полярность правого канала.")
         host.lifecycle.addObserver(life)
-        sheet.setOnDismissListener {
+        studio.setOnDismissListener {
             panel.removeCallbacks(ticker)
             host.lifecycle.removeObserver(life)
             signal.stop()
-            SqScene.mix = SqMix()
+            preview.clear()
         }
-        sheet.window?.setWindowAnimations(R.style.TuneSheetAnimation)
-        refresh()
+        studio.setContentView(panel)
+        studio.window?.setLayout(-1, -1)
+        studio.show()
+        if (startAt != null && !pure) setMix(SqMix(startAt)) else refresh()
         updatePlayer()
-        sheet.show()
-        val usable = Rect().also(host.window.decorView::getWindowVisibleDisplayFrame)
-        sheet.window?.setLayout(min(usable.width(), ui.dp(560)),(usable.height()*.94f).roundToInt())
         panel.post(ticker)
     }
 }

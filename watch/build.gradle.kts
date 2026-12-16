@@ -15,8 +15,8 @@ android {
         targetSdk = 35
         buildConfigField("boolean", "IS_WATCH", "true")
         buildConfigField("String", "ASIS_PAGES_HOST", "\"\"")
-        versionCode = 132
-        versionName = "1.1.17"
+        versionCode = 133
+        versionName = "1.1.18"
         buildConfigField("String", "ASIS_ADMIN_VERIFIER", "\"\"")
         buildConfigField("String", "ASIS_HQ_VERIFIER", "\"\"")
         buildConfigField("String", "UPDATE_FEED_URL", "\"https://api.github.com/repos/texnic-customs/ASIS/releases/latest\"")

@@ -61,6 +61,9 @@ internal class LocalGrants(private val prefs: android.content.SharedPreferences,
 internal fun MusicStore.localRole() = LocalGrants(preferences).active(profile.value?.uid)
 
 internal fun MusicStore.lockLocalAccess() {
+    preferences.edit().putBoolean(CarDisplay.ENABLED, false).apply()
+    val limit = trafficLimit
+    if (limit != null) profile.value?.uid?.let { preferences.edit().putInt(trafficKey(it), -limit).apply() }
     profile.value?.uid?.let { LocalGrants(preferences).lock(it) }
     disableHqAudio()
 }

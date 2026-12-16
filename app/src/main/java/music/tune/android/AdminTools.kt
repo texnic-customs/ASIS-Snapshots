@@ -4,7 +4,11 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.media.AudioManager
 import android.os.Build
+import android.text.InputType
 import android.text.format.Formatter
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import android.widget.Switch
 import android.widget.Toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -27,6 +31,12 @@ internal fun MainActivity.showAdminTools(refresh:()->Unit) {
         return listOf(
             "ASIS "+BuildConfig.VERSION_NAME+" · "+BuildConfig.VERSION_CODE+" · Android "+Build.VERSION.RELEASE,
             "Источник · $music",
+            currentTrack()?.let { track ->
+                val duration = controller?.duration?.takeIf { it > 0 } ?: track.duration
+                "ID ${track.id} · $duration мс · ${files.playingSource(track.id) ?: "источник не определён"}"
+            } ?: "Трек не выбран",
+            "Каталоги · " + store.versions.catalogSignature().split('|').joinToString(" / ") { it.take(10).ifBlank { "выкл." } },
+            "Экономия трафика · " + (store.trafficLimit?.let { "до $it кбит/с" } ?: "выключена"),
             "Частота микшера по умолчанию · $rate Гц",
             "Режим волны · "+waveFormatModes.first { it.first==store.waveFormatMode }.second,
             "Pure Audio · "+if (prefs.getBoolean("pureAudio",false)) "включён" else "выключен",
@@ -70,6 +80,52 @@ internal fun MainActivity.showAdminTools(refresh:()->Unit) {
         }
     }
     panel.row("Обновить показатели",icon=Symbol.STATS){ update() }
+    panel.section("Экономия трафика")
+    val trafficKey = store.trafficKey(account)
+    val saved = prefs.getInt(trafficKey, -DEFAULT_TRAFFIC_LIMIT)
+    val enabled = Switch(this).apply {
+        isChecked = saved > 0
+        text = "Ограничивать битрейт"
+        setTextColor(ui.palette.text)
+        textSize = 16f
+        switchPadding = ui.dp(8)
+    }
+    panel.list.addView(enabled, ui.full(54))
+    val label = panel.note("Максимальный битрейт, кбит/с")
+    val limit = EditText(this).apply {
+        id = android.view.View.generateViewId()
+        inputType = InputType.TYPE_CLASS_NUMBER
+        setSingleLine()
+        imeOptions = EditorInfo.IME_ACTION_DONE
+        setTextColor(ui.palette.text)
+        textSize = 17f
+        setText(kotlin.math.abs(saved).toString())
+        setSelectAllOnFocus(true)
+        background = ui.shape(ui.palette.lifted, 12)
+        setPadding(ui.dp(14), 0, ui.dp(14), 0)
+    }
+    label.labelFor = limit.id
+    panel.list.addView(limit, ui.full(50))
+    fun applyLimit(showFeedback: Boolean) {
+        if (!permitted()) return
+        val value = trafficSetting(limit.text.toString(), enabled.isChecked)
+        if (value == null) {
+            limit.error = "Введите целое число больше нуля"
+            enabled.isChecked = store.trafficLimit != null
+            return
+        }
+        limit.error = null
+        prefs.edit().putInt(trafficKey, value).apply()
+        files.updateNetworkPolicy(restart = true)
+        diagnostics.text = status()
+        if (showFeedback) alert(if (value > 0) "Лимит · $value кбит/с" else "Лимит сохранён. Экономия выключена")
+    }
+    enabled.setOnCheckedChangeListener { _, _ -> applyLimit(false) }
+    limit.setOnEditorActionListener { _, action, _ ->
+        if (action == EditorInfo.IME_ACTION_DONE) { applyLimit(true); true } else false
+    }
+    panel.list.addView(ui.button("Сохранить лимит", true) { applyLimit(true) }, ui.full().apply { topMargin = ui.dp(8) })
+    panel.note("Действует при прослушивании, предзагрузке и скачивании. Приоритет выше «Только FLAC» и Pure Audio. Сохранённые файлы играют в исходном качестве. Для переменного битрейта учитываем данные сервиса или среднее по размеру файла.")
     panel.section("Звук и записи")
     panel.row("HQ Audio","Сцена, сигналы и профили",Symbol.SPEAKER){ if (permitted()) { panel.sheet.dismiss();showHqAudio() } }
     panel.row("Анализ скачанной музыки","Проверить форматы и открыть FLAC",Symbol.NOTE){ if (permitted()) showDownloadAudit() }
@@ -129,7 +185,7 @@ internal fun MainActivity.showAdminTools(refresh:()->Unit) {
         if(permitted()){
             store.lockLocalAccess()
             panel.sheet.dismiss()
-            refresh()
+            if (carMode) applyCarLayout() else refresh()
         }
     }
     panel.show()

@@ -43,7 +43,8 @@ $media = @('docs/banner.png', 'docs/guide.pdf',
     'docs/windows-grid-1115.png', 'docs/windows-all-1115.png',
     'docs/android-settings-1116.png', 'docs/android-preview-1116.png', 'docs/windows-lyrics-1116.png',
     'docs/android-quick-1117.png', 'docs/android-wave-1117.png', 'docs/android-songs-1117.png',
-    'docs/windows-quick-1117.png', 'docs/windows-songs-1117.png')
+    'docs/windows-quick-1117.png', 'docs/windows-songs-1117.png',
+    'docs/android-car-inline-1118.png', 'docs/android-car-studio-1118.png')
 $templates = @{'.github/ISSUE_TEMPLATE/censorship.md'='цензура'; '.github/ISSUE_TEMPLATE/lyrics.md'='текст'}
 $allowed = $documents + $media + 'docs/asis.svg' + @($templates.Keys)
 $utf8 = [Text.UTF8Encoding]::new($false, $true)

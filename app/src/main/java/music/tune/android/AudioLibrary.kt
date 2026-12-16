@@ -13,6 +13,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 internal val waveFormatModes = listOf("any" to "Любое качество", "prefer" to "Предпочитать FLAC", "strict" to "Только FLAC")
@@ -69,6 +71,45 @@ internal class ToolPanel(val host: MainActivity, name: String, val onClose: () -
         }
 }
 
+private val ratePattern = Regex("""(\d+) кбит/с""")
+
+internal fun MainActivity.trafficLabel(trackId: String): String? {
+    val limit = store.trafficLimit ?: return null
+    val decoded = controller?.decoderInfo(trackId)
+    val rate = sequenceOf(decoded, store.files.playingFormat(trackId)).filterNotNull()
+        .firstNotNullOfOrNull { ratePattern.find(it)?.groupValues?.get(1) }
+    return if (rate == null) "до $limit кбит/с" else "$rate · до $limit кбит/с"
+}
+
+internal suspend fun MainActivity.observeAudioConflicts() {
+    store.files.audioConflict.collectLatest { conflict ->
+        if (conflict == null || isFinishing || isDestroyed) return@collectLatest
+        val body = ui.column().apply { setPadding(ui.dp(20), ui.dp(18), ui.dp(20), ui.dp(22)) }
+        val dialog = bottomSheet(body)
+        body.addView(ui.text(conflict.message, 19, bold = true), ui.full())
+        body.addView(ui.text("${conflict.track.artistText} · ${conflict.track.title}", 15, ui.palette.muted),
+            ui.full().apply { topMargin = ui.dp(8); bottomMargin = ui.dp(12) })
+        fun option(label: String, choice: AudioChoice, primary: Boolean = false) {
+            body.addView(ui.button(label, primary) {
+                if (store.files.audioConflict.compareAndSet(conflict, null)) conflict.respond(choice)
+                dialog.dismiss()
+            }, ui.full().apply { topMargin = ui.dp(5) })
+        }
+        if (conflict.status != NO_CAPPED_AUDIO && !conflict.track.unavailable && conflict.track.originalAvailable != false &&
+            !PersonalSongs.personalId(conflict.track.id) && !AlternateVersions.isSyntheticTrackId(conflict.track.id)) {
+            option(if (conflict.status == NON_FLAC_REPLACEMENT) "Искать FLAC Яндекса" else "Яндекс в пределах лимита",
+                AudioChoice.ORIGINAL_ONCE, true)
+        }
+        option(if (conflict.status == NON_FLAC_REPLACEMENT) "Разово слушать без FLAC" else "Разово разрешить превышение",
+            AudioChoice.ALLOW_ONCE)
+        option("Пропустить трек", AudioChoice.SKIP)
+        dialog.setOnCancelListener { store.files.audioConflict.compareAndSet(conflict, null) }
+        dialog.show()
+        dialog.window?.setLayout(minOf(resources.displayMetrics.widthPixels, ui.dp(490)), -2)
+        try { awaitCancellation() } finally { dialog.dismiss() }
+    }
+}
+
 internal fun MainActivity.showRecordingDetails(track:Track) {
     val sheet=ui.column().apply { setPadding(ui.dp(20),ui.dp(20),ui.dp(20),ui.dp(25)) }
     val dlg=bottomSheet(sheet)
@@ -94,6 +135,8 @@ internal fun MainActivity.showRecordingDetails(track:Track) {
                 val title = info ?: decoded?.let { "$it · данные декодера" } ?: "Формат не определён"
                 if (source.text != title) source.text = title
                 val signalLabel = listOfNotNull(
+                    store.files.playingSource(track.id)?.let { "Запись · $it" },
+                    store.trafficLimit?.let { "Лимит для сети · $it кбит/с" },
                     decoded?.takeIf { info != null }?.let { "Декодер · $it" },
                     spectrumPcmLabel(spectrum.measuredFormat)
                 ).joinToString("\n")

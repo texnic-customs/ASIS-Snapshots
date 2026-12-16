@@ -144,8 +144,9 @@ internal class MiniTrackPager(
 
         init {
             view.addView(body, LinearLayout.LayoutParams(0, -1, 1f))
-            view.addView(heart, LinearLayout.LayoutParams(ui.dp(48), -1))
-            view.addView(transport, LinearLayout.LayoutParams(ui.dp(48), -1))
+            val width = ui.dp(if ((ui.context as? MainActivity)?.carMode == true) 68 else 48)
+            view.addView(heart, LinearLayout.LayoutParams(width, -1))
+            view.addView(transport, LinearLayout.LayoutParams(width, -1))
             view.visibility = INVISIBLE
         }
 

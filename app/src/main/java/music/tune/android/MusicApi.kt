@@ -1241,10 +1241,14 @@ internal class MusicApi(
         json("plays", JSONObject().put("plays", JSONArray().put(play)), "clientNow" to now())
     }
 
-    fun file(track: String, quality: String, transport: String, onlyFlac: Boolean = false): Stream {
+    fun file(track: String, quality: String, transport: String, onlyFlac: Boolean = false, onlyMp3: Boolean = false): Stream {
         if (versions.isSyntheticTrackId(track)) throw MusicError("Трек из каталога Tune недоступен")
         val stamp = Instant.now().epochSecond.toString()
-        val codecs = if (onlyFlac) listOf("flac", "flac-mp4") else listOf("flac-mp4", "aac-mp4", "he-aac-mp4", "mp3")
+        val codecs = when {
+            onlyFlac -> listOf("flac", "flac-mp4")
+            onlyMp3 -> listOf("mp3")
+            else -> listOf("flac-mp4", "aac-mp4", "he-aac-mp4", "mp3")
+        }
         val sign = sign("$stamp$track$quality${codecs.joinToString("")}$transport").removeSuffix("=")
         val info = get("get-file-info", "ts" to stamp, "trackId" to track, "quality" to quality,
             "codecs" to codecs.joinToString(","), "transports" to transport, "sign" to sign).objectValue().obj("downloadInfo")

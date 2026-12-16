@@ -114,6 +114,8 @@ internal object QueueItems {
             .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC).setExtras(data).build())
         if (uid != null) builder.setUri(Uri.Builder().scheme("tune-audio").authority("track")
             .appendPath(uid).appendPath(track.id).apply {
+                // A one-play allowance must not apply to a duplicate ID preloading later in the queue.
+                appendQueryParameter("play", UUID.randomUUID().toString())
                 if (source.kind == "radio" || source.kind == "local-flac") appendQueryParameter("source", source.kind)
             }.build())
         return builder.build()
@@ -171,6 +173,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         }
     }
     @Volatile private var forceFile: String? = null
+    @Volatile private var onePlay: Pair<Uri, AudioChoice>? = null
     @Volatile private var activeTrackId: String? = null
     private lateinit var musicHaptics: MusicHaptics
     private val pureAudio get() = store.preferences.getBoolean("pureAudio", false)
@@ -195,7 +198,9 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (key == "pureAudio" || key == "waveFlac" && QueueItems.context(player.currentMediaItem).kind == "radio") {
+        if (key == "pureAudio" || key == "waveFlac" || key == "alternate" || key == "catalog" ||
+            key == "streamQuality" || key?.startsWith(TRAFFIC_KEY) == true) {
+            clearAudioChoice()
             flacSkips = 0
             // Re-resolve the current and pre-buffered media sources; a lossy track
             // must not keep playing underneath a newly selected strict policy.
@@ -241,7 +246,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         val resolving = ResolvingDataSource.Factory(upstream) { spec ->
             val (uid, track) = spec.uri.pathSegments.takeIf { it.size == 2 }
                 ?: throw MusicError("Не удалось открыть трек")
-            spec.withUri(resolveAudio(uid, track, spec.uri.getQueryParameter("source")))
+            spec.withUri(resolveAudio(uid, track, spec.uri.getQueryParameter("source"),
+                onePlay?.takeIf { it.first == spec.uri }?.second))
         }
         val mediaSources = DefaultMediaSourceFactory(resolving).setLoadErrorHandlingPolicy(
             object : DefaultLoadErrorHandlingPolicy() {
@@ -249,7 +255,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                     // A confirmed codec mismatch is permanent. Retrying it would
                     // download the same file multiple times before a radio skip.
                     if (generateSequence(info.exception as Throwable) { it.cause }
-                            .any { it is MusicError && it.status == FLAC_UNAVAILABLE }) return C.TIME_UNSET
+                            .any { it is MusicError && (it.status == FLAC_UNAVAILABLE || it.status.requiresAudioChoice()) })
+                        return C.TIME_UNSET
                     return super.getRetryDelayMsFor(info)
                 }
             })
@@ -283,7 +290,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 val uid = activeUser
                 val track = QueueItems.track(item)
                 if (uid != null && track != null) {
-                    val uri = resolveAudio(uid, track.id, QueueItems.context(item).kind)
+                    val uri = resolveAudio(uid, track.id, QueueItems.context(item).kind,
+                        onePlay?.takeIf { it.first == item.localConfiguration?.uri }?.second)
                     if (head != null && keep()) store.scanDjEdge(uid, track, uri, head, keep)
                 }
             },
@@ -389,15 +397,20 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         player.playWhenReady = mayPlay
     }
 
-    private fun resolveAudio(uid: String, id: String, source: String?): Uri {
+    private fun clearAudioChoice() {
+        onePlay = null
+        store.files.audioConflict.value = null
+    }
+
+    private fun resolveAudio(uid: String, id: String, source: String?, choice: AudioChoice?): Uri {
         if (source == "local-flac") return store.files.resolveDownloadedFlac(uid, id)
-        if (!OpenAudio.temporary(id)) return store.files.resolve(uid, id, id == forceFile, wave = source == "radio")
+        if (!OpenAudio.temporary(id)) return store.files.resolve(uid, id, id == forceFile, wave = source == "radio", choice = choice)
         if (uid != store.profile.value?.uid) throw MusicError("Аккаунт изменился")
         val file = OpenAudio.file(this, uid, id)
         if (!file.isFile) throw MusicError("Откройте файл заново")
         val details = inspectAudio(file)
-        if (pureAudio && details?.flac != true) throw flacUnavailable()
-        store.files.recordFormat(uid, id, details?.label)
+        if (pureAudio && store.trafficLimit == null && details?.flac != true) throw flacUnavailable()
+        store.files.recordFormat(uid, id, details?.label, origin = "Локальный файл")
         return Uri.fromFile(file)
     }
 
@@ -596,6 +609,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 }
                 QueueItems.RELOAD_VERSION -> {
                     if (player.currentMediaItem?.mediaId == args.getString("track")) {
+                        clearAudioChoice()
                         reloadSource()
                     }
                 }
@@ -767,6 +781,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        clearAudioChoice()
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED) flacSkips = 0
         cancelAlbumRequest()
         cancelWaveExtension(unlessSession = QueueItems.continuation(player).wave)
@@ -850,6 +865,10 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     override fun onPlaybackStateChanged(playbackState: Int) {
+        if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
+            store.files.audioConflict.value = null
+            if (playbackState == Player.STATE_ENDED) onePlay = null
+        }
         if (playbackState == Player.STATE_READY && crossfade?.mixing != true) {
             // The initial transition can precede source resolution. A source
             // switch or fallback can also keep the exact same media ID.
@@ -886,6 +905,37 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         val track = QueueItems.track(player.currentMediaItem) ?: return
         val detail = generateSequence(error as Throwable) { it.cause }.filterIsInstance<MusicError>().firstOrNull()
         val from = QueueItems.context(player.currentMediaItem)
+        if (detail != null && detail.status.requiresAudioChoice()) {
+            val item = player.currentMediaItem
+            val uri = item?.localConfiguration?.uri
+            val wasPlaying = player.playWhenReady
+            val uid = activeUser
+            player.pause()
+            val message = detail.message ?: "Не удалось подобрать запись"
+            if (uri == null) {
+                store.message(message)
+                return
+            }
+            store.files.audioConflict.value = AudioConflict(track, detail.status, message) { answer ->
+                if (activeUser == uid && player.currentMediaItem == item && player.playerError === error) {
+                    if (answer == AudioChoice.SKIP) {
+                        onePlay = null
+                        if (player.hasNextMediaItem()) {
+                            player.seekToNextMediaItem()
+                            player.prepare()
+                            player.playWhenReady = wasPlaying
+                        } else if (from.wave != null) {
+                            extendWave(play = wasPlaying)
+                        } else store.message("В очереди больше нет треков")
+                    } else {
+                        onePlay = uri to answer
+                        reloadSource()
+                        player.playWhenReady = wasPlaying
+                    }
+                }
+            }
+            return
+        }
         if (detail?.status == FLAC_UNAVAILABLE) {
             val failed = player.currentMediaItem
             if ((from.kind != "radio" && from.kind != "local-flac") || !player.playWhenReady || ++flacSkips >= 10) {
@@ -1325,6 +1375,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     override fun onDestroy() {
+        clearAudioChoice()
         store.ynison.bind(null, null)
         savePosition()
         updateWidget(playing = false)

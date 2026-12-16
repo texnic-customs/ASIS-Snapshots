@@ -8,21 +8,20 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RadialGradient
 import android.graphics.Shader
+import android.util.TypedValue
 import android.view.Gravity
-import android.view.View
 import android.widget.FrameLayout
 import androidx.core.graphics.PathParser
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** Dashboard viewBox 360 x 228. The end targets sit on the side mirrors. */
-internal class SqCarView(private val ui: TuneUi, select: (SqPoint) -> Unit) : FrameLayout(ui.context) {
-    private val xPos = floatArrayOf(25f, 103f, 180f, 257f, 335f)
-    private val yPos = floatArrayOf(88f, 75f, 70f, 75f, 88f)
+internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, select: (SqPoint) -> Unit) : FrameLayout(ui.context) {
+    private lateinit var dashboard: SqDashboard
     private val labels = SqPoint.entries.map { point ->
-        ui.line(point.name, 13, Color.WHITE, true).apply {
+        ui.line(point.name, 17, Color.WHITE, true).apply {
             gravity = Gravity.CENTER
-            contentDescription = point.title
+            contentDescription = "${point.name} · ${point.title}"
+            setAutoSizeTextTypeUniformWithConfiguration(11, 18, 1, TypedValue.COMPLEX_UNIT_DIP)
             isFocusable = true
             pressFeedback()
             setOnClickListener { select(point) }
@@ -43,13 +42,12 @@ internal class SqCarView(private val ui: TuneUi, select: (SqPoint) -> Unit) : Fr
     private val fade = LinearGradient(0f, 183f, 0f, 228f, 0x0013151b, 0xff121318.toInt(), Shader.TileMode.CLAMP)
     private val glow = RadialGradient(0f,0f,45f, AppAccents.tint(0x8a), AppAccents.tint(0), Shader.TileMode.CLAMP)
     private var active = -1
-    private var indicatorX = 180f
-    private var indicatorY = 70f
+    private var indicator = 2f
     private var motion: ValueAnimator? = null
 
     init {
         setWillNotDraw(false)
-        background = ui.shape(0xff121318.toInt(), 20)
+        background = ui.shape(if (embedded) 0x66000000 else 0xff121318.toInt(), 20)
         clipToOutline = true
     }
 
@@ -64,17 +62,12 @@ internal class SqCarView(private val ui: TuneUi, select: (SqPoint) -> Unit) : Fr
             v.setTextColor(if (i == active) Color.BLACK else Color.WHITE)
         }
         if (index >= 0) {
-            val x1 = indicatorX
-            val y1 = indicatorY
             if (previous < 0 || !ValueAnimator.areAnimatorsEnabled()) {
-                indicatorX = xPos[index]
-                indicatorY = yPos[index]
-            } else motion = ValueAnimator.ofFloat(0f, 1f).apply {
+                indicator = index.toFloat()
+            } else motion = ValueAnimator.ofFloat(indicator, index.toFloat()).apply {
                 duration = 190
                 addUpdateListener {
-                    val value = it.animatedValue as Float
-                    indicatorX = x1 + (xPos[index] - x1) * value
-                    indicatorY = y1 + (yPos[index] - y1) * value
+                    indicator = it.animatedValue as Float
                     invalidate()
                 }
                 start()
@@ -85,24 +78,24 @@ internal class SqCarView(private val ui: TuneUi, select: (SqPoint) -> Unit) : Fr
 
     override fun onDetachedFromWindow() {
         motion?.cancel()
+        if (active >= 0) indicator = active.toFloat()
         super.onDetachedFromWindow()
     }
 
     override fun onMeasure(widthSpec: Int, heightSpec: Int) {
         val width = MeasureSpec.getSize(widthSpec)
-        val height = (width * 228f / 360f).roundToInt()
+        val height = resolveSize((width * 228f / 360f).roundToInt(), heightSpec)
         setMeasuredDimension(width, height)
-        val touch = min(width / 5, maxOf(ui.dp(48), width / 7))
-        val spec = MeasureSpec.makeMeasureSpec(touch, MeasureSpec.EXACTLY)
+        dashboard = SqDashboard(width, height, resources.displayMetrics.density)
+        val spec = MeasureSpec.makeMeasureSpec(dashboard.touch, MeasureSpec.EXACTLY)
         labels.forEach { it.measure(spec, spec) }
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
-        val scale = width / 360f
         labels.forEachIndexed { i, v ->
             val size = v.measuredWidth
-            val x = (xPos[i] * scale - size / 2).roundToInt().coerceIn(0, (width-size).coerceAtLeast(0))
-            val y = (yPos[i] * scale - size / 2).roundToInt()
+            val x = dashboard.targetLeft(i)
+            val y = dashboard.targetTop(i)
             v.layout(x,y,x+size,y+size)
         }
     }
@@ -130,8 +123,10 @@ internal class SqCarView(private val ui: TuneUi, select: (SqPoint) -> Unit) : Fr
 
     override fun onDraw(c: Canvas) {
         super.onDraw(c)
+        val k = dashboard.scale
+        if (k <= 0f || dashboard.touch == 0) return
         c.save()
-        val k = width / 360f
+        c.translate(dashboard.left, dashboard.top)
         c.scale(k,k)
         path(c,"M40,232 L46,96 Q55,16 77,-3 H283 Q305,16 314,96 L320,232 Z",0xffffffff,gradient=bodyPaint)
         path(c,"M63,96 L76,31 Q180,4 284,31 L297,96 Z",0xffffffff,gradient=glass)
@@ -170,7 +165,7 @@ internal class SqCarView(private val ui: TuneUi, select: (SqPoint) -> Unit) : Fr
         path(c,"M25,88 Q180,52 335,88",if (active < 0) 0x60ffffff else AppAccents.tint(0xa0).toLong(),1.7f)
         if (active >= 0) {
             c.save()
-            c.translate(indicatorX, indicatorY)
+            c.translate(dashboard.x(indicator), dashboard.y(indicator))
             paint.shader = glow
             paint.color = Color.WHITE
             paint.style = Paint.Style.FILL
@@ -178,21 +173,23 @@ internal class SqCarView(private val ui: TuneUi, select: (SqPoint) -> Unit) : Fr
             paint.shader = null
             c.restore()
         }
-        val radius = (ui.dp(17) / k).coerceIn(16f, 22f)
-        labels.indices.forEach { i ->
-            paint.style = Paint.Style.FILL
-            paint.color = if (active == i) accent else 0xff16181e.toInt()
-            c.drawCircle(xPos[i],yPos[i],radius,paint)
-            paint.style = Paint.Style.STROKE
-            paint.strokeWidth = 1.4f
-            paint.color = if (active == i) accent else 0xff717987.toInt()
-            c.drawCircle(xPos[i],yPos[i],radius,paint)
-        }
         paint.shader = fade
         paint.color = Color.WHITE
         paint.style = Paint.Style.FILL
         c.drawRect(0f,183f,360f,228f,paint)
         paint.shader = null
         c.restore()
+        val radius = dashboard.touch * .42f
+        labels.forEachIndexed { i, label ->
+            val x = (label.left + label.right) / 2f
+            val y = (label.top + label.bottom) / 2f
+            paint.style = Paint.Style.FILL
+            paint.color = if (active == i) accent else 0xff16181e.toInt()
+            c.drawCircle(x,y,radius,paint)
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = resources.displayMetrics.density * 1.5f
+            paint.color = if (active == i) accent else 0xff717987.toInt()
+            c.drawCircle(x,y,radius,paint)
+        }
     }
 }
