@@ -4056,7 +4056,7 @@ pub fn start() {
 mod tests {
     use super::*;
 
-    // Эти два теста временно заменяют общие каталоги. Защищаем весь цикл
+    // Эти тесты временно заменяют общие каталоги. Защищаем весь цикл
     // от сохранения начального состояния до восстановления списков.
     static CATALOG_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -4138,6 +4138,11 @@ mod tests {
             Some(&("900000001".to_string(), "Первый альбом".to_string()))
         );
 
+        let _guard = CATALOG_FIXTURE.lock().unwrap();
+        let prev_cat = CATALOG_RAW.read().unwrap().clone();
+        let prev_fck = FCK_RAW.read().unwrap().clone();
+        let prev_en = ENABLED.load(Ordering::Relaxed);
+        let prev_cat_en = CATALOG_ENABLED.load(Ordering::Relaxed);
         set_enabled(true);
         set_catalog_enabled(true);
         let ver_before = version();
@@ -4179,6 +4184,12 @@ mod tests {
         assert_eq!(artist_val["name"], "Ёжик");
         assert_eq!(t_ids, vec!["9000000001".to_string()]);
         assert_eq!(a_ids, vec!["900000001".to_string()]);
+
+        *CATALOG_RAW.write().unwrap() = prev_cat;
+        *FCK_RAW.write().unwrap() = prev_fck;
+        ENABLED.store(prev_en, Ordering::Relaxed);
+        CATALOG_ENABLED.store(prev_cat_en, Ordering::Relaxed);
+        rebuild_lists();
     }
 
     #[test]

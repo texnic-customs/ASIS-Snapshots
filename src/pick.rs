@@ -34,9 +34,17 @@ pub fn image(owner: Option<isize>, title: &str) -> Option<PathBuf> {
 
 /// Аудиофайлы, можно несколько сразу. Пустой список — окно закрыли без выбора.
 pub fn audio(owner: Option<isize>, title: &str) -> Vec<PathBuf> {
+    choose_audio(owner, title, "Музыка\0*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.opus;*.wav\0Все файлы\0*.*\0")
+}
+
+pub fn mp3(owner: Option<isize>) -> Vec<PathBuf> {
+    choose_audio(owner, "Выберите MP3 для Яндекс Музыки", "Музыка MP3\0*.mp3\0")
+}
+
+fn choose_audio(owner: Option<isize>, title: &str, filter: &str) -> Vec<PathBuf> {
     // Под много файлов нужен буфер побольше: в нём папка и все имена через нули.
     let mut file = vec![0u16; 65536];
-    let filter = wide("Музыка\0*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.opus;*.wav\0Все файлы\0*.*\0");
+    let filter = wide(filter);
     let title = wide(title);
     // SAFETY: структура из простых полей, нули в ней — «не задано».
     let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };

@@ -40,6 +40,8 @@ mod media;
 mod heaac;
 mod player;
 mod seek;
+mod queue_order;
+mod track_menu;
 mod session;
 mod sharing;
 mod crossfade;
@@ -881,6 +883,7 @@ enum Dialog {
     Embed(Embed),
     ShareTitle(String),
     SharedTrack(Track),
+    PersonalUpload(String, Vec<std::path::PathBuf>),
     TrackReport(sharing::Report),
     /// Предупреждение перед альбомом или исполнителем: что открыть и что показать.
     Unsafe(String, &'static str, api::Modal),
@@ -1509,6 +1512,8 @@ struct App {
     volume_wheel: bool,
     volume_step: u8,
     track_style: settings::TrackStyle,
+    menu_usage: track_menu::Usage,
+    queue_menu_index: Option<usize>,
     seek_spectrum: seek::TrackSpectrum,
     speed_control: bool,
     speed_step: f32,
@@ -1584,8 +1589,7 @@ struct App {
     muted: bool,
     repeat: Repeat,
     shuffle: bool,
-    /// Исходный порядок очереди, пока включён случайный.
-    unshuffled: Option<Vec<Track>>,
+    queue_order: queue_order::Order,
     quality: Quality,
     /// Формат файла, который играет сейчас: Яндекс может отдать не то, что просили.
     /// Кодек и битрейт играющего файла.
@@ -1771,6 +1775,7 @@ enum Message {
     TrackInfoLoaded(String, Result<api::TrackDetails, String>),
     /// Включить похожий трек из окна сведений.
     TrackInfoPlay(usize),
+    TrackInfoOpenPlayer,
     Filter(String),
     FilterTyped(u64),
     FilterLoaded(u64, Result<Vec<Track>, String>),
@@ -1794,6 +1799,9 @@ enum Message {
     TopArtists(Result<Vec<Card>, String>),
     /// «Загрузить трек» в свой плейлист: окно выбора файлов.
     UploadPick(Playlist),
+    PersonalPick,
+    PersonalChosen(String, Vec<std::path::PathBuf>),
+    PersonalDone(String, usize, Result<(Playlist, (usize, usize, Option<String>)), String>),
     UploadChosen(Playlist, Vec<std::path::PathBuf>),
     /// Загрузка закончилась: сколько загружено, сколько ещё обрабатывается, первая ошибка.
     UploadDone(Playlist, usize, (usize, usize, Option<String>)),
@@ -2004,6 +2012,8 @@ enum Message {
     LinkTrack(u64, String, Result<Option<Track>, String>),
     LinkPlaylist(Result<Playlist, String>),
     MenuOpen(Track),
+    QueueMenu(usize),
+    MenuAction(track_menu::Action, Box<Message>),
     MenuClose,
     MenuArtists,
     ArtistPicker(Track),
@@ -2393,6 +2403,8 @@ impl App {
             volume_wheel: saved.volume_wheel,
             volume_step: saved.volume_step,
             track_style: saved.track_style,
+            menu_usage: saved.menu_usage,
+            queue_menu_index: None,
             seek_spectrum: seek::TrackSpectrum::default(),
             speed_control: saved.speed_control,
             speed_step: saved.speed_step,
@@ -2448,7 +2460,7 @@ impl App {
             muted: saved.muted,
             repeat: saved.repeat,
             shuffle: saved.shuffle,
-            unshuffled: None,
+            queue_order: queue_order::Order::default(),
             studio: studio::Studio::new(saved.pure),
             quality: saved.quality,
             eq: saved.eq,
@@ -2879,7 +2891,7 @@ impl App {
     }
 
     fn save_settings(&self) {
-        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, pure:self.studio.pure, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, track_style: self.track_style, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
+        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, pure:self.studio.pure, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, track_style: self.track_style, menu_usage: self.menu_usage, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
     }
 
     /// Куда идти дальше кнопкой или по концу трека. В волне повтора нет: она бесконечна.
@@ -3133,7 +3145,7 @@ impl App {
         self.preloaded = None;
         self.list_offset = 0.0;
         self.retry = None;
-        self.unshuffled = None;
+        self.queue_order = Default::default();
         self.eq_menu = None;
         self.page_menu = None;
         self.pending = None;
@@ -4175,6 +4187,7 @@ impl App {
                 }
                 let track = self.queue.remove(from);
                 self.queue.insert(to, track);
+                self.queue_order.moved(floor, from, to);
                 self.save_session();
                 Task::none()
             }
@@ -4344,7 +4357,8 @@ impl App {
     }
 
     fn restore_queue(&mut self, saved: session::Saved) -> Task<Message> {
-        self.session_key = Some(queue_key(&saved.tracks, &saved.title));
+        self.queue_order = queue_order::Order::restore(saved.next_count, saved.tracks.len(), saved.current, &saved.from["shuffleOrder"]);
+        self.session_key = Some(queue_key(&saved.tracks, &saved.title, self.queue_order.ranks()));
         self.queue = saved.tracks;
         for track in &mut self.queue {
             if uncensor::file(&track.id).is_some() {
@@ -4395,12 +4409,16 @@ impl App {
         self.session_at = Some(Instant::now());
         let Some(current) = self.current else { return };
         let title = if self.wave_queue { self.wave_title.clone() } else { self.queue_title.clone() }.unwrap_or_default();
-        let key = queue_key(&self.queue, &title);
-        if self.session_key != Some(key) {
+        let key = queue_key(&self.queue, &title, self.queue_order.ranks());
+        if wait || self.session_key != Some(key) {
             self.session_key = Some(key);
-            session::save_queue(self.queue.clone(), title, self.wave_queue.then(|| (self.wave_base.clone(), self.wave.clone())), self.queue_from_value(), wait);
+            let mut from = self.queue_from_value();
+            if let Some(ranks) = self.queue_order.ranks() {
+                from["shuffleOrder"] = serde_json::json!(ranks);
+            }
+            session::save_queue(self.queue.clone(), title, self.wave_queue.then(|| (self.wave_base.clone(), self.wave.clone())), from, wait);
         }
-        session::save_place(current, self.position, wait);
+        session::save_place(current, self.position, self.queue_order.pending(), wait);
     }
 
     fn play(&mut self, index: usize) -> Task<Message> {
@@ -4483,6 +4501,7 @@ impl App {
         };
         player.set_speed(self.speed_for(&track));
         self.play_id = generation;
+        self.queue_order.select(self.current, index);
         self.current = Some(index);
         self.active = false;
         self.starting = true;
@@ -4966,10 +4985,9 @@ impl App {
         self.wave_loading = false;
         self.wave_fetching = false;
         self.queue_title = Some(title);
-        self.unshuffled = None;
+        self.queue_order = Default::default();
         if self.shuffle && index < self.queue.len() {
-            self.unshuffled = Some(self.queue.clone());
-            shuffled(&mut self.queue, index, random_seed());
+            self.queue_order.shuffle(&mut self.queue, index, random_seed());
             return self.play(0);
         }
         self.play(index)
@@ -6826,6 +6844,28 @@ impl App {
                 return self.fetch_card_covers(std::iter::empty(), self.top_artists.iter(), &[]);
             }
             Message::TopArtists(Err(e)) => eprintln!("топ месяца не загрузился: {e}"),
+            Message::PersonalPick => {
+                let Some(uid) = self.uid.clone().filter(|_| !self.offline && self.uploading == 0) else { return Task::none() };
+                let owner = self.hwnd;
+                return Task::perform(background(move || pick::mp3(owner)), move |paths| Message::PersonalChosen(uid.clone(), paths));
+            }
+            Message::PersonalChosen(uid, paths) => {
+                if paths.is_empty() || self.uid.as_ref() != Some(&uid) { return Task::none(); }
+                return self.handle(Message::DialogOpen(Dialog::PersonalUpload(uid, paths)));
+            }
+            Message::PersonalDone(uid, count, result) => {
+                if self.uid.as_ref() != Some(&uid) {
+                    self.uploading = self.uploading.saturating_sub(count);
+                    return Task::none();
+                }
+                match result {
+                    Ok((list, report)) => return self.handle(Message::UploadDone(list, count, report)),
+                    Err(error) => {
+                        self.uploading = self.uploading.saturating_sub(count);
+                        return self.fail(error);
+                    }
+                }
+            }
             Message::UploadPick(list) => {
                 self.page_menu = None;
                 let owner = self.hwnd;
@@ -6839,7 +6879,7 @@ impl App {
                 let count = paths.len();
                 self.uploading += count;
                 let kind = list.kind.clone();
-                return Task::perform(background(move || upload_all(&uid, &kind, &paths, &token)), move |report| Message::UploadDone(list.clone(), count, report));
+                return Task::perform(background(move || upload_all(&uid, &kind, &paths, &token, false)), move |report| Message::UploadDone(list.clone(), count, report));
             }
             Message::UploadDone(list, count, (uploaded, processing, error)) => {
                 self.uploading = self.uploading.saturating_sub(count);
@@ -7106,18 +7146,17 @@ impl App {
                 self.save_settings();
             }
             Message::ShuffleToggle => {
+                if self.wave_queue { return Task::none(); }
                 self.shuffle = !self.shuffle;
                 self.save_settings();
-                if self.shuffle {
-                    if let Some(index) = self.current {
-                        self.unshuffled = Some(self.queue.clone());
-                        shuffled(&mut self.queue, index, random_seed());
+                if let Some(index) = self.current.filter(|&index| index < self.queue.len()) {
+                    if self.shuffle {
+                        self.queue_order.shuffle(&mut self.queue, index, random_seed());
                         self.current = Some(0);
+                    } else {
+                        self.current = Some(self.queue_order.unshuffle(&mut self.queue, index));
                     }
-                } else if let Some(original) = self.unshuffled.take() {
-                    let id = self.current_track().map(|t| t.id.clone());
-                    self.current = original.iter().position(|t| Some(&t.id) == id.as_ref()).or(self.current.filter(|i| *i < original.len()));
-                    self.queue = original;
+                    self.save_session();
                 }
             }
             Message::LikesPage(size, result) => {
@@ -7767,7 +7806,7 @@ impl App {
                             taste::mark_played(&self.wave_base, self.queue.iter().filter(|t| t.ugc));
                         }
                         self.wave_queue = true;
-                        self.unshuffled = None;
+                        self.queue_order = Default::default();
                         self.wave_fetching = false;
                         self.current = Some(0).filter(|_| !self.queue.is_empty());
                         self.prune_covers();
@@ -7931,13 +7970,26 @@ impl App {
             }
             Message::MenuOpen(track) => {
                 let (x, y) = *CURSOR.lock().unwrap();
+                self.queue_menu_index = None;
                 self.menu = Some((track, x, y));
                 self.menu_artists = false;
                 self.menu_lists = false;
             }
+            Message::QueueMenu(index) => {
+                let Some(track) = self.queue.get(index).cloned() else { return Task::none() };
+                let task = self.handle(Message::MenuOpen(track));
+                self.queue_menu_index = Some(index);
+                return task;
+            }
+            Message::MenuAction(action, command) => {
+                self.menu_usage.record(action);
+                self.save_settings();
+                if matches!(action, track_menu::Action::Devices) { self.menu = None; }
+                return self.handle(*command);
+            }
             Message::FocusMove(forward) => return if forward { operation::focus_next() } else { operation::focus_previous() },
             Message::Enter => {
-                let confirmable = !matches!(self.dialog, None | Some(Dialog::WaveTune | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::TrackReport(_) | Dialog::ShareTitle(_)));
+                let confirmable = !matches!(self.dialog, None | Some(Dialog::WaveTune | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::TrackReport(_) | Dialog::ShareTitle(_) | Dialog::PersonalUpload(..)));
                 if confirmable {
                     return self.handle(Message::DialogConfirm);
                 }
@@ -8018,8 +8070,12 @@ impl App {
                     _ => String::new(),
                 };
                 if let Dialog::TrackInfo(track) = &dialog {
-                    let Some(token) = self.token() else { return Task::none() };
                     let id = track.id.clone();
+                    let Some(token) = self.token().filter(|_| !self.offline && !track.ugc && sharing::public_track_id(&id)) else {
+                        self.track_info = Some((id, api::TrackDetails::default()));
+                        self.dialog = Some(dialog);
+                        return Task::none();
+                    };
                     self.track_info = None;
                     self.dialog = Some(dialog);
                     return Task::perform(background({
@@ -8027,7 +8083,7 @@ impl App {
                         move || api::track_details(&id, &token)
                     }), move |r| Message::TrackInfoLoaded(id.clone(), r));
                 }
-                let focus = !matches!(dialog, Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_));
+                let focus = !matches!(dialog, Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_) | Dialog::PersonalUpload(..));
                 self.dialog = Some(dialog);
                 if focus {
                     return operation::focus(Id::new(DIALOG_INPUT));
@@ -8038,6 +8094,18 @@ impl App {
                 if matches!(&self.dialog, Some(Dialog::TrackInfo(track)) if track.id == id) {
                     self.track_info = Some((id, result.unwrap_or_default()));
                 }
+            }
+            Message::TrackInfoOpenPlayer => {
+                let Some(Dialog::TrackInfo(track)) = self.dialog.as_ref() else { return Task::none() };
+                let selected = track.clone();
+                self.dialog = None;
+                if self.current_track().is_some_and(|playing| playing.id == selected.id) {
+                    if self.player_full { self.full_lyrics = false; return Task::none(); }
+                    return self.handle(Message::FullToggle);
+                }
+                if !Self::is_track_playable(&selected) { return self.notify(UNAVAILABLE.to_string()); }
+                self.queue_from = QueueFrom::Unknown;
+                return self.play_list(vec![selected], "Трек".into(), 0);
             }
             Message::TrackInfoPlay(index) => {
                 let Some((_, details)) = &self.track_info else { return Task::none() };
@@ -8058,6 +8126,20 @@ impl App {
                 }
                 self.dialog = None;
                 return match dialog {
+                    Dialog::PersonalUpload(owner, paths) => {
+                        if uid != owner || self.offline || self.uploading > 0 || paths.is_empty() {
+                            return self.notify("Проверьте аккаунт и подключение, затем выберите файлы заново".into());
+                        }
+                        let count = paths.len();
+                        self.uploading += count;
+                        Task::perform(background(move || {
+                            // Validate the selection before creating anything on the account.
+                            for path in &paths { api::personal::open_mp3(path)?; }
+                            let list = api::personal::destination(&uid, &token)?;
+                            let report = upload_all(&uid, &list.kind, &paths, &token, true);
+                            Ok((list, report))
+                        }), move |result| Message::PersonalDone(owner.clone(), count, result))
+                    }
                     Dialog::SharedTrack(track) => {
                         if !Self::is_track_playable(&track) {
                             return self.notify(UNAVAILABLE.to_string());
@@ -8449,15 +8531,12 @@ impl App {
             Message::QueueRemove(index) => {
                 self.menu = None;
                 if index < self.queue.len() && self.current != Some(index) {
-                    let track = self.queue.remove(index);
+                    self.queue_order.remove(self.current, index);
+                    self.queue.remove(index);
                     if self.current.is_some_and(|i| index < i) {
                         self.current = self.current.map(|i| i - 1);
                     }
-                    if let Some(original) = &mut self.unshuffled {
-                        if let Some(at) = original.iter().position(|t| t.id == track.id) {
-                            original.remove(at);
-                        }
-                    }
+                    self.save_session();
                 }
             }
             Message::Dislike(track) => {
@@ -8499,26 +8578,15 @@ impl App {
                 }
                 return self.fail(e);
             }
-            Message::PlayNext(track) => {
+            Message::PlayNext(_) | Message::PlayLast(_) => {
+                let next = matches!(&message, Message::PlayNext(_));
+                let (Message::PlayNext(track) | Message::PlayLast(track)) = message else { unreachable!() };
                 self.menu = None;
-                let notice = self.notify(format!("Трек {} добавлен в начало очереди", track.title));
-                let at = self.current.map_or(0, |i| i + 1);
-                if let Some(original) = &mut self.unshuffled {
-                    original.push(track.clone());
-                }
-                self.queue.insert(at.min(self.queue.len()), track);
-                let start = if self.current.is_none() { self.play(0) } else { Task::none() };
-                return Task::batch([notice, start]);
-            }
-            Message::PlayLast(track) => {
-                self.menu = None;
-                let notice = self.notify(format!("Трек {} добавлен в конец очереди", track.title));
-                if let Some(original) = &mut self.unshuffled {
-                    original.push(track.clone());
-                }
-                self.queue.push(track);
-                let start = if self.current.is_none() { self.play(0) } else { Task::none() };
-                return Task::batch([notice, start]);
+                let number = self.queue_order.insert(&mut self.queue, self.current, track, next);
+                if self.current.is_none() { return self.play(0); }
+                self.save_session();
+                let text = if next { format!("Далее · № {number}") } else { format!("В конце очереди · № {number}") };
+                return self.notify_quick(text);
             }
             Message::TrackWave(track) => {
                 self.menu = None;
@@ -8529,6 +8597,15 @@ impl App {
             Message::OpenAlbum(track) => {
                 self.menu = None;
                 if let Some(album) = &track.album {
+                    self.dialog = None;
+                    self.player_full = false;
+                    // The album can already be visible behind the full player. No page
+                    // change will take place then, so close the player explicitly.
+                    if self.section == Section::Playlists && self.playlist.as_ref().is_some_and(|open| {
+                        open.source == Source::Album && open.kind == *album
+                    }) {
+                        return Task::none();
+                    }
                     return self.open_list(Playlist::album(album, &track.album_title));
                 }
             }
@@ -10085,6 +10162,7 @@ impl App {
             Dialog::TrackReport(_) => ("Сообщить об ошибке".to_string(), "На GitHub", false),
             Dialog::ShareTitle(_) => ("Скопировать только название?".to_string(), "Скопировать", false),
             Dialog::SharedTrack(_) => ("Трек по ссылке".to_string(), "Слушать", false),
+            Dialog::PersonalUpload(..) => ("Загрузить MP3 в Яндекс Музыку?".to_string(), "Загрузить", false),
             Dialog::Logout => ("Выйти из аккаунта?".to_string(), "Выйти", true),
             Dialog::DownloadLikes => {
                 let left = self.liked_ids.iter().filter(|id| !self.download_ids.contains(*id)).count();
@@ -10102,7 +10180,15 @@ impl App {
         let alpha = self.dialog_fade.shown();
         let mut body = column![text(title).size(20).font(ui::font_medium()).color(ui::c().text.scale_alpha(alpha))].spacing(16);
         let mut submit = Some(Message::DialogConfirm);
-        if let Dialog::SharedTrack(track) = dialog {
+        if let Dialog::PersonalUpload(_, paths) = dialog {
+            let names = paths.iter().filter_map(|path| path.file_name()).map(|name| {
+                fit(name.to_string_lossy().into_owned()).size(14).color(ui::c().text.scale_alpha(alpha)).into()
+            });
+            let info = format!("Яндекс получит выбранные файлы и их названия. ASIS добавит их в ваш приватный плейлист «{}». Если его ещё нет, приложение создаст его.", api::personal::TITLE);
+            body = body.push(text(info).size(15).color(ui::c().muted.scale_alpha(alpha)))
+                .push(text(format!("Выбрано файлов · {}", paths.len())).size(14).font(ui::font_medium()).color(ui::c().text.scale_alpha(alpha)))
+                .push(ui::scroll(column(names).spacing(4)).height((paths.len() as f32 * 24.0).min(108.0)));
+        } else if let Dialog::SharedTrack(track) = dialog {
             let title = fit(&track.title).size(19).font(ui::font_headline())
                 .color(ui::c().text.scale_alpha(alpha)).lines(2);
             let artists = fit(&track.artists).size(15).font(ui::font_medium())
@@ -10349,7 +10435,23 @@ impl App {
         let close = glow(button(ui::icon(ui::CLOSE, 20.0, ui::c().muted.scale_alpha(alpha))).padding(4).style(ui::ghost).on_press(Message::MenuClose), 16.0);
         let head = row![text("Сведения о треке").size(20).font(ui::font_medium()).color(ui::c().text.scale_alpha(alpha)), Space::new().width(Length::Fill), close].align_y(Alignment::Center);
         let mut body = column![].spacing(14).width(Length::Fill).padding(Padding::ZERO.right(SCROLLBAR));
-        let mut rows: Vec<(&str, &str)> = vec![("Название", track.title.as_str())];
+        let current = self.current_track().is_some_and(|playing| playing.id == track.id);
+        let name = fit(&track.title).size(18).font(ui::font_headline()).lines(2).color(ui::c().text.scale_alpha(alpha));
+        let artist = fit(&track.artists).size(14).lines(2).color(ui::c().muted.scale_alpha(alpha));
+        let caption = column![name, artist].spacing(3).width(Length::Fill);
+        body = body.push(row![self.cover(track, 68.0), caption].spacing(12).align_y(Alignment::Center));
+        let mut links = row![].spacing(8);
+        if current || Self::is_track_playable(track) {
+            links = links.push(shine(button(text(if current { "К плееру" } else { "Слушать" }).size(14).font(ui::font_medium())
+                .color(ui::c().on_accent.scale_alpha(alpha))).padding([8, 14]).style(ui::button_faded(ui::accent, alpha))
+                .on_press(Message::TrackInfoOpenPlayer), 20.0));
+        }
+        if track.album.as_ref().is_some_and(|id| !id.is_empty()) {
+            links = links.push(shine(button(text("Открыть альбом").size(14).font(ui::font_medium()).color(ui::c().text.scale_alpha(alpha)))
+                .padding([8, 14]).style(ui::button_faded(ui::secondary, alpha)).on_press(Message::OpenAlbum(track.clone())), 20.0));
+        }
+        body = body.push(links.wrap().vertical_spacing(8));
+        let mut rows: Vec<(&str, &str)> = Vec::new();
         if !track.album_title.is_empty() {
             rows.push(("Альбом", track.album_title.as_str()));
         }
@@ -10710,108 +10812,84 @@ impl App {
             let items = own.iter().fold(column![], |items, list| items.push(item(ui::QUEUE, list.title.as_str(), Message::TrackAdd(track.clone(), (*list).clone()))));
             return popup(ui::scroll(items).height(shown).style(ui::scroll_still).into(), x, y, MENU_WIDTH, shown, alpha, live);
         }
+        use track_menu::Action as A;
         let liked = self.liked_set.contains(&track.id);
         let disliked = self.disliked.contains(&track.id);
-        let mut items = column![
-            item(if liked { ui::HEART } else { ui::HEART_OUTLINE }, if liked { "Убрать из «Мне нравится»" } else { "Нравится" }, Message::Like(track.clone())),
-            item(ui::DISLIKE, if disliked { "Убрать дизлайк" } else { "Не нравится" }, Message::Dislike(track.clone())),
-            item(ui::WAVE, "Моя волна по треку", Message::TrackWave(track.clone())),
-            item(ui::QUEUE_NEXT, "Играть следующим", Message::PlayNext(track.clone())),
-            item(ui::QUEUE_LAST, "Добавить в конец очереди", Message::PlayLast(track.clone())),
-            item(ui::PLUS, "Добавить в плейлист", Message::MenuLists),
+        let public = sharing::public_link(track).is_some();
+        let mut actions = vec![
+            (A::Wave, ui::WAVE, "Моя волна по треку", Message::TrackWave(track.clone())),
+            (A::Next, ui::QUEUE_NEXT, "Играть следующим", Message::PlayNext(track.clone())),
+            (A::Last, ui::QUEUE_LAST, "В конец очереди", Message::PlayLast(track.clone())),
+            (A::Playlist, ui::PLUS, "Добавить в плейлист", Message::MenuLists),
+            (A::Link, ui::LINK, if public { "Скопировать ссылку" } else { "Скопировать название…" }, Message::CopyLink(track.clone())),
+            (A::Like, if liked { ui::HEART } else { ui::HEART_OUTLINE }, if liked { "Убрать из «Мне нравится»" } else { "Нравится" }, Message::Like(track.clone())),
+            (A::Dislike, ui::DISLIKE, if disliked { "Убрать дизлайк" } else { "Не нравится" }, Message::Dislike(track.clone())),
         ];
-        let mut count = 6.0;
+        actions.extend(track_menu::destinations(track));
+        if !track.unavailable {
+            if self.download_ids.contains(&track.id) {
+                actions.push((A::RemoveSaved, ui::DELETE, "Удалить из скачанного", Message::DownloadRemove(vec![track.id.clone()])));
+            } else {
+                actions.push((A::Download, ui::DOWNLOAD, "Скачать", Message::Download(vec![track.clone()])));
+            }
+            actions.push((A::File, ui::DOWNLOAD, "Скачать в файл", Message::SaveToFile(track.clone())));
+            actions.push((A::Flac, ui::DOWNLOAD, "Сохранить FLAC", Message::SaveFlac(track.clone())));
+        }
+        if !track.remember {
+            actions.push((A::Report, ui::INFO, "Сообщить об ошибке", Message::StartReport(track.clone())));
+        } else {
+            let finished = self.listened(track);
+            actions.push((A::Finished, ui::CHECK, if finished { "Отметить непрослушанным" } else { "Отметить прослушанным" }, Message::EpisodeFinished(track.clone(), !finished)));
+        }
+        if self.ynison.is_some() {
+            actions.push((A::Devices, ui::DEVICES, "Устройства", Message::DevicesOpen));
+        }
         if self.section == Section::Playlists && self.playlist.as_ref().is_some_and(|list| self.is_own(list)) {
-            items = items.push(item(ui::DELETE, "Удалить из плейлиста", Message::DialogOpen(Dialog::RemoveTrack(track.clone()))));
-            count += 1.0;
+            actions.push((A::RemovePlaylist, ui::DELETE, "Удалить из плейлиста", Message::DialogOpen(Dialog::RemoveTrack(track.clone()))));
         }
         if track.ugc {
-            items = items.push(item(ui::EDIT, "Редактировать", Message::DialogOpen(Dialog::EditTrack(track.clone()))));
-            count += 1.0;
-        }
-        if track.album.is_some() {
-            items = items.push(item(ui::ALBUM, "Перейти к альбому", Message::OpenAlbum(track.clone())));
-            count += 1.0;
+            actions.push((A::Edit, ui::EDIT, "Редактировать", Message::DialogOpen(Dialog::EditTrack(track.clone()))));
+        } else {
+            actions.push((A::Spoof, ui::EDIT, "Подменить…", Message::SpoofOpen(Box::new(SpoofForm::track(track)))));
         }
         if let Some((name, id)) = track.artist_list.first() {
-            items = items.push(if track.artist_list.len() > 1 {
-                item(ui::ARTIST, "Перейти к исполнителям", Message::MenuArtists)
+            actions.push(if track.artist_list.len() > 1 {
+                (A::Artist, ui::ARTIST, "Перейти к исполнителям", Message::MenuArtists)
             } else {
-                item(ui::ARTIST, "Перейти к исполнителю", artist_message(name, id))
+                (A::Artist, ui::ARTIST, "Перейти к исполнителю", artist_message(name, id))
             });
-            count += 1.0;
         }
         if self.section == Section::Queue {
-            if let Some(index) = self.queue.iter().enumerate().position(|(index, queued)| queued.id == track.id && self.current != Some(index)) {
-                items = items.push(item(ui::CLOSE, "Убрать из очереди", Message::QueueRemove(index)));
-                count += 1.0;
+            if let Some(index) = self.queue_menu_index.filter(|&i| self.current != Some(i)
+                && self.queue.get(i).is_some_and(|queued| queued.id == track.id)) {
+                actions.push((A::RemoveQueue, ui::CLOSE, "Убрать из очереди", Message::QueueRemove(index)));
             }
         }
-        // Страница текста показывает только играющий трек.
         if !self.player_full && self.has_lyrics(track) && !self.lyrics_visible() && self.current_track().is_some_and(|current| current.id == track.id) {
-            items = items.push(item(ui::LYRICS, "Текст песни", Message::MenuLyrics));
-            count += 1.0;
+            actions.push((A::Lyrics, ui::LYRICS, "Текст песни", Message::MenuLyrics));
         }
-        if track.remember {
-            let finished = self.listened(track);
-            items = items.push(item(ui::CHECK, if finished { "Отметить непрослушанным" } else { "Отметить прослушанным" }, Message::EpisodeFinished(track.clone(), !finished)));
-            count += 1.0;
-        }
-        if !track.unavailable {
-            let saved = self.download_ids.contains(&track.id);
-            items = items.push(if saved {
-                item(ui::DELETE, "Удалить из скачанного", Message::DownloadRemove(vec![track.id.clone()]))
-            } else {
-                item(ui::DOWNLOAD, "Скачать", Message::Download(vec![track.clone()]))
-            });
-            count += 1.0;
-        }
-        // Версия без цензуры в «Загруженное» — играет и на телефоне.
         if everywhere::can(track) {
             let label = match self.uc_state(&track.id) {
                 UcState::Done => "Уже загружен без цензуры",
                 UcState::Busy => "Загружается без цензуры…",
                 UcState::Free => "Загрузить без цензуры",
             };
-            let press = (self.uc_state(&track.id) != UcState::Busy).then(|| Message::UcUpload(vec![track.clone()]));
-            items = items.push(match press {
-                Some(press) => item(ui::UPLOAD, label, press),
-                None => item(ui::UPLOAD, label, Message::MenuClose),
-            });
-            count += 1.0;
+            let press = if self.uc_state(&track.id) == UcState::Busy { Message::MenuClose } else { Message::UcUpload(vec![track.clone()]) };
+            actions.push((A::Upload, ui::UPLOAD, label, press));
         }
-        // Обычный файл с тегами и обложкой — для других плееров и устройств.
-        if !track.unavailable {
-            items = items.push(item(ui::DOWNLOAD, "Скачать в файл", Message::SaveToFile(track.clone())));
-            items = items.push(item(ui::DOWNLOAD, "Сохранить FLAC", Message::SaveFlac(track.clone())));
-            count += 2.0;
-        }
-        let public = sharing::public_link(track).is_some();
-        let copy_label = if public { "Скопировать ссылку" } else { "Скопировать название…" };
-        items = items.push(item(ui::LINK, copy_label, Message::CopyLink(track.clone())));
         if public && track.album.as_deref().is_none_or(sharing::public_album) {
-            items = items.push(item(ui::LINK, "HTML-код", Message::DialogOpen(Dialog::Embed(Embed::track(track)))));
-            count += 1.0;
+            actions.push((A::Embed, ui::LINK, "HTML-код", Message::DialogOpen(Dialog::Embed(Embed::track(track)))));
         }
-        items = items.push(item(ui::INFO, "Сведения о треке", Message::DialogOpen(Dialog::TrackInfo(track.clone()))));
-        count += 2.0;
-        // Как в FckCensor: своё название, исполнители, обложка и аудиофайл.
-        if !track.ugc {
-            items = items.push(item(ui::EDIT, "Подменить…", Message::SpoofOpen(Box::new(SpoofForm::track(track)))));
-            count += 1.0;
-        }
-        if !track.remember {
-            items = items.push(item(ui::INFO, "Сообщить об ошибке", Message::StartReport(track.clone())));
-            count += 1.0;
-        }
-        // Keep the original service complaint separate from the public GitHub draft.
         if public {
             let theme = if ui::is_light() { "white" } else { "black" };
-            items = items.push(item(ui::INFO, "Пожаловаться в Яндекс", Message::OpenUrl(format!("{YANDEX}/complaint?contentId={}&theme={theme}&lang=ru", track.id))));
-            count += 1.0;
+            actions.push((A::Complaint, ui::INFO, "Пожаловаться в Яндекс", Message::OpenUrl(format!("{YANDEX}/complaint?contentId={}&theme={theme}&lang=ru", track.id))));
         }
+        actions.sort_unstable_by_key(|(action, ..)| self.menu_usage.key(*action));
+        let extent = actions.len() as f32 * MENU_ITEM;
+        let items = actions.into_iter().fold(column![], |items, (action, icon, label, command)| {
+            items.push(item(icon, label, Message::MenuAction(action, Box::new(command))))
+        });
         let height = (WINDOW.lock().unwrap().1 - caption::HEIGHT - 32.0).max(100.0);
-        let extent = count * MENU_ITEM;
         let content: Element<'_, Message> = if extent > height {
             ui::scroll(items).height(height).style(ui::scroll_still).into()
         } else { items.into() };
@@ -10826,7 +10904,12 @@ impl App {
         };
         let title = row![back, text("Сейчас играет").size(36).font(ui::font_headline()).color(ui::c().text).wrapping(Wrapping::None)].spacing(12).align_y(Alignment::Center);
         let title = column![title, container(self.view_queue_source()).padding(Padding::ZERO.left(QUEUE_SOURCE_INSET)).width(Length::Fill).clip(true)].spacing(4);
-        let next = text("Далее в очереди").size(24).font(ui::font_headline()).color(ui::c().text).wrapping(Wrapping::None);
+        let pending = self.queue_order.pending();
+        let remaining = self.queue.len().saturating_sub(current + 1);
+        let label = if pending > 0 {
+            format!("Далее · {remaining}   /   Вы выбрали · {pending}")
+        } else { format!("Далее в очереди · {remaining}") };
+        let next = text(label).size(24).font(ui::font_headline()).color(ui::c().text).wrapping(Wrapping::None);
         let header = container(column![title, self.view_queue_row(current, track), next].spacing(12)).height(QUEUE_HEADER);
         let total = self.row_count(Section::Queue);
         let range = self.visible();
@@ -10906,7 +10989,8 @@ impl App {
             let time_color = if track.duration.is_zero() { iced::Color::TRANSPARENT } else { names_color };
             line = line.push(text(clock(track.duration)).color(time_color));
         }
-        line = line.push(self.more_button(track, 18.0));
+        line = line.push(hint(glow(button(container(ui::icon(ui::MORE, 18.0, ui::c().muted)).center(LIKE))
+            .padding(0).style(ui::ghost).on_press(Message::QueueMenu(index)), 20.0), "Ещё"));
         if !current {
             line = line.push(hint(glow(button(ui::icon(ui::CLOSE, 16.0, ui::c().muted)).padding(6).style(ui::ghost).on_press(Message::QueueRemove(index)), 20.0), "Удалить из очереди"));
             line = line.push(self.grip(DragList::Queue, index));
@@ -10916,7 +11000,7 @@ impl App {
             (false, true) => Message::Unavailable,
             (false, false) => Message::QueuePlay(index),
         };
-        let row = mouse_area(glow(button(line).width(Length::Fill).height(ROW).padding([8, 8]).style(ui::row).on_press(press), 8.0)).on_right_press(Message::MenuOpen(track.clone())).into();
+        let row = mouse_area(glow(button(line).width(Length::Fill).height(ROW).padding([8, 8]).style(ui::row).on_press(press), 8.0)).on_right_press(Message::QueueMenu(index)).into();
         if current { row } else { self.drag_target(row, DragList::Queue, index) }
     }
 
@@ -12725,11 +12809,16 @@ impl App {
             ("Мои", PlaylistFilter::Mine),
             ("Понравившиеся", PlaylistFilter::Liked),
         ];
+        let upload = button(row![ui::icon(ui::UPLOAD, 17.0, ui::c().accent),
+            text(if self.uploading > 0 { "Загрузка…" } else { "Загрузить MP3" }).size(14).font(ui::font_medium())]
+            .spacing(7).align_y(Alignment::Center))
+            .padding([7, 14]).style(ui::secondary)
+            .on_press_maybe((!self.offline && self.uid.is_some() && self.uploading == 0).then_some(Message::PersonalPick));
         row(options.into_iter().map(|(label, filter)| {
             let face = button(text(label).size(14).font(ui::font_medium())).padding([7, 14])
                 .style(ui::chip(self.playlist_filter == filter)).on_press(Message::FilterPlaylists(filter));
             shine(face, 20.0)
-        })).spacing(8).wrap().vertical_spacing(8).into()
+        })).push(shine(upload, 20.0)).spacing(8).wrap().vertical_spacing(8).into()
     }
 
     fn view_collection(&self) -> Element<'_, Message> {
@@ -14084,10 +14173,11 @@ fn clipped(text: &str, limit: usize) -> String {
 }
 
 /// Отпечаток очереди: менялась ли она с прошлой записи.
-fn queue_key(tracks: &[Track], title: &str) -> u64 {
+fn queue_key(tracks: &[Track], title: &str, ranks: Option<&[usize]>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     title.hash(&mut hasher);
+    ranks.hash(&mut hasher);
     tracks.iter().for_each(|track| track.id.hash(&mut hasher));
     hasher.finish()
 }
@@ -15443,15 +15533,16 @@ const UPLOAD_CHECK_EVERY: Duration = Duration::from_secs(3);
 
 /// Загружает файлы по одному и ждёт, пока Яндекс их обработает.
 /// Вернёт, сколько загружено, сколько ещё обрабатывается, и первую ошибку.
-fn upload_all(uid: &str, kind: &str, paths: &[std::path::PathBuf], token: &str) -> (usize, usize, Option<String>) {
+fn upload_all(uid: &str, kind: &str, paths: &[std::path::PathBuf], token: &str, private: bool) -> (usize, usize, Option<String>) {
     let mut sent = Vec::new();
     let mut error = None;
     for path in paths {
-        match api::upload_track(uid, kind, path, token) {
+        let upload = if private { api::upload_personal_mp3 } else { api::upload_track };
+        match upload(uid, kind, path, token) {
             Ok(id) => sent.push(id),
             Err(e) => {
-                eprintln!("не загрузился {}: {e}", path.display());
-                let stop = e == api::TOO_MANY_FILES;
+                if !private { eprintln!("не загрузился {}: {e}", path.display()); }
+                let stop = private || e == api::TOO_MANY_FILES;
                 error.get_or_insert(e);
                 // Сверх лимита пробовать остальные незачем.
                 if stop {

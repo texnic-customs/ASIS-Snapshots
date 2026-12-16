@@ -211,6 +211,7 @@ impl App {
 
     /// Трек очереди с места и паузы из общего состояния.
     fn ynison_take(&mut self, index: usize, state: &Shared) -> Task<Message> {
+        self.queue_order.select(self.current, index);
         self.current = Some(index);
         self.position = state.progress;
         self.resume = Some(state.progress);
@@ -245,7 +246,7 @@ impl App {
                 self.queue_from = QueueFrom::Unknown;
                 self.wave = None;
                 self.wave_queue = false;
-                self.unshuffled = None;
+                self.queue_order = Default::default();
                 let task = self.ynison_take(index, &state);
                 self.ynison_sent = Some((self.ynison_local(), Instant::now()));
                 return task;

@@ -1,0 +1,75 @@
+//! Local command counts. No song, account, file or time data is stored.
+use std::cmp::Reverse;
+use crate::{api::Track, ui, Dialog, Message};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub enum Action {
+    Wave, Album, Download, Next, Last, Report,
+    Playlist, Artist, Lyrics, Link, File, Flac, Info, Spoof, Upload, Edit, Finished, Embed,
+    Devices, Like, Dislike,
+    RemoveSaved, RemoveQueue, RemovePlaylist, Complaint,
+}
+
+const SIZE: usize = Action::Complaint as usize + 1;
+
+/// Both the list and the player use the exact track captured when the menu opened.
+pub fn destinations(track: &Track) -> impl Iterator<Item = (Action, ui::Glyph, &'static str, Message)> {
+    let details = (Action::Info, ui::INFO, "Открыть трек", Message::DialogOpen(Dialog::TrackInfo(track.clone())));
+    let album = track.album.as_deref().filter(|id| !id.is_empty()).map(|_| {
+        (Action::Album, ui::ALBUM, "Открыть альбом", Message::OpenAlbum(track.clone()))
+    });
+    std::iter::once(details).chain(album)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Usage(pub [u16; SIZE]);
+
+impl Usage {
+    pub fn record(&mut self, action: Action) {
+        if self.0[action as usize] >= 1024 {
+            for count in &mut self.0 { *count /= 2; }
+        }
+        self.0[action as usize] += 1;
+    }
+
+    /// Move only after repeated use. Keep ratings, devices and removals below shortcuts.
+    pub fn key(&self, action: Action) -> (u8, Reverse<u16>, usize) {
+        let index = action as usize;
+        let group = if index <= Action::Report as usize { 0 }
+            else if index <= Action::Embed as usize { 1 }
+            else if index <= Action::Dislike as usize { 2 }
+            else { 3 };
+        let uses = if group == 3 { 0 } else { self.0[index] / 3 };
+        (group, Reverse(uses), index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Action::*, Usage, destinations, Dialog, Message, Track};
+
+    #[test]
+    fn both_destinations_stay_bound_to_clicked_track_and_album() {
+        let mut clicked = Track { id: "123".into(), album: Some("45".into()), ..Default::default() };
+        let mut commands = destinations(&clicked);
+        clicked.id = "456".into();
+        clicked.album = None;
+        assert!(matches!(commands.next(), Some((Info, _, _, Message::DialogOpen(Dialog::TrackInfo(t)))) if t.id == "123"));
+        assert!(matches!(commands.next(), Some((Album, _, _, Message::OpenAlbum(t))) if t.id == "123" && t.album.as_deref() == Some("45")));
+        assert_eq!(destinations(&clicked).count(), 1);
+    }
+
+    #[test]
+    fn first_open_and_repeated_clicks_keep_the_groups_stable() {
+        let mut usage = Usage::default();
+        let mut menu = [Like, Last, Complaint, Devices, Album, Report, Next, Wave, Lyrics, Download, Link];
+        usage.record(Next);
+        menu.sort_by_key(|&id| usage.key(id));
+        assert_eq!(&menu[..6], &[Wave, Album, Download, Next, Last, Report]);
+        for _ in 0..3 { usage.record(Next); usage.record(Link); }
+        for _ in 0..50 { usage.record(Like); usage.record(Complaint); }
+        menu.sort_by_key(|&id| usage.key(id));
+        assert_eq!(menu, [Next, Wave, Album, Download, Last, Report, Link, Lyrics, Like, Devices, Complaint]);
+    }
+}

@@ -88,6 +88,9 @@ pub struct Track {
     pub wave_params: Option<WaveTrackParams>,
     /// Похожие артисты (ID Яндекса), встроенные в карточку каталога.
     pub similar_artists: Vec<String>,
+    /// Only freshly parsed, unmodified public metadata can be used in a link preview.
+    /// Do not persist this marker in downloaded tracks or the saved queue.
+    pub(crate) share_proof: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -524,7 +527,7 @@ fn parse_track(v: &Value) -> Option<Track> {
         .flatten()
         .filter_map(id_text)
         .collect();
-    Some(Track {
+    let mut track = Track {
         ugc: v["trackSource"].as_str() == Some("UGC"),
         id,
         title: v["title"].as_str()?.to_string(),
@@ -553,7 +556,13 @@ fn parse_track(v: &Value) -> Option<Track> {
         language,
         wave_params: None,
         similar_artists,
-    })
+        share_proof: None,
+    };
+    if patched.is_none() && !track.ugc && !track.remember && !track.unavailable
+        && track.cover.is_some() && track.album.is_some() {
+        track.share_proof = Some(crate::sharing::public_fingerprint(&track));
+    }
+    Some(track)
 }
 
 pub fn search(text: &str, token: &str) -> Result<Vec<Track>, String> {
@@ -3245,18 +3254,34 @@ pub fn upload_cover(uid: &str, kind: &str, bytes: Vec<u8>, mime: &str, token: &s
     Ok(result(&v)["cover"]["uri"].as_str().map(str::to_string))
 }
 
+pub mod personal;
+
 /// Загружает свой файл в свой плейлист, как «Загрузить трек» в оригинале. Вернёт номер трека:
 /// после загрузки Яндекс его ещё обрабатывает, готовность проверяет `uploaded_ready`.
 pub fn upload_track(uid: &str, kind: &str, path: &std::path::Path, token: &str) -> Result<String, String> {
+    upload_file(uid, kind, path, token, false)
+}
+
+pub fn upload_personal_mp3(uid: &str, kind: &str, path: &std::path::Path, token: &str) -> Result<String, String> {
+    upload_file(uid, kind, path, token, true)
+}
+
+fn upload_file(uid: &str, kind: &str, path: &std::path::Path, token: &str, private: bool) -> Result<String, String> {
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("track.mp3").to_string();
-    let bytes = std::fs::read(path).map_err(|e| format!("Не удалось прочитать «{name}»: {e}"))?;
+    let bytes = if private {
+        let bytes = personal::read_mp3(path)?;
+        personal::check_playlist(uid, kind, token)?;
+        bytes
+    } else {
+        std::fs::read(path).map_err(|e| format!("Не удалось прочитать «{name}»: {e}"))?
+    };
     let v = post(&format!("loader/upload-url?uid={uid}&playlist-id={uid}%3A{kind}&path={}", encode(&name)), "application/x-www-form-urlencoded", String::new(), token)?;
     if v["result"].as_str() == Some("TOO_MANY_FILES") {
         return Err(TOO_MANY_FILES.into());
     }
     let place = if v["post-target"].is_string() { &v } else { result(&v) };
     let (Some(target), Some(id)) = (place["post-target"].as_str(), id_text(&place["ugc-track-id"])) else { return Err("Яндекс не дал загрузить трек".into()) };
-    if !target.starts_with("https://") {
+    if !target.starts_with("https://") || (private && !personal::valid_target(target, &id)) {
         return Err("Яндекс не дал загрузить трек".into());
     }
     let mime = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
@@ -3270,6 +3295,7 @@ pub fn upload_track(uid: &str, kind: &str, path: &std::path::Path, token: &str) 
     let boundary = format!("----tune{}", random_bits());
     let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\nContent-Type: {mime}\r\n\r\n", name.replace('"', "%22")).into_bytes();
     body.extend_from_slice(&bytes);
+    drop(bytes);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
     // Адрес уже подписан: заголовки входа оригинал сюда не шлёт. Большой файл идёт долго.
     let agent: ureq::Agent = ureq::Agent::config_builder().https_only(true).max_redirects(0)
@@ -3278,7 +3304,14 @@ pub fn upload_track(uid: &str, kind: &str, path: &std::path::Path, token: &str) 
         .post(target)
         .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
         .send(&body[..])
-        .map_err(|e| format!("Не удалось связаться с Яндексом: {e}"))?;
+        .map_err(|_| "Не удалось связаться с сервером загрузки Яндекс Музыки")?;
+    if private {
+        let status = resp.status().as_u16();
+        let reply = resp.into_body().into_with_config().limit(8192).read_to_vec()
+            .map_err(|_| "Яндекс не подтвердил загрузку. Проверьте личный плейлист")?;
+        return if personal::accepted(status, &reply) { Ok(id) }
+            else { Err(format!("Яндекс не подтвердил загрузку ({status}). Проверьте личный плейлист")) };
+    }
     match resp.status().as_u16() {
         200..300 => Ok(id),
         413 => Err("Файл слишком большой для загрузки".into()),

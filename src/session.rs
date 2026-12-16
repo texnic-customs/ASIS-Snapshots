@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::{Mutex, atomic::{AtomicU64, Ordering}};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -25,6 +26,7 @@ pub struct Saved {
     /// Откуда играла очередь: альбом, плейлист, исполнитель, поиск и так далее.
     pub from: Value,
     pub current: usize,
+    pub next_count: usize,
     pub position: Duration,
 }
 
@@ -110,7 +112,8 @@ fn load_from(dir: &Path) -> Option<Saved> {
     let position = Duration::from_secs_f64(position).min(tracks[current].duration);
     let wave = serde_json::from_value(queue["wave"].clone()).ok();
     let wave_session = queue["waveSession"].as_str().map(str::to_string);
-    Some(Saved { title: queue["title"].as_str().unwrap_or_default().to_string(), wave, wave_session, from: queue["from"].clone(), tracks, current, position })
+    let next_count = place["nextCount"].as_u64().unwrap_or_default() as usize;
+    Some(Saved { title: queue["title"].as_str().unwrap_or_default().to_string(), wave, wave_session, from: queue["from"].clone(), tracks, current, position, next_count })
 }
 
 pub fn load() -> Option<Saved> {
@@ -125,16 +128,40 @@ fn run(wait: bool, job: impl FnOnce() + Send + 'static) {
     }
 }
 
+// Rapid "play next" actions can schedule several writes before the first one finishes.
+// Only the latest snapshot may replace the file, and the temp file has a single writer.
+struct Writer {
+    revision: AtomicU64,
+    guard: Mutex<()>,
+}
+
+impl Writer {
+    const fn new() -> Self {
+        Self { revision: AtomicU64::new(0), guard: Mutex::new(()) }
+    }
+
+    fn schedule(&'static self, wait: bool, job: impl FnOnce() + Send + 'static) {
+        let revision = self.revision.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        run(wait, move || {
+            let _guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+            if self.revision.load(Ordering::SeqCst) == revision { job(); }
+        });
+    }
+}
+
+static QUEUE_WRITER: Writer = Writer::new();
+static PLACE_WRITER: Writer = Writer::new();
+
 pub fn save_queue(tracks: Vec<Track>, title: String, wave: Option<(Vec<String>, Option<String>)>, from: Value, wait: bool) {
-    run(wait, move || {
+    QUEUE_WRITER.schedule(wait, move || {
         let tracks: Vec<Value> = tracks.iter().map(track_value).collect();
         let (wave, session) = wave.map_or((None, None), |(seeds, session)| (Some(seeds), session));
         write(&api::data_dir(), QUEUE_FILE, &json!({ "title": title, "wave": wave, "waveSession": session, "from": from, "tracks": tracks }));
     });
 }
 
-pub fn save_place(current: usize, position: Duration, wait: bool) {
-    run(wait, move || write(&api::data_dir(), PLACE_FILE, &json!({ "current": current, "seconds": position.as_secs_f64() })));
+pub fn save_place(current: usize, position: Duration, next_count: usize, wait: bool) {
+    PLACE_WRITER.schedule(wait, move || write(&api::data_dir(), PLACE_FILE, &json!({ "current": current, "seconds": position.as_secs_f64(), "nextCount": next_count })));
 }
 
 pub fn searches() -> Vec<String> {
@@ -154,9 +181,8 @@ pub fn remember_search(list: &[String], query: &str) -> Vec<String> {
 }
 
 pub fn clear() {
-    let dir = api::data_dir();
-    let _ = fs::remove_file(dir.join(QUEUE_FILE));
-    let _ = fs::remove_file(dir.join(PLACE_FILE));
+    QUEUE_WRITER.schedule(true, || { let _ = fs::remove_file(api::data_dir().join(QUEUE_FILE)); });
+    PLACE_WRITER.schedule(true, || { let _ = fs::remove_file(api::data_dir().join(PLACE_FILE)); });
 }
 
 #[cfg(test)]
@@ -209,8 +235,21 @@ mod tests {
         assert_eq!(saved.from, from);
         assert_eq!(saved.tracks, tracks);
         assert_eq!(saved.current, 1);
+        assert_eq!(saved.next_count, 0);
         assert_eq!(saved.position, Duration::from_secs_f64(42.5));
+        write(&dir, PLACE_FILE, &json!({ "current": 0, "seconds": 2.5, "nextCount": 1 }));
+        assert_eq!(load_from(&dir).unwrap().next_count, 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn latest_write_wins_when_queue_edits_arrive_together() {
+        static SAVER: Writer = Writer::new();
+        static LATEST: AtomicU64 = AtomicU64::new(0);
+        for i in 1..=12 {
+            SAVER.schedule(i == 12, move || LATEST.store(i, Ordering::SeqCst));
+        }
+        assert_eq!(LATEST.load(Ordering::SeqCst), 12);
     }
 
     #[test]
