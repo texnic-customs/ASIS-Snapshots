@@ -5,6 +5,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LyricPhrasesTest {
+    @Test fun activeBlockCentersInsideTheVisibleLyricsPane() {
+        // Closed Fold: 520 px available between the header and the controls.
+        assertEquals(320, lyricScrollTarget(520, 640, 520, 1800))
+        assertEquals(30, lyricScrollTarget(260, 320, 520, 1800))
+        assertEquals(1240, lyricScrollTarget(1460, 1540, 520, 1800))
+        assertEquals(0, lyricScrollTarget(0, 40, 800, 700))
+        assertEquals(180, lyricScrollTarget(520, 640, 800, 1800))
+    }
+
     @Test fun rendererTimestampsUseTheCurrentTrackIncludingAfterAGaplessTransition() {
         val unset = androidx.media3.common.C.TIME_UNSET
         assertEquals(unset, trackTimestampUs(unset, 1_000_000_000_000L))

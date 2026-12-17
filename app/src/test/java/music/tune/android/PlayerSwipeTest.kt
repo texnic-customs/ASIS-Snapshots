@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlayerSwipeTest {
+    @Test fun onlyDeliberateVerticalDragsOnLyricsHideControls() {
+        fun read(x: Int, y: Int, fingers: Int = 1, lines: Boolean = true) =
+            PlayerSwipe.readingGesture(x.toFloat(), y.toFloat(), 8, fingers, lines)
+        assertTrue(read(2, 20))
+        assertTrue(read(1, -25))
+        assertFalse(read(4, 8))
+        assertFalse(read(45, 10))
+        assertFalse(read(9, -10))
+        assertFalse(read(2, 20, 2))
+        assertFalse(read(2, 20, lines = false))
+    }
+
     @Test fun lyricsAllowSwipesOnPhoneAndFoldButQueueAndSeekKeepTheirOwnGestures() {
         assertFalse(PlayerSwipe.childOnly(onSeek = false, inSidePanel = false, inLyrics = true))
         assertFalse(PlayerSwipe.childOnly(onSeek = false, inSidePanel = true, inLyrics = true))

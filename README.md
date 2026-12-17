@@ -2,11 +2,18 @@
   <a href="docs/asis.svg"><img src="docs/asis.png" width="116" alt="Знак ASIS"></a>
   <h1>ASIS</h1>
   <p><strong>Своя версия музыки. Одна очередь для любимых треков и личных записей.</strong></p>
-  <p>2.0.0 &nbsp;·&nbsp; Телефон 136 · Часы 136 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Galaxy Watch &nbsp;·&nbsp; Media3</p>
+  <p>2.0.1 &nbsp;·&nbsp; Телефон 137 · Часы 136 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Galaxy Watch &nbsp;·&nbsp; Media3</p>
   <p><a href="https://github.com/texnic-customs/ASIS">Канал обновлений</a> &nbsp;·&nbsp; <a href="https://github.com/texnic-customs/ASIS/blob/main/docs/guide.pdf">Руководство</a> &nbsp;·&nbsp; <a href="PRIVACY.md">Приватность</a> &nbsp;·&nbsp; <a href="LICENSE">GPLv3</a></p>
 </div>
 
-Сборка 136 включает два APK. Установите `ASIS-2.0.0.apk` на телефон и `ASIS-Watch-2.0.0.apk` на часы. Начиная с 1.1.9 часы могут получать опубликованные обновления с GitHub самостоятельно. [Установка, вход и проверка Galaxy Watch](watch/README.md).
+На телефон установите `ASIS-2.0.1.apk`. Для часов актуален [ASIS-Watch-2.0.0.apk](https://github.com/texnic-customs/ASIS/releases/download/v2.0.0/ASIS-Watch-2.0.0.apk). Начиная с 1.1.9 часы могут получать опубликованные обновления с GitHub самостоятельно. [Установка, вход и проверка Galaxy Watch](watch/README.md).
+
+### Что нового в 2.0.1
+
+* В карточке артиста разделили альбомы, EP, синглы и сборники. Полная дискография загружается по страницам.
+* Листайте слова песни пальцем, чтобы скрыть кнопки плеера. Нажмите «Назад», чтобы вернуться к текущей строке.
+* На узком экране активная фраза остаётся по центру. В пустом окне текста кнопки отправки заявки и повтора получили отдельные отступы.
+* После обновления в защищённые разделы нужно войти заново.
 
 ### Что нового в 2.0.0
 
@@ -67,9 +74,9 @@
 
 ASIS объединяет «Мою волну» Яндекс Музыки, личные аудиофайлы и альтернативные версии треков. Это неофициальный Android-клиент на основе Tune. Он работает самостоятельно, без изменения официального приложения, отдельного патчера или домашнего сервера.
 
-[Android и Galaxy Watch, сборка 136](https://github.com/texnic-customs/ASIS-Snapshots/tree/v2.0.0)
+[Android 137 и Galaxy Watch 136](https://github.com/texnic-customs/ASIS-Snapshots/tree/v2.0.1)
 
-Снимок соответствует [выпуску для Android и часов](https://github.com/texnic-customs/ASIS/releases/tag/v2.0.0). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
+Снимок соответствует [выпуску для Android](https://github.com/texnic-customs/ASIS/releases/tag/v2.0.1) и [часов](https://github.com/texnic-customs/ASIS/releases/tag/v2.0.0). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
 
 <p align="center">
   <a href="https://github.com/texnic-customs/ASIS#screenshots"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/home.jpg" width="32%" alt="Моя волна на Samsung Galaxy S23 Ultra"></a>

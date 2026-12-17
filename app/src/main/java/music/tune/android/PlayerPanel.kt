@@ -43,6 +43,13 @@ import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.abs
 
+// The player controls are outside the lyrics viewport, particularly on a closed Fold.
+internal fun lyricViewportCenter(viewportHeight: Int) = viewportHeight / 2
+
+internal fun lyricScrollTarget(top: Int, bottom: Int, viewportHeight: Int, contentHeight: Int): Int =
+    (top + (bottom - top) / 2 - lyricViewportCenter(viewportHeight))
+        .coerceIn(0, (contentHeight - viewportHeight).coerceAtLeast(0))
+
 internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: Boolean, val geometry: PlayerGeometry) {
     private val ui = TuneUi(activity)
     private val margin = ui.dp(geometry.inset)
@@ -237,8 +244,11 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         isClickable = false
     }
 
+    private val down = ui.icon(Symbol.DOWN, "Свернуть плеер") {
+        if (!exitReading()) activity.closePlayer(animate = true)
+    }
     private val toolbar = object : FrameLayout(activity) {
-        private val down = ui.icon(Symbol.DOWN, "Свернуть плеер") { activity.closePlayer(animate = true) }
+
         init {
             val inset = (margin - ui.dp(8)).coerceAtLeast(0)
             setPadding(inset, 0, inset, 0)
@@ -261,11 +271,12 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     }
 
     private val side = if (geometry.sidePanel) {
-        FoldSidePanel(activity, ui, lyricPane, ::toggleLyrics, ::showQueue) { setSidePanelHidden(true) }
+        FoldSidePanel(activity, ui, lyricPane, ::toggleLyrics, ::showQueue) { if (!exitReading()) setSidePanelHidden(true) }
     } else null
 
     // A single viewport scrolls only for very large accessibility fonts or a
     // tiny split window. Normal-height screens allocate all surplus to art.
+    private lateinit var transport: View
     private val layout = ScrollView(activity).apply {
         isVerticalScrollBarEnabled = false
         isFillViewport = true
@@ -345,6 +356,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                 else if (geometry.widthDp < 572) LinearLayout.LayoutParams(ui.dp(geometry.controlsWidth), -2)
                 else LinearLayout.LayoutParams(0, -2, 1f))
         }
+        transport = body.getChildAt(1)
         addView(body, ViewGroup.LayoutParams(-1, -2))
     }
 
@@ -842,20 +854,11 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         }
     }
 
-    private val lyricLocation = IntArray(2)
-    private fun lyricFocus(): Int {
-        lyricScroll.getLocationInWindow(lyricLocation)
-        val h = lyricScroll.height
-        return (lyricScroll.rootView.height / 2 - lyricLocation[1]).coerceIn(h / 4, h * 3 / 4)
-    }
-
     private fun centerLyrics(anchor: Int, end: Int) {
         if ((anchor != lastAnchor || recenterLyrics) && !lyricScroll.isManuallyScrolling && lyricScroll.height > 0) {
             val row = lyricRows[anchor]
             if (row.height == 0) return
-            val maxScroll = (lyricBody.height - lyricScroll.height).coerceAtLeast(0)
-            val height = lyricRows[end].bottom - row.top
-            val y = (row.top + height / 2 - lyricFocus()).coerceIn(0, maxScroll)
+            val y = lyricScrollTarget(row.top, lyricRows[end].bottom, lyricScroll.height, lyricBody.height)
             val jumped = anchor > lastAnchorEnd + 1 || end < lastAnchor - 1
             if (lastAnchor < 0 || jumped || !ValueAnimator.areAnimatorsEnabled()) {
                 scrollAnimator?.cancel()
@@ -907,7 +910,68 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         }
     }
 
+    // Keep the original ScrollView attached so that Android can finish the same drag and fling.
+    private var reading = false
+    private val endReading = Runnable { exitReading() }
+    private fun readingTarget(): View = if (side == null) transport else container.getChildAt(0)
+
+    private fun expandLyrics() {
+        if (reading || !showingLyrics || lyricRows.isEmpty() || quickScene != null) return
+        lyricMotion?.end()
+        reading = true
+        down.contentDescription = "Вернуться к плееру"
+        val target = readingTarget()
+        target.animate().cancel()
+        target.visibility = View.GONE
+        // Changing the width on a tablet rewraps lines. Hold the same row under the finger.
+        val scroll = lyricScroll.scrollY
+        val row = lyricRows.firstOrNull { it.bottom > scroll } ?: lyricRows.last()
+        val oldTop = row.top
+        val before = lyricScroll.height
+        androidx.core.view.OneShotPreDrawListener.add(lyricScroll) {
+            if (reading && row.parent === lyricBody) {
+                lyricScroll.scrollBy(0, row.top - oldTop)
+                if (before in 1 until lyricScroll.height && ValueAnimator.areAnimatorsEnabled()) {
+                    reveal?.cancel()
+                    reveal = ValueAnimator.ofInt(before, lyricScroll.height).apply {
+                        val clip = android.graphics.Rect(0, 0, lyricScroll.width, before)
+                        duration = 180
+                        interpolator = DecelerateInterpolator()
+                        addUpdateListener {
+                            clip.bottom = it.animatedValue as Int
+                            lyricScroll.clipBounds = clip
+                        }
+                        doOnEnd { lyricScroll.clipBounds = null }
+                        start()
+                    }
+                }
+            }
+        }
+    }
+
+    private var reveal: ValueAnimator? = null
+    fun exitReading(): Boolean {
+        if (!reading) return false
+        reading = false
+        reveal?.cancel()
+        lyricScroll.removeCallbacks(endReading)
+        down.contentDescription = "Свернуть плеер"
+        val target = readingTarget()
+        target.visibility = View.VISIBLE
+        target.alpha = 1f
+        if (ValueAnimator.areAnimatorsEnabled() && target.isAttachedToWindow) {
+            target.alpha = 0f
+            target.animate().alpha(1f).setDuration(150).start()
+        }
+        lyricScroll.resetManualScroll()
+        recenterLyrics = true
+        lastAnchor = -1
+        lyricScroll.post(::progress)
+        return true
+    }
+
     private fun toggleLyrics() {
+        exitReading()
         hideScene()
         val track = activity.currentTrack() ?: return
         showingLyrics = !showingLyrics
@@ -966,6 +1030,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     }
 
     private fun clearLyrics() {
+        exitReading()
         stopRhythm()
         lyricJob?.cancel()
         scrollAnimator?.cancel()
@@ -1109,6 +1174,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                     line.position?.takeIf { timedLyrics }?.let { time ->
                         background = null
                         setOnClickListener {
+                            exitReading()
                             lyricScroll.resetManualScroll()
                             player?.seekTo(time)
                             progress()
@@ -1245,6 +1311,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             row.setOnClickListener {
                 val at = lyrics.getOrNull(index)?.position ?: return@setOnClickListener
                 plan.clearPreview()
+                exitReading()
                 lyricScroll.resetManualScroll()
                 player?.seekTo((at + rhythmShift).coerceIn(0L, plan.duration))
                 progress()
@@ -1351,9 +1418,9 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
 
     private fun padLyrics() {
         val fade = (lyricScroll.height * .16f).toInt()
-        val padding = if (timedLyrics) (lyricScroll.height / 2 - ui.dp(16)).coerceAtLeast(0) else maxOf(ui.dp(24), fade)
+        val padding = maxOf(ui.dp(24), fade)
         lyricScroll.setFadingEdgeLength(fade)
-        val target = if (timedLyrics) lyricFocus() else padding
+        val target = if (timedLyrics) lyricViewportCenter(lyricScroll.height) else padding
         lyricBody.setPadding(0, target, 0, if (timedLyrics) lyricScroll.height - target else padding)
     }
 
@@ -1409,18 +1476,19 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         }, ui.full().apply { bottomMargin = ui.dp(8) })
         if (offer) lyricBody.addView(automaticLyrics(track, sync = false), ui.full())
         if (!offline && !personal && !track.uploaded && !track.isPodcastEpisode) {
-            lyricBody.addView(ui.text("Помогите найти текст для всех. Подтвердите отправку на GitHub. Текст песни в заявку не попадёт.", 14, subdued).apply {
+            val gap = ui.dp(10)
+            lyricBody.addView(ui.text("Текст песни в заявку не попадёт.", 14, subdued).apply {
                 gravity = Gravity.CENTER
-            }, ui.full())
+            }, ui.full().apply { bottomMargin = gap })
             lyricBody.addView(ui.button("Сообщить · Нет текста") { activity.reportTrack(track, true, "Нет текста") }, ui.full())
             if (!offer && !external && lyricsQuery(track) != null) {
                 lyricBody.addView(ui.text("Для поиска в LRCLIB включите его в настройках текста.",14,subdued).apply {
                     gravity = Gravity.CENTER
-                },ui.full())
+                },ui.full().apply { topMargin = gap })
             }
             if (!catalogOnly || external) {
                 val label = if (external) "Повторить" else "Повторить в Яндексе"
-                lyricBody.addView(ui.button(label) { retryLyrics(track) }, LinearLayout.LayoutParams(-2, -2))
+                lyricBody.addView(ui.button(label) { retryLyrics(track) }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = gap })
             }
         }
         val options = ui.row().apply {
@@ -1438,23 +1506,32 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             }
             option("Файл LRC / TXT", "Добавить текст с телефона") { activity.chooseLyrics(track) }
         }
-        lyricBody.addView(options, ui.full().apply { topMargin = ui.dp(8) })
+        lyricBody.addView(options, ui.full().apply { topMargin = ui.dp(10) })
     }
 
     private inner class LyricsScroll : ScrollView(activity) {
+        private var startX = 0f
         private var startY = 0f
+        private val slop = ViewConfiguration.get(activity).scaledTouchSlop
         private var moving = false
         private var lastTouch = -3_000L
-        val isManuallyScrolling get() = moving || android.os.SystemClock.uptimeMillis() - lastTouch < 3_000
+        val isManuallyScrolling get() = reading || moving || android.os.SystemClock.uptimeMillis() - lastTouch < 3_000
 
         fun resetManualScroll() { moving = false; lastTouch = -3_000 }
 
         override fun dispatchTouchEvent(event: MotionEvent): Boolean {
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> startY = event.y
-                MotionEvent.ACTION_MOVE -> if (kotlin.math.abs(event.y - startY) > ViewConfiguration.get(activity).scaledTouchSlop) {
+                MotionEvent.ACTION_DOWN -> {
+                    removeCallbacks(endReading)
+                    startX = event.rawX
+                    startY = event.rawY
+                }
+                MotionEvent.ACTION_MOVE -> if (!moving && PlayerSwipe.readingGesture(
+                    event.rawX - startX, event.rawY - startY, slop, event.pointerCount, lyricRows.isNotEmpty()
+                )) {
                     moving = true
                     scrollAnimator?.cancel()
+                    expandLyrics()
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (moving) {
@@ -1462,6 +1539,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                         recenterLyrics = true
                     }
                     moving = false
+                    if (reading && timedLyrics) postDelayed(endReading, 4_000)
                 }
             }
             return super.dispatchTouchEvent(event)
@@ -1581,7 +1659,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             if (drag == null && action == MotionEvent.ACTION_MOVE) {
                 val held = allowHold && event.eventTime - event.downTime >= ViewConfiguration.getLongPressTimeout()
                 val canDismiss = (startedIn(toolbar) || !layout.canScrollVertically(-1)) &&
-                    (!startsInLyrics || (side == null && !lyricScroll.canScrollVertically(-1)))
+                    !reading && (!startsInLyrics || (lyricRows.isEmpty() && side == null && !lyricScroll.canScrollVertically(-1)))
                 drag = PlayerSwipe.axis(dx, dy, slop, held, canDismiss)
                 if (drag == PlayerDrag.HORIZONTAL || drag == PlayerDrag.VERTICAL) {
                     // Cancel the original click/long press once. Only this surface commits a track change.
@@ -1894,6 +1972,8 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     }
 
     fun dismiss() {
+        lyricScroll.removeCallbacks(endReading)
+        reveal?.cancel()
         hideScene()
         stopRhythm()
         bufferRing.buffering = false

@@ -7,7 +7,8 @@ class ReleaseSummaryTest {
     @Test fun currentBuildHasPlatformSummariesAndNoVersionGaps() {
         val current = releaseHistory.first()
         assertEquals(BuildConfig.VERSION_NAME, current.version)
-        assertTrue(current.phone.isNotEmpty() && current.watch.isNotEmpty())
+        assertTrue(current.phone.isNotEmpty())
+        assertTrue(releaseHistory.single { it.version == "2.0.0" }.watch.isNotEmpty())
         assertEquals((20 downTo 3).map { "1.1.$it" }, releaseHistory.takeLast(18).map { it.version })
         val versions = releaseHistory.map { it.version.split('.').map(String::toInt) }
         assertTrue(versions.all { it.size == 3 })

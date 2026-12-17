@@ -22,7 +22,17 @@ internal object AccessCode {
     private val spec = Regex("[a-f0-9]{32}:[a-f0-9]{64}")
     private fun bytes(s: String) = s.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
-    fun check(pin: CharArray, admin: String, hq: String): LocalRole? {
+    private fun derive(pin: CharArray, salt: ByteArray): ByteArray {
+        val key = PBEKeySpec(pin, salt, 210_000, 256)
+        return try {
+            SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(key).encoded
+        } finally { key.clearPassword() }
+    }
+
+    // Both complete verifiers participate. A rotated hash invalidates grants even with the same salt.
+    fun generation(admin: String, hq: String) = digest("asis/local-access/v2|" + admin + "|" + hq)
+
+    fun check(pin: CharArray, admin: String, hq: String, onAdmin: ((ByteArray) -> Unit)? = null): LocalRole? {
         try {
             if (pin.any { it !in '0'..'9' }) return null
             val role = when (pin.size) {
@@ -32,12 +42,15 @@ internal object AccessCode {
             }
             val hashed = if (role == LocalRole.ADMIN) admin else hq
             if (!spec.matches(hashed)) return null
-            val key = PBEKeySpec(pin, bytes(hashed.substringBefore(':')), 210_000, 256)
+            val result = derive(pin, bytes(hashed.substringBefore(':')))
             try {
-                val result = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(key).encoded
-                return try { role.takeIf { MessageDigest.isEqual(result, bytes(hashed.substringAfter(':'))) } }
-                    finally { result.fill(0) }
-            } finally { key.clearPassword() }
+                if (!MessageDigest.isEqual(result, bytes(hashed.substringAfter(':')))) return null
+            } finally { result.fill(0) }
+            if (role == LocalRole.ADMIN && onAdmin != null) {
+                val secret = derive(pin, "asis/moderation/admin/v1".toByteArray(Charsets.US_ASCII))
+                try { onAdmin(secret) } finally { secret.fill(0) }
+            }
+            return role
         } finally { pin.fill('\u0000') }
     }
 

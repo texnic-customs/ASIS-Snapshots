@@ -712,11 +712,10 @@ internal class MusicApi(
         val custom = metadata("artist", id)
         val popular = tracks((custom.tracks + trackIds).distinct())
         val allReleases = albumCards((custom.albums + albumIds).distinct())
-        val (singles, albums) = allReleases.partition { it.releaseType == "single" }
         return MusicPage(
             parsed,
             popular,
-            listOf(Shelf("Альбомы", albums), Shelf("Синглы и EP", singles)),
+            ArtistDiscography.split(allReleases),
             raw.text("description"),
             latestRelease = allReleases.firstOrNull(),
         )
@@ -747,8 +746,8 @@ internal class MusicApi(
         val releases = value.arr("albums").objects()
         val addedAlbums = added.mapNotNull { it.album?.takeIf { album -> PersonalSongs.privateAlbum(album.id) } } +
             albumCards((custom.albums + insertions.second).distinct())
-        val allReleases = (addedAlbums + releases.mapNotNull(::album)).distinctBy { it.id }
-        val (singles, albums) = allReleases.partition { it.releaseType == "single" }
+        val allReleases = (addedAlbums + releases.mapNotNull(::album) +
+            value.arr("lastReleases").objects().mapNotNull(::album)).distinctBy { it.id }
         val also = value.arr("alsoAlbums").objects().mapNotNull(::album)
         val playlists = value.arr("playlists").objects()
             .filterNot { TuneSync.isSyncPlaylist(it.text("title"), it.text("description")) }
@@ -777,9 +776,17 @@ internal class MusicApi(
         val concerts = optional { get("$path/artist-concerts").objectValue() }
             ?.arr("concerts")?.objects()?.mapNotNull(::concert).orEmpty().distinctBy { it.id }
         val subtitle = listeners?.let { "${java.text.NumberFormat.getIntegerInstance(java.util.Locale.forLanguageTag("ru")).format(it)} слушателей за месяц" }.orEmpty()
-        return MusicPage(parsed.copy(subtitle = subtitle), popular, listOf(Shelf("Альбомы", albums), Shelf("Синглы и EP", singles),
-            Shelf("Сборники и участие", also), Shelf("Плейлисты", playlists), Shelf("Клипы", clips), Shelf("Концерты", concerts),
+        return MusicPage(parsed.copy(subtitle = subtitle), popular, ArtistDiscography.split(allReleases,also) +
+            listOf(Shelf("Плейлисты", playlists), Shelf("Клипы", clips), Shelf("Концерты", concerts),
             Shelf("Похожие исполнители", similar)), artist.obj("description").text("text"), latestRelease = latest, extraTracks = extraTracks)
+    }
+
+    fun artistAlbums(id: String, page: Int): DirectAlbumsPage {
+        require(page >= 0 && id.isNotBlank() && id.all { it in '0'..'9' } &&
+            !versions.isSyntheticArtistId(id) && !PersonalSongs.privateArtist(id))
+        val source = get("artists/${segment(id)}/direct-albums", "page" to page.toString(),
+            "page-size" to ArtistDiscography.PAGE_SIZE.toString(), "sort-by" to "year").objectValue()
+        return DirectAlbumsPage.parse(source,page,::album)
     }
 
     fun similarArtistIds(id: String): List<String> {

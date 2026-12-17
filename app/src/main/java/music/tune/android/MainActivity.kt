@@ -79,6 +79,7 @@ private enum class Screen(val label: String) {
 
 private data class ReplacementTarget(val kind: String, val id: String, val title: String, val track: Track? = null)
 private class Route(val screen: Screen, var card: Card? = null, val shelf: Shelf? = null, val replacement: ReplacementTarget? = null) {
+    var artistReleases: ArtistDiscography? = null
     var position: TrackListPosition? = null
     var filter = ""
     var order = TrackOrder.ORIGINAL
@@ -708,6 +709,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             override fun handleOnBackPressed() {
                 when {
                     videoPanel != null -> closeVideo()
+                    playerPanel?.exitReading() == true -> Unit
                     playerPanel?.hideScene() == true -> Unit
                     playerPanel != null -> closePlayer(animate = true)
                     reordering -> setReordering(false)
@@ -2259,7 +2261,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
             }
             Screen.ARTIST_COLLECTION, Screen.ARTIST_WAVE -> current.card?.let { artist -> artistFamiliar(artist, current.screen == Screen.ARTIST_WAVE) }
-            Screen.SHELF -> rows(gridRows(current.shelf?.cards.orEmpty()))
+            Screen.SHELF -> {
+                val disc = current.artistReleases
+                if (disc != null) loadArtistShelf(disc,current.shelf?.title.orEmpty())
+                else rows(gridRows(current.shelf?.cards.orEmpty()))
+            }
             Screen.CHART -> {
                 val entries = home?.chart.orEmpty()
                 if (entries.isNotEmpty()) rows(chartRows(entries))
@@ -3162,7 +3168,53 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }.ifEmpty { listOf(note("Вы ещё не скрывали исполнителей")) }
     }
 
+    /** One request at a time. Tapping «Все» while a page is loading reuses that request.
+     * Very large catalogues can continue in batches without blocking the artist header. */
+    private suspend fun extendArtist(disc: ArtistDiscography) {
+        repeat(6) {
+            val page = disc.next ?: return
+            if (store.offline || disc.account != store.profile.value?.uid || disc.account == null ||
+                android.os.SystemClock.elapsedRealtime() < disc.limitedUntil) return
+            val job = disc.pending ?: lifecycleScope.async {
+                try {
+                    val result = store.online { artistAlbums(disc.artist,page) }
+                    if (store.profile.value?.uid == disc.account) disc.accept(result)
+                } catch (error: Exception) {
+                    if (error is CancellationException || error is MusicError && error.status == 401) throw error
+                    disc.failed((error as? MusicError)?.status ?: 0,android.os.SystemClock.elapsedRealtime())
+                }
+            }.also { disc.pending = it }
+            try { job.await() } finally {
+                if (job.isCompleted && disc.pending === job) disc.pending = null
+            }
+            if (disc.incomplete) return
+        }
+    }
+
+    private fun moreReleases(disc: ArtistDiscography, click: () -> Unit): Row? {
+        if (disc.next == null || store.offline) return null
+        val label = if (disc.incomplete) "Повторить загрузку релизов" else "Загрузить ещё релизы"
+        return libraryEntry(Symbol.REPEAT,label) {
+            if (android.os.SystemClock.elapsedRealtime() < disc.limitedUntil) toast("Яндекс ограничил запросы. Попробуйте через минуту")
+            else click()
+        }
+    }
+
+    private fun loadArtistShelf(disc: ArtistDiscography, title: String): Unit = loadRows { preview ->
+        fun cards() = disc.shelves().firstOrNull { it.title == title }?.cards.orEmpty()
+        if (disc.next != null && !store.offline) {
+            preview?.invoke(gridRows(cards()) + note("Загружаем дискографию…"))
+            extendArtist(disc)
+        }
+        gridRows(cards()).ifEmpty { listOf(note("В этом разделе пока нет релизов")) } +
+            listOfNotNull(moreReleases(disc) { loadArtistShelf(disc,title) })
+    }
+
     private fun loadDetails(card: Card) = run {
+        val disc = if (card.kind == Kind.ARTIST) {
+            route.artistReleases?.takeIf { it.artist == card.id && it.account == userId }
+                ?: ArtistDiscography(card.id,userId).also { route.artistReleases = it }
+        } else null
         if (card.kind == Kind.PLAYLIST || (card.kind == Kind.ALBUM && !card.isPodcast) || card.kind == Kind.ARTIST) {
             preloadTrackChips("details:${card.key}")
         }
@@ -3172,18 +3224,26 @@ class MainActivity : ComponentActivity(), Player.Listener {
         reorderJob?.join()
         val page = store.details(card, onCached = showCached?.let { display ->
             { cached ->
-                details = cached
+                val initial = disc?.seed(cached) ?: cached
+                details = initial
                 if (card.kind == Kind.PLAYLIST || (card.kind == Kind.ALBUM && !card.isPodcast) || card.kind == Kind.ARTIST) {
                     loadTrackChips("details:${card.key}", cached.tracks)
                 }
-                display(detailRows(cached))
+                display(detailRows(initial))
             }
         })
-        details = page
+        val initial = disc?.seed(page) ?: page
+        details = initial
         if (card.kind == Kind.PLAYLIST || (card.kind == Kind.ALBUM && !card.isPodcast) || card.kind == Kind.ARTIST) {
             loadTrackChips("details:${card.key}", page.tracks)
         }
-        detailRows(page)
+        if (disc != null && disc.next != null && !store.offline) {
+            showCached?.invoke(detailRows(initial))
+            extendArtist(disc)
+            val complete = page.copy(shelves = disc.shelves())
+            details = complete
+            detailRows(complete)
+        } else detailRows(initial)
     }
     }
 
@@ -3278,9 +3338,26 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     add(heading(shelf.title))
                     addAll(shelf.cards.map(::concertRow))
                 } else {
-                    add(if (shelf.cards.size > 3) section(shelf.title, "Все") { openShelf(shelf) } else heading(shelf.title))
+                    val disc = route.artistReleases?.takeIf {
+                        page.card.kind == Kind.ARTIST && it.artist == page.card.id && ArtistDiscography.isReleases(shelf.title)
+                    }
+                    add(if (disc != null) section(shelf.title, "Все") {
+                        hideKeyboard()
+                        stack.addLast(Route(Screen.SHELF,shelf = shelf).apply { artistReleases = disc })
+                        render()
+                    } else if (shelf.cards.size > 3) section(shelf.title, "Все") { openShelf(shelf) } else heading(shelf.title))
                     add(shelfRow(shelf.cards))
                 }
+            }
+            if (page.card.kind == Kind.ARTIST) route.artistReleases?.let { disc ->
+                moreReleases(disc) {
+                    loadRows {
+                        extendArtist(disc)
+                        val expanded = originalPage.copy(shelves = disc.shelves())
+                        details = expanded
+                        detailRows(expanded)
+                    }
+                }?.let { add(it) }
             }
             if (page.card.kind == Kind.ARTIST && page.extraTracks.isNotEmpty()) {
                 add(if (page.extraTracks.size > 5) section("Ещё треки", "Все") { push(Screen.ARTIST_TRACKS, page.card) } else heading("Ещё треки"))
@@ -3393,6 +3470,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             if (!horizontal) addView(ui.space(if (artist) 4 else 14))
             val kind = when (card.releaseType) {
                 "single" -> "Сингл"
+                "ep" -> "EP"
                 "compilation" -> "Сборник"
                 "podcast" -> "Подкаст"
                 else -> card.kind.label

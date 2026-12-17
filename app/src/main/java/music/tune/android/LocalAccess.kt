@@ -6,56 +6,88 @@ import android.view.Gravity
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
-import android.widget.LinearLayout
-import android.widget.Toast
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private fun LocalRole.binding() = when (this) {
-    LocalRole.ADMIN -> BuildConfig.ASIS_ADMIN_VERIFIER
-    LocalRole.HQ -> BuildConfig.ASIS_HQ_VERIFIER
-}.substringBefore(':')
+internal val accessGeneration by lazy {
+    AccessCode.generation(BuildConfig.ASIS_ADMIN_VERIFIER, BuildConfig.ASIS_HQ_VERIFIER)
+}
+
+private val roleBindings by lazy {
+    LocalRole.entries.associateWith { role ->
+        val verifier = when (role) {
+            LocalRole.ADMIN -> BuildConfig.ASIS_ADMIN_VERIFIER
+            LocalRole.HQ -> BuildConfig.ASIS_HQ_VERIFIER
+        }
+        if (verifier.isBlank() || (role == LocalRole.ADMIN && !ModerationAccess.enabled)) ""
+        else digest(accessGeneration + "|" + role.name)
+    }
+}
+
+private const val GENERATION = "studio.generation"
+private const val MODERATION = "studio.moderation."
 
 internal class LocalGrants(private val prefs: android.content.SharedPreferences,
-                           private val binding: (LocalRole) -> String = { it.binding() }) {
+                           private val generation: String = accessGeneration,
+                           private val binding: (LocalRole) -> String = { roleBindings.getValue(it) }) {
     private fun key(uid: String, role: LocalRole) = "studio.grant.${digest(uid)}.${role.name}"
+    private fun sealedKey(uid: String) = MODERATION + digest(uid)
+    fun envelope(uid: String) = prefs.getString(sealedKey(uid), null)
 
-    // Import the single saved role of 1.1.7 for its owner only. Never save a PIN.
-    private fun migrate() {
-        val owner = prefs.getString("studio.owner",null) ?: return
-        val role = LocalRole.entries.find { it.name == prefs.getString("studio.role",null) }
+    // Called before loading the profile. Revoke all accounts, including legacy single-role grants.
+    fun reconcile(): List<String> {
+        if (prefs.getString(GENERATION,null) == generation) return emptyList()
+        val stale = mutableListOf<String>()
         val edit = prefs.edit()
-        if (owner.isNotBlank() && role != null && binding(role).isNotBlank() &&
-            binding(role) == prefs.getString("studio.binding",null)) {
-            edit.putString(key(owner,role),binding(role))
+        val restricted = setOf(CarDisplay.ENABLED, CarDisplay.SCALE, CarDisplay.TOP, "pureAudio")
+        for ((key, value) in prefs.all) {
+            if (key.startsWith(MODERATION) && value is String) stale.add(value)
+            if (key.startsWith("studio.") || key.startsWith(TRAFFIC_KEY) || key in restricted) edit.remove(key)
         }
-        edit.remove("studio.owner").remove("studio.role").remove("studio.binding").apply()
+        edit.putString(GENERATION,generation).apply()
+        return stale
     }
 
     fun active(uid: String?): LocalRole? {
-        if (uid.isNullOrBlank()) return null
-        migrate()
+        if (uid.isNullOrBlank() || prefs.getString(GENERATION,null) != generation) return null
         return LocalRole.entries.firstOrNull { role ->
             val value = binding(role)
-            value.isNotBlank() && prefs.getString(key(uid,role),null) == value
+            value.isNotBlank() && prefs.getString(key(uid,role),null) == value &&
+                (role != LocalRole.ADMIN || !envelope(uid).isNullOrBlank())
         }
     }
 
-    fun grant(uid: String, role: LocalRole) {
+    fun grant(uid: String, role: LocalRole, encrypted: String? = null): String? {
         require(uid.isNotBlank() && binding(role).isNotBlank())
-        migrate()
-        prefs.edit().putString(key(uid,role),binding(role))
-            .remove("studio.failures").remove("studio.wait").apply()
+        require(prefs.getString(GENERATION,null) == generation)
+        val previous = if (role == LocalRole.ADMIN) envelope(uid) else null
+        val edit = prefs.edit().putString(key(uid,role),binding(role))
+        if (role == LocalRole.ADMIN) {
+            require(!encrypted.isNullOrBlank())
+            edit.putString(sealedKey(uid),encrypted)
+        }
+        edit.remove("studio.failures").remove("studio.wait").apply()
+        return previous
     }
 
-    fun lock(uid: String) {
-        migrate()
-        val edit = prefs.edit()
+    fun lock(uid: String): String? {
+        val previous = envelope(uid)
+        val edit = prefs.edit().remove(sealedKey(uid))
         LocalRole.entries.forEach { edit.remove(key(uid,it)) }
         edit.apply()
+        return previous
     }
+}
+
+private fun MusicStore.discardAccess(envelope: String?) {
+    if (envelope != null) scope.launch(Dispatchers.IO) { ModerationAccess.discard(envelope) }
+}
+
+internal fun MusicStore.reconcileLocalAccess() {
+    LocalGrants(preferences).reconcile().forEach { discardAccess(it) }
 }
 
 internal fun MusicStore.localRole() = LocalGrants(preferences).active(profile.value?.uid)
@@ -64,7 +96,7 @@ internal fun MusicStore.lockLocalAccess() {
     preferences.edit().putBoolean(CarDisplay.ENABLED, false).apply()
     val limit = trafficLimit
     if (limit != null) profile.value?.uid?.let { preferences.edit().putInt(trafficKey(it), -limit).apply() }
-    profile.value?.uid?.let { LocalGrants(preferences).lock(it) }
+    profile.value?.uid?.let { discardAccess(LocalGrants(preferences).lock(it)) }
     disableHqAudio()
 }
 
@@ -117,11 +149,34 @@ internal fun MainActivity.promptLocalAccess(refresh: () -> Unit) {
         input.isEnabled=false
         feedback.text="Проверка…"
         lifecycleScope.launch {
-            val role=withContext(Dispatchers.Default) {
-                AccessCode.check(chars, BuildConfig.ASIS_ADMIN_VERIFIER, BuildConfig.ASIS_HQ_VERIFIER)
+            var pending: String? = null
+            val role = try {
+                val checked = withContext(Dispatchers.Default) {
+                    AccessCode.check(chars, BuildConfig.ASIS_ADMIN_VERIFIER, BuildConfig.ASIS_HQ_VERIFIER) { secret ->
+                        pending = ModerationAccess.seal(uid,secret)
+                    }
+                }
+                if (!dialog.isShowing || store.profile.value?.uid != uid) {
+                    dialog.dismiss()
+                    return@launch
+                }
+                if (checked != null) {
+                    val previous = LocalGrants(prefs).grant(uid,checked,pending)
+                    pending = null
+                    store.discardAccess(previous)
+                }
+                checked
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                feedback.text = "Не удалось сохранить доступ. Попробуйте ещё раз"
+                input.isEnabled = true
+                return@launch
+            } finally {
+                chars.fill('\u0000')
+                store.discardAccess(pending)
+                busy = false
             }
-            busy=false
-            if (store.profile.value?.uid != uid) { dialog.dismiss(); return@launch }
             if (role == null) {
                 val n=prefs.getInt("studio.failures",0).coerceIn(0,10)+1
                 val wait=AccessCode.waitSeconds(n)
@@ -130,7 +185,6 @@ internal fun MainActivity.promptLocalAccess(refresh: () -> Unit) {
                 input.isEnabled=true
                 input.requestFocus()
             } else if (dialog.isShowing) {
-                LocalGrants(prefs).grant(uid,role)
                 dialog.dismiss()
                 refresh()
                 if (role == LocalRole.ADMIN) showAdminTools(refresh) else showHqAudio()

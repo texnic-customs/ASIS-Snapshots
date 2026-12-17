@@ -128,6 +128,7 @@ internal class MusicStore(val context: Context) {
     @Volatile private var token: String? = preferences.getString("activeAccount", null)?.let(vault::read) ?: vault.read()
 
     init {
+        reconcileLocalAccess()
         if (token != null) {
             _profile.value = preferences.getString("profile", null)?.let { raw -> optional { decodeProfile(JSONObject(raw)) } }
             _profile.value?.let { user ->
@@ -322,7 +323,7 @@ internal class MusicStore(val context: Context) {
     }
 
     fun logout() {
-        disableHqAudio()
+        lockLocalAccess()
         val current = profile.value?.uid
         val watchBinding = WatchBinding(context)
         if (current == null || watchBinding.get()?.owner == digest(current)) watchBinding.forget()
@@ -433,7 +434,10 @@ internal class MusicStore(val context: Context) {
         if (_profile.value?.uid != account.uid) {
             loadUserBaseState(account.uid)
         }
-        if (_profile.value?.uid != null && _profile.value?.uid != account.uid) disableHqAudio()
+        if (_profile.value?.uid != null && _profile.value?.uid != account.uid) {
+            preferences.edit().putBoolean(CarDisplay.ENABLED, false).apply()
+            disableHqAudio()
+        }
         _profile.value = account
         applyCatalogLibraryOverlay(account.uid)
         files.switchUser(account.uid)

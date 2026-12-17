@@ -192,7 +192,9 @@ internal data class Card(
                 value.arr("artists").objects().mapNotNull { it.text("name") } + listOfNotNull(value.text("year"))
             ).joinToString(" · ")
             return Card(Kind.ALBUM, id, title, subtitle, value.text("coverUri") ?: value.obj("cover").text("uri"),
-                releaseType = value.text("type"))
+                releaseType = ArtistDiscography.releaseType(value,title),
+                trackCount = value.optInt("trackCount",value.optInt("tracksCount",0)).takeIf { it > 0 }
+                    ?: value.optJSONArray("volumes")?.items()?.sumOf { (it as? JSONArray)?.length() ?: 0 } ?: 0)
         }
 
         fun artist(value: JSONObject): Card? {

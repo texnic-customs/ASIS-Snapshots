@@ -298,13 +298,19 @@ internal fun MainActivity.reportTrack(track: Track, dark: Boolean, initial: Stri
         minLines = 2
         maxLines = 4
     }
-    Community.form(track)?.let { url ->
-        form.addView(style.button("Закрытая заявка в ASIS") {
-            browser(url+"&kind=mute&ms="+(timestampMs(time.text.toString()) ?: current))
-        },style.full())
-    }
     val reasons = TrackReport.problems
     var reason = initial?.takeIf { it in reasons } ?: reasons.first()
+    Community.form(track)?.let { url ->
+        form.addView(style.button("Закрытая заявка в ASIS") {
+            val kind = when (reason) {
+                "Нет текста" -> "missing"
+                in TrackReport.textProblems -> "timing"
+                else -> "mute"
+            }
+            browser(url + "&kind=" + kind + "&ms=" + (timestampMs(time.text.toString()) ?: current))
+        },style.full())
+        form.addView(style.space(10))
+    }
     form.addView(style.text(track.shareCaption(), 16, bold = true), style.full())
     form.addView(style.space(12))
     form.addView(style.text("Момент в треке, мин:сек", 13, style.palette.muted))

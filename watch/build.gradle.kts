@@ -65,13 +65,10 @@ val checkReleaseSummary by tasks.registering {
     inputs.file(summariesFile)
     inputs.property("version", releaseVersion)
     doLast {
-        val first = summariesFile.readText().substringAfter("val releaseHistory = listOf(")
-            .trimStart().substringBefore("\n    ReleaseSummary(")
-        check(first.startsWith("ReleaseSummary(\"$releaseVersion\",") &&
-            first.substringAfter("listOf(", "").substringBefore("), listOf(").contains('"') &&
-            first.substringAfter("), listOf(", "").contains('"')) {
-            "Добавьте сводку для телефона и часов в ReleaseSummary.kt для $releaseVersion"
-        }
+        val entries = summariesFile.readText().split("\n    ReleaseSummary(").drop(1)
+        val entry = entries.singleOrNull { it.startsWith("\"$releaseVersion\",") }.orEmpty()
+        val notes = entry.substringAfter("), listOf(", "")
+        check(notes.contains('"')) { "Добавьте сводку этой платформы в ReleaseSummary.kt для $releaseVersion" }
     }
 }
 tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(checkReleaseSummary) }

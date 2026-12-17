@@ -2,7 +2,9 @@ package music.tune.android
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.text.InputType
 import android.text.format.Formatter
@@ -10,7 +12,11 @@ import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.Switch
 import android.widget.Toast
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal fun MainActivity.showAdminTools(refresh:()->Unit) {
@@ -80,8 +86,36 @@ internal fun MainActivity.showAdminTools(refresh:()->Unit) {
         }
     }
     panel.row("Обновить показатели",icon=Symbol.STATS){ update() }
-    panel.row("Модерация","Тексты и цензура · отдельный вход",Symbol.BALLOON) {
-        if (permitted()) browser("https://asis-music.pages.dev/community/")
+    if (ModerationAccess.enabled) {
+        var opening = false
+        panel.row("Модерация","Тексты и цензура",Symbol.BALLOON) {
+            if (opening || !permitted()) return@row
+            val encrypted = LocalGrants(prefs).envelope(account) ?: return@row
+            fun stillOpen() = permitted() && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                ModerationAccess.current(store,account,encrypted)
+            lifecycleScope.launch {
+                opening = true
+                try {
+                    if (!stillOpen()) return@launch
+                    val ticket = withContext(Dispatchers.IO) { ModerationAccess.session(store,account,encrypted) }
+                    if (!stillOpen()) return@launch
+                    if (ticket == null) {
+                        alert("Вход в модерацию недоступен. Проверьте сеть или введите код заново")
+                        return@launch
+                    }
+                    startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(ModerationAccess.link(ticket)))
+                        .addCategory(Intent.CATEGORY_BROWSABLE)
+                        .addFlags(Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS))
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    // Intent and networking errors may contain private data. Never forward their text.
+                    if (stillOpen()) alert("Не удалось открыть модерацию. Проверьте подключение и повторите вход")
+                } finally {
+                    opening = false
+                }
+            }
+        }
     }
     panel.section("Экономия трафика")
     val trafficKey = store.trafficKey(account)

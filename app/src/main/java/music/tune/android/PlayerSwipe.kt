@@ -6,6 +6,9 @@ internal enum class PlayerDrag { VERTICAL, HORIZONTAL, CHILD }
 
 /** The player surface owns horizontal drags. A row or scroll view keeps every other gesture. */
 internal object PlayerSwipe {
+    fun readingGesture(dx: Float, dy: Float, slop: Int, fingers: Int, hasLines: Boolean): Boolean =
+        hasLines && fingers == 1 && abs(dy) > slop && abs(dy) > abs(dx) * 1.25f
+
     fun childOnly(onSeek: Boolean, inSidePanel: Boolean, inLyrics: Boolean): Boolean =
         onSeek || (inSidePanel && !inLyrics)
 
