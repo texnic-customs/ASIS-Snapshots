@@ -14,6 +14,8 @@ pub(super) enum Action {
     Select(Track),
     Change,
     File,
+    Picture,
+    ClearPicture,
     Time(String),
     Preview,
     Rights,
@@ -28,7 +30,8 @@ pub(super) enum Outcome {
     Found(Vec<Track>),
     File(Option<Arc<Checked>>),
     Audio(rodio::buffer::SamplesBuffer),
-    Remote(Reply),
+    Remote(Reply, Option<api::Card>),
+    Picture(Option<Picture>),
 }
 impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -46,10 +49,31 @@ pub(super) fn open(t: Option<Track>) -> Message {
 enum Busy {
     Search,
     File,
+    Picture,
     Preview,
     History,
     Publish,
     Revoke,
+}
+#[derive(Clone)]
+pub(super) struct Picture {
+    bytes: Arc<[u8]>,
+    preview: image::Handle,
+    hash: String,
+}
+impl Picture {
+    fn read(path: &std::path::Path) -> Result<Self, String> {
+        let bytes = personal_song::picture(path)?;
+        if !(128..=2_097_152).contains(&bytes.len()) {
+            return Err("После обработки обложка больше 2 МБ. Выберите другую.".into());
+        }
+        let preview = decoded(&bytes).ok_or("Не удалось открыть обложку")?;
+        Ok(Self {
+            preview,
+            hash: library::checksum(&bytes),
+            bytes: bytes.into(),
+        })
+    }
 }
 #[derive(Default)]
 pub struct Editor {
@@ -59,6 +83,9 @@ pub struct Editor {
     found: Vec<Track>,
     selected: Option<Track>,
     file: Option<Arc<Checked>>,
+    picture: Option<Picture>,
+    album_art: Option<String>,
+    use_album: bool,
     stamp: String,
     rights: bool,
     confirm: Option<bool>,
@@ -131,6 +158,9 @@ impl Editor {
         matches!(self.busy, Some(Busy::Publish | Busy::Revoke))
     }
     fn select(&mut self, track: Track, at: Duration) {
+        self.album_art = Edition::new(&track).and_then(|e| e.cover);
+        self.use_album = false;
+        self.picture = None;
         self.selected = Some(track);
         self.file = None;
         self.rights = false;
@@ -151,11 +181,30 @@ impl Editor {
         self.note.clear();
         Task::perform(background(work), move |r| msg(Action::Done(serial, r)))
     }
+    fn current_art(&self) -> Option<String> {
+        let t = self.selected.as_ref()?;
+        let existing = library::item(&t.id)
+            .filter(|i| i.album == t.album.as_deref().unwrap_or("0"))
+            .and_then(|i| i.cover);
+        if !self.use_album
+            && existing
+                .as_deref()
+                .and_then(library::picture_hash)
+                .is_some()
+        {
+            return existing;
+        }
+        self.album_art.clone().or(existing)
+    }
     fn can_publish(&self) -> bool {
         let Some(ed) = self.selected.as_ref().and_then(Edition::new) else {
             return false;
         };
+        let art = self.current_art();
         self.rights
+            && (ed.album != "0"
+                || self.picture.is_some()
+                || art.as_deref().and_then(library::picture_hash).is_some())
             && self.revision > 0
             && self
                 .file
@@ -164,7 +213,15 @@ impl Editor {
             && stamp_ms(&self.stamp).is_some_and(|s| s <= ed.duration)
             && library::item(&ed.id).is_none_or(|item| {
                 item.album == ed.album
-                    && self.file.as_ref().is_some_and(|f| f.hash != item.pin.hash)
+                    && (self.file.as_ref().is_some_and(|f| f.hash != item.pin.hash)
+                        || self.picture.as_ref().map_or_else(
+                            || art != item.cover,
+                            |p| {
+                                item.cover.as_deref().and_then(library::picture_hash)
+                                    != Some(p.hash.as_str())
+                            },
+                        )
+                        || (!ed.release.is_empty() && ed.release != item.release))
             })
     }
     fn can_revoke(&self) -> bool {
@@ -175,8 +232,8 @@ impl Editor {
                 .and_then(Edition::new)
                 .is_some_and(|e| library::item(&e.id).is_some_and(|i| i.album == e.album))
     }
-    fn remote(&mut self, action: Busy) -> Task<Message> {
-        let Some(edition) = self.selected.as_ref().and_then(Edition::new) else {
+    fn remote(&mut self, action: Busy, token: Option<String>) -> Task<Message> {
+        let Some(mut edition) = self.selected.as_ref().and_then(Edition::new) else {
             return Task::none();
         };
         let command = match action {
@@ -188,7 +245,15 @@ impl Editor {
             _ => return Task::none(),
         };
         self.progress.store(0, Ordering::Relaxed);
+        let lookup = action == Busy::History
+            && edition.album != "0"
+            && (self.album_art.is_none() || edition.release.is_empty());
+        let album = edition.album.clone();
+        edition.cover = self
+            .current_art()
+            .and_then(|url| library::album_cover(&album, &url));
         let job = Job {
+            picture: self.picture.as_ref().map(|p| p.bytes.clone()),
             edition,
             version: self.revision,
             stamp: stamp_ms(&self.stamp).unwrap_or_default(),
@@ -198,7 +263,15 @@ impl Editor {
         };
         let (uid, grant) = (self.owner.clone(), self.grant.clone());
         self.work(action, move || {
-            library_api::run(&uid, &grant, job).map(Outcome::Remote)
+            let reply = library_api::run(&uid, &grant, job)?;
+            let card = token.filter(|_| lookup).and_then(|token| {
+                api::albums_by_ids(std::slice::from_ref(&album), &token)
+                    .ok()?
+                    .into_iter()
+                    .map(|p| p.0)
+                    .find(|card| card.id == album)
+            });
+            Ok(Outcome::Remote(reply, card))
         })
     }
     fn status(&self) -> String {
@@ -207,15 +280,17 @@ impl Editor {
             Some(Busy::Search) => "Ищем в Яндекс Музыке…".into(),
             Some(Busy::History) => "Проверяем библиотеку…".into(),
             Some(Busy::File) => "Выберите MP3. ASIS проверит звук и длительность.".into(),
+            Some(Busy::Picture) => "Готовим обложку…".into(),
             Some(Busy::Preview) => "Готовим фрагмент…".into(),
             Some(Busy::Revoke) => "Возвращаем предыдущую версию…".into(),
             Some(Busy::Publish) => {
-                let bytes = self.file.as_ref().map_or(1, |f| f.bytes.len().max(1));
+                let bytes = self.file.as_ref().map_or(1, |f| f.bytes.len().max(1))
+                    + self.picture.as_ref().map_or(0, |p| p.bytes.len());
                 let done = self.progress.load(Ordering::Relaxed);
                 if done >= bytes {
                     "Файл отправлен. Ждём подтверждения GitHub…".into()
                 } else {
-                    format!("Загрузка MP3 · {}%", done * 100 / bytes)
+                    format!("Публикация · {}%", done * 100 / bytes)
                 }
             }
         }
@@ -290,6 +365,8 @@ impl App {
             && matches!(
                 a,
                 Action::Select(_)
+                    | Action::Picture
+                    | Action::ClearPicture
                     | Action::File
                     | Action::Change
                     | Action::Ask(_)
@@ -323,15 +400,36 @@ impl App {
                     return Task::none();
                 }
                 e.select(track, offset);
-                return e.remote(Busy::History);
+                return e.remote(Busy::History, token);
             }
             Action::Change => {
                 e.selected = None;
+                e.picture = None;
+                e.album_art = None;
+                e.use_album = false;
                 e.rights = false;
                 e.file = None;
                 e.note.clear();
                 e.revision = 0;
                 return operation::focus(Id::new("library-query"));
+            }
+            Action::Picture if e.selected.is_some() => {
+                let hwnd = self.hwnd;
+                e.rights = false;
+                return e.work(Busy::Picture, move || {
+                    pick::song_cover(hwnd)
+                        .as_deref()
+                        .map(Picture::read)
+                        .transpose()
+                        .map(Outcome::Picture)
+                });
+            }
+            Action::ClearPicture if e.selected.is_some() => {
+                if e.picture.take().is_none() {
+                    e.use_album = !e.use_album;
+                }
+                e.rights = false;
+                e.note.clear();
             }
             Action::File if e.selected.is_some() => {
                 let hwnd = self.hwnd;
@@ -367,7 +465,7 @@ impl App {
                 });
             }
             Action::Rights if e.file.is_some() => e.rights = !e.rights,
-            Action::History => return e.remote(Busy::History),
+            Action::History => return e.remote(Busy::History, token),
             Action::Ask(add) if if add { e.can_publish() } else { e.can_revoke() } => {
                 e.note.clear();
                 e.confirm = Some(add)
@@ -375,7 +473,7 @@ impl App {
             Action::Cancel => e.confirm = None,
             Action::Confirm => {
                 if let Some(add) = e.confirm.take() {
-                    return e.remote(if add { Busy::Publish } else { Busy::Revoke });
+                    return e.remote(if add { Busy::Publish } else { Busy::Revoke }, token);
                 }
             }
             Action::Done(id, result) if e.serial == id && e.busy.is_some() => {
@@ -393,6 +491,18 @@ impl App {
                             e.note="Нет подходящего издания. Проверьте запрос или вставьте ссылку на трек.".into()
                         }
                         e.found = list;
+                        let jobs = e
+                            .found
+                            .iter()
+                            .filter_map(|t| Some((t.id.clone(), t.cover.clone()?)))
+                            .collect();
+                        return self.fetch_cover_jobs(jobs, "200x200");
+                    }
+                    Ok(Outcome::Picture(p)) => {
+                        if let Some(p) = p {
+                            e.picture = Some(p);
+                            e.rights = false;
+                        }
                     }
                     Ok(Outcome::File(Some(file))) => {
                         e.file = Some(file);
@@ -417,7 +527,20 @@ impl App {
                             p.play_excerpt(audio, if self.muted { 0. } else { self.volume });
                         }
                     }
-                    Ok(Outcome::Remote(reply)) => {
+                    Ok(Outcome::Remote(reply, card)) => {
+                        if let (Some(t), Some(card)) = (&mut e.selected, card) {
+                            if t.album.as_ref() == Some(&card.id) {
+                                if !card.title.is_empty() {
+                                    t.album_title = card.title;
+                                }
+                                if let Some(art) = card
+                                    .cover
+                                    .and_then(|uri| library::album_cover(&card.id, &uri))
+                                {
+                                    e.album_art = Some(art)
+                                }
+                            }
+                        }
                         e.rights = false;
                         match reply {
                             Reply::History(version, list) => {
@@ -445,6 +568,24 @@ impl App {
                                 };
                             }
                         }
+                        if let Some(t) = &e.selected {
+                            let mut jobs = Vec::new();
+                            if let Some(art) = e.current_art() {
+                                jobs.push((format!("library-preview:{art}"), art));
+                            }
+                            if let Some(art) = &e.album_art {
+                                jobs.push((format!("library-preview:{art}"), art.clone()));
+                            }
+                            if kind != Busy::History {
+                                self.covers.remove(&t.id);
+                                self.covers.remove(&format!("{WAVE_BIG}{}", t.id));
+                                self.search_cache.clear();
+                            }
+                            if let Some(art) = e.current_art().or_else(|| t.cover.clone()) {
+                                jobs.push((t.id.clone(), art));
+                            }
+                            return self.fetch_cover_jobs(jobs, "300x300");
+                        }
                     }
                 }
             }
@@ -467,7 +608,9 @@ fn pill<'a>(name: &'static str, a: Action, enabled: bool, accent: bool) -> Eleme
 impl App {
     fn edition_tile<'a>(&'a self, t: &'a Track, select: bool) -> Element<'a, Message> {
         let colors = ui::c();
-        let album = if t.album_title.is_empty() {
+        let album = if t.album.is_none() {
+            "Без альбома"
+        } else if t.album_title.is_empty() {
             "Альбом"
         } else {
             t.album_title.as_str()
@@ -481,10 +624,13 @@ impl App {
                 .size(14)
                 .color(colors.muted),
             text(format!(
-                "{}   ·   Трек {}   ·   Альбом {}",
+                "{}   ·   Трек {}{}",
                 clock(t.duration),
                 t.id,
-                t.album.as_deref().unwrap_or_default()
+                t.album
+                    .as_ref()
+                    .map(|id| format!("   ·   Альбом {id}"))
+                    .unwrap_or_default()
             ))
             .size(12)
             .color(colors.muted)
@@ -531,6 +677,56 @@ impl App {
         let mut body = column![].spacing(12);
         if let Some(t) = e.selected.as_ref() {
             body = body.push(self.edition_tile(t, false));
+            if e.confirm != Some(false) {
+                let art = e.current_art();
+                let custom = art.as_deref().and_then(library::picture_hash).is_some();
+                let handle = e.picture.as_ref().map(|p| p.preview.clone()).or_else(|| {
+                    art.as_ref()
+                        .and_then(|uri| self.covers.get(&format!("library-preview:{uri}")).cloned())
+                });
+                let label = if e.picture.is_some() {
+                    "Своя обложка · будет опубликована с MP3"
+                } else if custom {
+                    "Обложка из библиотеки ASIS"
+                } else if art.is_some() {
+                    "Обложка альбома"
+                } else if t.album.is_none() {
+                    "Без альбома нужна своя обложка"
+                } else {
+                    "Обложка не найдена. Выберите изображение."
+                };
+                let mut info = column![text(label).size(14).color(colors.muted)]
+                    .width(Length::Fill)
+                    .spacing(6);
+                if e.confirm.is_none() {
+                    let mut controls = row![pill(
+                        if e.picture.is_some() {
+                            "Другая обложка"
+                        } else {
+                            "Выбрать обложку"
+                        },
+                        Action::Picture,
+                        idle,
+                        false
+                    )]
+                    .spacing(6);
+                    if e.picture.is_some() {
+                        controls = controls.push(pill("Убрать", Action::ClearPicture, idle, false));
+                    } else if custom && e.album_art.is_some() {
+                        controls =
+                            controls.push(pill("Из альбома", Action::ClearPicture, idle, false));
+                    } else if e.use_album {
+                        controls =
+                            controls.push(pill("Из библиотеки", Action::ClearPicture, idle, false));
+                    }
+                    info = info.push(controls.wrap().vertical_spacing(6));
+                }
+                let mut art_row = row![].align_y(Alignment::Center).spacing(10);
+                if let Some(h) = handle {
+                    art_row = art_row.push(image(h).width(78).height(78).border_radius(8));
+                }
+                body = body.push(art_row.push(info));
+            }
             if let Some(add) = e.confirm {
                 let title = if add {
                     "Опубликовать запись для всех?"
@@ -554,7 +750,7 @@ impl App {
                             .color(colors.accent),
                         );
                     }
-                    body=body.push(text("Файл вместе с тегами станет доступен всем на GitHub. Отзыв меняет каталог, но не удаляет ранее скачанные копии.").size(14).color(colors.muted));
+                    body=body.push(text("MP3 с тегами и выбранная обложка будут доступны всем на GitHub. Отзыв меняет каталог, но не удаляет ранее скачанные копии.").size(14).color(colors.muted));
                 } else {
                     body = body.push(
                         text("В каталог вернётся предыдущая версия или исходная запись сервиса.")
@@ -583,7 +779,7 @@ impl App {
                 let item = library::item(&t.id);
                 let matched = item
                     .as_ref()
-                    .is_some_and(|i| Some(&i.album) == t.album.as_ref());
+                    .is_some_and(|i| i.album == t.album.as_deref().unwrap_or("0"));
                 let mut controls = row![
                     pill("Сменить трек", Action::Change, idle, false),
                     pill(
@@ -611,7 +807,7 @@ impl App {
                     let note = if !matched {
                         "Для этого ID уже выбрано другое издание."
                     } else if e.file.as_ref().is_some_and(|f| f.hash == i.pin.hash) {
-                        "Этот файл уже опубликован. Повторная загрузка не нужна."
+                        "Этот MP3 уже в библиотеке. Обложку можно изменить."
                     } else {
                         "В библиотеке уже есть версия этой песни."
                     };
@@ -690,7 +886,7 @@ impl App {
                         text(if e.rights { "✓" } else { "○" })
                             .size(21)
                             .color(colors.accent),
-                        text("Запись проверена, у меня есть право на её распространение")
+                        text("Могу опубликовать запись и обложку для всех")
                             .size(14)
                             .color(colors.text)
                     ]
@@ -827,6 +1023,45 @@ mod tests {
             duration: Duration::from_secs(60),
             ..Default::default()
         }
+    }
+    #[test]
+    fn artwork_consent_and_same_mp3() {
+        let mut e = Editor::default();
+        let picture = Picture::read(std::path::Path::new("assets/tune.png")).unwrap();
+        assert!(picture.bytes.starts_with(&[255, 216]) && picture.bytes.ends_with(&[255, 217]));
+        assert!(Picture::read(std::path::Path::new("Cargo.toml")).is_err());
+        let audio = |ms, hash| {
+            Arc::new(Checked {
+                name: "test".into(),
+                bytes: Arc::from([0; 1024]),
+                hash,
+                ms,
+                tagged: false,
+            })
+        };
+        e.select(
+            Track {
+                album: None,
+                ..sample()
+            },
+            Duration::ZERO,
+        );
+        e.revision = 1;
+        e.file = Some(audio(60000, "file".into()));
+        e.rights = true;
+        assert!(!e.can_publish());
+        e.picture = Some(picture.clone());
+        assert!(e.can_publish());
+        let t = api::catalog_track(library::NOW).unwrap();
+        let item = library::item(&t.id).unwrap();
+        e.select(t, Duration::ZERO);
+        assert!(e.picture.is_none() && !e.rights);
+        assert!(e.current_art().is_some());
+        e.file = Some(audio(item.ms, item.pin.hash));
+        e.revision = 4;
+        e.rights = true;
+        e.picture = Some(picture);
+        assert!(e.can_publish());
     }
     #[test]
     fn stamp_boundaries() {

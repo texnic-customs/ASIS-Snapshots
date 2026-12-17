@@ -1,6 +1,6 @@
 [package]
 name = "asis-windows"
-version = "2.1.1"
+version = "2.1.3"
 description = "Нативный клиент Яндекс Музыки на Rust"
 edition = "2021"
 license = "GPL-3.0-only"

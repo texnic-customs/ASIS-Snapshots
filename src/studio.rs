@@ -13,7 +13,7 @@ pub enum Role { Admin, Hq }
 
 #[derive(Default)]
 pub struct Studio {
-    pub pure: bool, pub position:u8, taps:u8, tapped:Option<Instant>, visible:bool,
+    pub pure: bool, taps:u8, tapped:Option<Instant>, visible:bool,
     role:Option<Role>, stamp:Option<String>, moderating:Option<Instant>, code:String, failures:u8, blocked:Option<Instant>, pending:Option<Instant>,
     note:String, references: Vec<PathBuf>, pub playing:Option<usize>, auditing:bool,
     pub online: crate::sq_remote::Online,
@@ -37,7 +37,7 @@ impl Studio {
         self.stamp=Some(grant.stamp);
         self.references=references();
     }
-    pub fn pan(&self)->u8 { if self.unlocked() && !self.pure {self.position} else {0} }
+    pub fn scene_enabled(&self)->bool { self.unlocked() && !self.pure }
     fn tap(&mut self,now:Instant)->bool {
         if self.tapped.is_none_or(|t| now.saturating_duration_since(t)>Duration::from_secs(2)){ self.taps=0; }
         self.tapped=Some(now);
@@ -50,7 +50,6 @@ impl Studio {
         self.moderating=None;
         self.editor=None;
         self.auditing=false;
-        self.position=0;
         self.role=None;
         self.visible=false;
         self.pending=None;
@@ -98,7 +97,7 @@ fn references()->Vec<PathBuf>{
 
 #[derive(Clone)]
 pub enum Action {
-    Tap, Code(String), Unlock, Checked(Instant,Option<Grant>), Moderate, Moderated(Instant,String,String,Option<Ticket>), Close, Pure, Position(u8),
+    Tap, Code(String), Unlock, Checked(Instant,Option<Grant>), Moderate, Moderated(Instant,String,String,Option<Ticket>), Close, Pure, Scene(u64,crate::sq::Adjustment,bool),
     Refresh, Play(usize), Stop, Audit, Audited(String), ResetDsp, RefreshStatus,
     Online(crate::sq_remote::Action),
 }
@@ -143,6 +142,7 @@ impl App {
                         return Task::none();
                     }
                     self.studio.activate(grant);
+                    self.apply_speed();
                     if !self.studio.admin() {return self.update(Message::SettingsTabSet(SettingsTab::Sound));}
                 } else { self.studio.failure(); }
             }
@@ -171,15 +171,16 @@ impl App {
             Action::Pure=>{
                 let previous=self.playback_quality();
                 self.studio.pure=!self.studio.pure;
-                self.studio.position=0;
                 return self.refresh_quality(previous);
             }
-            Action::Position(position) if self.studio.unlocked() && position<=5=>{
-                if self.studio.pure && position>0 { return self.notify_quick("Выключите Pure для изменения панорамы".into()); }
-                self.studio.online.stop();
-                self.studio.position=position;
-                if let Some(p)=&self.player { p.end_reference(); p.set_pan(position); }
-                self.studio.playing=None;
+            Action::Scene(epoch,next,save) if self.studio.unlocked()=>{
+                if self.studio.pure {return self.notify_quick("Выключите Pure Audio для настройки сцены".into());}
+                let Some(p)=&self.player else{return self.notify_quick("Нет аудиовыхода".into())};
+                if p.reconnecting() || !p.pan.adjust(epoch,next,save) {
+                    return self.notify_quick("Проверьте аудиовыход и повторите настройку".into());
+                }
+                // Both music and SQ references read the same live output controls.
+                if save{return self.notify_quick(if next==Default::default(){"Сцена сброшена"}else{"Сцена сохранена"}.into());}
             }
             Action::Refresh if self.studio.unlocked()=> {
                 self.studio.online.stop();
@@ -225,7 +226,7 @@ impl App {
             Action::ResetDsp if self.studio.role==Some(Role::Admin)=>{
                 self.eq=Default::default(); self.speed=1.0; self.pitch=false;self.reverb=0;
                 self.eight_d=Default::default(); self.normalize=false; self.crossfade=false;
-                self.studio.position=0;
+                if let Some(p)=&self.player {p.pan.adjust(p.pan.status().0,Default::default(),true);}
                 self.eq_apply(false);self.apply_speed();self.apply_volume();self.save_settings();
                 self.studio.note="Эффекты выключены, скорость 1×. Личные файлы сохранены.".into();
             }
@@ -239,6 +240,7 @@ impl App {
         self.traffic.lock();
         if let Some(grant)=studio_grant::restore(uid) {
             self.studio.activate(grant);
+            if let Some(p)=&self.player {p.pan.bind(self.studio.scene_enabled().then_some(uid));}
             self.traffic=crate::traffic::Settings::load_for(self.studio.admin_stamp());
         } else {
             // Different account, invalid ciphertext or a changed verifier.
@@ -254,7 +256,7 @@ impl App {
         let limited=self.traffic.cap().is_some();
         self.traffic.lock();
         if limited { self.invalidate_source(); }
-        if let Some(p)=&self.player {p.end_reference();p.set_pan(0);}
+        if let Some(p)=&self.player {p.end_reference();p.pan.bind(None);}
     }
     pub fn studio_access(&self)->Element<'_,Message>{
         if !self.studio.visible {return Space::new().into();}
@@ -291,23 +293,49 @@ impl App {
                 text(if self.traffic.cap().is_some() {"Экономия трафика временно отключает требование FLAC. Сохраняются исходная скорость и воспроизведение без эффектов."} else {"Только FLAC, исходная скорость, без эффектов, эквалайзера, выравнивания и переходов. Выбор другого качества выключает Pure."}).size(13).color(ui::c().muted).width(Length::Fill)].spacing(14).align_y(iced::Alignment::Center)
         ].spacing(14);
         if !self.studio.unlocked() {return panel.into();}
-        let position=self.studio.pan();
-        let modes=["Лево","Лево-центр","Центр","Право-центр","Право"];
+        let (epoch,adjustment,saved)=self.player.as_ref().map(|p|p.pan.status()).unwrap_or_default();
+        let position=adjustment.position;
+        let set=move |position| Action::Scene(epoch,crate::sq::Adjustment{position,..adjustment},false);
+        let step=move |delay| Action::Scene(epoch,crate::sq::Adjustment{delay,..adjustment},false);
+        let modes=["L","LC","C","RC","R"];
         let active=match position {
-            1=>"Левое зеркало · только L",2=>"Перед водителем · R −7,85 дБ",3=>"По центру · L = R",
-            4=>"Перед пассажиром · L −7,85 дБ",5=>"Правое зеркало · только R",_=>"Оригинальное стерео",
+            1=>"Левое зеркало".to_owned(),501=>"Перед водителем".to_owned(),1001=>"Центр торпеды".to_owned(),
+            1501=>"Перед пассажиром".to_owned(),2001=>"Правое зеркало".to_owned(),0=>"Стерео".to_owned(),
+            pos=>format!("{} · {:.1}%",if pos<1001 {"Влево"}else{"Вправо"},pos.abs_diff(1001) as f32/10.).replace('.',","),
         };
         let selected=(0..5).fold(row![].spacing(6),|row,i|row.push(
             button(text(modes[i]).size(13).width(Length::Fill).center()).padding([10,3]).width(Length::FillPortion(1))
-                .on_press(msg(Action::Position(i as u8+1))).style(ui::chip(position as usize == i+1))));
+                .on_press(msg(set(i as u16*500+1))).style(ui::chip(position as usize == i*500+1))));
+        let delay=adjustment.delay;
+        let channel=if delay<0 {"L"}else if delay>0 {"R"}else{""};
+        let label=format!("Задержка {channel} · {:.2} мс",delay.abs() as f32/100.).replace('.',",");
+        let pos=adjustment.slider();
+        let control=|name:&'static str,action|button(text(name).size(13)).padding([9,13]).style(ui::chip(false)).on_press(msg(action));
         panel=panel.push(row![self.mark("HQ Audio",text("HQ Audio").size(25).font(ui::font_headline()).color(ui::c().text).width(Length::Fill)),
-            pill("Стерео",position==0,Action::Position(0))].align_y(iced::Alignment::Center))
-            .push(text("Пять позиций на музыкальном треке · моносумма L + R").size(14).color(ui::c().muted))
+            pill("Стерео",position==0,set(0))].align_y(iced::Alignment::Center))
+            .push(text("Пять точек и ползунок сцены используют моносумму. В режиме «Стерео» можно отдельно менять уровни и задержку L и R.").size(14).color(ui::c().muted))
             .push(canvas(Scene(position)).width(Length::Fill).height(156))
             .push(selected)
+            .push(row![control("−",set(pos.saturating_sub(1).max(1))),
+                iced::widget::slider(1u16..=2001,pos,move|v|msg(set(v))).style(ui::eq_slider(!self.studio.pure,1.0)),
+                control("+",set((pos+1).min(2001)))].spacing(10).align_y(iced::Alignment::Center))
             .push(text(active).size(15).color(ui::c().text))
+            .push(row![
+                text("Уровни каналов").size(17).font(ui::font_medium()).color(ui::c().text).width(Length::Fill),
+                control("Оба по 0 дБ",Action::Scene(epoch,crate::sq::Adjustment{trim:[0,0],..adjustment},false))
+            ].spacing(8).align_y(iced::Alignment::Center))
+            .push(output_level(epoch,adjustment,0,!self.studio.pure))
+            .push(output_level(epoch,adjustment,1,!self.studio.pure))
+            .push(text(label).size(15).color(ui::c().text))
+            .push(row![control("L +0,01",step((delay-1).max(-1000))),
+                iced::widget::slider(-1000i16..=1000,delay,move|v|msg(step(v))).style(ui::eq_slider(!self.studio.pure,1.0)),
+                control("R +0,01",step((delay+1).min(1000)))].spacing(10).align_y(iced::Alignment::Center))
+            .push(row![pill("Сохранить сцену SQ",saved==adjustment && adjustment!=Default::default(),Action::Scene(epoch,adjustment,true)),
+                control("Обнулить задержку",step(0)),control("Сбросить сцену",Action::Scene(epoch,Default::default(),true))]
+                .spacing(8).wrap().vertical_spacing(6))
+            .push(text(if self.studio.pure {"Pure Audio временно отключает сцену"} else if saved!=adjustment {"Изменения не сохранены"} else if saved==Default::default() {"Для этого выхода коррекция отключена"}else{"Сцена сохранена для этого аудиовыхода"}).size(13).color(ui::c().muted))
             .push(text("Эталоны SQ").size(19).font(ui::font_medium()).color(ui::c().text))
-            .push(text("Оригинальные каналы WAV и FLAC из папки «треки» рядом с EXE. Основная очередь остаётся на паузе. Начните с малой громкости.").size(13).color(ui::c().muted))
+            .push(text("Настройки сцены слышны и на эталонах. Для исходного звука выберите стерео и обнулите уровни и задержку. Начните с малой громкости.").size(13).color(ui::c().muted))
             .push(row![pill("Обновить список",false,Action::Refresh),pill("Стоп",false,Action::Stop)].spacing(8));
         let playing=self.player.as_ref().is_some_and(|p|p.reference_playing());
         panel = panel.push(self.studio.online.view(playing));
@@ -371,7 +399,30 @@ fn github_downloads() -> Element<'static, Message> {
 fn pill(label:&'static str,on:bool,a:Action)->Element<'static,Message>{
     button(text(label).size(14)).padding([10,16]).style(ui::chip(on)).on_press(msg(a)).into()
 }
-struct Scene(u8);
+fn output_level(epoch:u64, current:crate::sq::Adjustment, channel:usize, enabled:bool)->Element<'static,Message>{
+    let trim = current.trim[channel];
+    let update = move |value: i16| {
+        let mut next = current;
+        next.trim[channel] = (-value).clamp(0,crate::sq::Adjustment::MAX_TRIM as i16) as u8;
+        msg(Action::Scene(epoch, next, false))
+    };
+    let side = if channel == 0 { "L" } else { "R" };
+    let db = if trim == 0 { "0,0".to_owned() } else { format!("−{},{}",trim/10,trim%10) };
+    let step = |label: &'static str, amount: i16| {
+        let next = -(trim as i16) + amount;
+        button(text(label).size(15).center()).width(36).padding([7,5])
+            .on_press_maybe((enabled && (-120..=0).contains(&next)).then(||update(next)))
+            .style(ui::chip(false))
+    };
+    row![
+        text(side).font(ui::font_medium()).size(15).color(ui::c().accent).width(18),
+        text(format!("{db} дБ")).size(14).color(ui::c().text).width(78),
+        step("−",-1),
+        iced::widget::slider(-120i16..=0,-(trim as i16),update).step(1i16).style(ui::eq_slider(enabled,1.)),
+        step("+",1)
+    ].spacing(8).align_y(iced::Alignment::Center).into()
+}
+struct Scene(u16);
 impl canvas::Program<Message> for Scene {
     type State=();
     fn draw(&self,_:&(),renderer:&iced::Renderer,_:&iced::Theme,bounds:iced::Rectangle,_:iced::mouse::Cursor)->Vec<canvas::Geometry>{
@@ -400,12 +451,14 @@ impl canvas::Program<Message> for Scene {
         f.fill(&Path::rounded_rectangle(p(0.45,0.73),Size::new(w*0.1,23.),4.0.into()),grey.scale_alpha(0.6));
         for i in 0..5 {
             let point=p((i as f32+0.5)*0.2,if i==0||i==4 {0.565}else{0.43});
-            let selected=i+1==self.0;
-            if selected {
-                for j in 1..=5 { f.fill(&Path::circle(point,10.+j as f32*5.),hot.scale_alpha(0.09)); }
-                f.stroke(&Path::circle(point,15.),Stroke::default().with_width(1.8).with_color(hot));
-            }
-            f.fill(&Path::circle(point,if selected{8.}else{5.}),if selected{hot}else{grey});
+            f.fill(&Path::circle(point,5.),grey);
+        }
+        if self.0>0 {
+            let pos=(self.0-1) as f32/500.;
+            let point=p((pos+0.5)*0.2,0.43+((pos-2.).abs()-1.).max(0.)*0.135);
+            for j in 1..=5 { f.fill(&Path::circle(point,10.+j as f32*5.),hot.scale_alpha(0.09)); }
+            f.stroke(&Path::circle(point,15.),Stroke::default().with_width(1.8).with_color(hot));
+            f.fill(&Path::circle(point,8.),hot);
         }
         vec![f.into_geometry()]
     }
@@ -450,28 +503,28 @@ mod tests {
         assert!(!st.unlocked());
     }
     #[test] fn pure_restores_saved_quality_and_hq_is_not_admin(){
-        let mut st=Studio{role:Some(Role::Hq),position:3,..Studio::default()};
+        let mut st=Studio{role:Some(Role::Hq),..Studio::default()};
         assert!(st.unlocked() && st.role!=Some(Role::Admin));
         for q in Quality::ALL {
             st.pure=true;
             assert_eq!(st.quality(q),Quality::OnlyFlac);
-            assert_eq!(st.pan(),0);
+            assert!(!st.scene_enabled());
             st.pure=false;
             assert_eq!(st.quality(q),q);
         }
         st.close();
-        assert_eq!(st.pan(),0);
+        assert!(!st.scene_enabled());
         assert!(st.role.is_none());
     }
     #[test] fn fails_closed_and_guards_pan(){
         assert!(!valid("",None) && !valid("a",Some("x:y")));
         assert_eq!(studio_grant::role(""),None);
-        let mut st=Studio{position:4,..Studio::default()};
-        assert_eq!(st.pan(),0);
+        let mut st=Studio{..Studio::default()};
+        assert!(!st.scene_enabled());
         st.role=Some(Role::Admin);
-        assert_eq!(st.pan(),4);
+        assert!(st.scene_enabled());
         st.pure=true;
-        assert_eq!(st.pan(),0);
+        assert!(!st.scene_enabled());
         st.close();
         assert!(!st.unlocked());
     }

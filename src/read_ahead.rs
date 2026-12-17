@@ -48,7 +48,7 @@ fn read(input: &mut dyn Source, count: usize) -> Chunk {
 }
 
 impl ReadAhead {
-    pub(super) fn new(mut source: Box<dyn Source + Send>, rate: SampleRate) -> Result<Self, String> {
+    pub(super) fn new(mut source: Box<dyn Source + Send>, rate: SampleRate, overlap: bool) -> Result<Self, String> {
         let channels = source.channels();
         let duration = source.total_duration();
         let ch = channels.get() as usize;
@@ -61,7 +61,11 @@ impl ReadAhead {
             let mut seek_result = Ok(());
             loop {
                 let mut stream = rodio::source::UniformSourceIterator::new(Stream(&mut *source), channels, rate);
-                let ready = seek_result.map(|_| read(&mut stream, size * if initial {12} else {2}));
+                // Start after four 50 ms blocks on a direct play. The worker keeps
+                // filling the same queue. For a DJ handoff still prime the full
+                // 600 ms to avoid a hiccup on either deck during an overlap.
+                let blocks = if !initial { 2 } else if overlap { 12 } else { 4 };
+                let ready = seek_result.map(|_| read(&mut stream, size * blocks));
                 if result.send(ready).is_err() { return; }
                 initial = false;
                 // A zero length block marks true EOF. Bounded backpressure
@@ -164,7 +168,7 @@ mod tests {
                 frame
             }).collect();
             let source = rodio::buffer::SamplesBuffer::new(channels, SampleRate::new(rate).unwrap(), pcm);
-            ReadAhead::new(Box::new(source), output).unwrap()
+            ReadAhead::new(Box::new(source), output, true).unwrap()
         };
         let (mixer, mut stream) = rodio::mixer::mixer(channels, output);
         let old = FadeOut::default();
@@ -198,10 +202,24 @@ mod tests {
     }
 
     #[test]
+    fn direct_start_primes_200_ms_and_overlap_keeps_600_ms_at_all_rates() {
+        for rate in [8000, 44100, 48000, 96000] {
+            for (overlap, ms) in [(false, 200), (true, 600)] {
+                let hz = SampleRate::new(rate).unwrap();
+                let pcm = rodio::buffer::SamplesBuffer::new(ChannelCount::new(2).unwrap(), hz,
+                    vec![0.5; rate as usize * 2]);
+                let ready = ReadAhead::new(Box::new(pcm), hz, overlap).unwrap();
+                assert_eq!(ready.chunk.len(), rate as usize * 2 * ms / 1000);
+                assert!(ready.chunk.iter().all(|v| *v == 0.5));
+            }
+        }
+    }
+
+    #[test]
     fn prefetch_is_bit_exact_and_seek_replaces_buffered_frames() {
         let frames: Vec<_> = (0..32_000).flat_map(|i| [i as f32, -(i as f32)]).collect();
         let pcm = rodio::buffer::SamplesBuffer::new(ChannelCount::new(2).unwrap(),SampleRate::new(8000).unwrap(),frames.clone());
-        let mut source = ReadAhead::new(Box::new(pcm), SampleRate::new(8000).unwrap()).unwrap();
+        let mut source = ReadAhead::new(Box::new(pcm), SampleRate::new(8000).unwrap(), false).unwrap();
         assert_eq!(source.by_ref().take(5000).collect::<Vec<_>>(), frames[..5000]);
         source.try_seek(Duration::from_secs(3)).unwrap();
         assert_eq!(source.by_ref().take(1500).collect::<Vec<_>>(), frames[48_000..49_500]);

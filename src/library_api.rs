@@ -15,19 +15,37 @@ pub struct Edition {
     pub id: String,
     pub album: String,
     pub title: String,
+    pub artist: String,
+    pub song: String,
+    pub release: String,
+    pub cover: Option<String>,
     pub duration: u64,
 }
 fn number(s: &str, max: usize) -> bool {
     (1..=max).contains(&s.len()) && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
 }
+fn label(s: &str, limit: usize) -> String {
+    let mut remaining = limit;
+    s.trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take_while(|c| {
+            if c.len_utf16() > remaining {
+                return false;
+            }
+            remaining -= c.len_utf16();
+            true
+        })
+        .collect()
+}
 impl Edition {
     pub fn new(t: &api::Track) -> Option<Self> {
-        let album = t.album.as_deref()?;
+        let album = t.album.as_deref().unwrap_or("0");
         if t.ugc
             || t.remember
             || t.smart_preview
             || !number(&t.id, 10)
-            || !number(album, 9)
+            || (t.album.is_some() && !number(album, 9))
             || !(1000..43_200_000).contains(&t.duration.as_millis())
         {
             return None;
@@ -42,6 +60,17 @@ impl Edition {
             album: album.into(),
             duration: t.duration.as_millis() as u64,
             title,
+            song: label(&t.title, 160),
+            artist: label(&t.artists, 160),
+            release: if album == "0" {
+                String::new()
+            } else {
+                label(&t.album_title, 180)
+            },
+            cover: t
+                .cover
+                .as_deref()
+                .and_then(|s| crate::library::album_cover(album, s)),
         })
     }
 }
@@ -56,6 +85,7 @@ pub struct Job {
     pub version: u64,
     pub stamp: u64,
     pub command: Command,
+    pub picture: Option<Arc<[u8]>>,
     pub progress: Arc<AtomicUsize>,
     pub cancelled: Arc<AtomicBool>,
 }
@@ -69,8 +99,8 @@ fn failure(code: u16) -> String {
     match code {
         401 | 403 => "Права администратора не подтверждены. Проверьте вход в ASIS.",
         409 => "Каталог изменился. Обновите историю и проверьте издание.",
-        413 => "Файл больше 48 МБ.",
-        415 | 422 => "Проверьте формат, длительность и отметку.",
+        413 => "Максимум 48 МБ для MP3 и 2 МБ для обложки.",
+        415 | 422 => "Проверьте обложку, формат, длительность и отметку.",
         429 => "Слишком много запросов. Попробуйте позже.",
         _ => "Сервер не подтвердил действие. Сначала обновите историю.",
     }
@@ -140,7 +170,7 @@ impl Drop for Session {
 }
 
 struct Sending<'a> {
-    data: &'a [u8],
+    data: std::io::Chain<&'a [u8], &'a [u8]>,
     offset: usize,
     job: &'a Job,
 }
@@ -194,11 +224,50 @@ pub fn run(uid: &str, grant: &str, job: Job) -> Result<Reply, String> {
     }
     execute(&session, job)
 }
+fn upload_fields(job: &Job) -> Vec<(&'static str, &str)> {
+    let e = &job.edition;
+    let mut fields = vec![
+        ("title", e.title.as_str()),
+        ("song", e.song.as_str()),
+        ("artist", e.artist.as_str()),
+        ("release", e.release.as_str()),
+    ];
+    fields.retain(|(_, s)| !s.is_empty());
+    if let Some(cover) = e.cover.as_deref().filter(|_| job.picture.is_none()) {
+        fields.push(("cover", cover))
+    }
+    fields
+}
+fn confirmed(job: &Job, item: &crate::library::Item, file: &Checked) -> bool {
+    let e = &job.edition;
+    e.album == item.album
+        && item.pin.id == e.id
+        && item.pin.hash == file.hash
+        && if let Some(bytes) = &job.picture {
+            item.cover
+                .as_deref()
+                .and_then(crate::library::picture_hash)
+                .is_some_and(|h| h == crate::library::checksum(bytes))
+        } else {
+            e.cover
+                .as_deref()
+                .is_none_or(|url| item.cover.as_deref() == Some(url))
+        }
+}
 fn execute(session: &Session, job: Job) -> Result<Reply, String> {
     let e = &job.edition;
     let file = match &job.command {
         Command::Upload(file) => {
-            if file.ms.abs_diff(e.duration) > 2500 || job.stamp > e.duration {
+            if file.ms.abs_diff(e.duration) > 2500
+                || job.stamp > e.duration
+                || job
+                    .picture
+                    .as_ref()
+                    .is_some_and(|p| !(128..=2_097_152).contains(&p.len()))
+                || (e.album == "0"
+                    && job.picture.is_none()
+                    && crate::library::item(&e.id).and_then(|i| i.cover).is_none())
+            {
                 return Err(failure(422));
             }
             Some(file)
@@ -246,17 +315,25 @@ fn execute(session: &Session, job: Job) -> Result<Reply, String> {
         .query("version", job.version.to_string())
         .query("rights", "1");
     let value = if let Some(f) = file {
+        let prefix = job.picture.as_deref().unwrap_or_default();
+        let mut req = req;
+        for (k, v) in upload_fields(&job) {
+            req = req.query(k, v);
+        }
         let mut stream = Sending {
-            data: &f.bytes,
+            data: prefix.chain(f.bytes.as_ref()),
             offset: 0,
             job: &job,
         };
         json(
             req.query("stamp", job.stamp.to_string())
-                .query("title", e.title.as_str())
+                .query("pictureBytes", prefix.len().to_string())
                 .query("ms", f.ms.to_string())
                 .header(header::CONTENT_TYPE, "application/octet-stream")
-                .header(header::CONTENT_LENGTH, f.bytes.len().to_string())
+                .header(
+                    header::CONTENT_LENGTH,
+                    (f.bytes.len() + prefix.len()).to_string(),
+                )
                 .send(ureq::SendBody::from_reader(&mut stream)),
         )?
     } else {
@@ -275,9 +352,8 @@ fn execute(session: &Session, job: Job) -> Result<Reply, String> {
     }
     let fresh = crate::library::refresh().is_some_and(|v| v >= version);
     if let Some(f) = file {
-        let confirmed = fresh
-            && crate::library::item(&e.id)
-                .is_some_and(|i| i.album == e.album && i.pin.hash == f.hash);
+        let confirmed =
+            fresh && crate::library::item(&e.id).is_some_and(|i| confirmed(&job, &i, f));
         Ok(Reply::Published(version, duplicate, confirmed))
     } else {
         Ok(Reply::Revoked(version, fresh))
@@ -305,7 +381,71 @@ mod tests {
         }
         t.id = "123".into();
         t.album = None;
+        assert_eq!(Edition::new(&t).unwrap().album, "0");
+        t.album = Some("0".into());
         assert!(Edition::new(&t).is_none());
+    }
+    #[test]
+    fn jpeg_prefix_is_separate_from_mp3_and_confirmed_by_hash() {
+        let f = Arc::new(Checked {
+            name: "hidden.mp3".into(),
+            hash: "3".repeat(64),
+            bytes: Arc::from(&b"ID3audio"[..]),
+            ms: 22000,
+            tagged: false,
+        });
+        let jpeg: Arc<[u8]> = Arc::from(&b"\xff\xd8sample\xff\xd9"[..]);
+        let art = "music-avatars.music.yandex.net/get-music-content/123/img.a.77-1/%%";
+        let track = api::Track {
+            id: "77".into(),
+            album: Some("77".into()),
+            title: "День & ночь".into(),
+            artists: "Артист".into(),
+            album_title: "Альбом".into(),
+            cover: Some(art.to_string()),
+            duration: Duration::from_secs(22),
+            ..Default::default()
+        };
+        let mut job = Job {
+            edition: Edition::new(&track).unwrap(),
+            version: 7,
+            stamp: 0,
+            command: Command::Upload(f.clone()),
+            picture: Some(jpeg.clone()),
+            progress: Arc::default(),
+            cancelled: Arc::default(),
+        };
+        let fields = upload_fields(&job);
+        assert!(
+            fields.contains(&("song", "День & ночь")) && fields.contains(&("release", "Альбом"))
+        );
+        assert!(!fields.iter().any(|(k, _)| *k == "cover"));
+        let mut reader = Sending {
+            data: jpeg.as_ref().chain(f.bytes.as_ref()),
+            offset: 0,
+            job: &job,
+        };
+        let mut wire = Vec::new();
+        reader.read_to_end(&mut wire).unwrap();
+        assert_eq!(&wire[..jpeg.len()], jpeg.as_ref());
+        assert_eq!(&wire[jpeg.len()..], f.bytes.as_ref());
+        assert_eq!(job.progress.load(Ordering::Relaxed), wire.len());
+        let mut item = crate::library::item(crate::library::NOW).unwrap();
+        item.pin.id = "77".into();
+        item.pin.hash = f.hash.clone();
+        item.album = "77".into();
+        assert!(!confirmed(&job, &item, &f));
+        item.cover = Some(format!(
+            "{}cover-{}.jpg",
+            crate::library::BASE,
+            crate::library::checksum(&jpeg)
+        ));
+        assert!(confirmed(&job, &item, &f));
+        job.picture = None;
+        assert!(upload_fields(&job).contains(&("cover", art)));
+        assert!(!confirmed(&job, &item, &f));
+        item.cover = Some(art.into());
+        assert!(confirmed(&job, &item, &f));
     }
     #[test]
     fn session_is_scoped_and_redacted() {
@@ -355,6 +495,7 @@ fn live_duplicate_only() {
         version,
         stamp: 0,
         command,
+        picture: None,
         progress: Arc::default(),
         cancelled: Arc::default(),
     };
@@ -367,7 +508,12 @@ fn live_duplicate_only() {
     let current = crate::library::item(&edition.id).unwrap();
     assert_eq!(current.pin.hash, file.hash);
     assert_eq!(current.album, edition.album);
-    // The server rejects stale revisions and treats the identical hash as a no-op.
-    let result = execute(&live, job(Command::Upload(file), ver)).unwrap();
+    // A matching MP3 can still change metadata. Never write from this diagnostic.
+    let mut job = job(Command::Upload(file.clone()), ver);
+    job.edition.artist.clear();
+    job.edition.song.clear();
+    job.edition.release.clear();
+    job.edition.cover = None;
+    let result = execute(&live, job).unwrap();
     assert!(matches!(result,Reply::Published(n,true,true) if n==ver));
 }

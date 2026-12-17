@@ -278,7 +278,7 @@ fn agent() -> ureq::Agent {
 }
 
 // Only this agent may carry OAuth. Never follow redirects, even to another Yandex host.
-fn music_agent(url: &str, token: &str) -> Result<ureq::Agent, String> {
+fn music_agent(url: &str, token: &str) -> Result<&'static ureq::Agent, String> {
     if !account::valid_token(token) {
         return Err(NEED_LOGIN.into());
     }
@@ -286,9 +286,12 @@ fn music_agent(url: &str, token: &str) -> Result<ureq::Agent, String> {
         || url.bytes().any(|b| b.is_ascii_control() || matches!(b, b' ' | b'\\' | b'#')) {
         return Err("Недопустимый адрес Яндекс Музыки".into());
     }
-    Ok(ureq::Agent::config_builder()
+    // The session POST and get-file-info use the same host. Reuse its TLS
+    // connection. Credentials are added only to individual requests below.
+    static MUSIC: LazyLock<ureq::Agent> = LazyLock::new(|| ureq::Agent::config_builder()
         .https_only(true).max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(15))).http_status_as_error(false).build().into())
+        .timeout_global(Some(Duration::from_secs(15))).http_status_as_error(false).build().into());
+    Ok(&MUSIC)
 }
 
 pub fn data_dir() -> PathBuf {
@@ -564,6 +567,7 @@ fn parse_track(v: &Value) -> Option<Track> {
         similar_artists,
         share_proof: None,
     };
+    crate::library::enrich(&mut track);
     if patched.is_none() && !track.ugc && !track.remember && !track.unavailable
         && track.cover.is_some() && track.album.is_some() {
         track.share_proof = Some(crate::sharing::public_fingerprint(&track));
@@ -1956,6 +1960,12 @@ fn catalog_album(id: &str, token: &str) -> Option<(Album, Vec<Track>)> {
 }
 
 pub fn album(id: &str, token: &str) -> Result<(Album, Vec<Track>), String> {
+    let (mut album, mut tracks) = load_album(id, token)?;
+    if album.id == id { crate::library::complete_album(&mut album, &mut tracks); }
+    Ok((album, tracks))
+}
+
+fn load_album(id: &str, token: &str) -> Result<(Album, Vec<Track>), String> {
     if crate::uncensor::is_synthetic_album_id(id) {
         return catalog_album(id, token).ok_or_else(|| NOT_FOUND.to_string());
     }
@@ -5121,6 +5131,13 @@ const PLUS_PAGE: &str = "https://plus.yandex.ru/";
 /// Обложка нужного размера, например 100x100. Нет сети — останется заглушка.
 pub fn cover(uri: &str, size: &str) -> Option<Vec<u8>> {
     if crate::personal_song::is_local(uri) { return None; }
+    if uri.starts_with(crate::library::BASE) {
+        let hash = crate::library::picture_hash(uri)?;
+        let mut resp = agent().get(uri).call().ok()?;
+        if resp.status().as_u16() != 200 { return None; }
+        let bytes = resp.body_mut().with_config().limit(2_097_152).read_to_vec().ok()?;
+        return (crate::library::checksum(&bytes) == hash).then_some(bytes);
+    }
     // Своя обложка из окна подмены лежит на диске.
     if let Some(path) = uri.strip_prefix(crate::uncensor::LOCAL) {
         return std::fs::read(path).ok();
@@ -5138,6 +5155,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signed_tracks_extend_only_the_selected_music_album() {
+        let mut album = parse_album(&json!({"id":26642964,"title":"IN MY DNA","coverUri":"album-art"})).unwrap();
+        album.volumes=vec![1,1];
+        let mut tracks=vec![Track{id:"1".into(),..Default::default()},Track{id:"2".into(),..Default::default()}];
+        crate::library::complete_album(&mut album,&mut tracks);
+        crate::library::complete_album(&mut album,&mut tracks);
+        assert_eq!(tracks.iter().map(|t|t.id.as_str()).collect::<Vec<_>>(),["1","2",crate::library::NOW]);
+        assert_eq!(album.volumes,[1,2]);
+        assert_eq!(tracks[2].cover.as_deref(),Some("album-art"));
+        assert_eq!(tracks[2].album_title,"IN MY DNA");
+        tracks[2].id="personal-import".into();
+        crate::library::complete_album(&mut album,&mut tracks);
+        assert_eq!(tracks.len(),3);
+        tracks.clear();
+        album.kind=AlbumKind::Podcast;
+        crate::library::complete_album(&mut album,&mut tracks);
+        assert!(tracks.is_empty());
+        album.kind=AlbumKind::Music;
+        album.id="38638490".into();
+        album.title="Селебы из видео".into();
+        album.volumes=vec![];
+        crate::library::complete_album(&mut album,&mut tracks);
+        assert_eq!(tracks.len(),1);
+        assert_eq!(tracks[0].id,"143970958");
+        assert_eq!(tracks[0].cover,album.cover);
+        assert_eq!(album.volumes,[1]);
+    }
+    #[test]
     fn account_storage_is_separate_and_encrypted_only() {
         assert!(data_dir().is_absolute());
         assert!(data_dir().ends_with("ASIS"));
@@ -5148,6 +5193,9 @@ mod tests {
     #[test]
     fn oauth_agent_never_follows_redirects_or_uses_foreign_origins() {
         let client = music_agent("https://api.music.yandex.net/account/status", "dummy").unwrap();
+        let next = music_agent("https://api.music.yandex.net/get-file-info", "test-token").unwrap();
+        assert!(std::ptr::eq(client, next));
+        assert!(music_agent("https://api.music.yandex.net/get-file-info", "").is_err());
         assert!(client.config().https_only());
         assert_eq!(client.config().max_redirects(), 0);
         for url in [

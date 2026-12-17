@@ -13,6 +13,10 @@ const RAW: &str = "https://raw.githubusercontent.com/texnic-customs/ASIS-Library
 #[derive(Clone)]
 pub struct Item {
     pub album: String,
+    pub artist: String,
+    pub title: String,
+    pub release: String,
+    pub cover: Option<String>,
     pub ms: u64,
     pub url: String,
     pub pin: Pin,
@@ -21,6 +25,7 @@ pub struct Item {
 struct Library {
     version: u64,
     tracks: HashMap<String, Item>,
+    order: Vec<String>,
 }
 fn parse(raw: &str) -> Option<Library> {
     if raw.len() > 2_000_000 {
@@ -43,31 +48,142 @@ fn parse(raw: &str) -> Option<Library> {
     .verify(body.as_bytes(), &bytes)
     .ok()?;
     let data: Value = serde_json::from_str(body).ok()?;
+    contents(&data)
+}
+
+fn number(s: &str, max: usize) -> bool {
+    (1..=max).contains(&s.len()) && !s.starts_with('0') && s.bytes().all(|c| c.is_ascii_digit())
+}
+fn digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+pub(crate) fn album_cover(album: &str, raw: &str) -> Option<String> {
+    let s = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("//"))
+        .unwrap_or(raw);
+    let [host, "get-music-content", dir, file, "%%"]: [&str; 5] =
+        s.split('/').collect::<Vec<_>>().try_into().ok()?
+    else {
+        return None;
+    };
+    if !matches!(
+        host,
+        "music-avatars.music.yandex.net" | "avatars.yandex.net"
+    ) || !number(album, 9)
+    {
+        return None;
+    }
+    let (key, suffix) = file.split_once(".a.")?;
+    let (id, version) = suffix.split_once('-')?;
+    (id == album
+        && !key.is_empty()
+        && key
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        && [dir, version]
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+    .then(|| s.to_owned())
+}
+pub(crate) fn picture_hash(url: &str) -> Option<&str> {
+    let hash = url
+        .strip_prefix(BASE)?
+        .strip_prefix("cover-")?
+        .strip_suffix(".jpg")?;
+    digest(hash).then_some(hash)
+}
+pub(crate) fn checksum(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+fn legacy_cover(album: &str) -> Option<String> {
+    let path = match album {
+        "26642964" => "9837803/eb558b41.a.26642964-1",
+        "41355581" => "17674835/6741de7c.a.41355581-1",
+        "28026987" => "17655650/fe410a6f.a.28026987-4",
+        _ => return None,
+    };
+    Some(format!(
+        "music-avatars.music.yandex.net/get-music-content/{path}/%%"
+    ))
+}
+fn clean(raw: &str, limit: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(limit)
+        .collect()
+}
+fn contents(data: &Value) -> Option<Library> {
     let mut lib = Library {
         version: data["version"].as_u64()?,
         ..Default::default()
     };
-    for row in data["tracks"].as_array()? {
+    let singles = match data.get("singles") {
+        None => &[][..],
+        Some(rows) => rows.as_array()?.as_slice(),
+    };
+    for (single, row) in data["tracks"]
+        .as_array()?
+        .iter()
+        .map(|r| (false, r))
+        .chain(singles.iter().map(|r| (true, r)))
+    {
         let id = row["id"].as_str()?;
         let album = row["album"].as_str()?;
         let hash = row["hash"].as_str()?;
         let ext = row["ext"].as_str()?;
         let bytes = row["bytes"].as_u64()?;
         let ms = row["ms"].as_u64()?;
-        if ![id, album]
-            .iter()
-            .all(|s| s.parse::<u64>().is_ok_and(|n| n > 0 && n.to_string() == *s))
-            || hash.len() != 64
-            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+        if !number(id, 10)
+            || !(if single {
+                album == "0"
+            } else {
+                number(album, 9)
+            })
+            || !digest(hash)
             || !matches!(ext, "mp3" | "flac")
             || !(1024..=64 * 1024 * 1024).contains(&bytes)
             || !(1000..43200000).contains(&ms)
         {
             return None;
         }
+        let picture = row["picture"]
+            .as_str()
+            .filter(|h| digest(h))
+            .map(|h| format!("{BASE}cover-{h}.jpg"));
+        let (artist, song) = row["title"]
+            .as_str()
+            .unwrap_or_default()
+            .split_once(" · ")
+            .unwrap_or_default();
         let entry = Item {
             album: album.into(),
             ms,
+            artist: clean(
+                row["artist"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(artist),
+                160,
+            ),
+            title: clean(
+                row["song"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(song),
+                160,
+            ),
+            release: clean(row["release"].as_str().unwrap_or_default(), 180),
+            cover: picture
+                .or_else(|| row["cover"].as_str().and_then(|s| album_cover(album, s)))
+                .or_else(|| legacy_cover(album)),
             url: format!("{BASE}{id}-{hash}.{ext}"),
             pin: Pin {
                 id: id.into(),
@@ -78,6 +194,7 @@ fn parse(raw: &str) -> Option<Library> {
         if lib.tracks.insert(id.into(), entry).is_some() {
             return None;
         }
+        lib.order.push(id.to_owned());
     }
     Some(lib)
 }
@@ -98,6 +215,7 @@ fn accept(raw: &str) -> bool {
         return false;
     }
     *lock = next;
+    drop(lock);
     crate::uncensor::library_changed();
     true
 }
@@ -192,21 +310,132 @@ fn metadata(id: &str, album: &str, ms: u64) -> Option<Value> {
         ),
         _ => return None,
     };
-    let mut value = serde_json::json!({"id":id,"title":title,"durationMs":ms,"year":year,"contentWarning":"explicit","artists":artists,
+    let value = serde_json::json!({"id":id,"title":title,"durationMs":ms,"year":year,"contentWarning":"explicit","artists":artists,
         "albums":[{"id":album.parse::<u64>().ok()?,"title":release}]});
-    if id == "118841478" {
-        value["coverUri"] =
-            "music-avatars.music.yandex.net/get-music-content/17655650/fe410a6f.a.28026987-4/%%"
-                .into();
-    }
     Some(value)
 }
-pub(crate) fn song(id: &str) -> Option<Value> {
-    let entry = item(id)?;
-    if crate::uncensor::canonical_audio_url(id).as_deref() != Some(&entry.url) {
-        return None;
+
+impl Item {
+    fn value(&self) -> Option<Value> {
+        let id = self.pin.id.as_str();
+        let mut v = if let Some(seed) = metadata(id, &self.album, self.ms) {
+            seed
+        } else {
+            if self.title.is_empty() || self.artist.is_empty() {
+                return None;
+            }
+            let artists = self
+                .artist
+                .split(", ")
+                .map(|name| serde_json::json!({"name":name}))
+                .collect::<Vec<_>>();
+            let mut v = serde_json::json!({"id":id,"title":self.title,"durationMs":self.ms,"artists":artists});
+            if self.album != "0" {
+                v["albums"] = serde_json::json!([{"id":self.album.parse::<u64>().ok()?,"title":self.release}]);
+            }
+            v
+        };
+        if !self.release.is_empty() && self.album != "0" {
+            v["albums"][0]["title"] = self.release.clone().into()
+        }
+        if let Some(cover) = &self.cover {
+            v["coverUri"] = cover.clone().into();
+        }
+        Some(v)
     }
-    metadata(id, &entry.album, entry.ms)
+    fn active(&self) -> bool {
+        crate::uncensor::canonical_audio_url(&self.pin.id).as_deref() == Some(&self.url)
+    }
+}
+pub(crate) fn song(id: &str) -> Option<Value> {
+    item(id).filter(Item::active)?.value()
+}
+pub(crate) fn enrich(track: &mut crate::api::Track) {
+    let Some(entry) = item(&track.id).filter(Item::active) else {
+        return;
+    };
+    if track.album.as_deref().is_some_and(|id| id != entry.album) {
+        return;
+    }
+    if entry.album != "0" {
+        track.album = Some(entry.album.clone());
+        if track.album_title.is_empty() {
+            track.album_title = entry.release.clone();
+        }
+    }
+    if let Some(art) = entry.cover {
+        if track.cover.is_none()
+            || (picture_hash(&art).is_some()
+                && !track
+                    .cover
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with(crate::uncensor::LOCAL)))
+        {
+            track.cover = Some(art);
+        }
+    }
+}
+fn ids_where(mut keep: impl FnMut(&Item) -> bool) -> Vec<String> {
+    let lib = LIB.read().unwrap();
+    lib.order
+        .iter()
+        .filter(|id| keep(&lib.tracks[*id]))
+        .cloned()
+        .collect()
+}
+fn same(a: &crate::api::Track, b: &crate::api::Track) -> bool {
+    a.id == b.id
+        || (key(&a.title) == key(&b.title)
+            && key(&a.artists) == key(&b.artists)
+            && !key(&a.title).is_empty())
+}
+pub(crate) fn complete_album(album: &mut crate::api::Album, tracks: &mut Vec<crate::api::Track>) {
+    if album.kind != crate::api::AlbumKind::Music || !number(&album.id, 9) {
+        return;
+    }
+    let before = tracks.len();
+    for id in ids_where(|i| i.album == album.id) {
+        if song(&id).is_none() {
+            continue;
+        }
+        let Some(mut hit) = crate::api::catalog_track(&id) else {
+            continue;
+        };
+        if hit.album.as_deref() != Some(&album.id) {
+            continue;
+        }
+        if album.cover.is_none() {
+            album.cover = hit.cover.clone();
+        }
+        if let Some(existing) = tracks.iter_mut().find(|t| t.id == id) {
+            if existing.album.as_deref() == Some(&album.id) || existing.album.is_none() {
+                existing.album = Some(album.id.clone());
+                existing.album_title = album.title.clone();
+                existing.cover = existing
+                    .cover
+                    .take()
+                    .or_else(|| album.cover.clone())
+                    .or(hit.cover);
+            }
+            continue;
+        }
+        if tracks.iter().any(|t| same(t, &hit)) {
+            continue;
+        }
+        hit.album_title = album.title.clone();
+        if hit.cover.as_deref().and_then(picture_hash).is_none() {
+            hit.cover = album.cover.clone().or(hit.cover);
+        }
+        tracks.push(hit);
+    }
+    let added = tracks.len() - before;
+    if added > 0 {
+        if let Some(last) = album.volumes.last_mut() {
+            *last += added
+        } else {
+            album.volumes.push(tracks.len())
+        }
+    }
 }
 fn key(text: &str) -> String {
     text.to_lowercase()
@@ -221,26 +450,48 @@ fn match_ids(query: &str) -> impl Iterator<Item = &'static str> {
      ("118841478","nacircus нациркус насиркус friendlythug52nggnacircus скриптонитnacircus")]
         .into_iter().filter_map(move |(id,aliases)| (q==id||aliases.split_whitespace().any(|alias|alias==q)).then_some(id))
 }
+
+fn search_ids(query: &str) -> Vec<String> {
+    let q = key(query);
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let mut ids = match_ids(query).map(str::to_string).collect::<Vec<_>>();
+    for id in ids_where(|i| {
+        let title = key(&i.title);
+        let artist = key(&i.artist);
+        q == i.pin.id
+            || q == title
+            || q == artist
+            || q == format!("{artist}{title}")
+            || q == format!("{title}{artist}")
+    }) {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
 pub(crate) fn matches(query: &str) -> bool {
-    match_ids(query).any(|id| song(id).is_some())
+    search_ids(query).iter().any(|id| song(id).is_some())
 }
 pub(crate) fn merge(query: &str, tracks: &mut Vec<crate::api::Track>) {
-    for id in match_ids(query) {
-        let Some(hit) = crate::api::catalog_track(id).filter(|_| song(id).is_some()) else {
-            continue;
-        };
-        if tracks.iter().any(|t| {
-            t.id != hit.id
-                && key(&t.title) == key(&hit.title)
-                && key(&t.artists) == key(&hit.artists)
-        }) {
+    for id in search_ids(query).into_iter().rev() {
+        if song(&id).is_none() {
             continue;
         }
-        let chosen = tracks
+        let Some(hit) = crate::api::catalog_track(&id) else {
+            continue;
+        };
+        if tracks.iter().any(|t| t.id != hit.id && same(t, &hit)) {
+            continue;
+        }
+        let mut chosen = tracks
             .iter()
             .position(|t| t.id == id)
             .map(|i| tracks.remove(i))
             .unwrap_or(hit);
+        enrich(&mut chosen);
         tracks.insert(0, chosen);
     }
 }
@@ -263,5 +514,72 @@ mod search_tests {
         }
         assert_eq!(match_ids("nobody").count(), 0);
         assert!(!crate::sharing::public_track_id(NOW));
+    }
+}
+
+#[cfg(test)]
+mod art_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn album_paths_require_the_exact_edition() {
+        let path = legacy_cover("26642964").unwrap();
+        assert_eq!(
+            album_cover("26642964", &format!("https://{path}")),
+            Some(path.clone())
+        );
+        for bad in [
+            format!("{path}?x"),
+            path.replace("net/", "net.attacker/"),
+            path.replace("9837803", ".."),
+            path.replace("26642964", "13"),
+            path.replace("%%", "200x200"),
+            format!("http://{path}"),
+        ] {
+            assert!(album_cover("26642964", &bad).is_none());
+        }
+        let url = format!("{BASE}cover-{}.jpg", "a".repeat(64));
+        assert!(picture_hash(&url).is_some());
+        assert!(picture_hash(&url.replace("github.com", "example.org")).is_none());
+    }
+    #[test]
+    fn metadata_and_singles_are_separate_and_unique() {
+        let picture = "b".repeat(64);
+        let mut row = json!({"id":"88","album":"0","hash":"a".repeat(64),"bytes":2048,"ms":120000,"ext":"mp3","song":"Запись","artist":"Группа","picture":picture,"cover":"file:///bad"});
+        let mut body = json!({"version":5,"tracks":[],"singles":[row]});
+        let v = contents(&body).unwrap().tracks["88"].value().unwrap();
+        assert_eq!(v["title"], "Запись");
+        assert!(v.get("albums").is_none());
+        assert_eq!(
+            picture_hash(v["coverUri"].as_str().unwrap()),
+            Some(picture.as_str())
+        );
+        row["album"] = "70".into();
+        row["release"] = "Выпуск".into();
+        row["picture"] = "../bad".into();
+        body["tracks"] = json!([row]);
+        assert!(contents(&body).is_none());
+        body["singles"] = json!([]);
+        let album = contents(&body).unwrap().tracks["88"].value().unwrap();
+        assert_eq!(album["albums"][0]["id"], 70);
+        assert_eq!(album["albums"][0]["title"], "Выпуск");
+        assert!(album.get("coverUri").is_none());
+        body["tracks"][0]["album"] = "0".into();
+        assert!(contents(&body).is_none());
+    }
+    #[test]
+    fn legacy_tracks_have_titles_and_covers() {
+        let parsed = parse(include_str!("../assets/asis-library.json")).unwrap();
+        for (id, entry) in &parsed.tracks {
+            assert!(!entry.value().unwrap()["title"].as_str().unwrap().is_empty());
+            if id != "143970958" {
+                assert!(album_cover(&entry.album, entry.cover.as_deref().unwrap()).is_some())
+            }
+        }
+        assert!(!parse(include_str!("../assets/asis-library.json"))
+            .unwrap()
+            .tracks["143970958"]
+            .artist
+            .is_empty());
     }
 }

@@ -73,6 +73,30 @@ struct Progress {
     /// Загрузка закончилась: успешно, с ошибкой или её отменили.
     finished: AtomicBool,
     cancelled: AtomicBool,
+    gate: Mutex<()>,
+    change: std::sync::Condvar,
+}
+
+impl Progress {
+    fn wait_for_bytes(&self, pos: u64) {
+        let guard = self.gate.lock().unwrap();
+        drop(self.change.wait_while(guard, |_| {
+            self.written.load(Ordering::Acquire) <= pos &&
+                !self.finished.load(Ordering::Acquire) && !self.cancelled.load(Ordering::Acquire)
+        }).unwrap());
+    }
+
+    fn wake(&self) {
+        // Pair the state update with wait_while so even the first network packet
+        // arriving between an empty read and a wait cannot be lost.
+        let _guard = self.gate.lock().unwrap();
+        self.change.notify_all();
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.wake();
+    }
 }
 
 /// Читает временный файл, ожидая байты, которые ещё не докачались.
@@ -104,7 +128,7 @@ impl Read for Reader {
             if self.pos >= self.len || self.progress.finished.load(Ordering::Acquire) {
                 return Ok(0);
             }
-            std::thread::sleep(WAIT);
+            self.progress.wait_for_bytes(self.pos);
         }
     }
 }
@@ -132,7 +156,11 @@ pub fn hint(codec: &str) -> &'static str {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(20))).timeout_per_read(Some(READ_TIMEOUT)).build().into()
+    // A separate pool for the CDN. No API credentials or audio responses are cached.
+    static CDN: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(||
+        ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(20)))
+            .timeout_per_read(Some(READ_TIMEOUT)).build().into());
+    CDN.clone()
 }
 
 /// Тело файла с байта `from` и полная длина файла. Продолжение просится заголовком `Range`.
@@ -166,7 +194,8 @@ fn request(agent: &ureq::Agent, url: &str, from: u64) -> Result<(Box<dyn Read + 
 /// Перекачивает тело в файл, расшифровывая на ходу. Связь может оборваться посреди файла:
 /// тогда загрузка продолжается с того же байта, пока не дойдёт до конца или её не отменят.
 /// `written` растёт по мере записи. Вернёт ошибку, только если продолжить нельзя совсем.
-fn pump(agent: &ureq::Agent, url: &str, mut body: Box<dyn Read>, len: u64, cipher: &mut Cipher, out: &mut File, written: &AtomicU64, cancelled: &AtomicBool) -> Result<(), String> {
+fn pump(agent: &ureq::Agent, url: &str, mut body: Box<dyn Read>, len: u64, cipher: &mut Cipher, out: &mut File, progress: &Progress) -> Result<(), String> {
+    let (written, cancelled) = (&progress.written, &progress.cancelled);
     let mut buf = vec![0u8; 64 * 1024];
     let mut retry = RETRY;
     loop {
@@ -181,6 +210,7 @@ fn pump(agent: &ureq::Agent, url: &str, mut body: Box<dyn Read>, len: u64, ciphe
                 cipher.apply(&mut buf[..n]);
                 out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
                 written.fetch_add(n as u64, Ordering::Release);
+                progress.wake();
                 retry = RETRY;
                 continue;
             }
@@ -220,8 +250,9 @@ fn download(info: &FileInfo, path: &Path, progress: Arc<Progress>) -> Result<u64
     let mut out = File::create(path).map_err(|e| e.to_string())?;
     let url = info.url.clone();
     std::thread::spawn(move || {
-        let _ = pump(&agent, &url, Box::new(body) as Box<dyn Read>, len, &mut cipher, &mut out, &progress.written, &progress.cancelled);
+        let _ = pump(&agent, &url, Box::new(body) as Box<dyn Read>, len, &mut cipher, &mut out, &progress);
         progress.finished.store(true, Ordering::Release);
+        progress.wake();
     });
     Ok(len)
 }
@@ -235,9 +266,9 @@ pub fn save_file(info: &FileInfo, path: &Path) -> Result<u64, String> {
     let agent = agent();
     let (body, len) = request(&agent, &info.url, 0)?;
     let mut out = File::create(path).map_err(|e| e.to_string())?;
-    let written = AtomicU64::new(0);
-    pump(&agent, &info.url, Box::new(body) as Box<dyn Read>, len, &mut cipher, &mut out, &written, &AtomicBool::new(false))?;
-    Ok(written.into_inner())
+    let progress = Progress::default();
+    pump(&agent, &info.url, Box::new(body) as Box<dyn Read>, len, &mut cipher, &mut out, &progress)?;
+    Ok(progress.written.into_inner())
 }
 
 /// Следующий трек, который уже начал качаться.
@@ -253,7 +284,7 @@ struct Prepared {
 
 impl Prepared {
     fn discard(self) {
-        self.progress.cancelled.store(true, Ordering::Release);
+        self.progress.cancel();
         let _ = std::fs::remove_file(self.path);
     }
 }
@@ -365,7 +396,7 @@ pub struct Player {
     speed: Speed,
     reverb: crate::reverb::Amount,
     eight_d: crate::spatial::Shared,
-    pan: crate::sq::Control,
+    pub(crate) pan: crate::sq::Control,
     strict: Arc<AtomicBool>,
     reference: Arc<rodio::Player>,
     checked: Arc<Mutex<Option<(u64,String)>>>,
@@ -705,7 +736,7 @@ fn open_device(lost:Sender<()>,live:Arc<AtomicBool>)->Result<(MixerDeviceSink,En
 
 fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Receiver<()>, signal:Sender<()>,
                 decks:Weak<[rodio::Player;2]>, reconnecting:Arc<AtomicBool>,mut live:Arc<AtomicBool>,
-                mut endpoint:Option<Endpoint>, play_request:Arc<AtomicBool>){
+                mut endpoint:Option<Endpoint>, play_request:Arc<AtomicBool>,pan:crate::sq::Control){
     std::thread::spawn(move||{
         let mut last=0;
         let mut misses=0;
@@ -735,6 +766,7 @@ fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Re
                 live=Arc::new(AtomicBool::new(true));
                 if let Ok((device,id))=open_device(signal.clone(),live.clone()){
                     let Some(slot)=slot.upgrade() else{return};
+                    pan.output(&id.0);
                     device.mixer().add(LiveRelay{relay:relay.clone(),live:live.clone()});
                     *slot.lock().unwrap()=Some(SendDevice(device));
                     let same=endpoint.as_ref().is_some_and(|old|old.0==id.0);
@@ -1023,9 +1055,10 @@ impl Player {
             device.mixer().add(LiveRelay{relay:relay.clone(),live:live.clone()});SendDevice(device)
         })));
         let player = Self::connected(&mixer, &relay, slot.clone(), signal.clone());
+        if let Some(id)=&endpoint{player.pan.output(&id.0);}
         if endpoint.is_none(){player.reconnecting.store(true,Ordering::Release);let _=signal.send(());}
         watch_device(Arc::downgrade(&slot),relay,lost,signal.clone(),Arc::downgrade(&player.outputs),
-            player.reconnecting.clone(),live,endpoint,player.play_request.clone());
+            player.reconnecting.clone(),live,endpoint,player.play_request.clone(),player.pan.clone());
         Ok(player)
     }
 
@@ -1094,7 +1127,7 @@ impl Player {
         discard_queue(&self.outputs[1 - self.active.load(Ordering::Acquire)]);
         if let Some((progress, file)) = self.fading.lock().unwrap().take() {
             if let Some(progress) = progress {
-                progress.cancelled.store(true, Ordering::Release);
+                progress.cancel();
             }
             if let Some(file) = file {
                 let _ = std::fs::remove_file(file);
@@ -1103,7 +1136,7 @@ impl Player {
     }
 
     /// Останавливает текущий трек и отменяет его загрузку. Вернёт номер нового запуска.
-    pub fn set_pan(&self, position: u8) { self.pan.store(position, Ordering::Release); }
+
     pub fn set_strict(&self, strict: bool) { self.strict.store(strict, Ordering::Release); }
     pub fn checked_label(&self,generation:u64)->Option<String>{
         self.checked.lock().unwrap().as_ref().filter(|(g,_)| *g==generation).map(|(_,s)|s.clone())
@@ -1178,7 +1211,7 @@ impl Player {
         };
         self.end_reference();
         self.reference_volume(volume);
-        self.reference.append(decoded);
+        self.reference.append(crate::sq::Pan::new(decoded, self.pan.clone()));
         self.reference.play();
         Ok(())
     }
@@ -1188,7 +1221,7 @@ impl Player {
         // waiting for an old seek to relinquish the audio output.
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         if let Some(old) = self.current.lock().unwrap().take() {
-            old.cancelled.store(true, Ordering::Release);
+            old.cancel();
         }
         let _access = self.deck_access.lock().unwrap();
         self.end_reference();
@@ -1262,7 +1295,7 @@ impl Player {
     pub fn invalidate_preload(&self) -> u64 {
         let mut state=self.preparing.lock().unwrap();
         state.0=state.0.wrapping_add(1);
-        if let Some((_,progress))=state.1.take() {progress.cancelled.store(true,Ordering::Release);}
+        if let Some((_,progress))=state.1.take() {progress.cancel();}
         if let Some(old)=self.prepared.lock().unwrap().take() {old.discard();}
         state.0
     }
@@ -1357,7 +1390,7 @@ impl Player {
         let probe = crate::hires::probe(open()?, false, false)?;
         let verified = probe.verified;
         if verified.is_none() && (self.strict.load(Ordering::Acquire) || crate::hires::flac(codec)) {
-            progress.cancelled.store(true, Ordering::Release);
+            progress.cancel();
             return Err(crate::hires::NO_FLAC.into());
         }
         let codec = verified.as_ref().map_or(codec, |v|v.codec);
@@ -1426,7 +1459,7 @@ impl Player {
             Some(id) => Box::new(ProfileTap::new(decoder, id.to_string())),
             None => decoder,
         };
-        let ready = read_ahead::ReadAhead::new(tapped, self.output_rate)?;
+        let ready = read_ahead::ReadAhead::new(tapped, self.output_rate, incoming.is_some())?;
         self.enqueue(generation, track, origin.original, ready, offset, seek_failed)
     }
 
@@ -1913,7 +1946,7 @@ mod tests {
         let attach = |fade: Option<(f32,f32)>| {
             let samples = vec![0.2; 180 * 16_000 * 2];
             let pcm = rodio::buffer::SamplesBuffer::new(channels, rate, samples);
-            let ready = read_ahead::ReadAhead::new(Box::new(pcm),rate).unwrap();
+            let ready = read_ahead::ReadAhead::new(Box::new(pcm),rate,true).unwrap();
             let out = FadeOut::default();
             *player.fade_out.lock().unwrap() = Some(out.clone());
             let clock = Clock::default();
@@ -1943,6 +1976,12 @@ mod tests {
         assert!(player.fading());
         assert!(player.position().as_secs_f32()<2.);
         player.seek(generation,Duration::from_secs(160)).unwrap();
+        // discard_queue pauses immediately. Rodio consumes skip_one on the next callback.
+        assert!(player.outputs[1-player.active.load(Ordering::Acquire)].is_paused());
+        let deadline=std::time::Instant::now()+Duration::from_millis(250);
+        while player.fading() && std::time::Instant::now()<deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert!(!player.fading());
         let pos = player.position().as_secs_f32();
         assert!((160.0..161.0).contains(&pos));
@@ -1998,6 +2037,29 @@ mod tests {
     }
 
     #[test]
+    fn growing_audio_wakes_on_new_bytes_eof_and_cancel() {
+        for event in 0..3 {
+            let progress = Arc::new(Progress::default());
+            let (tx, rx) = mpsc::channel();
+            let reader = progress.clone();
+            let worker = std::thread::spawn(move || {
+                reader.wait_for_bytes(0);
+                tx.send(()).unwrap();
+            });
+            assert!(matches!(rx.recv_timeout(Duration::from_millis(10)), Err(RecvTimeoutError::Timeout)));
+            match event {
+                0 => { progress.written.store(512, Ordering::Release); progress.wake(); },
+                1 => { progress.finished.store(true, Ordering::Release); progress.wake(); },
+                _ => progress.cancel(),
+            }
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            worker.join().unwrap();
+            // The producer may also finish before a second reader goes to sleep.
+            progress.wait_for_bytes(0);
+        }
+    }
+
+    #[test]
     fn reader_waits_and_stops_on_cancel() {
         let path = std::env::temp_dir().join(format!("asis-windows-test-{}", std::process::id()));
         std::fs::write(&path, b"abcdef").unwrap();
@@ -2007,7 +2069,7 @@ mod tests {
         let mut buf = [0u8; 6];
         assert_eq!(reader.read(&mut buf).unwrap(), 3);
         assert_eq!(&buf[..3], b"abc");
-        progress.cancelled.store(true, Ordering::Release);
+        progress.cancel();
         assert_eq!(reader.read(&mut buf).unwrap(), 0);
         drop(reader);
         std::fs::remove_file(path).unwrap();

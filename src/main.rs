@@ -56,6 +56,7 @@ mod dj;
 mod monitor;
 mod seek;
 mod queue_order;
+mod wave_return;
 mod track_menu;
 mod session;
 mod sharing;
@@ -1765,6 +1766,7 @@ struct App {
     discography_key: Option<String>,
     /// Какую волну ждём: опоздавший ответ о прежней не должен её заменить.
     wave_wanted: u64,
+    wave_return: Option<wave_return::Standby>,
     album_request: Option<album_wave::AlbumEnd>,
     last_frame: Option<Instant>,
     error: Option<String>,
@@ -2662,6 +2664,7 @@ impl App {
             discography_by_year: false,
             discography_key: None,
             wave_wanted: 0,
+            wave_return: None,
             album_request: None,
             last_frame: None,
             error,
@@ -2969,7 +2972,7 @@ impl App {
     fn apply_speed(&self) {
         if let Some(p) = &self.player {
             p.set_speed(self.current_track().map_or(1.0, |track| self.speed_for(track)));
-            p.set_pan(self.studio.pan());
+            p.pan.bind(self.uid.as_deref().filter(|_|self.studio.scene_enabled()));
 
             p.set_pitch(!self.studio.pure && self.speed_control && self.pitch);
             if self.studio.pure {
@@ -3149,6 +3152,7 @@ impl App {
         }
         if api::network_error(&error) {
             self.offline = true;
+            self.wave_return = None;
             self.error = None;
             return Task::none();
         }
@@ -3232,6 +3236,7 @@ impl App {
         self.pending = None;
         self.sound = None;
         self.uid = None;
+        self.wave_return = None;
         self.songs = Default::default();
         self.bridge.reset();
         smart_wave::bind(None);
@@ -4482,6 +4487,7 @@ impl App {
         let (Some(player), Some(token), Some(track)) = (self.player.clone(), self.token(), self.queue.get(index).cloned()) else {
             return Task::none();
         };
+        if let Some(state) = &mut self.wave_return { state.exclude(&track.id); }
         if let Some(session) = self.wave_pending.take() {
             self.wave = Some(session);
             self.feedback("radioStarted", None, None);
@@ -4572,8 +4578,9 @@ impl App {
             background(move || plan.play(&player,generation,&track,&token,local_owner.as_deref())),
             move |result| Message::Started(generation,result),
         );
-        // Карточка «Слов в волне» нужна уже этому треку, а не только следующим.
-        Task::batch([start, self.wave_refill(), self.words_load(index)])
+        // Reserve the first network round trip for audio. Secondary requests
+        // are dispatched by Started after checking the playback generation.
+        start
     }
 
     fn cross_plan_between(&self, current: &Track, next: &Track) -> Option<crossfade::FadeWindow> {
@@ -5016,6 +5023,7 @@ impl App {
         if !any {
             return self.notify(UNAVAILABLE.to_string());
         }
+        self.leave_personal_wave();
         self.queue = tracks;
         self.failures = 0;
         self.wave = None;
@@ -6618,8 +6626,10 @@ impl App {
             Message::Account(Err(e)) if api::network_error(&e) && self.profile.is_none() => {
                 let Some(account) = offline::load_account() else { return self.fail_retry(e, Message::AccountRetry) };
                 self.offline = true;
+                self.wave_return = None;
                 let opened = self.update(Message::Account(Ok(account)));
                 self.offline = true;
+                self.wave_return = None;
                 self.retry = None;
                 let downloads = if self.downloads.is_empty() { Task::none() } else { self.update(Message::Open(Section::Downloads)) };
                 return Task::batch([opened, downloads]);
@@ -7505,8 +7515,12 @@ impl App {
                 }
             }
             Message::WaveReset => {
+                let previous = self.wave_tuning;
                 settings::reset_quick_wave(&mut self.wave_tuning);
                 self.save_settings();
+                if previous == self.wave_tuning {
+                    if let Some(resume) = self.resume_personal_wave() { return resume; }
+                }
                 return self.update(Message::WaveStart);
             }
             Message::WaveSettings => {
@@ -8138,11 +8152,14 @@ impl App {
                             taste::mark_played(&self.wave_base, self.queue.iter().filter(|t| t.ugc));
                         }
                         self.wave_queue = true;
+                        self.begin_wave_return();
                         self.queue_order = Default::default();
                         self.wave_fetching = false;
                         self.current = Some(0).filter(|_| !self.queue.is_empty());
                         self.prune_covers();
-                        let covers = self.fetch_wave_covers(&self.queue);
+                        // Autoplay gets the visible cover from visible_covers(). Don't
+                        // launch a whole batch of downloads before resolving the audio.
+                        let covers = if autoplay { Task::none() } else { self.fetch_wave_covers(&self.queue) };
                         if matches!(self.preview, Some(Preview::WaveSeek)) {
                             self.seeking = Some(5.0);
                         }
@@ -8164,11 +8181,10 @@ impl App {
                         if matches!(self.preview, Some(Preview::Wave | Preview::WaveSeek | Preview::WaveSeeded | Preview::Lyrics | Preview::LyricsOf(..))) {
                             self.preview = None;
                         }
-                        let words = Task::batch([self.words_load(0), self.wheel_load()]);
                         if autoplay {
-                            return Task::batch([covers, words, self.play(0)]);
+                            return self.play(0);
                         }
-                        return Task::batch([covers, words]);
+                        return Task::batch([covers, self.words_load(0), self.wheel_load()]);
                     }
                     Err(e) => return self.fail_retry(e, Message::WaveStartSeeds(seeds, title)),
                 }
@@ -8188,6 +8204,9 @@ impl App {
                             dj::rank(&mut fresh, extra.as_ref().or_else(|| self.queue.last()));
                         }
                         taste::mark_played(&self.wave_base, extra.iter().chain(fresh.iter().filter(|t| personal && t.ugc)));
+                        if personal {
+                            if let Some(state) = &mut self.wave_return { state.extend(&fresh); }
+                        }
                         if let Some(track) = extra {
                             fresh.insert(0, track);
                         }
@@ -8891,6 +8910,7 @@ impl App {
             Message::QueueRemove(index) => {
                 self.menu = None;
                 if index < self.queue.len() && self.current != Some(index) {
+                    if let Some(state) = &mut self.wave_return { state.exclude(&self.queue[index].id); }
                     self.queue_order.remove(self.current, index);
                     self.queue.remove(index);
                     if self.current.is_some_and(|i| index < i) {
@@ -8943,6 +8963,7 @@ impl App {
                 let next = matches!(&message, Message::PlayNext(_));
                 let (Message::PlayNext(track) | Message::PlayLast(track)) = message else { unreachable!() };
                 self.menu = None;
+                if let Some(state) = &mut self.wave_return { state.exclude(&track.id); }
                 let number = self.queue_order.insert(&mut self.queue, self.current, track, next);
                 if self.current.is_none() { return self.play(0); }
                 self.save_session();
@@ -10015,10 +10036,17 @@ impl App {
                         }
                         self.failures = 0;
                         self.save_session();
-                        if let Some(place) = self.resume_seek.take() {
+                        let resume = if let Some(place) = self.resume_seek.take() {
                             self.seeking = Some(place.as_secs_f32());
-                            return self.update(Message::SeekDone);
-                        }
+                            self.update(Message::SeekDone)
+                        } else { Task::none() };
+                        let index = self.current.unwrap_or(0);
+                        let wave = if self.wave_queue {
+                            let end = (index + QUEUE_COVERS_AROUND + 1).min(self.queue.len());
+                            let covers = self.fetch_wave_covers(&self.queue[index.min(end)..end]);
+                            Task::batch([covers, self.wave_refill(), self.wheel_load()])
+                        } else { Task::none() };
+                        return Task::batch([resume, wave, self.words_load(index)]);
                     }
                     Err(source_plan::Failure::Conflict(problem)) => {
                         self.unhold=false;
