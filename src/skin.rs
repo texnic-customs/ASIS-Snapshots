@@ -169,17 +169,19 @@ pub fn spec(skin: Skin) -> Spec {
         },
         Skin::Lantern => Spec {
             about: "Отражения тёплых огней после дождя",
+            focus:(0.64,0.20),
             glass_glow: [1., 0.65, 0.42],
             ..spec(Skin::Eclipse)
         },
         Skin::Orbit => Spec {
             about: "Тихая ночь в лунном свете",
+            focus:(0.50,0.40),
             glass_glow: [1., 0.81, 0.47],
             ..spec(Skin::Eclipse)
         },
         Skin::Eclipse => Spec {
             about: "Чёрное небо, малиновая корона и мерцающие звёзды",
-            focus: (0.73, 0.42), saturation: 1.0, contrast: 1.02,
+            focus: (0.55, 0.16), saturation: 1.0, contrast: 1.02,
             vignette_center: (0.72, 0.46), vignette_edge: 0.18,
             dim_color: Color::from_rgb8(9, 2, 8), panel_color: Color::from_rgb8(12, 6, 13),
             panel_preview_alpha: 0.30, glass_glow: [1.0, 0.19, 0.48],
@@ -266,6 +268,36 @@ fn download(part: &std::path::Path) -> Result<(), String> {
 }
 
 /// Картинка темы для запасного фона.
+// Landscape canvas shared by the GPU, fallback and thumbnail. The portrait
+// artwork sits on a soft extension of its own edges, without stretching subjects.
+fn landscape(skin: Skin) -> Option<&'static ::image::RgbaImage> {
+    use ::image::imageops::{resize,blur,FilterType};
+    type Cache=OnceLock<::image::RgbaImage>;
+    static CAT:Cache=Cache::new();
+    static RAIN:Cache=Cache::new();
+    static MOON:Cache=Cache::new();
+    let (cache,src,start,height,center)=match skin {
+        Skin::Orbit => (&CAT,ORBIT_BYTES,0,770,0.52),
+        Skin::Eclipse => (&MOON,ECLIPSE_BYTES,0,790,0.56),
+        Skin::Lantern => (&RAIN,LANTERN_BYTES,0,875,0.64),
+        _=>return None,
+    };
+    Some(cache.get_or_init(||{
+        let img=::image::load_from_memory(src).unwrap();
+        let crop=img.crop_imm(0,start,img.width(),height).to_rgba8();
+        let small=blur(&resize(&crop,128,72,FilterType::Triangle),6.0);
+        let width=height*16/9;
+        let mut canvas=resize(&small,width,height,FilterType::Triangle);
+        let left=((width-crop.width()) as f32*center) as u32;
+        for (x,y,p) in crop.enumerate_pixels(){
+            let alpha=(x.min(crop.width()-1-x) as f32/110.).min(1.);
+            let base=canvas.get_pixel_mut(left+x,y);
+            for k in 0..3{base[k]=(base[k] as f32*(1.-alpha)+p[k] as f32*alpha).round() as u8;}
+        }
+        canvas
+    }))
+}
+
 pub fn poster(skin: Skin) -> Option<image::Handle> {
     static AQUARIUM: OnceLock<image::Handle> = OnceLock::new();
     static FREEZE: OnceLock<image::Handle> = OnceLock::new();
@@ -278,6 +310,10 @@ pub fn poster(skin: Skin) -> Option<image::Handle> {
     static LANTERN: OnceLock<image::Handle> = OnceLock::new();
     static ORBIT: OnceLock<image::Handle> = OnceLock::new();
     static WINTER: OnceLock<image::Handle> = OnceLock::new();
+    if let Some(pic)=landscape(skin){
+        let cache=match skin{Skin::Orbit=>&ORBIT,Skin::Lantern=>&LANTERN,_=>&ECLIPSE};
+        return Some(cache.get_or_init(|| image::Handle::from_rgba(pic.width(),pic.height(),pic.as_raw().clone())).clone());
+    }
     match skin {
         Skin::Standard => None,
         Skin::Aquarium => Some(AQUARIUM.get_or_init(|| image::Handle::from_bytes(AQUARIUM_BYTES)).clone()),
@@ -314,6 +350,10 @@ pub fn preview(skin: Skin) -> Option<image::Handle> {
     static LANTERN: OnceLock<image::Handle> = OnceLock::new();
     static ORBIT: OnceLock<image::Handle> = OnceLock::new();
     static WINTER: OnceLock<image::Handle> = OnceLock::new();
+    if let Some(pic)=landscape(skin){
+        let cache=match skin{Skin::Orbit=>&ORBIT,Skin::Lantern=>&LANTERN,_=>&ECLIPSE};
+        return Some(cache.get_or_init(|| {let scaled=::image::imageops::resize(pic,360,203,::image::imageops::FilterType::Triangle);image::Handle::from_rgba(360,203,scaled.into_raw())}).clone());
+    }
     match skin {
         Skin::Standard => None,
         Skin::Aquarium => Some(AQUARIUM.get_or_init(|| decode_preview(AQUARIUM_BYTES)).clone()),
@@ -363,6 +403,10 @@ pub fn backdrop_frame(skin: Skin) -> Option<Arc<StaticFrame>> {
     static LANTERN: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static ORBIT: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static WINTER: OnceLock<Arc<StaticFrame>> = OnceLock::new();
+    if let Some(pic)=landscape(skin){
+        let cache=match skin{Skin::Orbit=>&ORBIT,Skin::Lantern=>&LANTERN,_=>&ECLIPSE};
+        return Some(cache.get_or_init(|| {let mut pixels=pic.as_raw().clone();for p in pixels.chunks_exact_mut(4){p[3]=0;}Arc::new(StaticFrame{width:pic.width(),height:pic.height(),pixels})}).clone());
+    }
     match skin {
         Skin::Standard => None,
         Skin::Aquarium => Some(AQUARIUM.get_or_init(|| decode_frame(AQUARIUM_BYTES, None)).clone()),

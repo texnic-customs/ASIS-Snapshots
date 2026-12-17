@@ -123,9 +123,14 @@ fn parse_ticket(body:&[u8]) -> Option<Ticket> {
         .then_some(Ticket(text))
 }
 impl Ticket {
-    pub fn open(self,uid:&str,expected:&str) -> bool {
+    pub fn open(self,uid:&str,expected:&str,track:Option<&crate::api::Track>) -> bool {
         if read_admin(uid,expected).is_none() {return false;}
-        let url=Zeroizing::new(format!("{ORIGIN}/community/#start={}",self.0.as_str()));
+        let mut url=Zeroizing::new(format!("{ORIGIN}/community/#start={}",self.0.as_str()));
+        if let Some(t)=track.filter(|t|t.id.parse::<u64>().is_ok()){
+            let title=format!("{} · {}",t.artists,t.title).bytes().map(|b|format!("%{b:02X}")).collect::<String>();
+            let album=t.album.as_deref().filter(|a|a.parse::<u64>().is_ok()).unwrap_or_default();
+            url.push_str(&format!("&id={}&album={album}&duration={}&title={title}",t.id,t.duration.as_millis()));
+        }
         crate::open_in_browser(&url).is_ok()
     }
 }

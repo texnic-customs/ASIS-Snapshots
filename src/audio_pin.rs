@@ -7,10 +7,10 @@ use std::path::Path;
 use std::sync::{OnceLock,atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Pin {
-    pub id: &'static str,
-    pub hash: &'static str,
+    pub id: String,
+    pub hash: String,
     pub bytes: u64,
 }
 
@@ -24,14 +24,14 @@ fn index() -> &'static HashMap<&'static str, Pin> {
             && matches!(hash.len(), 40|64) && hash.bytes().all(|b|b.is_ascii_hexdigit()) && (1024..=125_829_120).contains(&bytes)
             && (url.starts_with("https://raw.githubusercontent.com/") ||
                 url.starts_with("https://github.com/tune-music/tune-catalog-data/releases/download/audio-1/"));
-        valid.then_some((url,Pin{id, hash, bytes}))
+        valid.then_some((url,Pin{id:id.into(),hash:hash.into(),bytes}))
     }).collect())
 }
-pub fn lookup(url:&str) -> Option<Pin> { index().get(url).copied() }
+pub fn lookup(url:&str) -> Option<Pin> { index().get(url).cloned().or_else(||crate::library::pin(url)) }
 
 const INVALID:&str="Не совпала контрольная сумма полной записи. Воспроизведение остановлено.";
 impl Pin {
-    fn verify(self, mut reader: impl Read, mut writer: impl Write, stop: &AtomicBool) -> Result<u64,String> {
+    fn verify(&self, mut reader: impl Read, mut writer: impl Write, stop: &AtomicBool) -> Result<u64,String> {
         let mut digest = if self.hash.len() == 40 {
             let mut context = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
             context.update(format!("blob {}\0",self.bytes).as_bytes());
@@ -100,7 +100,7 @@ mod tests {
     #[test] fn github_and_plain_hashes_reject_truncation_or_substitution() {
         let stop=AtomicBool::new(false);
         for hash in ["f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f","ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"] {
-            let pin=Pin{id:"1",hash,bytes:3};
+            let pin=Pin{id:"1".into(),hash:hash.into(),bytes:3};
             assert_eq!(pin.verify(&b"abc"[..],std::io::sink(),&stop),Ok(3));
             for bad in ["abd","ab","abcd"] {
                 assert!(pin.verify(bad.as_bytes(),std::io::sink(),&stop).is_err());

@@ -266,6 +266,10 @@ fn spoof(kind: Kind, id: &str) -> Option<Map<String, Value>> {
 }
 
 /// Файл трека и его формат: свой из окна подмены, иначе версия без цензуры / из каталога Tune.
+pub(crate) fn library_changed(){ VERSION.fetch_add(1,Ordering::Relaxed); }
+fn library_track(id:&str)->Option<crate::library::Item>{
+    if ENABLED.load(Ordering::Relaxed) {crate::library::item(id)} else {None}
+}
 pub fn file(id: &str) -> Option<(String, String)> {
     let mine = own(Kind::Track, id);
     if let Some(path) = mine.get("audio").and_then(|audio| audio["file"].as_str()) {
@@ -281,6 +285,7 @@ pub fn file(id: &str) -> Option<(String, String)> {
 
 /// Ссылка на аудиофайл трека из списка.
 fn auto_file(id: &str) -> Option<String> {
+    if let Some(item)=library_track(id){return Some(item.url)}
     let list = auto(Kind::Track, id)?;
     let url = list.files.get(id)?;
     let full = if url.starts_with("http://") || url.starts_with("https://") {
@@ -300,6 +305,7 @@ pub fn canonical_audio_url(id: &str) -> Option<String> {
     if let Some(path) = mine.get("audio").and_then(|audio| audio["file"].as_str()) {
         return Some(format!("{LOCAL}{path}"));
     }
+    if let Some(item)=library_track(id){return Some(item.url)}
     let list = auto(Kind::Track, id)?;
     let url = list.files.get(id)?;
     Some(if url.starts_with("http://") || url.starts_with("https://") {
@@ -314,6 +320,7 @@ pub fn canonical_audio_rev(id: &str) -> Option<String> {
     if mine.get("audio").and_then(|audio| audio["file"].as_str()).is_some() {
         return None;
     }
+    if let Some(item)=library_track(id){return Some(item.pin.hash)}
     let list = auto(Kind::Track, id)?;
     list.revs.get(id).cloned()
 }
@@ -323,6 +330,7 @@ pub fn canonical_audio_duration_ms(id: &str) -> Option<u64> {
     if mine.get("audio").and_then(|audio| audio["file"].as_str()).is_some() {
         return None;
     }
+    if let Some(item)=library_track(id){return Some(item.ms)}
     let list = auto(Kind::Track, id)?;
     list.durations.get(id).copied().or_else(|| {
         list.tracks
@@ -4064,7 +4072,7 @@ mod tests {
             assert!(list.files.len()>=4200);
             for (id,url) in &list.files {
                 let bound=crate::audio_pin::lookup(url).unwrap();
-                assert_eq!(bound.id,id);
+                assert_eq!(&bound.id,id);
                 assert_eq!(list.revs[id],bound.hash);
             }
         }

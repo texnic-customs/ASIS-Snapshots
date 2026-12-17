@@ -1816,6 +1816,28 @@ pub fn artist_portrait(id: &str, token: &str) -> Option<Card> {
     artist_card(&result(&response)["artist"]).filter(|card| card.id == id)
 }
 
+pub(crate) fn photo_uris(v:&Value)->Vec<String>{
+    let mut list=Vec::new();
+    let mut add=|value:&Value|{
+        let raw=value.as_str().or(value["uri"].as_str()).or(value["url"].as_str()).or(value["coverUri"].as_str()).unwrap_or_default();
+        let uri=raw.trim_start_matches("https://").trim_start_matches("//");
+        if ["avatars.yandex.net/","avatars.mds.yandex.net/","avatars.yandex.ru/"].iter().any(|prefix|uri.starts_with(prefix))
+            && !uri.contains(".a.") && !list.iter().any(|s|s==uri) && list.len()<30 {list.push(uri.to_owned())}
+    };
+    for root in [&v["artist"],v] {
+        for key in ["cover","coverUri","ogImage","photo","portrait","backgroundImage","photos","images","covers","gallery"] {
+            if let Some(items)=root[key].as_array(){for item in items { add(item) }} else {add(&root[key])}
+        }
+    }
+    list
+}
+pub(crate) fn artist_photos(id:&str,token:&str)->Vec<String>{
+    if !id.bytes().all(|c|c.is_ascii_digit()){return vec![]}
+    let Ok(data)=get(&format!("artists/{id}/brief-info"),&[],token) else{return vec![]};
+    let v=result(&data);
+    if id_text(&v["artist"]["id"]).as_deref()!=Some(id){return vec![]}
+    photo_uris(v)
+}
 fn parse_artist(v: &Value) -> Option<Artist> {
     let patched = crate::uncensor::patch_artist(&v["artist"]);
     let artist = patched.as_ref().unwrap_or(&v["artist"]);

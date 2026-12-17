@@ -155,6 +155,9 @@ fn count_downloads(feed: &Value) -> Option<DownloadCounts> {
 
 fn windows_release(feed: &Value, current: &str) -> Result<Option<Release>, String> {
     let list = feed.as_array().ok_or("Неверный список выпусков ASIS")?;
+    if !list.iter().any(|r|r["draft"]!=true && r["prerelease"]!=true && r["assets"].as_array().is_some_and(|a| a.iter().any(|x|x["name"].as_str().is_some_and(|n|n.ends_with(SETUP_SUFFIX))))) {
+        return Err("В списке выпусков нет сборки Windows. Повторите проверку позже.".into());
+    }
     let mut latest = None;
     for item in list {
         if let Some(release) = parse_release(item, current)? {
@@ -258,6 +261,32 @@ pub fn install(release: &Release, progress: impl Fn(u64, u64)) -> Result<(), Str
 }
 
 pub fn cleanup() {}
+
+fn stable_dir()->PathBuf {crate::api::data_dir().join("pinned")}
+pub fn stable_enabled()->bool {stable_dir().join("version").is_file()}
+pub fn stable_copy()->std::io::Result<PathBuf>{
+    let dir=stable_dir();
+    fs::create_dir_all(&dir)?;
+    let dest=dir.join("ASIS.exe");
+    let source=std::env::current_exe()?;
+    if source==dest{return Ok(dest)}
+    if dest.exists(){
+        let version=fs::read_to_string(dir.join("version"))?;
+        if !newer(VERSION,version.trim()){return Ok(dest)}
+    }
+    let tmp=dir.join(format!("ASIS-{}.tmp",std::process::id()));
+    let mut out=fs::OpenOptions::new().create_new(true).write(true).open(&tmp)?;
+    let result=(||{
+        let mut file=File::open(source)?;
+        std::io::copy(&mut file,&mut out)?;
+        out.sync_all()?;drop(out);
+        fs::rename(&tmp,&dest)?;
+        fs::write(dir.join("version"),VERSION)?;
+        Ok(dest)
+    })();
+    if result.is_err(){let _=fs::remove_file(tmp);}
+    result
+}
 
 /// Что хранится между запусками.
 #[derive(Clone, Debug, PartialEq)]

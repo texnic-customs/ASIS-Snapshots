@@ -41,6 +41,7 @@ mod song_editor;
 mod bridge;
 mod smart_wave;
 mod audio_pin;
+mod library;
 mod source_plan;
 mod traffic;
 mod wave_calibration;
@@ -1247,6 +1248,9 @@ enum Preview {
     QueueJump,
 }
 
+struct Portrait {
+    id:String, name:String, urls:Vec<String>, index:usize, image:Option<image::Handle>, zoom:bool,
+}
 struct App {
     studio: studio::Studio,
     screen: Screen,
@@ -1678,6 +1682,7 @@ struct App {
     /// Плеер на всё окно: открыт ли и как далеко выехал.
     player_full: bool,
     full_lyrics: bool,
+    portrait: Option<Portrait>,
     lyric_motion: lyric_pane::Motion,
     full_fade: Fade<()>,
     /// Открытый клип поверх всего окна.
@@ -1765,6 +1770,14 @@ struct App {
 
 #[derive(Clone, Debug)]
 enum Message {
+    PortraitOpen,
+    PortraitList(String,Vec<String>),
+    PortraitMove(i32),
+    PortraitLoaded(String,Option<image::Handle>),
+    PortraitZoom,
+    PortraitClose,
+    PinCopy,
+    PinDone(Option<std::path::PathBuf>),
     ToggleVersion,
     Song(Box<song_editor::Action>),
     Bridge(bridge::Action),
@@ -2587,6 +2600,7 @@ impl App {
             dialog_fade: Fade::new(DIALOG_OPEN, DIALOG_CLOSE),
             player_full: false,
             full_lyrics: false,
+            portrait: None,
             lyric_motion: Default::default(),
             full_fade: Fade::new(FULL_OPEN, FULL_CLOSE),
             clip: None,
@@ -5949,6 +5963,11 @@ impl App {
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
+        let message=if self.portrait.is_some(){match message {
+            Message::MenuClose=>Message::PortraitClose,
+            Message::SeekBy(d)=>Message::PortraitMove(if d>0. {1}else{-1}),
+            rest=>rest
+        }}else{message};
         if !self.dj || self.studio.pure || self.muted {
             self.dj_learning.confirm(false);
         }
@@ -9252,6 +9271,40 @@ impl App {
                 restart();
                 return self.update(Message::Quit);
             }
+            Message::PortraitOpen=>{
+                let Some(a)=self.artist.as_ref() else{return Task::none()};
+                let id=a.id.clone();
+                let photo=self.covers.get(&format!("{ARTIST_COVER}{id}")).cloned();
+                self.portrait=Some(Portrait{id:id.clone(),name:a.name.clone(),urls:a.cover.iter().cloned().collect(),index:0,image:photo,zoom:false});
+                let Some(token)=self.token().filter(|_|!self.offline) else{return Task::none()};
+                return Task::perform(background(move||api::artist_photos(&id,&token)),{let id=a.id.clone();move|list|Message::PortraitList(id.clone(),list)});
+            }
+            Message::PortraitList(id,urls)=>{
+                if let Some(p)=self.portrait.as_mut().filter(|p|p.id==id){
+                    if !urls.is_empty(){p.urls=urls;}
+                    return self.handle(Message::PortraitMove(0))
+                }
+            }
+            Message::PortraitMove(dir)=>{
+                if let Some(p)=self.portrait.as_mut().filter(|p|!p.urls.is_empty()){
+                    p.index=(p.index as i32+dir).rem_euclid(p.urls.len() as i32) as usize;
+                    p.zoom=false;
+                    let uri=p.urls[p.index].clone();
+                    if dir!=0{p.image=None;}
+                    let link=uri.clone();
+                    return Task::perform(background(move||api::cover(&link,"1000x1000").map(image::Handle::from_bytes)),move |handle|Message::PortraitLoaded(uri.clone(),handle))
+                }
+            }
+            Message::PortraitLoaded(uri,handle)=>{
+                if let Some(p)=self.portrait.as_mut().filter(|p|p.urls.get(p.index)==Some(&uri)){
+                    if handle.is_some(){p.image=handle;}
+                }
+            }
+            Message::PortraitZoom=>{if let Some(p)=self.portrait.as_mut(){p.zoom=!p.zoom;}}
+            Message::PortraitClose=>{self.portrait=None;}
+            Message::PinCopy=>return Task::perform(background(||update::stable_copy().ok()),Message::PinDone),
+            Message::PinDone(Some(path))=>return self.handle(Message::RevealFile(path)),
+            Message::PinDone(None)=>return self.notify("Не удалось создать ASIS.exe. Проверьте доступ к папке.".into()),
             Message::UpdateCheck(manual) => {
                 if self.preview.is_some() || matches!(self.upd_status, UpdStatus::Checking | UpdStatus::Loading(..) | UpdStatus::Installing) {
                     return Task::none();
@@ -9979,7 +10032,7 @@ impl App {
             Message::Toggle => {
                 if let Some(p) = self.player.as_ref().filter(|p| p.reconnecting()) {
                     p.reopen_device();
-                    return self.fail_retry("Выход звука недоступен. Подключите устройство.".into(),Message::Toggle);
+                    return self.notify("Переподключаем аудиовыход. Воспроизведение продолжится после подключения.".into());
                 }
                 // A user pause during decoder startup or a pending resume
                 // must survive the final asynchronous seek completion.
@@ -10285,6 +10338,19 @@ impl App {
     fn view(&self) -> Element<'_, Message> {
         if !caption::visible() {
             return Space::new().into();
+        }
+        if let Some(p)=&self.portrait {
+            let action=|s:&'static str,m|button(text(s).size(18)).on_press(m).padding([10,16]).style(ui::secondary);
+            let mut side=row![text(p.name.clone()).size(20).width(Length::Fill)].align_y(Alignment::Center).spacing(10);
+            if p.urls.len()>1{
+                side=side.push(action("‹",Message::PortraitMove(-1))).push(text(format!("{} / {}",p.index+1,p.urls.len()))).push(action("›",Message::PortraitMove(1)));
+            }
+            side=side.push(action(if p.zoom {"Вписать"}else{"Увеличить"},Message::PortraitZoom)).push(action("Закрыть",Message::PortraitClose));
+            let frame:Element<'_,Message>=match &p.image {
+                Some(photo)=>button(image(photo.clone()).width(Length::Fill).height(Length::Fill).content_fit(if p.zoom{iced::ContentFit::Cover}else{iced::ContentFit::Contain})).width(Length::Fill).height(Length::Fill).style(ui::ghost).on_press(Message::PortraitZoom).into(),
+                None=>container(text("Фото недоступно")).center(Length::Fill).into(),
+            };
+            return container(column![side,frame].spacing(10)).padding(Padding::new(18.).top(caption::HEIGHT+10.)).center(Length::Fill).into()
         }
         match &self.screen {
             Screen::Login(opened) => self.view_login(*opened),
@@ -12353,18 +12419,18 @@ impl App {
             tools,
         ].width(line).align_x(Alignment::Center);
         if showing && wide {
-            let mut deck = column![].width(line).align_x(Alignment::Center).spacing(20);
-            // Each column animates inside its own bounds. A diagonal
-            // flight from the old layout would cover the artwork and cues.
-            if sleeve.is_some() {
-                deck = deck.push(reveal(cover).scale(1. - 0.045 * travel, 0.5, 0.5)
-                    .shift(0., -10. * travel));
-            }
-            let controls = reveal(controls).shift(0., 18. * travel)
-                .scale(1. - 0.024 * travel, 0.5, 0.5);
+            let mut deck = column![].width(line).align_x(Alignment::Center).spacing(16);
+            let edge=sleeve.unwrap_or(72.);
+            let original=pane_width.min(pane_height).min(FULL_COVER_MAX);
+            let dx=-(gap+(line+pane_width)*0.5)*travel;
+            let dy=(pane_height-edge)*0.47*travel;
+            let flight=reveal(cover).scale(1.+(original/edge-1.)*travel,0.5,0.5)
+                .shift(dx,dy).inert(true);
+            deck=deck.push(flight);
+            let controls = reveal(controls).shift(0., -(edge+16.)*0.50*travel).inert(self.lyric_motion.busy());
             let pane = container(self.lyric_panel(track, LyricHeader::FullPlayer)).width(pane_width).height(pane_height).clip(true);
-            let pane = reveal(pane).shift(52. * travel,0.).clip();
-            row![deck.push(controls), pane].spacing(gap).align_y(Alignment::Center).into()
+            let pane = reveal(pane).shift(-pane_width*travel*0.80,0.).clip().inert(self.lyric_motion.busy());
+            row![pane, deck.push(controls)].spacing(gap).align_y(Alignment::Center).into()
         } else if showing {
             let height = (pane_height - 350.).max(260.);
             let pane = container(self.lyric_panel(track, LyricHeader::FullPlayer)).width(line).height(height);
@@ -12903,6 +12969,12 @@ impl App {
             None => actions = actions.push(link("Проверить обновления".to_string(), (!busy).then_some(Message::UpdateCheck(true)), false)),
         }
         let mut block = column![title].spacing(12);
+        if let Ok(path)=std::env::current_exe(){
+            block=block.push(text(format!("ASIS {} · {}",update::VERSION,path.display())).size(13).color(ui::c().muted))
+                .push(row![link("Папка программы".into(),Some(Message::RevealFile(path)),false),
+                    link("Создать ASIS.exe для закрепления".into(),Some(Message::PinCopy),false)].spacing(8).wrap())
+                .push(text("Закрепите ASIS.exe один раз. После обновления запускайте его с панели задач.").size(13).color(ui::c().muted));
+        }
         if self.upd_found.is_some() && !update::installed() {
             block = block.push(text("Новая версия сохранится рядом с текущим EXE. ASIS проверит SHA-256 перед запуском.").size(13).color(ui::c().muted));
         }
@@ -13952,6 +14024,9 @@ impl App {
             None if cover_key.starts_with(PLAYLIST_COVER) => container(ui::icon(ui::PLAY, side / 4.0, ui::c().muted)).center(side).style(ui::tile).into(),
             None => container(Space::new()).width(side).height(side).style(if round { ui::avatar } else { ui::tile }).into(),
         };
+        let cover:Element<'a,Message>=if round && cover_key.starts_with(ARTIST_COVER) && kicker=="Исполнитель" {
+            button(cover).padding(0).style(ui::ghost).on_press(Message::PortraitOpen).into()
+        }else{cover};
         let back = back_button();
         let mut info = column![text(kicker).size(14).color(ui::c().muted), fit(title).size(40).font(ui::font_headline()).color(ui::c().strong)].spacing(6).width(Length::Fill).clip(true);
         if let Some(links) = links {
@@ -14152,7 +14227,8 @@ impl App {
             page = page.push(release);
         }
         if !artist.popular.is_empty() {
-            page = page.push(block("Популярные треки"));
+            page = page.push(row![container(block("Популярные треки")).width(Length::Fill),
+                button(text("Все").size(17).color(ui::c().accent)).style(ui::ghost).padding([6,14]).on_press(Message::ArtistTracks)].align_y(Alignment::Center));
             page = page.push(artist.popular.iter().enumerate().fold(column![], |list, (index, track)| list.push(self.view_track(Section::Artist, index, track))));
         }
         if !artist.familiar_collection.is_empty() || !artist.familiar_wave.is_empty() {
@@ -15779,6 +15855,7 @@ fn main() -> iced::Result {
     // Перезапуск из трея: прежняя копия ещё закрывается.
     if let Some(pid) = args.iter().find_map(|arg| arg.strip_prefix(RESTART_FLAG)?.parse().ok()) {
         wait_for_exit(pid);
+        if update::stable_enabled(){let _=update::stable_copy();}
     }
     let minimized = args.iter().any(|arg| arg == MINIMIZED_FLAG);
     args.retain(|arg| !arg.starts_with(RESTART_FLAG) && arg != MINIMIZED_FLAG);
@@ -15791,6 +15868,7 @@ fn main() -> iced::Result {
     }
     // Список «Без цензуры» с диска — до первого ответа Яндекса, в том числе для проверок.
     uncensor::start();
+    library::start();
     // Программа уже открыта: ссылка или ярлык уходят ей, второе окно не нужно.
     let forwarded = match args.as_slice() {
         [_] => pipe::forward(""),

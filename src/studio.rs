@@ -157,7 +157,7 @@ impl App {
             Action::Moderated(at,uid,stamp,result) if self.studio.moderating==Some(at)=>{
                 self.studio.moderating=None;
                 if self.uid.as_ref()!=Some(&uid) || self.studio.admin_stamp()!=Some(stamp.as_str()) {return Task::none();}
-                if !result.is_some_and(|ticket|ticket.open(&uid,&stamp)) {
+                if !result.is_some_and(|ticket|ticket.open(&uid,&stamp,self.current_track())) {
                     self.studio.note="Не удалось открыть модерацию. Проверьте подключение и доступ.".into();
                 }
             }
@@ -268,7 +268,8 @@ impl App {
                 let count=self.queue.iter().filter(|t|t.unavailable).count();
                 card=card.push(text("Администратор").size(22).font(ui::font_headline()).color(ui::c().text))
                     .push(self.traffic.view())
-                    .push(button(text(if self.studio.moderating.is_some() {"Подключаемся…"} else {"Модерация ASIS ↗"})).style(ui::secondary).padding([8,14])
+                    .push(button(text("Открытые обращения GitHub ↗")).style(ui::secondary).padding([8,14]).on_press(Message::OpenUrl("https://github.com/texnic-customs/ASIS/issues".into())))
+                    .push(button(text(if self.studio.moderating.is_some() {"Подключаемся…"} else {"Заменить запись · Библиотека ASIS ↗"})).style(ui::secondary).padding([8,14])
                         .on_press_maybe(self.studio.moderating.is_none().then_some(msg(Action::Moderate))))
                     .push(text(format!("В очереди {} · недоступно {} · на диске {} файлов, {}",self.queue.len(),count,self.downloads.len(),crate::offline::size_label(bytes))).color(ui::c().muted).size(14))
                     .push(row![pill("Проверить FLAC",false,Action::Audit),pill("Выключить эффекты",false,Action::ResetDsp)].spacing(8).wrap().vertical_spacing(8))

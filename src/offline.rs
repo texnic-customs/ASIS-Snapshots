@@ -123,13 +123,13 @@ pub fn download(track: &Track, quality: &str, token: &str) -> Result<Saved, Stri
     let info = api::file_info(&refreshed.id, quality, token)?;
     let source_url = (!info.original).then(||info.url.clone());
     let pin = source_url.as_deref().and_then(crate::audio_pin::lookup);
-    let audio_rev = pin.map(|p|p.hash.to_owned()).or_else(||source_url.as_ref().and_then(|_|crate::uncensor::canonical_audio_rev(&refreshed.id)));
+    let audio_rev = pin.as_ref().map(|p|p.hash.to_owned()).or_else(||source_url.as_ref().and_then(|_|crate::uncensor::canonical_audio_rev(&refreshed.id)));
     let audio_duration_ms = source_url.as_ref().and_then(|_|crate::uncensor::canonical_audio_duration_ms(&refreshed.id))
         .or_else(|| Some(refreshed.duration.as_millis() as u64).filter(|&d| d > 0));
     let mut saved = Saved {
         track: Track { batch: None, ..refreshed.clone() },
         codec: info.codec.clone(),
-        bitrate: pin.and_then(|p|crate::traffic::average(p.bytes,audio_duration_ms?)).unwrap_or(info.bitrate),
+        bitrate: pin.as_ref().and_then(|p|crate::traffic::average(p.bytes,audio_duration_ms?)).unwrap_or(info.bitrate),
         quality: info.quality.clone(),
         bytes: 0,
         original: info.original,

@@ -33,8 +33,8 @@ impl Replacement {
         let canonical=uncensor::canonical_audio_url(id)?;
         let pin=audio_pin::lookup(&url).filter(|p|p.id==id);
         let ms=uncensor::canonical_audio_duration_ms(id);
-        let revision=pin.map(|p|p.hash.to_owned()).or_else(||uncensor::canonical_audio_rev(id));
-        let rate=pin.and_then(|p|traffic::average(p.bytes,ms?));
+        let revision=pin.as_ref().map(|p|p.hash.to_owned()).or_else(||uncensor::canonical_audio_rev(id));
+        let rate=pin.as_ref().and_then(|p|traffic::average(p.bytes,ms?));
         Some(Self {url,canonical,codec,revision,ms,catalog:uncensor::is_catalog_track(id),rate})
     }
     fn local(&self) -> bool {self.url.starts_with(uncensor::LOCAL)}
@@ -86,7 +86,8 @@ impl Plan {
             && uncensor::own(uncensor::Kind::Track, &id).get(SERVICE_AUDIO)
                 .and_then(serde_json::Value::as_bool) == Some(true);
         let full = if prefer_service(choice, preview, pinned) { None }
-            else { Replacement::lookup(&id) };
+            else { Replacement::lookup(&id).filter(|x|!x.url.starts_with(crate::library::BASE) ||
+                crate::library::item(&id).is_some_and(|e|track.album.as_ref().is_none_or(|a|*a==e.album) && (track.duration.is_zero()||e.ms.abs_diff(track.duration.as_millis() as u64)<2500))) };
         let saved=app.downloads.iter().find(|saved| !preview && saved.track.id==id).cloned();
         let edition=if app.uncensor && !app.offline && !preview && !track.ugc && !track.remember && !pinned
             && choice==Choice::Auto && full.is_none() && app.playback_quality()!=Quality::OnlyFlac {
@@ -319,7 +320,8 @@ impl App {
         // Preflight the alternate path before interrupting an offline song.
         if self.offline {
             let mut probe = Plan::new(self, track, Choice::Auto);
-            probe.full = if service { None } else { Replacement::lookup(&id) };
+            probe.full = if service { None } else { Replacement::lookup(&id).filter(|x|!x.url.starts_with(crate::library::BASE) ||
+                crate::library::item(&id).is_some_and(|e|track.album.as_ref().is_none_or(|a|*a==e.album) && (track.duration.is_zero()||e.ms.abs_diff(track.duration.as_millis() as u64)<2500))) };
             if probe.saved.as_ref().is_some_and(|s| !s.path().is_file()) { probe.saved = None; }
             if probe.route().is_err() {
                 return self.notify("Для другой версии нужно подключение к интернету".into());

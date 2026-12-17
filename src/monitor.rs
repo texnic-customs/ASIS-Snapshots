@@ -208,7 +208,8 @@ impl App {
                     rows.push(entry("Загружено", format!("{} из {file}", size_mb(s.downloaded))))
                 } else { rows.push(entry("Размер файла", file)) };
             }
-            rows = rows.push(entry("Выход ASIS", channel_info(s.output_rate, s.output_channels)));
+            rows = rows.push(entry("Микшер ASIS", channel_info(s.output_rate, s.output_channels)));
+            if let Some(player)=self.player.as_ref(){rows=rows.push(entry("Выход Windows",player.output_label()));}
             if let Some(p) = self.current_track().and_then(|t| audio_profile::get(&t.id))
                 .filter(|p| p.pulse >= 0.15 && p.tempo.is_finite() && p.tempo > 0.) {
                 rows = rows.push(entry("Темп", format!("≈ {:.0} BPM", p.tempo)));

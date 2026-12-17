@@ -376,6 +376,7 @@ pub struct Player {
     reconnecting: Arc<AtomicBool>,
     /// Сигнал, что устройство пропало и его надо открыть заново.
     device_lost: Sender<()>,
+    play_request: Arc<AtomicBool>,
     levels: Arc<[AtomicU32; 3]>,
     spectrum: Arc<[AtomicU32; SPECTRUM_BANDS]>,
     want_levels: Arc<AtomicBool>,
@@ -667,58 +668,89 @@ impl Source for Relay {
     }
 }
 
-/// Открывает устройство вывода по умолчанию. Если оно пропадёт, `lost` получит сигнал.
-fn open_device(lost: Sender<()>) -> Result<MixerDeviceSink, String> {
-    let on_error = move |e: rodio::cpal::Error| {
-        // On an automatic reroute pause both decks before falling back to speakers.
-        if matches!(e.kind(), rodio::cpal::ErrorKind::DeviceChanged | rodio::cpal::ErrorKind::DeviceNotAvailable | rodio::cpal::ErrorKind::StreamInvalidated) {
-            let _ = lost.send(());
-        }
-    };
-    let mut device = DeviceSinkBuilder::from_default_device()
-        .map_err(|e| format!("Нет устройства вывода звука: {e}"))?
-        .with_error_callback(on_error)
-        .open_sink_or_fallback()
-        .map_err(|e| format!("Нет устройства вывода звука: {e}"))?;
+// A WASAPI callback can outlive a disconnected endpoint. Revoke its lease
+// before closing the stream, so an old driver cannot consume the new track.
+struct LiveRelay { relay:Relay, live:Arc<AtomicBool> }
+impl Iterator for LiveRelay {
+    type Item=rodio::Sample;
+    fn next(&mut self)->Option<Self::Item>{
+        if self.live.load(Ordering::Acquire){self.relay.next()}else{None}
+    }
+}
+impl Source for LiveRelay {
+    fn current_span_len(&self)->Option<usize>{None}
+    fn channels(&self)->ChannelCount{self.relay.channels}
+    fn sample_rate(&self)->SampleRate{self.relay.rate}
+    fn total_duration(&self)->Option<Duration>{None}
+}
+type Endpoint=(String,u16,u32);
+fn output_id()->Option<Endpoint>{
+    use rodio::cpal::traits::{HostTrait,DeviceTrait};
+    let device=rodio::cpal::default_host().default_output_device()?;
+    let config=device.default_output_config().ok()?;
+    Some((device.id().ok()?.to_string(),config.channels(),config.sample_rate()))
+}
+fn open_device(lost:Sender<()>,live:Arc<AtomicBool>)->Result<(MixerDeviceSink,Endpoint),String>{
+    use rodio::cpal::traits::{HostTrait,DeviceTrait};
+    let raw=rodio::cpal::default_host().default_output_device().ok_or("Нет выхода")?;
+    let id=raw.id().map_err(|e|e.to_string())?.to_string();
+    let mut device=DeviceSinkBuilder::from_device(raw).map_err(|e|e.to_string())?
+        .with_error_callback(move |_e:rodio::cpal::Error|{
+            if live.swap(false,Ordering::AcqRel){let _=lost.send(());}
+        }).open_sink_or_fallback().map_err(|e|e.to_string())?;
     device.log_on_drop(false);
-    Ok(device)
+    let endpoint=(id, device.config().channel_count().get(),device.config().sample_rate().get());
+    Ok((device,endpoint))
 }
 
-/// Ждёт, пока устройство пропадёт, и открывает новое, как только оно появится; звук продолжается
-/// с того же места. Кончается вместе с плеером.
-fn watch_device(slot: Weak<Mutex<Option<SendDevice>>>, relay: Relay, lost: mpsc::Receiver<()>, signal: Sender<()>,
-                decks: Weak<[rodio::Player; 2]>, reconnecting: Arc<AtomicBool>) {
-    let mut last = 0;
-    std::thread::spawn(move || loop {
-        match lost.recv_timeout(Duration::from_secs(2)) {
-            Ok(()) => {}
-            Err(RecvTimeoutError::Timeout) if slot.strong_count() > 0 => {
-                // Some Bluetooth drivers stop delivering callbacks without an error.
-                // Even when paused the relay must still be rendering silence.
-                let now = relay.heartbeat.load(Ordering::Relaxed);
-                if now != last { last = now; continue; }
-            }
-            Err(_) => return,
-        }
-        reconnecting.store(true, Ordering::Release);
-        let Some(outputs) = decks.upgrade() else { return };
-        for deck in outputs.iter() { deck.pause(); }
-        drop(outputs);
-        let mut retry = RETRY;
+fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Receiver<()>, signal:Sender<()>,
+                decks:Weak<[rodio::Player;2]>, reconnecting:Arc<AtomicBool>,mut live:Arc<AtomicBool>,
+                mut endpoint:Option<Endpoint>, play_request:Arc<AtomicBool>){
+    std::thread::spawn(move||{
+        let mut last=0;
+        let mut misses=0;
         loop {
-            let Some(slot) = slot.upgrade() else { return };
-            // Старый поток закрываем раньше, чем открываем новый: звук не должен уйти в оба.
-            slot.lock().unwrap().take();
-            while lost.try_recv().is_ok() {}
-            if let Ok(device) = open_device(signal.clone()) {
-                device.mixer().add(relay.clone());
-                *slot.lock().unwrap() = Some(SendDevice(device));
-                reconnecting.store(false, Ordering::Release);
-                break;
+            let event=lost.recv_timeout(Duration::from_millis(850));
+            if slot.strong_count()==0{return}
+            if matches!(event,Err(RecvTimeoutError::Timeout)){
+                let now=relay.heartbeat.load(Ordering::Relaxed);
+                misses=if last==now {misses+1}else{0};
+                last=now;
+                if endpoint.is_some() && endpoint==output_id() && misses<3 && live.load(Ordering::Acquire){continue}
             }
-            drop(slot);
-            std::thread::sleep(retry);
-            retry = (retry * 2).min(RETRY_MAX);
+            reconnecting.store(true,Ordering::Release);
+            live.store(false,Ordering::Release);
+            let Some(outputs)=decks.upgrade() else{return};
+            let resume=outputs.each_ref().map(|deck|!deck.is_paused());
+            for deck in outputs.iter(){deck.pause();}
+            drop(outputs);
+            let retired=slot.upgrade().and_then(|s|s.lock().ok()?.take());
+            // CPAL joins its rendering thread on Drop. Do not join on the UI
+            // thread or hold the lock while a Bluetooth endpoint is draining.
+            if let Some(old)=retired { std::thread::spawn(move||drop(old)); }
+            while lost.try_recv().is_ok(){}
+            let mut retry=Duration::from_millis(180);
+            loop {
+                if slot.strong_count()==0{return}
+                live=Arc::new(AtomicBool::new(true));
+                if let Ok((device,id))=open_device(signal.clone(),live.clone()){
+                    let Some(slot)=slot.upgrade() else{return};
+                    device.mixer().add(LiveRelay{relay:relay.clone(),live:live.clone()});
+                    *slot.lock().unwrap()=Some(SendDevice(device));
+                    let same=endpoint.as_ref().is_some_and(|old|old.0==id.0);
+                    endpoint=Some(id);
+                    misses=0;
+                    last=relay.heartbeat.load(Ordering::Relaxed);
+                    reconnecting.store(false,Ordering::Release);
+                    let play=play_request.swap(false,Ordering::AcqRel);
+                    if let Some(outputs)=decks.upgrade(){
+                        for (i,d) in outputs.iter().enumerate(){if play || (same && resume[i]){d.play()}}
+                    }
+                    break
+                }
+                let _=lost.recv_timeout(retry);
+                retry=(retry*2).min(Duration::from_millis(1200));
+            }
         }
     });
 }
@@ -975,18 +1007,25 @@ fn discard_queue(out: &rodio::Player) {
 impl Player {
     pub fn new() -> Result<Self, String> {
         let (signal, lost) = mpsc::channel();
-        let device = open_device(signal.clone())?;
-        let (channels, rate) = (device.config().channel_count(), device.config().sample_rate());
+        let live=Arc::new(AtomicBool::new(true));
+        let opened=open_device(signal.clone(),live.clone()).ok();
+        // Do not lock the whole listening session to the hands-free mix format.
+        let (channels,rate)=opened.as_ref().filter(|(d,_)|d.config().channel_count().get()==2 && d.config().sample_rate().get()>=44100).map(|(d,_)|(d.config().channel_count(),d.config().sample_rate()))
+            .unwrap_or((ChannelCount::new(2).unwrap(),SampleRate::new(48000).unwrap()));
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let relay = Relay {
             source: Arc::new(Mutex::new((source, Bands::new(channels, rate, Default::default()),
                 Spectrum::new(channels, rate, Default::default())))),
             channels, rate, heartbeat: Arc::default(), samples: 0, want_levels: Arc::default(), want_spectrum: Arc::default(),
         };
-        device.mixer().add(relay.clone());
-        let slot = Arc::new(Mutex::new(Some(SendDevice(device))));
+        let endpoint=opened.as_ref().map(|(_,id)|id.clone());
+        let slot=Arc::new(Mutex::new(opened.map(|(device,_)|{
+            device.mixer().add(LiveRelay{relay:relay.clone(),live:live.clone()});SendDevice(device)
+        })));
         let player = Self::connected(&mixer, &relay, slot.clone(), signal.clone());
-        watch_device(Arc::downgrade(&slot), relay, lost, signal.clone(), Arc::downgrade(&player.outputs), player.reconnecting.clone());
+        if endpoint.is_none(){player.reconnecting.store(true,Ordering::Release);let _=signal.send(());}
+        watch_device(Arc::downgrade(&slot),relay,lost,signal.clone(),Arc::downgrade(&player.outputs),
+            player.reconnecting.clone(),live,endpoint,player.play_request.clone());
         Ok(player)
     }
 
@@ -1033,6 +1072,7 @@ impl Player {
             _device: slot,
             reconnecting: Arc::default(),
             device_lost: signal,
+            play_request: Arc::default(),
             levels: control.1.out.clone(),
             spectrum: control.2.out.clone(),
             want_levels: relay.want_levels.clone(),
@@ -1442,10 +1482,22 @@ impl Player {
         Ok(())
     }
 
-    /// Открывает устройство вывода заново, как после его пропажи. Нужно только для проверки.
+    pub fn output_label(&self) -> String {
+        if let Ok(guard)=self._device.try_lock(){
+            if let Some(device)=guard.as_ref(){
+                let channels=device.0.config().channel_count().get();
+                let rate=device.0.config().sample_rate().get();
+                let hint=if channels==1 || rate<32000 {" · Проверьте режим звонков и микрофон гарнитуры"} else {""};
+                return format!("{rate} Гц · {channels} кан.{hint}")
+            }
+        }
+        "Подключаем выход…".into()
+    }
+
     pub fn reconnecting(&self) -> bool { self.reconnecting.load(Ordering::Acquire) }
 
     pub fn reopen_device(&self) {
+        self.play_request.store(true,Ordering::Release);
         let _ = self.device_lost.send(());
     }
 
@@ -1594,6 +1646,29 @@ impl Drop for Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a Windows playback endpoint"]
+    fn reopen_real_device_silently() {
+        let p=Player::new().unwrap();
+        assert!(p._device.lock().unwrap().is_some());
+        eprintln!("{}",p.output_label());
+        for _ in 0..4 {
+            let weak=Arc::downgrade(&p.outputs);
+            p.output().append(rodio::source::SineWave::new(440.).amplify(0.0));
+            p.output().play();
+            std::thread::sleep(Duration::from_millis(220));
+            let before=p.output().get_pos();
+            assert!(before>Duration::ZERO);
+            p.reopen_device();
+            std::thread::sleep(Duration::from_millis(900));
+            assert!(!p.reconnecting());
+            assert!(p.output().get_pos()>before);
+            assert!(weak.upgrade().is_some());
+            p.toggle();p.stop();
+            std::thread::sleep(Duration::from_millis(120));
+        }
+    }
 
     #[test]
     fn clearing_a_disconnected_device_does_not_wait_for_render_callbacks() {
