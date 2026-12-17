@@ -38,6 +38,8 @@ mod lyric_pane;
 mod manual_lyrics;
 mod personal_song;
 mod song_editor;
+mod library_mp3;
+mod library_editor;
 mod bridge;
 mod smart_wave;
 mod audio_pin;
@@ -890,6 +892,7 @@ struct UcPick {
 enum Dialog {
     StreamInfo,
     Songs,
+    Library,
     Spoof,
     UcPick,
     Create,
@@ -1780,6 +1783,7 @@ enum Message {
     PinDone(Option<std::path::PathBuf>),
     ToggleVersion,
     Song(Box<song_editor::Action>),
+    Library(Box<library_editor::Action>),
     Bridge(bridge::Action),
     SmartWave(bool),
     Bluetooth(smart_wave::Route),
@@ -3372,6 +3376,7 @@ impl App {
             let restored = self.restored_matches(self.query.trim(), &found.tracks);
             found.tracks.splice(0..0, restored);
             self.songs.merge_results(self.query.trim(), &mut found.tracks);
+            library::merge(self.query.trim(), &mut found.tracks);
         }
         self.results = found.tracks.clone();
         self.found = found;
@@ -5971,6 +5976,13 @@ impl App {
         if !self.dj || self.studio.pure || self.muted {
             self.dj_learning.confirm(false);
         }
+        if self.dialog==Some(Dialog::Library) {
+            match &message {
+                Message::MenuClose | Message::Back => return self.close_library(),
+                Message::DialogConfirm => return Task::none(),
+                _=>{}
+            }
+        }
         if matches!(&message, Message::MenuClose) && self.dialog == Some(Dialog::Songs) {
             return self.close_song_form();
         }
@@ -6003,6 +6015,7 @@ impl App {
         }
         match message {
             Message::Song(action) => return self.song_action(*action),
+            Message::Library(action) => return self.library_action(*action),
             Message::Bridge(action) => return self.bridge_action(action),
             Message::Bluetooth(action) => {
                 smart_wave::change(action);
@@ -7216,7 +7229,7 @@ impl App {
                         return covers;
                     }
                     Err(e) => {
-                        if self.songs.matches(&self.query) && matches!(tab, SearchTab::All | SearchTab::Tracks) {
+                        if (self.songs.matches(&self.query) || library::matches(&self.query)) && matches!(tab, SearchTab::All | SearchTab::Tracks) {
                             return self.search_show(Found::default());
                         }
                         return self.fail_retry(e, Message::Search);
@@ -8326,7 +8339,7 @@ impl App {
             }
             Message::FocusMove(forward) => return if forward { operation::focus_next() } else { operation::focus_previous() },
             Message::Enter => {
-                let confirmable = !matches!(self.dialog, None | Some(Dialog::StreamInfo | Dialog::WaveTune | Dialog::Calibration | Dialog::SourceChoice(..) | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::TrackReport(_) | Dialog::ShareTitle(_) | Dialog::Songs | Dialog::PersonalUpload(..)));
+                let confirmable = !matches!(self.dialog, None | Some(Dialog::StreamInfo | Dialog::WaveTune | Dialog::Calibration | Dialog::SourceChoice(..) | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::TrackReport(_) | Dialog::ShareTitle(_) | Dialog::Songs | Dialog::Library | Dialog::PersonalUpload(..)));
                 if confirmable {
                     return self.handle(Message::DialogConfirm);
                 }
@@ -8427,7 +8440,7 @@ impl App {
                         move || api::track_details(&id, &token)
                     }), move |r| Message::TrackInfoLoaded(id.clone(), r));
                 }
-                let focus = !matches!(dialog, Dialog::StreamInfo | Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Calibration | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_) | Dialog::Songs | Dialog::PersonalUpload(..));
+                let focus = !matches!(dialog, Dialog::StreamInfo | Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Calibration | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_) | Dialog::Songs | Dialog::Library | Dialog::PersonalUpload(..));
                 self.dialog = Some(dialog);
                 if focus {
                     return operation::focus(Id::new(DIALOG_INPUT));
@@ -8470,7 +8483,7 @@ impl App {
                 }
                 self.dialog = None;
                 return match dialog {
-                    Dialog::Songs => Task::none(),
+                    Dialog::Songs | Dialog::Library => Task::none(),
                     Dialog::PersonalUpload(owner, paths) => {
                         if uid != owner || self.offline || self.uploading > 0 || paths.is_empty() {
                             return self.notify("Проверьте аккаунт и подключение, затем выберите файлы заново".into());
@@ -10329,7 +10342,7 @@ impl App {
         };
         let look = if self.look == Look::System && visible { time::every(SYSTEM_LOOK_CHECK).map(|_| Message::SystemLookCheck) } else { Subscription::none() };
         let updates = if self.upd.auto && self.preview.is_none() { time::every(UPDATE_EVERY).map(|_| Message::UpdateCheck(false)) } else { Subscription::none() };
-        let references = if self.studio.unlocked() && (self.studio.online.busy() || self.player.as_ref().is_some_and(Player::reference_playing)) {
+        let references = if self.studio.unlocked() && (self.studio.online.busy() || self.studio.editor.as_ref().is_some_and(library_editor::Editor::posting) || self.player.as_ref().is_some_and(Player::reference_playing)) {
             time::every(Duration::from_millis(500)).map(|_|Message::Studio(studio::Action::RefreshStatus))
         } else { Subscription::none() };
         Subscription::batch([ticks, frames, online, look, sync, updates, references, self.song_drops()]).pipe_media()
@@ -10655,6 +10668,7 @@ impl App {
         let (title, confirm, danger): (String, &str, bool) = match dialog {
             Dialog::StreamInfo => return self.stream_dialog(),
             Dialog::Songs => return self.view_songs(),
+            Dialog::Library => return self.view_library(),
             Dialog::WaveTune => return self.view_wave_tune(),
             Dialog::Calibration => return self.view_calibration(),
             Dialog::SourceChoice(generation,problem)=>return self.source_dialog(*generation,*problem),
@@ -11425,6 +11439,9 @@ impl App {
             if !self.offline && self.uploading == 0 && self.songs.mp3(&track.id) {
                 actions.push((A::Upload, ui::UPLOAD, "Загрузить MP3 в Яндекс", song_editor::upload(&track.id)));
             }
+        }
+        if self.studio.admin() && studio_grant::library_api::Edition::new(track).is_some(){
+            actions.push((A::Library,ui::UPLOAD,"В библиотеку ASIS",library_editor::open(Some(track.clone()))));
         }
         actions.sort_unstable_by_key(|(action, ..)| self.menu_usage.key(*action));
         let extent = actions.len() as f32 * MENU_ITEM;

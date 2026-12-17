@@ -1,0 +1,373 @@
+//! Library credentials never enter an iced message, file picker or browser.
+use super::*;
+use crate::library_mp3::Checked;
+use serde_json::Value;
+use std::{
+    io::Read,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+};
+
+#[derive(Clone)]
+pub struct Edition {
+    pub id: String,
+    pub album: String,
+    pub title: String,
+    pub duration: u64,
+}
+fn number(s: &str, max: usize) -> bool {
+    (1..=max).contains(&s.len()) && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+}
+impl Edition {
+    pub fn new(t: &api::Track) -> Option<Self> {
+        let album = t.album.as_deref()?;
+        if t.ugc
+            || t.remember
+            || t.smart_preview
+            || !number(&t.id, 10)
+            || !number(album, 9)
+            || !(1000..43_200_000).contains(&t.duration.as_millis())
+        {
+            return None;
+        }
+        let title = format!("{} · {}", t.artists.trim(), t.title.trim())
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .take(120)
+            .collect();
+        Some(Self {
+            id: t.id.clone(),
+            album: album.into(),
+            duration: t.duration.as_millis() as u64,
+            title,
+        })
+    }
+}
+
+pub enum Command {
+    History,
+    Revoke,
+    Upload(Arc<Checked>),
+}
+pub struct Job {
+    pub edition: Edition,
+    pub version: u64,
+    pub stamp: u64,
+    pub command: Command,
+    pub progress: Arc<AtomicUsize>,
+    pub cancelled: Arc<AtomicBool>,
+}
+#[derive(Clone)]
+pub enum Reply {
+    History(u64, Vec<String>),
+    Published(u64, bool, bool),
+    Revoked(u64, bool),
+}
+fn failure(code: u16) -> String {
+    match code {
+        401 | 403 => "Права администратора не подтверждены. Проверьте вход в ASIS.",
+        409 => "Каталог изменился. Обновите историю и проверьте издание.",
+        413 => "Файл больше 48 МБ.",
+        415 | 422 => "Проверьте формат, длительность и отметку.",
+        429 => "Слишком много запросов. Попробуйте позже.",
+        _ => "Сервер не подтвердил действие. Сначала обновите историю.",
+    }
+    .into()
+}
+fn auth(session: &str) -> Option<HeaderValue> {
+    if session.len() != 64
+        || !session
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let key = Zeroizing::new(format!("Bearer {session}"));
+    let mut h = HeaderValue::from_str(&key).ok()?;
+    h.set_sensitive(true);
+    Some(h)
+}
+struct Session(HeaderValue);
+const NETWORK: &str = "Нет ответа сервера. Перед повтором обновите историю.";
+fn json(response: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Value, String> {
+    let mut response = response.map_err(|_| NETWORK)?;
+    if response.status().as_u16() != 200 {
+        return Err(failure(response.status().as_u16()));
+    }
+    let body = Zeroizing::new(
+        response
+            .body_mut()
+            .with_config()
+            .limit(150_000)
+            .read_to_vec()
+            .map_err(|_| NETWORK)?,
+    );
+    serde_json::from_slice(&body).map_err(|_| NETWORK.into())
+}
+impl Session {
+    fn open(uid: &str, grant: &str) -> Result<Self, String> {
+        let ticket = request(uid, grant)
+            .ok_or("Сервер не подтвердил вход администратора. Проверьте сеть и доступ.")?;
+        Self::redeem(ticket)
+    }
+    fn redeem(ticket: Ticket) -> Result<Self, String> {
+        let body = Zeroizing::new(format!(r#"{{"ticket":"{}"}}"#, ticket.0.as_str()));
+        let mut data = json(
+            client()
+                .post(format!("{ORIGIN}/api/redeem"))
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::CONTENT_TYPE, "application/json")
+                .send(body.as_str()),
+        )?;
+        let Value::String(raw) = data["session"].take() else {
+            return Err(failure(403));
+        };
+        let secret = Zeroizing::new(raw);
+        auth(&secret).map(Self).ok_or_else(|| failure(403))
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = client()
+            .post(format!("{ORIGIN}/api/end"))
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::AUTHORIZATION, self.0.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .send("{}");
+    }
+}
+
+struct Sending<'a> {
+    data: &'a [u8],
+    offset: usize,
+    job: &'a Job,
+}
+impl Read for Sending<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.job.cancelled.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        let n = self.data.read(buf)?;
+        self.offset += n;
+        self.job.progress.store(self.offset, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+fn history(v: Value, id: &str) -> Result<Reply, String> {
+    let entries = v["history"].as_array().ok_or(NETWORK)?;
+    let ver = entries
+        .first()
+        .and_then(|row| row["version"].as_u64())
+        .filter(|n| *n > 0)
+        .ok_or(NETWORK)?;
+    let mut lines = Vec::new();
+    for h in entries
+        .iter()
+        .filter(|h| h["track"].as_str() == Some(id))
+        .take(8)
+    {
+        let ts = api::timestamp(h["at"].as_u64().unwrap_or(0).saturating_mul(1000));
+        let date = ts.get(..16).unwrap_or("").replace('T', " ");
+        let action = if h["action"] == "publish" {
+            "публикация"
+        } else {
+            "отзыв"
+        };
+        lines.push(format!(
+            "#{} · {} · {} UTC · {action}",
+            h["version"],
+            h["actor"].as_str().unwrap_or("ASIS"),
+            date
+        ));
+    }
+    Ok(Reply::History(ver, lines))
+}
+pub fn run(uid: &str, grant: &str, job: Job) -> Result<Reply, String> {
+    if job.cancelled.load(Ordering::Acquire) {
+        return Err("Операция отменена".into());
+    }
+    let session = Session::open(uid, grant)?;
+    if read_admin(uid, grant).is_none() {
+        return Err(failure(403));
+    }
+    execute(&session, job)
+}
+fn execute(session: &Session, job: Job) -> Result<Reply, String> {
+    let e = &job.edition;
+    let file = match &job.command {
+        Command::Upload(file) => {
+            if file.ms.abs_diff(e.duration) > 2500 || job.stamp > e.duration {
+                return Err(failure(422));
+            }
+            Some(file)
+        }
+        _ => None,
+    };
+    if job.cancelled.load(Ordering::Acquire) {
+        return Err("Операция отменена".into());
+    }
+    if matches!(job.command, Command::History) {
+        let result = history(
+            json(
+                client()
+                    .post(format!("{ORIGIN}/api/library-history"))
+                    .header(header::AUTHORIZATION, session.0.clone())
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .send("{}"),
+            )?,
+            &e.id,
+        )?;
+        crate::library::refresh();
+        return Ok(result);
+    }
+    if job.version == 0 {
+        return Err(failure(409));
+    }
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(150)))
+        .build()
+        .into();
+    let op = if file.is_some() { "upload" } else { "revoke" };
+    let req = client
+        .post(format!("{ORIGIN}/api/library-{op}"))
+        .header(header::AUTHORIZATION, session.0.clone())
+        .header(header::ORIGIN, ORIGIN)
+        .query("track", e.id.as_str())
+        .query("album", e.album.as_str())
+        .query("duration", e.duration.to_string())
+        .query("version", job.version.to_string())
+        .query("rights", "1");
+    let value = if let Some(f) = file {
+        let mut stream = Sending {
+            data: &f.bytes,
+            offset: 0,
+            job: &job,
+        };
+        json(
+            req.query("stamp", job.stamp.to_string())
+                .query("title", e.title.as_str())
+                .query("ms", f.ms.to_string())
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .header(header::CONTENT_LENGTH, f.bytes.len().to_string())
+                .send(ureq::SendBody::from_reader(&mut stream)),
+        )?
+    } else {
+        json(
+            req.header(header::CONTENT_TYPE, "application/json")
+                .send("{}"),
+        )?
+    };
+    let version = value["version"]
+        .as_u64()
+        .filter(|n| *n >= job.version)
+        .ok_or(NETWORK)?;
+    let duplicate = file.is_some() && value["duplicate"] == true;
+    if value["ok"] != true || (!duplicate && version == job.version) {
+        return Err(NETWORK.into());
+    }
+    let fresh = crate::library::refresh().is_some_and(|v| v >= version);
+    if let Some(f) = file {
+        let confirmed = fresh
+            && crate::library::item(&e.id)
+                .is_some_and(|i| i.album == e.album && i.pin.hash == f.hash);
+        Ok(Reply::Published(version, duplicate, confirmed))
+    } else {
+        Ok(Reply::Revoked(version, fresh))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn edition_is_bound_to_real_ids() {
+        let mut t = api::Track {
+            id: "123".into(),
+            album: Some("9".into()),
+            duration: Duration::from_secs(120),
+            title: "Свет\n& ночь".into(),
+            ..Default::default()
+        };
+        let e = Edition::new(&t).unwrap();
+        assert_eq!(e.duration, 120000);
+        assert!(!e.title.contains('\n'));
+        for bad in ["01", "../1", "0", "-1", "9&track=5", "12345678901"] {
+            t.id = bad.into();
+            assert!(Edition::new(&t).is_none())
+        }
+        t.id = "123".into();
+        t.album = None;
+        assert!(Edition::new(&t).is_none());
+    }
+    #[test]
+    fn session_is_scoped_and_redacted() {
+        assert!(auth("bad").is_none());
+        let secret = "cc".repeat(32);
+        let h = auth(&secret).unwrap();
+        assert!(h.is_sensitive());
+        assert!(!format!("{h:?}").contains(&secret));
+    }
+    #[test]
+    fn history_uses_global_version_and_filters_other_tracks() {
+        let v = serde_json::json!({"history":[{"version":7,"track":"3"},{"version":4,"track":"1","actor":"owner","action":"publish","at":1234567890}]});
+        let Reply::History(ver, lines) = history(v, "1").unwrap() else {
+            panic!()
+        };
+        assert_eq!(ver, 7);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("owner"));
+        assert!(history(serde_json::json!({"history":[]}), "1").is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a single short-lived ticket and an existing, signed MP3"]
+fn live_duplicate_only() {
+    fn session(env: &str) -> Session {
+        let t = Zeroizing::new(std::env::var(env).unwrap());
+        assert!(auth(&t).is_some());
+        Session::redeem(Ticket(t)).unwrap()
+    }
+    let path = std::env::var_os("ASIS_MP3_FIXTURE").unwrap();
+    let file = Arc::new(crate::library_mp3::read(std::path::Path::new(&path)).unwrap());
+    let mut tracks = Vec::new();
+    crate::library::merge("сейчас", &mut tracks);
+    crate::library::merge("NEWLIGHTCHILD", &mut tracks);
+    assert_eq!(tracks.len(), 1);
+    let t = tracks.remove(0);
+    assert_eq!(t.id, crate::library::NOW);
+    assert_eq!(
+        api::tracks_by_ids(&[t.id.clone()], "").unwrap()[0].title,
+        "СЕЙЧАС"
+    );
+    let edition = Edition::new(&t).unwrap();
+    let job = |command, version| Job {
+        edition: edition.clone(),
+        version,
+        stamp: 0,
+        command,
+        progress: Arc::default(),
+        cancelled: Arc::default(),
+    };
+    let live = session("ASIS_TEST_HISTORY");
+    let Reply::History(ver, rows) = execute(&live, job(Command::History, 0)).unwrap() else {
+        panic!()
+    };
+    assert!(!rows.is_empty());
+    assert_eq!(crate::library::refresh(), Some(ver));
+    let current = crate::library::item(&edition.id).unwrap();
+    assert_eq!(current.pin.hash, file.hash);
+    assert_eq!(current.album, edition.album);
+    // The server rejects stale revisions and treats the identical hash as a no-op.
+    let result = execute(&live, job(Command::Upload(file), ver)).unwrap();
+    assert!(matches!(result,Reply::Published(n,true,true) if n==ver));
+}

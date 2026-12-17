@@ -17,6 +17,7 @@ pub struct Studio {
     role:Option<Role>, stamp:Option<String>, moderating:Option<Instant>, code:String, failures:u8, blocked:Option<Instant>, pending:Option<Instant>,
     note:String, references: Vec<PathBuf>, pub playing:Option<usize>, auditing:bool,
     pub online: crate::sq_remote::Online,
+    pub editor:Option<crate::library_editor::Editor>,
 }
 impl Studio {
     pub fn new(pure:bool)->Self { Self{pure,..Self::default()} }
@@ -47,6 +48,7 @@ impl Studio {
         self.code.zeroize();
         self.stamp=None;
         self.moderating=None;
+        self.editor=None;
         self.auditing=false;
         self.position=0;
         self.role=None;
@@ -157,7 +159,7 @@ impl App {
             Action::Moderated(at,uid,stamp,result) if self.studio.moderating==Some(at)=>{
                 self.studio.moderating=None;
                 if self.uid.as_ref()!=Some(&uid) || self.studio.admin_stamp()!=Some(stamp.as_str()) {return Task::none();}
-                if !result.is_some_and(|ticket|ticket.open(&uid,&stamp,self.current_track())) {
+                if !result.is_some_and(|ticket|ticket.open(&uid,&stamp)) {
                     self.studio.note="Не удалось открыть модерацию. Проверьте подключение и доступ.".into();
                 }
             }
@@ -268,8 +270,10 @@ impl App {
                 let count=self.queue.iter().filter(|t|t.unavailable).count();
                 card=card.push(text("Администратор").size(22).font(ui::font_headline()).color(ui::c().text))
                     .push(self.traffic.view())
+                    .push(button(text("Библиотека ASIS · Заменить запись")).style(ui::accent).padding([10,16])
+                        .on_press(crate::library_editor::open(None)))
                     .push(button(text("Открытые обращения GitHub ↗")).style(ui::secondary).padding([8,14]).on_press(Message::OpenUrl("https://github.com/texnic-customs/ASIS/issues".into())))
-                    .push(button(text(if self.studio.moderating.is_some() {"Подключаемся…"} else {"Заменить запись · Библиотека ASIS ↗"})).style(ui::secondary).padding([8,14])
+                    .push(button(text(if self.studio.moderating.is_some() {"Подключаемся…"} else {"Закрытые заявки ↗"})).style(ui::secondary).padding([8,14])
                         .on_press_maybe(self.studio.moderating.is_none().then_some(msg(Action::Moderate))))
                     .push(text(format!("В очереди {} · недоступно {} · на диске {} файлов, {}",self.queue.len(),count,self.downloads.len(),crate::offline::size_label(bytes))).color(ui::c().muted).size(14))
                     .push(row![pill("Проверить FLAC",false,Action::Audit),pill("Выключить эффекты",false,Action::ResetDsp)].spacing(8).wrap().vertical_spacing(8))

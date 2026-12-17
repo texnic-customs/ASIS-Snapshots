@@ -951,7 +951,7 @@ pub fn calibration_excerpt(
     None
 }
 
-fn excerpt(source: impl Source, stop: &AtomicBool) -> Option<rodio::buffer::SamplesBuffer> {
+pub(crate) fn excerpt(source: impl Source, stop: &AtomicBool) -> Option<rodio::buffer::SamplesBuffer> {
     let (channels, rate) = (source.channels(), source.sample_rate());
     let width = channels.get() as usize;
     let hz = rate.get() as usize;

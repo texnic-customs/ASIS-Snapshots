@@ -567,6 +567,7 @@ pub fn catalog_audio_profile(id: &str) -> Option<crate::audio_profile::AudioProf
 }
 
 pub fn catalog_track_json(id: &str) -> Option<Value> {
+    if let Some(value) = crate::library::song(id) {return Some(value)}
     let list = current().or_else(catalog_only)?;
     if !list.files.contains_key(id) && !list.tracks.contains_key(id) {
         return None;
@@ -3988,6 +3989,7 @@ pub fn reconcile_catalog_lifecycle() -> Option<CatalogReconcileResult> {
         .keys()
         .chain(catalog.files.keys())
         .cloned()
+        .chain(crate::library::item(crate::library::NOW).map(|_|crate::library::NOW.to_string()))
         .collect();
     let active_albums: HashSet<String> = catalog.albums.keys().cloned().collect();
     let active_artists: HashSet<String> = catalog

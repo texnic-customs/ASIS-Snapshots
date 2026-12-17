@@ -9,10 +9,10 @@ pub enum Action {
     Playlist, Artist, Lyrics, Link, File, Flac, Info, Spoof, Upload, Edit, Finished, Embed,
     // trackMenuCounts stores indices on disk. Keep slot 18 reserved for older clients.
     Like = 19, Dislike,
-    RemoveSaved, RemoveQueue, RemovePlaylist, Complaint,
+    RemoveSaved, RemoveQueue, RemovePlaylist, Complaint, Library,
 }
 
-const SIZE: usize = Action::Complaint as usize + 1;
+const SIZE: usize = Action::Library as usize + 1;
 
 /// Both the list and the player use the exact track captured when the menu opened.
 pub fn destinations(track: &Track) -> impl Iterator<Item = (Action, ui::Glyph, &'static str, Message)> {
@@ -27,6 +27,14 @@ pub fn destinations(track: &Track) -> impl Iterator<Item = (Action, ui::Glyph, &
 pub struct Usage(pub [u16; SIZE]);
 
 impl Usage {
+    pub fn load(raw:&serde_json::Value)->Self{
+        let mut data=raw.clone();
+        if let Some(counts)=data.as_array_mut(){
+            if counts.len()+1==SIZE {counts.push(0.into())}
+        }
+        Self(serde_json::from_value(data).unwrap_or_default())
+    }
+
     pub fn record(&mut self, action: Action) {
         if self.0[action as usize] >= 1024 {
             for count in &mut self.0 { *count /= 2; }
@@ -38,7 +46,7 @@ impl Usage {
     pub fn key(&self, action: Action) -> (u8, Reverse<u16>, usize) {
         let index = action as usize;
         let group = if index <= Action::Report as usize { 0 }
-            else if index <= Action::Embed as usize { 1 }
+            else if index <= Action::Embed as usize || action==Action::Library { 1 }
             else if index <= Action::Dislike as usize { 2 }
             else { 3 };
         let uses = if group == 3 { 0 } else { self.0[index] / 3 };
@@ -48,7 +56,7 @@ impl Usage {
 
 #[cfg(test)]
 mod tests {
-    use super::{Action::*, Usage, destinations, Dialog, Message, Track};
+    use super::{Action, SIZE, Action::*, Usage, destinations, Dialog, Message, Track};
 
     #[test]
     fn both_destinations_stay_bound_to_clicked_track_and_album() {
@@ -59,6 +67,14 @@ mod tests {
         assert!(matches!(commands.next(), Some((Info, _, _, Message::DialogOpen(Dialog::TrackInfo(t)))) if t.id == "123"));
         assert!(matches!(commands.next(), Some((Album, _, _, Message::OpenAlbum(t))) if t.id == "123" && t.album.as_deref() == Some("45")));
         assert_eq!(destinations(&clicked).count(), 1);
+    }
+
+    #[test]
+    fn adding_library_preserves_older_menu_order(){
+        let counts=serde_json::json!(vec![6u16;SIZE-1]);
+        let saved=Usage::load(&counts);
+        assert_eq!(saved.0[Action::Complaint as usize],6);
+        assert_eq!(saved.0[Action::Library as usize],0);
     }
 
     #[test]

@@ -4469,7 +4469,7 @@ pub fn wave_more(session: &str, queue: &[String], token: &str) -> Result<Vec<Tra
 }
 
 /// Время в UTC, как у toISOString в оригинале.
-fn timestamp(unix_ms: u64) -> String {
+pub(crate) fn timestamp(unix_ms: u64) -> String {
     let (secs, ms) = (unix_ms / 1000, unix_ms % 1000);
     // Дни от 1970 в дату: алгоритм civil_from_days.
     let z = (secs / 86400) as i64 + 719468;

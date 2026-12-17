@@ -572,7 +572,7 @@ fn parse(v: &Value) -> Settings {
         lyrics_size: v["lyricsSize"].as_u64().map(|x| x as u8).filter(|x| LYRICS_SIZES.contains(x)).unwrap_or(26),
         volume_step: v["volumeStep"].as_u64().map(|step| step as u8).filter(|step| (1..=VOLUME_STEP_MAX).contains(step)).unwrap_or(5),
         track_style: TrackStyle::ALL.into_iter().find(|style| v["progressMotion"].as_str() == Some(style.code())).unwrap_or_default(),
-        menu_usage: crate::track_menu::Usage(serde_json::from_value(v["trackMenuCounts"].clone()).unwrap_or_default()),
+        menu_usage: crate::track_menu::Usage::load(&v["trackMenuCounts"]),
         window: {
             let base = WindowPrefs::default();
             let w = &v["window"];
