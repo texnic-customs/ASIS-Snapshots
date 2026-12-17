@@ -137,6 +137,7 @@ internal fun MainActivity.showRecordingDetails(track:Track) {
                 if (source.text != title) source.text = title
                 val signalLabel = listOfNotNull(
                     store.files.playingSource(track.id)?.let { "Запись · $it" },
+                    currentMusicRoute(),
                     report?.evidence?.takeIf { it.isNotBlank() },
                     store.trafficLimit?.let { "Лимит для сети · $it кбит/с" },
                     decoded?.takeIf { info != null }?.let { "Декодер · $it" },

@@ -83,6 +83,10 @@ internal object PublicIssues {
 internal fun MainActivity.showPublicIssues(account: String) {
     if (account.isBlank() || store.profile.value?.uid != account || store.localRole() != LocalRole.ADMIN) return
     val grant = LocalGrants(store.preferences).envelope(account) ?: return
+    fun github(url:String){
+        val intent=android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse(url)).setPackage("com.github.android")
+        runCatching { startActivity(intent) }.onFailure { browser(url) }
+    }
     var loading: Job? = null
     var observer: Job? = null
     val panel = ToolPanel(this, "Обращения GitHub") { loading?.cancel(); observer?.cancel() }
@@ -112,8 +116,16 @@ internal fun MainActivity.showPublicIssues(account: String) {
                 for (issue in result.issues) {
                     panel.section("#${issue.number} · ${issue.title}")
                     if (issue.body.isNotEmpty()) panel.note(issue.body)
+                    val tags=Regex("""\[T(\d+)A(\d+)\]""").find(issue.title)?.groupValues
+                    val trackId=tags?.get(1) ?: Regex("""ID трека: *(\d+)""").find(issue.body)?.groupValues?.get(1)
+                    val albumId=tags?.get(2) ?: Regex("""ID альбома: *(\d+)""").find(issue.body)?.groupValues?.get(1)
+                    val time=Regex("""Момент: *(\d+:\d+(?::\d+)?)""").find(issue.body)?.groupValues?.get(1)
+                        ?.split(":")?.fold(0L){n,s->n*60+s.toLongOrNull().let{it?:0L}} ?: 0L
+                    if(trackId!=null)panel.row("Заменить запись в ASIS",icon=Symbol.EDIT){
+                        if(allowed())showLibraryEditor(null,trackId,albumId,time*1000)
+                    }
                     panel.row("Ответить или закрыть на GitHub", icon = Symbol.LINK) {
-                        if (allowed()) browser(issue.url)
+                        if (allowed()) github(issue.url)
                     }
                 }
                 if (result.more && page < Int.MAX_VALUE) panel.row("Следующая страница") { showPage(page + 1) }
@@ -121,7 +133,7 @@ internal fun MainActivity.showPublicIssues(account: String) {
             }
             if (page > 1) panel.row("Предыдущая страница", icon = Symbol.BACK) { showPage(page - 1) }
             panel.row("Все обращения на GitHub", icon = Symbol.LINK) {
-                if (allowed()) browser(TrackReport.ISSUES)
+                if (allowed()) github(TrackReport.ISSUES)
             }
         }
     }

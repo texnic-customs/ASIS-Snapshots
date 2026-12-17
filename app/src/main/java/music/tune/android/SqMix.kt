@@ -22,18 +22,26 @@ internal enum class SqPoint(val title: String, val left: Float, val right: Float
 
 internal data class SqMix(
     val point: SqPoint? = null,
-    // Positive delays the right channel, negative delays the left. Unit 0.1 ms.
+    // Positive delays the right channel, negative delays the left. Unit 0.01 ms.
     val delay: Int = 0,
     val invertRight: Boolean = false
 ) {
     val active get() = point != null || delay != 0 || invertRight
-    fun encode() = listOf(point?.name ?: "-", delay, if (invertRight) 1 else 0).joinToString(",")
+    fun encode(): String {
+        val body = listOf(point?.name ?: "-", delay, if (invertRight) 1 else 0).joinToString(",")
+        return "v2:$body"
+    }
     companion object {
         fun decode(text: String?): SqMix? {
-            val parts = text?.split(',') ?: return null
+            val raw = text ?: return null
+            val v2 = raw.startsWith("v2:")
+            val body = if (v2) raw.substring(3) else raw
+            val parts = body.split(',')
             if (parts.size != 3 || parts[2] !in listOf("0","1")) return null
             val point = if (parts[0] == "-") null else SqPoint.entries.find { it.name == parts[0] } ?: return null
-            val delay = parts[1].toIntOrNull()?.takeIf { it in -100..100 } ?: return null
+            val rawDelay = parts[1].toIntOrNull() ?: return null
+            val delay = if (v2) rawDelay.takeIf { it in -1000..1000 } ?: return null
+                else (rawDelay.takeIf { it in -100..100 } ?: return null) * 10
             return SqMix(point, delay, parts[2] == "1")
         }
     }
@@ -41,7 +49,12 @@ internal data class SqMix(
 
 // Only one live, transient mix. Every renderer owns its own delay lines.
 internal object SqScene {
-    @Volatile var mix = SqMix()
+    @Volatile var saved = SqMix()
+    @Volatile var mix = saved
+    fun restore(next: SqMix, force: Boolean = false) {
+        if (force || mix === saved) mix = next
+        saved = next
+    }
 }
 
 internal class SqMixer(private val rate: Int, initial: SqMix = SqMix()) {
@@ -69,7 +82,7 @@ internal class SqMixer(private val rate: Int, initial: SqMix = SqMix()) {
 
     private fun read(data: FloatArray, offset: Int): Float {
         if (offset <= 0) return data[cursor]
-        val frames = offset.coerceAtMost(100) * rate / 10000f
+        val frames = offset.coerceAtMost(1000) * rate / 100000f
         val whole = frames.toInt()
         var a = cursor - whole
         if (a < 0) a += length

@@ -5,6 +5,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import okhttp3.Authenticator
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.ConnectionPool
 import okhttp3.CookieJar
 import okhttp3.MediaType.Companion.toMediaType
@@ -264,6 +265,41 @@ internal class ModerationSession internal constructor(
     }
 
     /** Closing is the only request permitted after leaving the screen. Revoke locally first. */
+    fun library(action:String,params:Map<String,String> = emptyMap(),audio:java.io.File?=null,progress:(Int)->Unit={}):JSONObject {
+        require(action in listOf("history","upload","revoke"))
+        val origin="https://asis-music.pages.dev"
+        val url="$origin/api/library-$action".toHttpUrl().newBuilder()
+        params.forEach { (k,v)->url.addQueryParameter(k,v) }
+        val payload=if(audio==null)ModerationBody(JSONObject()) else object:RequestBody(){
+            override fun contentType()="application/octet-stream".toMediaType()
+            override fun contentLength()=audio.length()
+            override fun isOneShot()=true
+            override fun writeTo(sink:BufferedSink){
+                audio.inputStream().use { input->
+                    val bytes=ByteArray(65536)
+                    var done=0L
+                    while(true){
+                        val n=input.read(bytes)
+                        if(n<0)break
+                        sink.write(bytes,0,n);done+=n
+                        progress((done*100/contentLength()).toInt())
+                    }
+                }
+            }
+        }
+        val r=Request.Builder().url(url.build()).post(payload).header("Origin",origin)
+            .header("Authorization","Bearer "+checkedKey()).build()
+        return libraryClient.newCall(r).execute().use { result ->
+            if(!result.isSuccessful)throw ModerationFailure(when(result.code){
+                409->"Каталог изменился. Обновите историю и сверьте издание."
+                415,422->"Проверьте формат и длительность файла."
+                401,403->"Сеанс завершён. Откройте библиотеку заново."
+                else->"Публикация не подтверждена. Проверьте историю. Код "+result.code
+            })
+            JSONObject(result.body!!.string())
+        }
+    }
+
     fun end() {
         val secret = key.getAndSet(null) ?: return
         try {
@@ -272,4 +308,10 @@ internal class ModerationSession internal constructor(
             // The server also expires an unreachable session automatically after ten minutes.
         }
     }
+}
+
+private val libraryClient by lazy {
+    OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).cookieJar(CookieJar.NO_COOKIES)
+        .connectTimeout(10,TimeUnit.SECONDS).callTimeout(150,TimeUnit.SECONDS)
+        .writeTimeout(60,TimeUnit.SECONDS).readTimeout(75,TimeUnit.SECONDS).build()
 }

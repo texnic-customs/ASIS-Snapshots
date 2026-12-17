@@ -56,13 +56,27 @@ class SqMixTest {
 
     @Test fun calibrationDelayAndPolarityAffectOnlySelectedChannels() {
         for (direction in listOf(-1,1)) {
-            val mixer = SqMixer(48000,SqMix(delay = direction*100,invertRight = true))
+            val mixer = SqMixer(48000,SqMix(delay = direction*1000,invertRight = true))
             repeat(1000) { tick ->
                 val frame = FloatArray(2) { if (tick == 0) .5f else 0f }
                 mixer.process(frame)
                 assertEquals(if (tick == (if (direction < 0) 480 else 0)) .5f else 0f,frame[0],0f)
                 assertEquals(if (tick == (if (direction > 0) 480 else 0)) -.5f else 0f,frame[1],0f)
             }
+        }
+    }
+
+    @Test fun calibrationPrecisionAndLegacy() {
+        val old = SqMix.decode("L,-15,1")!!
+        assertEquals(-150, old.delay)
+        assertEquals(old, SqMix.decode(old.encode()))
+        assertNull(SqMix.decode("v2:-,1001,0"))
+        for (rate in listOf(44100,48000,96000)) for (direction in listOf(-1,1)) {
+            val m = SqMixer(rate, SqMix(delay = direction))
+            val f = floatArrayOf(1f,1f)
+            m.process(f)
+            assertEquals(1f-rate/100000f, f[if(direction>0) 1 else 0],1e-5f)
+            assertEquals(1f, f[if(direction>0) 0 else 1],1e-5f)
         }
     }
 

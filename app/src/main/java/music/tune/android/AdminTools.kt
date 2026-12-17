@@ -88,7 +88,13 @@ internal fun MainActivity.showAdminTools(refresh:()->Unit) {
     }
     panel.row("Обновить показатели",icon=Symbol.STATS){ update() }
     if (ModerationAccess.enabled) {
-        panel.row("Модерация","Закрытые заявки ASIS и обращения на GitHub",Symbol.BALLOON) {
+        panel.row("Модерация","Открытые обращения на GitHub",Symbol.BALLOON) {
+            if(permitted())showPublicIssues(account)
+        }
+        panel.row("Библиотека ASIS","Заменить запись или отозвать замену",Symbol.NOTE) {
+            if(permitted())showLibraryEditor(null)
+        }
+        panel.row("Тексты и закрытые заявки","Предложения пользователей ASIS",Symbol.FILE) {
             if (permitted()) showModerationQueue(account)
         }
     }

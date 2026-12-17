@@ -12,7 +12,7 @@ internal class SqPreview {
 
     fun clear() {
         // A dismiss callback may arrive after the next surface has taken over.
-        if (SqScene.mix === mix) SqScene.mix = SqMix()
+        if (SqScene.mix === mix) SqScene.mix = SqScene.saved
         mix = SqMix()
     }
 }

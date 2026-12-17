@@ -6,7 +6,7 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.security.MessageDigest
 
-/** Only metadata distributed in the signed APK can introduce an alternative URL. */
+/** Only APK metadata or a signed ASIS manifest may introduce audio. */
 internal data class AudioPin(val id: String, val hash: String, val size: Long) {
     fun start(): MessageDigest {
         val git = hash.length == 40
@@ -63,7 +63,7 @@ internal data class AudioPin(val id: String, val hash: String, val size: Long) {
             if (url.rawQuery != null) return false
             return when(url.host) {
                 "raw.githubusercontent.com" -> gitPath.matches(url.rawPath) || uploadedPath.matches(url.rawPath)
-                "github.com" -> url.rawPath.matches(Regex("/tune-music/tune-catalog-data/releases/download/audio-1/[0-9]+\\.mp3"))
+                "github.com" -> SharedAudio.pin(address) != null || url.rawPath.matches(Regex("/tune-music/tune-catalog-data/releases/download/audio-1/[0-9]+\\.mp3"))
                 else -> false
             }
         }

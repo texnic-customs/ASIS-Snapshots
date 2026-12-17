@@ -222,7 +222,9 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         }
     }
 
+    private val delayMonitor by lazy { DelayMonitor(store) }
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "pureAudio" || key?.startsWith("studio.") == true || key?.startsWith("delay2.") == true) delayMonitor.update(true)
         if (key == "pureAudio" || key == "waveFlac" || key == "alternate" || key == "catalog" ||
             key == "streamQuality" || key?.startsWith(TRAFFIC_KEY) == true) {
             clearAudioChoice()
@@ -234,7 +236,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         }
         when {
             key == "pureAudio" -> {
-                if (pureAudio) SqScene.mix = SqMix()
+                delayMonitor.update(true)
                 effects = SoundSettings.tuning(store.preferences)
                 musicHaptics.update(effects)
                 crossfade?.settingsChanged()
@@ -414,6 +416,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 putBoolean(MediaConstants.EXTRAS_KEY_SLOT_RESERVATION_SEEK_TO_PREV, true)
             }).build()
         store.preferences.registerOnSharedPreferenceChangeListener(settingsListener)
+        delayMonitor.start()
+        SharedAudio.start(this) { store.offline }
         optional { connectivity.registerDefaultNetworkCallback(networkCallback) }
         speed()
         store.ynison.bind(player, store.profile.value?.uid)
@@ -1472,6 +1476,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         updateWidget(playing = false)
         listen?.position = player.currentPosition
         finishListen(false)
+        delayMonitor.stop()
         store.preferences.unregisterOnSharedPreferenceChangeListener(settingsListener)
         optional { connectivity.unregisterNetworkCallback(networkCallback) }
         store.setSleepState(SleepState())

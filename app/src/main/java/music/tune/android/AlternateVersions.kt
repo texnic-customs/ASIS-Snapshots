@@ -131,15 +131,16 @@ internal class AlternateVersions(
     fun isCatalogTrack(id: String?): Boolean = isCatalogTrack(tuneCatalog, catalogEnabled(), id)
 
     /** FckCensor badge is shown ONLY when FckCensor is enabled, has audio, and track is NOT a Tune Catalog track. */
-    fun hasFckAudio(id: String?): Boolean = hasFckBadge(fckCatalog, enabled(), tuneCatalog, catalogEnabled(), id)
+    fun hasFckAudio(id: String?): Boolean = (id!=null && shared(id)!=null) || hasFckBadge(fckCatalog, enabled(), tuneCatalog, catalogEnabled(), id)
 
-    fun hasAudio(id: String?) = id != null && active()?.audio?.containsKey(id) == true
+    private fun shared(id:String) = if (enabled()) SharedAudio.find(id) else null
+    fun hasAudio(id: String?) = id != null && (shared(id)!=null || active()?.audio?.containsKey(id) == true)
 
-    fun canonicalAudioUrl(id: String): String? = active()?.audio?.get(id)
+    fun canonicalAudioUrl(id: String): String? = shared(id)?.url ?: active()?.audio?.get(id)
 
-    fun canonicalAudioRev(id: String): String? = active()?.audioRev?.get(id)
+    fun canonicalAudioRev(id: String): String? = shared(id)?.pin?.hash ?: active()?.audioRev?.get(id)
 
-    fun canonicalAudioDurationMs(id: String): Long? = active()?.let { list ->
+    fun canonicalAudioDurationMs(id: String): Long? = shared(id)?.duration ?: active()?.let { list ->
         list.audioDurations[id] ?: list.tracks[id]?.optLong("durationMs")?.takeIf { it > 0 }
     }
 

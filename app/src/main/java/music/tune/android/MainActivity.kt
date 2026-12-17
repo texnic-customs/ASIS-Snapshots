@@ -171,6 +171,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
     internal var sqPreparing: Job? = null
     internal fun hqController(): androidx.media3.common.Player? = referencePlayer ?: controller
     private val versionTaps = VersionTaps()
+    internal var onLibraryFile: ((android.net.Uri)->Unit)? = null
+    internal val libraryFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val handler=onLibraryFile
+        onLibraryFile=null
+        if(uri!=null)handler?.invoke(uri)
+    }
     internal val sqZip = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null && store.localRole() != null) importSqZip(uri)
     }
@@ -3325,7 +3331,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         hideKeyboard()
                         stack.addLast(Route(Screen.SHELF,shelf = shelf).apply { artistReleases = disc })
                         render()
-                    } else if (shelf.cards.size > 3) section(shelf.title, "Все") { openShelf(shelf) } else heading(shelf.title))
+                    } else if (shelf.cards.size > 3 || page.card.kind==Kind.ARTIST && ArtistDiscography.isReleases(shelf.title)) section(shelf.title, "Все") { openShelf(shelf) } else heading(shelf.title))
                     add(shelfRow(shelf.cards))
                 }
             }
@@ -3422,6 +3428,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
         }.apply {
             elevation = ui.dp(11).toFloat()
+            if (artist) {
+                contentDescription="Фотографии исполнителя"
+                importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_YES
+                setOnClickListener { showArtistGallery(card) }
+            }
             if (context != null && card.kind == Kind.PLAYLIST && card.owner == userId) {
                 contentDescription = "Сменить обложку"
                 setOnClickListener { mediaPickerPlaylist = card; playlistCoverDocument.launch("image/*") }
@@ -5435,6 +5446,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         item("Добавить в плейлист", Symbol.PLAYLIST_ADD) { pickPlaylist(listOf(track)) }
         if (track.uploaded) item("Редактировать трек", Symbol.EDIT) { editUploadedTrack(track) }
+        if (store.localRole()==LocalRole.ADMIN && track.id.toLongOrNull()!=null && track.album?.id?.toLongOrNull()!=null)
+            item("Заменить в библиотеке ASIS",Symbol.EDIT){ showLibraryEditor(track) }
         item("Подменить трек", Symbol.EDIT) { openReplacement(ReplacementTarget("track", track.id, track.title, track)) }
         val downloadStatus = store.files.status.value[track.id]
         if (store.files.has(track)) item("Удалить с устройства", Symbol.TRASH, true) { action { store.files.remove(track) } }

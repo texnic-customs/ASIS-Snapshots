@@ -648,7 +648,8 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         val report = store.files.formatReport(track.id, player)
         val details = report?.label
         val cap = activity.trafficLabel(track.id)
-        val sig = "${track.id}:$hasUncensor:$uncensored:$canSwitch:$hasLocal:$soundActive:$speed:$sleepMinutes:${sleep.afterTrack}:$details:$cap"
+        val sq = SqRouteDisplay.value
+        val sig = "$sq:${track.id}:$hasUncensor:$uncensored:$canSwitch:$hasLocal:$soundActive:$speed:$sleepMinutes:${sleep.afterTrack}:$details:$cap"
         if (sig == lastStatusSignature) return
         lastStatusSignature = sig
 
@@ -665,6 +666,17 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                 isFocusable = true
                 setOnClickListener { activity.showRecordingDetails(track) }
             }, LinearLayout.LayoutParams(-2, ui.dp(20)))
+        }
+        if (sq != null) {
+            val active = sq.enabled && !sq.pure
+            val color = if (active) Palette.accent else subdued
+            statusRow.addView(ui.line(sq.label(), 10, color, bold = true).apply {
+                setPadding(ui.dp(6),0,ui.dp(6),0)
+                background = ui.touch(ColorUtils.setAlphaComponent(color, 35), 10)
+                gravity = Gravity.CENTER
+                contentDescription = "Задержка · ${sq.name} · ${sq.label()}"
+                setOnClickListener { activity.editDelay() }
+            }, LinearLayout.LayoutParams(-2, ui.dp(20)).apply { marginStart = ui.dp(3) })
         }
         if (!hasUncensor && !soundActive && !sleep.active) return
 

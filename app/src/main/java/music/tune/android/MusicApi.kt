@@ -721,6 +721,27 @@ internal class MusicApi(
         )
     }
 
+    fun artistPhotos(id:String):List<String>{
+        if(id.toLongOrNull()==null)return emptyList()
+        val root=get("artists/${segment(id)}/brief-info").objectValue()
+        val artist=root.obj("artist") ?: return emptyList()
+        if(artist.optString("id")!=id)return emptyList()
+        val photos=linkedSetOf<String>()
+        fun add(obj:Any?){
+            val uri=when(obj){
+                is String->obj
+                is JSONObject->listOf("uri","url","coverUri").firstNotNullOfOrNull { key -> obj.optString(key).takeIf { it.isNotBlank() } }
+                else->null
+            }?.removePrefix("https://")?.removePrefix("//") ?: return
+            if(uri.substringBefore('/') in setOf("avatars.yandex.net","avatars.yandex.ru","avatars.mds.yandex.net") && ".a." !in uri && photos.size<30)photos+=uri
+        }
+        for(r in listOf(artist,root)) for(key in listOf("cover","coverUri","ogImage","photo","portrait","backgroundImage","photos","images","covers","gallery")){
+            val v=r.opt(key)
+            if(v is JSONArray) repeat(v.length()){add(v.opt(it))} else add(v)
+        }
+        return photos.toList()
+    }
+
     fun artist(card: Card): MusicPage {
         personal?.localPage(card)?.let { return it }
         if (versions.isSyntheticArtistId(card.id)) {

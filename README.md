@@ -2,11 +2,17 @@
   <a href="docs/asis.svg"><img src="docs/asis.png" width="116" alt="Знак ASIS"></a>
   <h1>ASIS</h1>
   <p><strong>Своя версия музыки. Одна очередь для любимых треков и личных записей.</strong></p>
-  <p>2.0.3 &nbsp;·&nbsp; Телефон 139 · Часы 136 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Galaxy Watch &nbsp;·&nbsp; Media3</p>
+  <p>2.1.0 &nbsp;·&nbsp; Телефон 140 · Часы 136 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Galaxy Watch &nbsp;·&nbsp; Media3</p>
   <p><a href="https://github.com/texnic-customs/ASIS">Канал обновлений</a> &nbsp;·&nbsp; <a href="https://github.com/texnic-customs/ASIS/blob/main/docs/guide.pdf">Руководство</a> &nbsp;·&nbsp; <a href="PRIVACY.md">Приватность</a> &nbsp;·&nbsp; <a href="LICENSE">GPLv3</a></p>
 </div>
 
-На телефон установите [ASIS-2.0.3.apk](https://github.com/texnic-customs/ASIS/releases/download/v2.0.3/ASIS-2.0.3.apk). Для часов актуален [ASIS-Watch-2.0.0.apk](https://github.com/texnic-customs/ASIS/releases/download/v2.0.0/ASIS-Watch-2.0.0.apk). Часы с версией 2.0.0 проверяют обновления самостоятельно. Если старая версия не находит обновление, передайте APK с телефона через WearPlay. [Установка, вход и проверка Galaxy Watch](watch/README.md).
+На телефон установите [ASIS-2.1.0.apk](https://github.com/texnic-customs/ASIS/releases/download/v2.1.0/ASIS-2.1.0.apk). Для часов актуален [ASIS-Watch-2.0.0.apk](https://github.com/texnic-customs/ASIS/releases/download/v2.0.0/ASIS-Watch-2.0.0.apk). Часы с версией 2.0.0 проверяют обновления самостоятельно. Если старая версия не находит обновление, передайте APK с телефона через WearPlay. [Установка, вход и проверка Galaxy Watch](watch/README.md).
+
+### Что нового в 2.1.0
+
+* **Автозвук на Android.** Шаг задержки L/R теперь 0,01 мс. Сохраните поправку для текущего выхода. Нажмите на индикатор рядом с форматом песни, чтобы изменить её или выключить.
+* **Исполнители.** Нажмите на портрет, чтобы рассмотреть фото. Количество снимков зависит от профиля. Кнопка «Все» открывает треки или релизы выбранного артиста.
+* **Библиотека ASIS.** Проверенные версии песен подгружаются без переустановки. Для YASMI «Селебы из видео» доступна полная запись в MP3. Включите «Без цензуры». Если выбран режим «Только FLAC», автоматической замены на MP3 не будет.
 
 ### Что нового в 2.0.3
 
@@ -84,9 +90,9 @@
 
 ASIS объединяет «Мою волну» Яндекс Музыки, личные аудиофайлы и альтернативные версии треков. Это неофициальный Android-клиент на основе Tune. Он работает самостоятельно, без изменения официального приложения, отдельного патчера или домашнего сервера.
 
-[Исходники Android 139](https://github.com/texnic-customs/ASIS-Snapshots/tree/v2.0.3) · [Исходники Galaxy Watch 136](https://github.com/texnic-customs/ASIS-Snapshots/tree/v2.0.0)
+[Исходники Android 140](https://github.com/texnic-customs/ASIS-Snapshots/tree/v2.1.0) · [Исходники Galaxy Watch 136](https://github.com/texnic-customs/ASIS-Snapshots/tree/v2.0.0)
 
-Снимки соответствуют [выпуску для Android](https://github.com/texnic-customs/ASIS/releases/tag/v2.0.3) и [выпуску для часов](https://github.com/texnic-customs/ASIS/releases/tag/v2.0.0). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
+Снимки соответствуют [выпуску для Android](https://github.com/texnic-customs/ASIS/releases/tag/v2.1.0) и [выпуску для часов](https://github.com/texnic-customs/ASIS/releases/tag/v2.0.0). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
 
 <p align="center">
   <a href="https://github.com/texnic-customs/ASIS/blob/main/docs/home.jpg"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/home.jpg" width="32%" alt="Моя волна на Samsung Galaxy S23 Ultra"></a>

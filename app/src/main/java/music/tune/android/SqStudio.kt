@@ -85,7 +85,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private val phase = button("Инверсия R") { setMix(mix.copy(invertRight = !mix.invertRight)) }
     private val delayLabel = ui.text("", 14, bold = true)
     private val delay = slider(200, 100) { value ->
-        if (pure) itIsPure() else setMix(mix.copy(delay = value - 100), automatic)
+        if (pure) itIsPure() else setMix(mix.copy(delay = (value - 100)*10), automatic)
     }
     private val pureButton = button("Pure Audio", ::togglePure)
     private fun togglePure() {
@@ -180,11 +180,11 @@ private class SqStudio(private val host: MainActivity, private val references: B
         mark(phase, mix.invertRight)
         mark(pureButton, pure)
         pureButton.text = if (pure) "Выключить Pure Audio" else "Включить Pure Audio"
-        delay.progress = mix.delay + 100
+        delay.progress = (mix.delay/10f).roundToInt() + 100
         delay.isEnabled = !pure
         val side = if (mix.delay < 0) "L" else "R"
-        delayLabel.text = if (mix.delay == 0) "Задержка · 0 мс" else
-            String.format(Locale.getDefault(), "Задержка %s · %.1f мс", side, abs(mix.delay) / 10f)
+        delayLabel.text = if (mix.delay == 0) "Задержка · 0,00 мс" else
+            String.format(Locale.getDefault(), "Задержка %s · %.2f мс", side, abs(mix.delay) / 100f)
         slots.forEachIndexed { index, v -> mark(v, index == profile) }
         updateSignal()
     }
@@ -389,10 +389,18 @@ private class SqStudio(private val host: MainActivity, private val references: B
         content.addView(delayLabel, ui.full().apply { topMargin = ui.dp(14) })
         delay.contentDescription = "Задержка левого или правого канала"
         content.addView(delay, ui.full(50))
-        group(button("L +0,1") { setMix(mix.copy(delay = (mix.delay-1).coerceAtLeast(-100))) },
+        group(button("L +0,01") { setMix(mix.copy(delay = (mix.delay-1).coerceAtLeast(-1000))) },
             button("Сброс") { setMix(mix.copy(delay = 0)) },
-            button("R +0,1") { setMix(mix.copy(delay = (mix.delay+1).coerceAtMost(100))) })
-        note("Коррекция действует до выхода из студии. Отдельные динамики регулируются на процессоре автомобиля.")
+            button("R +0,01") { setMix(mix.copy(delay = (mix.delay+1).coerceAtMost(1000))) })
+        val device = host.store.sqDevice()
+        if (device != null) {
+            note(device.name)
+            group(button("Сохранить для этого устройства") {
+                if (host.store.saveDelay(device, mix.delay, true)) alert("Задержка сохранена")
+                else alert("Выход изменился. Откройте студию заново")
+            })
+            if(device.delay != null) group(button("Настройка выхода") { studio.dismiss(); host.editDelay() })
+        } else note("Выход не определён. Изменения действуют до выхода из студии.")
         heading("Повтор отрезка")
         group(start, finish, button("Сброс A-B") { clearLoop() })
         if (!references) {
@@ -434,7 +442,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
         studio.setContentView(panel)
         studio.window?.setLayout(-1, -1)
         studio.show()
-        if (startAt != null && !pure) setMix(SqMix(startAt)) else refresh()
+        if (!pure) setMix(SqScene.saved.copy(point = startAt)) else refresh()
         updatePlayer()
         panel.post(ticker)
     }
