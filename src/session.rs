@@ -160,8 +160,19 @@ pub fn save_queue(tracks: Vec<Track>, title: String, wave: Option<(Vec<String>, 
     });
 }
 
-pub fn save_place(current: usize, position: Duration, next_count: usize, wait: bool) {
-    PLACE_WRITER.schedule(wait, move || write(&api::data_dir(), PLACE_FILE, &json!({ "current": current, "seconds": position.as_secs_f64(), "nextCount": next_count })));
+pub fn last_played_ms()->u64 {
+    let dir=api::data_dir();
+    read(&dir,PLACE_FILE).and_then(|v|v["playedMs"].as_u64()).unwrap_or_else(||
+        fs::metadata(dir.join(PLACE_FILE)).and_then(|m|m.modified()).ok()
+        .and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0,|t|t.as_millis() as u64))
+}
+
+pub fn save_place(current: usize, position: Duration, next_count: usize, wait: bool, active:bool) {
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    PLACE_WRITER.schedule(wait, move || {
+        let stamp=if active {now} else {last_played_ms()};
+        write(&api::data_dir(), PLACE_FILE, &json!({ "current": current, "seconds": position.as_secs_f64(), "nextCount": next_count, "playedMs":stamp }));
+    });
 }
 
 pub fn searches() -> Vec<String> {

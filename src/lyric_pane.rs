@@ -169,6 +169,17 @@ struct State {
     drag: Option<f32>,
 }
 
+// The player header and bottom controls can have different heights. Use
+// the same screen-space anchor for layout, clipping and pointer hit testing.
+fn focus_in(bounds:Rectangle,window_height:f32)->f32{
+    let inset=(bounds.height*0.24).clamp(0.,60.);
+    (window_height*0.5).clamp(bounds.y+inset,bounds.y+bounds.height-inset)
+}
+fn focus(bounds:Rectangle)->f32{
+    let height=crate::WINDOW.try_lock().map_or(bounds.center_y()*2.,|w|w.1);
+    focus_in(bounds,height)
+}
+
 impl State {
     fn accent_mix(&self, now: Instant) -> f32 {
         self.changed.map_or(1.0, |at| {
@@ -241,9 +252,13 @@ impl State {
         first..end
     }
 
-    fn hit(&self, point: Point, bounds: Rectangle) -> Option<usize> {
+    fn hit(&self,point:Point,bounds:Rectangle)->Option<usize>{
+        self.hit_at(point,bounds,focus(bounds))
+    }
+
+    fn hit_at(&self, point: Point, bounds: Rectangle, focus_y:f32) -> Option<usize> {
         if !bounds.contains(point) { return None; }
-        let y = self.scroll.y + point.y - bounds.center_y();
+        let y = self.scroll.y + point.y - focus_y;
         let index = self.rows.partition_point(|r| r.bottom() + 5.0 < y);
         let row = self.rows.get(index)?;
         (y >= row.top() - 5.0 && (point.x - bounds.center_x()).abs() <= row.width * 0.5 + 6.0)
@@ -377,9 +392,10 @@ impl Widget<Message, Theme, Renderer> for Pane<'_> {
         let palette = ui::c();
         let mix = state.accent_mix(Instant::now());
         renderer.with_layer(clip, |renderer| {
-            for i in state.visible(bounds.height) {
+            let focus_y=focus(bounds);
+            for i in state.visible(bounds.height+2.*(bounds.center_y()-focus_y).abs()) {
                 let row = &state.rows[i];
-                let y = bounds.center_y() + (row.center - state.scroll.y);
+                let y = focus_y + (row.center - state.scroll.y);
                 let current = state.active == Some(i);
                 let focus = if current { mix } else if state.previous == Some(i) { 1.0 - mix } else { 0.0 };
                 let edge = ((bounds.height * 0.5 - (y - bounds.center_y()).abs()) / (bounds.height * 0.17).max(1.0)).clamp(0.0, 1.0);
@@ -456,7 +472,11 @@ mod tests {
             s.advance(now + Duration::from_secs(1), Some(index), None);
             for h in [160.0, 720.0] {
                 let b = Rectangle::new(Point::new(230.0, 62.0), Size::new(430.0, h));
-                assert_eq!(s.hit(b.center(), b), Some(index));
+                for height in [260.,458.,822.] {
+                    let y=focus_in(b,height);
+                    assert_eq!(s.hit_at(Point::new(b.center_x(),y),b,y),Some(index));
+                    if h>500. { assert_eq!(y,height/2.); }
+                }
                 assert_eq!(s.rows[index].center - s.scroll.y, 0.0);
             }
         }

@@ -64,6 +64,7 @@ pub struct Plan {
     cap:Option<u64>,
     choice:Choice,
     full:Option<Replacement>,
+    edition:Option<String>,
     saved:Option<offline::Saved>,
 }
 // This flag only selects audio. Preserve custom covers, titles, files
@@ -87,12 +88,17 @@ impl Plan {
         let full = if prefer_service(choice, preview, pinned) { None }
             else { Replacement::lookup(&id) };
         let saved=app.downloads.iter().find(|saved| !preview && saved.track.id==id).cloned();
-        Self {id,preview,cap,full,saved,quality:app.playback_quality(),choice,offline:app.offline,
+        let edition=if app.uncensor && !app.offline && !preview && !track.ugc && !track.remember && !pinned
+            && choice==Choice::Auto && full.is_none() && app.playback_quality()!=Quality::OnlyFlac {
+            editions::refresh();
+            editions::alternate(&id)
+        }else{None};
+        Self {id,preview,cap,full,edition,saved,quality:app.playback_quality(),choice,offline:app.offline,
             duration_ms:track.duration.as_millis() as u64}
     }
     pub fn key(&self)->String {
         let mut hash=std::collections::hash_map::DefaultHasher::new();
-        (&self.id,self.quality.code(),self.cap,self.preview,self.offline,&self.full).hash(&mut hash);
+        (&self.id,self.quality.code(),self.cap,self.preview,self.offline,&self.full,&self.edition).hash(&mut hash);
         format!("{:016x}",hash.finish())
     }
     pub fn strict(&self) -> bool {
@@ -130,6 +136,17 @@ impl Plan {
         if uncensor::is_synthetic_track_id(&self.id) {
             return Err("Эта запись отсутствует в каталоге Яндекса".to_owned().into());
         }
+        if let Some(id)=&self.edition {
+            let info=if let Some(cap)=self.cap {
+                traffic::select(id,self.duration_ms,token,cap,false).ok().flatten()
+            }else{
+                api::service_info(id,self.quality.code(),token,self.duration_ms).ok()
+            };
+            if let Some(mut file)=info {
+                file.original=false;
+                return Ok(file);
+            }
+        }
         if let Some(cap)=self.cap {
             return traffic::select(&self.id,self.duration_ms,token,cap,self.preview)?
                 .ok_or_else(||Conflict::Limit(cap).into());
@@ -148,7 +165,10 @@ impl Plan {
             sound.kbps=rate;
             sound.label.push_str(&format!(" · ≈ {rate} кбит/с"));
         }
-        let origin = if let Some(a)=self.full.as_ref().filter(|_|route.full()) {
+        let origin = if self.edition.is_some() && !route.saved() && player.stream_details().is_some_and(|s|s.origin=="Полная запись") {
+            sound.replacement=true;
+            "другое издание Яндекса"
+        } else if let Some(a)=self.full.as_ref().filter(|_|route.full()) {
             sound.replacement=!a.catalog || a.local();
             if a.local() {"свой файл"} else if a.catalog {"Tune"} else {"полная запись"}
         } else if self.preview {"трейлер"} else if route.saved() && !self.saved.as_ref().unwrap().original {"из библиотеки"} else {"Яндекс"};
@@ -261,7 +281,7 @@ impl App {
         }
         if local || self.preloaded.as_ref()==Some(&key) {return;}
         if scan && plan.cap.is_some() && self.current_track().is_some_and(|t|
-            !dj::preload_due(player.recording_duration().unwrap_or(t.duration), self.position, album)) {
+            !dj::preload_due(player.recording_duration().unwrap_or(t.duration), self.position, album && duration.as_secs()<30)) {
             // A new queue or quality can invalidate a pending reservation
             // before the next network request is due.
             if self.preloaded.take().is_some() { player.invalidate_preload(); self.dj_prepared=None; }
@@ -286,7 +306,7 @@ impl App {
             && !track.unavailable && !track.remember && !personal_song::is_local(&track.id)
             && !uncensor::is_synthetic_track_id(&track.id)
             && self.current_track().is_some_and(|t| t.id == track.id)
-            && uncensor::file(&track.id).is_some()
+            && (uncensor::file(&track.id).is_some() || (self.uncensor && !self.offline && editions::alternate(&track.id).is_some()))
             && (!uncensor::is_catalog_track(&track.id) || self.actual_replacement(track))
     }
 
@@ -407,7 +427,7 @@ mod tests {
         let pin=audio_pin::lookup(&url).unwrap();
         let full=Replacement{url:url.clone(),canonical:url,codec:"mp3".into(),revision:Some(pin.hash.into()),
             ms:Some(162743),catalog:false,rate:traffic::average(pin.bytes,162743)};
-        Plan{id,quality,full:Some(full),saved:None,choice:Choice::Auto,cap:None,offline:false,
+        Plan{id,quality,full:Some(full),edition:None,saved:None,choice:Choice::Auto,cap:None,offline:false,
             preview:false,duration_ms:162460}
     }
     fn saved(full:&Replacement,original:bool)->offline::Saved {

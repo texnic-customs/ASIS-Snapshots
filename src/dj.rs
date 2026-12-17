@@ -1,4 +1,4 @@
-//! Local DJ transitions. Leave albums and the curated mix in a DJ set intact.
+//! Local DJ transitions, including adjacent releases in album order.
 use crate::{api::Track, audio_profile::{self, AudioProfile}, crossfade::FadeWindow};
 use rodio::{ChannelCount, SampleRate, Source, source::SeekError};
 use std::{collections::HashMap, fs, sync::{Arc, LazyLock, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
@@ -82,6 +82,8 @@ struct Edge {
     active: f32,
     seconds: f32,
     file_end: f32,
+    cue: Option<f32>,
+    tonic: Option<u8>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -110,10 +112,58 @@ pub fn after_seek(current: &Track, window: FadeWindow, position: f32, elapsed: D
 
 // Each independent decoder reads a bounded PCM window. Silence is measured
 // on all channels so even a side-only signal cannot be mistaken for padding.
+// Inspect a few decimated mono windows off the playback thread. The strongest
+// pitch class is only used to shorten a risky overlap, never to transpose audio.
+fn tonic(samples: &[f32], rate: f32) -> Option<u8> {
+    let n = (rate * 0.32) as usize;
+    if n < 128 { return None; }
+    let mut power = [0f32;12];
+    for frame in samples.chunks_exact(n).step_by(5) {
+        for note in 0..36 {
+            let freq = 110. * 2f32.powf(note as f32/12.);
+            let coeff = 2. * (std::f32::consts::TAU * freq / rate).cos();
+            let (mut a,mut b)=(0.,0.);
+            for &sample in frame {
+                (a,b)=(sample + coeff*a-b,a);
+            }
+            power[note%12] += (a*a+b*b-coeff*a*b).max(0.).sqrt();
+        }
+    }
+    let (i,&v) = power.iter().enumerate().max_by(|a,b| a.1.total_cmp(b.1))?;
+    (v > power.iter().sum::<f32>() * 0.17).then_some(i as u8)
+}
+
+// Find a quiet boundary between complete bars before a distinct downbeat.
+// Never cut an intro or tail just because a tempo estimate exists.
+fn cue(envelope: &[f32], grid: Grid, origin: f32, tail: bool) -> Option<f32> {
+    let span = envelope.len() as f32 / ENVELOPE_HZ as f32;
+    let mut best = 0.0;
+    let mut choice = None;
+    for beat in -2..160 {
+        let t=grid.phase + grid.period * beat as f32 - origin;
+        let skip=if tail {span-t} else {t};
+        if !(1.25..=8.).contains(&skip) || t<0.80 || t+0.18>=span {continue;}
+        let i=(t*ENVELOPE_HZ as f32) as usize;
+        let quiet=envelope[i-40..i-5].iter().sum::<f32>()/35.;
+        let hit=envelope[i..i+30].iter().sum::<f32>()/30.;
+        if quiet > hit * 0.35 || hit < 0.03 { continue; }
+        // A regular kick with the usual silence before it is not a new phrase.
+        let prior=&envelope[i-(ENVELOPE_HZ*3/4)..i-5];
+        let peak=prior.iter().copied().fold(0.0f32,f32::max);
+        if peak>hit*0.85 {continue;}
+        let score=(hit-quiet)/(1.+skip*0.09);
+        if score>best {best=score; choice=Some(t+origin);}
+    }
+    choice
+}
+
 fn scan(source: &mut dyn Source, tail: bool, offset: f32, seconds: f32) -> Option<Edge> {
     let rate = source.sample_rate().get();
     let channels = source.channels().get();
     let per_sec = rate as usize * channels as usize;
+    let stride=(rate as usize/4000).max(1);
+    let mut mono=Vec::with_capacity((seconds*4400.) as usize);
+    let mut sum=0.;
     let mut analyzer = audio_profile::StreamingAnalyzer::new(channels, rate);
     let mut n = 0;
     let mut envelope = Vec::with_capacity((seconds as usize + 2) * ENVELOPE_HZ);
@@ -125,6 +175,11 @@ fn scan(source: &mut dyn Source, tail: bool, offset: f32, seconds: f32) -> Optio
         if !sample.is_finite() { return None }
         analyzer.push_sample(sample);
         power += sample * sample;
+        sum += sample;
+        if (n+1) % (stride * channels as usize)==0 {
+            mono.push(sum/(stride*channels as usize) as f32);
+            sum=0.;
+        }
         n += 1;
         if n * ENVELOPE_HZ >= per_sec * (envelope.len() + 1) {
             envelope.push((power / (n - block_start) as f32).sqrt());
@@ -141,7 +196,10 @@ fn scan(source: &mut dyn Source, tail: bool, offset: f32, seconds: f32) -> Optio
     let active = envelope.iter().filter(|&&v| v >= threshold).count();
     let power = envelope.iter().map(|v| v * v).sum::<f32>() / active.max(1) as f32;
     let grid = beat_grid(&envelope, offset);
-    Some(Edge { profile: analyzer.finalize(), padding, grid,
+    let profile=analyzer.finalize();
+    let cue=grid.filter(|_|profile.and_then(|p|p.vocal).is_some_and(|v|v<0.48))
+        .and_then(|g|cue(&envelope,g,offset,tail));
+    Some(Edge { profile, padding, grid, cue, tonic:tonic(&mono,rate as f32/stride as f32),
         active: active as f32 / envelope.len().max(1) as f32,
         rms_db: 10. * power.max(1e-10).log10(), seconds: n as f32 / per_sec as f32,
         file_end: offset + n as f32 / per_sec as f32 })
@@ -167,7 +225,26 @@ pub fn analyze(id: &str, source: &mut dyn Source, duration: Duration, tail: bool
 }
 
 pub fn enabled() -> bool {
-    fs::read(crate::api::data_dir().join("dj-v1")).is_ok_and(|s| s == b"on")
+    fs::read(crate::api::data_dir().join("dj-v1")).map_or(true, |s| s == b"on")
+}
+
+pub fn fade_seconds() -> u8 {
+    fs::read(crate::api::data_dir().join("cross-seconds")).ok()
+        .and_then(|b| b.first().copied()).filter(|n| *n <= 30).unwrap_or_default()
+}
+
+pub fn save_seconds(n: u8) -> bool {
+    let dir = crate::api::data_dir();
+    fs::create_dir_all(&dir).and_then(|_| fs::write(dir.join("cross-seconds"), [n.min(30)])).is_ok()
+}
+
+pub fn plain(a: &Track, b: &Track, seconds: u8) -> Option<FadeWindow> {
+    if a.remember || b.remember || a.smart_preview || b.smart_preview { return None; }
+    let end = a.duration.as_secs_f32();
+    let short = end.min(b.duration.as_secs_f32());
+    let desired = if seconds == 0 { (short / 30.).clamp(2., 8.) } else { seconds as f32 };
+    let span = desired.min(short / 4.);
+    (span >= 0.5).then_some(FadeWindow { out: (end - span, end), fade_in: (0., span) })
 }
 
 pub fn save(enabled: bool) -> bool {
@@ -347,7 +424,7 @@ impl Learning {
 }
 
 /// Align the closest two measured pulses near the centre of the overlap.
-/// Move only the outgoing cue earlier. Never slice into the next song.
+/// Refine the outgoing cue once the incoming musical phrase is selected.
 fn align_end(end: f32, start: f32, span: f32, a: Grid, b: Grid) -> f32 {
     let x = end - span * 0.5;
     let y = start + span * 0.5;
@@ -389,6 +466,12 @@ pub fn album_handoff(current: &Track, next: &Track, decoded: Option<Duration>) -
     Some(FadeWindow { out: (end - 0.50, end), fade_in: (0., 0.) })
 }
 
+pub fn short_join(a:&Track,b:&Track,decoded:Option<Duration>) -> Option<FadeWindow> {
+    let end=album_handoff(a,b,decoded)?.out.1;
+    // Keep an attack intact by limiting shared audio to a de-click window.
+    Some(FadeWindow {out:(end-0.065,end),fade_in:(0.,0.065)})
+}
+
 // In a shuffled queue or radio station only protect a same-album join
 // when the actual pulse, level and timbre all continue across the cut.
 fn continuous(a: Edge, b: Edge) -> bool {
@@ -408,10 +491,16 @@ pub fn plan(current: &Track, next: &Track, base: FadeWindow, model: &Learning) -
     let tail = edges(&current.id).tail;
     let head = edges(&next.id).head;
     if same_album(current, next) && tail.zip(head).is_some_and(|(a,b)| continuous(a,b)) {
-        return album_handoff(current, next, tail.map(|e| Duration::from_secs_f32(e.file_end))).unwrap_or(base);
+        return short_join(current, next, tail.map(|e| Duration::from_secs_f32(e.file_end))).unwrap_or(base);
     }
     let mut end = tail.map_or(base.out.1, |e| e.file_end - e.padding);
-    let start = head.map_or(base.fade_in.0, |e| e.padding);
+    let mut start = head.map_or(base.fade_in.0, |e| e.padding);
+    if let Some((a,b))=tail.zip(head) {
+        if let Some(out)=a.cue.filter(|&t|t >= end*0.90 && t<end) {end=out;}
+        if let Some(intro)=b.cue.filter(|&t|t>start && t<=next.duration.as_secs_f32()*0.10) {
+            start=(intro-0.09).max(start);
+        }
+    }
     // Unknown or silent stretches must not turn into a long fade to silence.
     // Skip only measured padding and keep the mix inside the analysed music.
     let usable = |edge: Option<Edge>| edge.map_or(OVERLAP, |e| {
@@ -428,6 +517,23 @@ pub fn plan(current: &Track, next: &Track, base: FadeWindow, model: &Learning) -
     }
     if tail.zip(head).is_some_and(|(a,b)| (a.rms_db - b.rms_db).abs() > 9.) {
         limit = limit.min(7.5);
+    }
+    if let Some((a,b))=tail.and_then(|e|e.tonic).zip(head.and_then(|e|e.tonic)) {
+        if matches!(a.abs_diff(b),1|6|11) {limit=limit.min(4.);}
+    }
+    // A strong entry after a lull suits a single-bar bass exchange, not a
+    // long blend. Avoid using this for sung intros or uncertain beat grids.
+    if let Some((a,b))=tail.zip(head) {
+        if let Some((x,y)) = grids.filter(|_|b.cue.is_some() && b.rms_db-a.rms_db>2.5) {
+            let beat=x.period.min(y.period);
+            let span=(4.*beat).min(limit);
+            let drop=b.cue.unwrap();
+            if drop>=span && drop - span>=b.padding {
+                start=drop-span;
+                end=align_end(end,start,span,x,y);
+                return FadeWindow {out:(end-span,end),fade_in:(start,drop)};
+            }
+        }
     }
     let base_span = length(current_bpm, next_bpm, profiles, limit).max(2.5);
     let span = match (current_bpm, group(current_bpm, next_bpm, profiles)) {
@@ -518,6 +624,17 @@ impl<S: Source> Source for Joined<S> {
 mod tests {
     use super::*;
     #[test]
+    fn plain_fades_use_the_requested_seconds_and_never_skip_an_intro() {
+        let a = Track {duration:Duration::from_secs(180),..Default::default()};
+        let mut b = a.clone();
+        assert_eq!(plain(&a,&b,0).unwrap().fade_in, (0.,6.));
+        assert_eq!(plain(&a,&b,13).unwrap().out, (167.,180.));
+        b.duration=Duration::from_secs(4);
+        assert_eq!(plain(&a,&b,13).unwrap().fade_in,(0.,1.));
+        b.remember=true;
+        assert!(plain(&a,&b,13).is_none());
+    }
+    #[test]
     fn interludes_keep_the_authored_cut_but_previews_and_podcasts_never_join() {
         let track = Track { duration: Duration::from_secs(155), album: Some("dj-seam".into()), ..Track::default() };
         let mut intro = Track { duration: Duration::from_secs(5), ..track.clone() };
@@ -554,7 +671,7 @@ mod tests {
         let profile = AudioProfile { energy: 0.6, bass: 0.7, brightness: 0.35, tempo: 120., pulse: 0.65,
             mood: audio_profile::Mood::Active, vocal: None, timbre: None };
         let edge = Edge { profile: Some(profile), padding: 0., grid: Some(Grid { period: 0.5, phase: 0.13 }),
-            rms_db: -13., active: 0.84, file_end: 175., seconds: 45. };
+            rms_db: -13., active: 0.84, file_end: 175., seconds: 45., cue:None, tonic:None };
         assert!(continuous(edge,edge));
         assert!(!continuous(edge,Edge { rms_db: -18., ..edge }));
         assert!(!continuous(edge,Edge { padding: 0.2, ..edge }));
@@ -663,7 +780,7 @@ mod tests {
         let base = FadeWindow { out: (149.6, 150.), fade_in: (0., 0.4) };
         let mix = plan(&a, &b, base, &Learning::default());
         assert!((30.8..31.1).contains(&(mix.out.1 - mix.out.0)), "{mix:?}");
-        let phase = (mix.out.0 + 0.038 - 0.341) * 124. / 60.;
+        let phase = (mix.out.0 - mix.fade_in.0 + 0.038 - 0.341) * 124. / 60.;
         assert!((phase - phase.round()).abs() < 0.025, "{mix:?} {phase}");
         assert_eq!(brake(&a,&b),0.);
         let c = song("test-in-114", false, 0.10, 114.);

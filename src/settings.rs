@@ -39,9 +39,9 @@ impl Look {
 /// Those IDs also identify the styles in Android's progressMotion preference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TrackStyle {
-    #[default]
     Comet,
     Equalizer,
+    #[default]
     Ribbon,
     Orbits,
     Metronome,
@@ -88,14 +88,18 @@ pub enum Skin {
     Sakura = 7,
     Eclipse = 8,
     Winter = 9,
+    Lantern = 10,
+    Orbit = 11,
 }
 
 impl Skin {
-    pub const ALL: [Skin; 10] = [
+    pub const ALL: [Skin; 12] = [
         Skin::Standard,
         Skin::Akane,
         Skin::Sakura,
         Skin::Eclipse,
+        Skin::Lantern,
+        Skin::Orbit,
         Skin::Winter,
         Skin::Aquarium,
         Skin::EverythingWillFreeze,
@@ -115,6 +119,8 @@ impl Skin {
             Skin::Akane => "Аканэ Курокава",
             Skin::Sakura => "Вечерняя сакура",
             Skin::Eclipse => "Красная луна",
+            Skin::Lantern => "После дождя",
+            Skin::Orbit => "Лунный кот",
             Skin::Winter => "Новый год",
         }
     }
@@ -130,6 +136,8 @@ impl Skin {
             Skin::Akane => "akane",
             Skin::Sakura => "sakura",
             Skin::Eclipse => "eclipse",
+            Skin::Lantern => "lantern",
+            Skin::Orbit => "orbit",
             Skin::Winter => "winter",
         }
     }
@@ -152,6 +160,8 @@ impl Skin {
             6 => Skin::Akane,
             7 => Skin::Sakura,
             8 => Skin::Eclipse,
+            10 => Skin::Lantern,
+            11 => Skin::Orbit,
             9 => Skin::Winter,
             _ => Skin::Standard,
         }
@@ -185,6 +195,8 @@ impl ThemePrefs {
             Skin::Akane => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.13, backdrop_blur: 0.0, panel_blur: 0.0, panel_density: 0.22 },
             Skin::Sakura => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.24, backdrop_blur: 0.0, panel_blur: 0.06, panel_density: 0.36 },
             Skin::Eclipse => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.10, backdrop_blur: 0.0, panel_blur: 0.0, panel_density: 0.30 },
+            Skin::Lantern => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.10, backdrop_blur: 0.0, panel_blur: 0.0, panel_density: 0.30 },
+            Skin::Orbit => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.10, backdrop_blur: 0.0, panel_blur: 0.0, panel_density: 0.30 },
             Skin::Winter => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.22, backdrop_blur: 0.0, panel_blur: 0.0, panel_density: 0.46 },
             Skin::NightOfKnights => ThemePrefs { live: false, particles: true, reactive: true, dim: 0.34, backdrop_blur: 0.0, panel_blur: 0.35, panel_density: 0.40 },
         }
@@ -201,6 +213,8 @@ pub struct SkinPrefs {
     pub akane: ThemePrefs,
     pub sakura: ThemePrefs,
     pub eclipse: ThemePrefs,
+    pub lantern: ThemePrefs,
+    pub orbit: ThemePrefs,
     pub winter: ThemePrefs,
 }
 
@@ -215,6 +229,8 @@ impl Default for SkinPrefs {
             akane: ThemePrefs::default_for(Skin::Akane),
             sakura: ThemePrefs::default_for(Skin::Sakura),
             eclipse: ThemePrefs::default_for(Skin::Eclipse),
+            lantern: ThemePrefs::default_for(Skin::Lantern),
+            orbit: ThemePrefs::default_for(Skin::Orbit),
             winter: ThemePrefs::default_for(Skin::Winter),
         }
     }
@@ -231,6 +247,8 @@ impl SkinPrefs {
             Skin::Akane => self.akane,
             Skin::Sakura => self.sakura,
             Skin::Eclipse => self.eclipse,
+            Skin::Lantern => self.lantern,
+            Skin::Orbit => self.orbit,
             Skin::Winter => self.winter,
         }
     }
@@ -245,6 +263,8 @@ impl SkinPrefs {
             Skin::Akane => &mut self.akane,
             Skin::Sakura => &mut self.sakura,
             Skin::Eclipse => &mut self.eclipse,
+            Skin::Lantern => &mut self.lantern,
+            Skin::Orbit => &mut self.orbit,
             Skin::Winter => &mut self.winter,
         }
     }
@@ -605,6 +625,8 @@ fn parse_themes(v: &Value) -> SkinPrefs {
         akane: parse_theme(&t[Skin::Akane.code()], Skin::Akane),
         sakura: parse_theme(&t[Skin::Sakura.code()], Skin::Sakura),
         eclipse: parse_theme(&t[Skin::Eclipse.code()], Skin::Eclipse),
+        lantern: parse_theme(&t[Skin::Lantern.code()], Skin::Lantern),
+        orbit: parse_theme(&t[Skin::Orbit.code()], Skin::Orbit),
         winter: parse_theme(&t[Skin::Winter.code()], Skin::Winter),
     }
 }
@@ -673,6 +695,8 @@ fn as_json(settings: Settings) -> Value {
         Skin::Akane.code(): theme_json(settings.themes.akane),
         Skin::Sakura.code(): theme_json(settings.themes.sakura),
         Skin::Eclipse.code(): theme_json(settings.themes.eclipse),
+        Skin::Lantern.code(): theme_json(settings.themes.lantern),
+        Skin::Orbit.code(): theme_json(settings.themes.orbit),
         Skin::Winter.code(): theme_json(settings.themes.winter),
     });
     json!({ "volume": settings.volume, "muted": settings.muted, "repeat": repeat, "shuffle": settings.shuffle, "quality": settings.quality.code(), "wave": settings.wave, "equalizer": equalizer, "crossfade": settings.crossfade, "normalize": settings.normalize, "pure": settings.pure, "lite": settings.lite, "kids": settings.kids, "books": settings.books, "concerts": settings.concerts, "words": settings.words, "wheel": settings.wheel, "speed": settings.speed, "theme": settings.look.code(), "skin": settings.skin.code(), "aquarium": { "live": aq.live, "bubbles": aq.particles, "dim": aq.dim, "backdropBlur": aq.backdrop_blur, "panelBlur": aq.panel_blur, "panelDensity": aq.panel_density }, "themes": themes, "liquidGlass": { "on": settings.glass.on, "strength": settings.glass.strength }, "keepTrack": settings.keep_track, "uncensor": settings.uncensor, "catalog": settings.catalog, "ownInWave": settings.own_in_wave, "restoredInWave": settings.restored_in_wave, "window": window, "volumeWheel": settings.volume_wheel, "volumeStep": settings.volume_step, "progressMotion": settings.track_style.code(), "trackMenuCounts": settings.menu_usage.0, "speedControl": settings.speed_control, "speedStep": settings.speed_step, "pitchWithSpeed": settings.pitch, "reverb": settings.reverb, "eightD": eight_d, "lyrics": lyrics, "lyricsSize": settings.lyrics_size })
@@ -693,7 +717,7 @@ mod tests {
             assert_eq!(parse(&saved).volume, 0.25);
         }
         for bad in [Value::Null, json!({}), json!({"progressMotion": false}), json!({"progressMotion": "x"})] {
-            assert_eq!(parse(&bad).track_style, TrackStyle::Comet);
+            assert_eq!(parse(&bad).track_style, TrackStyle::Ribbon);
         }
     }
 
@@ -726,9 +750,9 @@ mod tests {
     #[test]
     fn reads_saved_and_broken_values() {
         let saved = parse(&json!({ "volume": 0.25, "muted": true, "repeat": "one", "shuffle": true, "quality": "lossless", "normalize": true }));
-        assert_eq!(saved, Settings { volume: 0.25, muted: true, repeat: Repeat::One, shuffle: true, wave: [0; 4], quality: Quality::Lossless, eq: EqSettings::default(), crossfade: true, normalize: true, pure:false, lite: false, kids: true, books: true, concerts: true, words: true, wheel: true, speed: 1.0, look: Look::Dark, skin: Skin::Standard, themes: SkinPrefs::default(), glass: GlassPrefs::default(), keep_track: true, uncensor: true, catalog: true, own_in_wave: true, restored_in_wave: true, window: WindowPrefs::default(), volume_wheel: true, volume_step: 5, track_style: TrackStyle::Comet, menu_usage: Default::default(), speed_control: false, speed_step: 0.25, pitch: false, reverb: 0, eight_d: EightDSettings::default(), lyrics: crate::lyrics::Sources::default(), lyrics_size: 26 });
+        assert_eq!(saved, Settings { volume: 0.25, muted: true, repeat: Repeat::One, shuffle: true, wave: [0; 4], quality: Quality::Lossless, eq: EqSettings::default(), crossfade: true, normalize: true, pure:false, lite: false, kids: true, books: true, concerts: true, words: true, wheel: true, speed: 1.0, look: Look::Dark, skin: Skin::Standard, themes: SkinPrefs::default(), glass: GlassPrefs::default(), keep_track: true, uncensor: true, catalog: true, own_in_wave: true, restored_in_wave: true, window: WindowPrefs::default(), volume_wheel: true, volume_step: 5, track_style: TrackStyle::Ribbon, menu_usage: Default::default(), speed_control: false, speed_step: 0.25, pitch: false, reverb: 0, eight_d: EightDSettings::default(), lyrics: crate::lyrics::Sources::default(), lyrics_size: 26 });
         let empty = parse(&Value::Null);
-        assert_eq!(empty, Settings { volume: 1.0, muted: false, repeat: Repeat::Off, shuffle: false, wave: [0; 4], quality: Quality::Lossless, eq: EqSettings::default(), crossfade: true, normalize: false, pure:false, lite: false, kids: true, books: true, concerts: true, words: true, wheel: true, speed: 1.0, look: Look::Dark, skin: Skin::Standard, themes: SkinPrefs::default(), glass: GlassPrefs::default(), keep_track: true, uncensor: true, catalog: true, own_in_wave: true, restored_in_wave: true, window: WindowPrefs::default(), volume_wheel: true, volume_step: 5, track_style: TrackStyle::Comet, menu_usage: Default::default(), speed_control: false, speed_step: 0.25, pitch: false, reverb: 0, eight_d: EightDSettings::default(), lyrics: crate::lyrics::Sources::default(), lyrics_size: 26 });
+        assert_eq!(empty, Settings { volume: 1.0, muted: false, repeat: Repeat::Off, shuffle: false, wave: [0; 4], quality: Quality::Lossless, eq: EqSettings::default(), crossfade: true, normalize: false, pure:false, lite: false, kids: true, books: true, concerts: true, words: true, wheel: true, speed: 1.0, look: Look::Dark, skin: Skin::Standard, themes: SkinPrefs::default(), glass: GlassPrefs::default(), keep_track: true, uncensor: true, catalog: true, own_in_wave: true, restored_in_wave: true, window: WindowPrefs::default(), volume_wheel: true, volume_step: 5, track_style: TrackStyle::Ribbon, menu_usage: Default::default(), speed_control: false, speed_step: 0.25, pitch: false, reverb: 0, eight_d: EightDSettings::default(), lyrics: crate::lyrics::Sources::default(), lyrics_size: 26 });
         assert_eq!(parse(&json!({"volume": 0.8})).volume, 0.8);
         assert_eq!(parse(&json!({"volume": 0})).volume, 0.0);
         assert!(!parse(&json!({ "catalog": false })).catalog);

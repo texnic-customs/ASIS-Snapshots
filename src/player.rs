@@ -340,6 +340,9 @@ pub struct Player {
     output_channels: ChannelCount,
     /// Keep a late seek from touching a deck reused by the next song.
     deck_access: Arc<Mutex<()>>,
+    // The device callback acknowledges seeks. Never wait for this gate from
+    // stop, skip, close or other UI actions. Only decoder workers acquire it.
+    decoder_access:Arc<Mutex<()>>,
     playback_levels: Arc<Mutex<PlaybackLevels>>,
     active: Arc<AtomicUsize>,
     /// Затухание играющего трека и нарастание следующего.
@@ -370,6 +373,7 @@ pub struct Player {
     ending: Arc<Mutex<Option<crate::dj::End>>>,
     clock: Arc<Mutex<Option<Clock>>>,
     _device: Arc<Mutex<Option<SendDevice>>>,
+    reconnecting: Arc<AtomicBool>,
     /// Сигнал, что устройство пропало и его надо открыть заново.
     device_lost: Sender<()>,
     levels: Arc<[AtomicU32; 3]>,
@@ -614,6 +618,8 @@ fn fft_in_place(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
 /// забирает отсюда сэмплы: при смене устройства новое подхватывает тот же звук с того же места.
 #[derive(Clone)]
 struct Relay {
+    heartbeat: Arc<AtomicU64>,
+    samples: u32,
     source: Arc<Mutex<(MixerSource, Bands, Spectrum)>>,
     channels: ChannelCount,
     rate: SampleRate,
@@ -625,6 +631,8 @@ impl Iterator for Relay {
     type Item = rodio::Sample;
 
     fn next(&mut self) -> Option<Self::Item> {
+        self.samples = self.samples.wrapping_add(1);
+        if self.samples % 1024 == 0 { self.heartbeat.fetch_add(1, Ordering::Relaxed); }
         let mut output = self.source.lock().unwrap();
         let (source, bands, spectrum) = &mut *output;
         // Пустой микшер кончается, а устройство выкинуло бы его навсегда: вместо конца тишина.
@@ -662,8 +670,8 @@ impl Source for Relay {
 /// Открывает устройство вывода по умолчанию. Если оно пропадёт, `lost` получит сигнал.
 fn open_device(lost: Sender<()>) -> Result<MixerDeviceSink, String> {
     let on_error = move |e: rodio::cpal::Error| {
-        // Смену устройства по умолчанию Windows проводит сама и только сообщает о ней.
-        if matches!(e.kind(), rodio::cpal::ErrorKind::DeviceNotAvailable | rodio::cpal::ErrorKind::StreamInvalidated) {
+        // On an automatic reroute pause both decks before falling back to speakers.
+        if matches!(e.kind(), rodio::cpal::ErrorKind::DeviceChanged | rodio::cpal::ErrorKind::DeviceNotAvailable | rodio::cpal::ErrorKind::StreamInvalidated) {
             let _ = lost.send(());
         }
     };
@@ -678,13 +686,24 @@ fn open_device(lost: Sender<()>) -> Result<MixerDeviceSink, String> {
 
 /// Ждёт, пока устройство пропадёт, и открывает новое, как только оно появится; звук продолжается
 /// с того же места. Кончается вместе с плеером.
-fn watch_device(slot: Weak<Mutex<Option<SendDevice>>>, relay: Relay, lost: mpsc::Receiver<()>, signal: Sender<()>) {
+fn watch_device(slot: Weak<Mutex<Option<SendDevice>>>, relay: Relay, lost: mpsc::Receiver<()>, signal: Sender<()>,
+                decks: Weak<[rodio::Player; 2]>, reconnecting: Arc<AtomicBool>) {
+    let mut last = 0;
     std::thread::spawn(move || loop {
-        match lost.recv_timeout(RETRY_MAX) {
+        match lost.recv_timeout(Duration::from_secs(2)) {
             Ok(()) => {}
-            Err(RecvTimeoutError::Timeout) if slot.strong_count() > 0 => continue,
+            Err(RecvTimeoutError::Timeout) if slot.strong_count() > 0 => {
+                // Some Bluetooth drivers stop delivering callbacks without an error.
+                // Even when paused the relay must still be rendering silence.
+                let now = relay.heartbeat.load(Ordering::Relaxed);
+                if now != last { last = now; continue; }
+            }
             Err(_) => return,
         }
+        reconnecting.store(true, Ordering::Release);
+        let Some(outputs) = decks.upgrade() else { return };
+        for deck in outputs.iter() { deck.pause(); }
+        drop(outputs);
         let mut retry = RETRY;
         loop {
             let Some(slot) = slot.upgrade() else { return };
@@ -694,6 +713,7 @@ fn watch_device(slot: Weak<Mutex<Option<SendDevice>>>, relay: Relay, lost: mpsc:
             if let Ok(device) = open_device(signal.clone()) {
                 device.mixer().add(relay.clone());
                 *slot.lock().unwrap() = Some(SendDevice(device));
+                reconnecting.store(false, Ordering::Release);
                 break;
             }
             drop(slot);
@@ -945,6 +965,13 @@ fn analyze_local_file(path: &Path, progress: Arc<Progress>, len: u64, codec: &st
         .ok_or_else(|| "Недостаточно аудиоданных для анализа".to_string())
 }
 
+// rodio::Player::clear waits until the next render callback. That may never
+// happen after a headset disconnects. Mark just the existing sources to skip.
+fn discard_queue(out: &rodio::Player) {
+    out.pause();
+    for _ in 0..out.len() { out.skip_one(); }
+}
+
 impl Player {
     pub fn new() -> Result<Self, String> {
         let (signal, lost) = mpsc::channel();
@@ -954,12 +981,12 @@ impl Player {
         let relay = Relay {
             source: Arc::new(Mutex::new((source, Bands::new(channels, rate, Default::default()),
                 Spectrum::new(channels, rate, Default::default())))),
-            channels, rate, want_levels: Arc::default(), want_spectrum: Arc::default(),
+            channels, rate, heartbeat: Arc::default(), samples: 0, want_levels: Arc::default(), want_spectrum: Arc::default(),
         };
         device.mixer().add(relay.clone());
         let slot = Arc::new(Mutex::new(Some(SendDevice(device))));
         let player = Self::connected(&mixer, &relay, slot.clone(), signal.clone());
-        watch_device(Arc::downgrade(&slot), relay, lost, signal.clone());
+        watch_device(Arc::downgrade(&slot), relay, lost, signal.clone(), Arc::downgrade(&player.outputs), player.reconnecting.clone());
         Ok(player)
     }
 
@@ -981,6 +1008,7 @@ impl Player {
             output_rate: relay.rate,
             output_channels: relay.channels,
             deck_access: Arc::default(),
+            decoder_access:Arc::default(),
             playback_levels: Arc::default(),
             active: Arc::default(),
             fade_out: Arc::default(),
@@ -1003,6 +1031,7 @@ impl Player {
             reference: Arc::new(rodio::Player::connect_new(mixer)),
             clock: Arc::default(),
             _device: slot,
+            reconnecting: Arc::default(),
             device_lost: signal,
             levels: control.1.out.clone(),
             spectrum: control.2.out.clone(),
@@ -1022,7 +1051,7 @@ impl Player {
 
     /// Убирает трек, который затихал после перехода, и его файл.
     fn clear_fading(&self) {
-        self.outputs[1 - self.active.load(Ordering::Acquire)].clear();
+        discard_queue(&self.outputs[1 - self.active.load(Ordering::Acquire)]);
         if let Some((progress, file)) = self.fading.lock().unwrap().take() {
             if let Some(progress) = progress {
                 progress.cancelled.store(true, Ordering::Release);
@@ -1041,6 +1070,10 @@ impl Player {
     }
     pub fn recording(&self) -> Option<Recording> {
         self.recording.lock().ok()?.as_ref().filter(|r| r.current()).cloned()
+    }
+
+    pub fn repeated_seam(&self) -> Option<f32> {
+        self.recording()?.seam.lock().unwrap().repeated.as_ref().map(|(_,r)|r.seconds())
     }
 
     pub fn recording_duration(&self) -> Option<Duration> {
@@ -1090,7 +1123,7 @@ impl Player {
         self.reference.play();
     }
     pub fn end_reference(&self) {
-        if !self.reference.empty() { self.reference.clear(); }
+        if !self.reference.empty() { discard_queue(&self.reference); }
     }
     pub fn reference_volume(&self, volume:f32) { self.reference.set_volume(volume.clamp(0.,1.)); }
     pub fn play_reference(&self,path:&Path,volume:f32)->Result<(),String>{
@@ -1122,7 +1155,7 @@ impl Player {
         self.clear_fading();
         *self.pending_fade_out.lock().unwrap() = None;
         self.fade_in.lock().unwrap().take();
-        self.output().clear();
+        discard_queue(self.output());
         let _ = std::fs::remove_file(Self::temp_path(generation - 1));
         if let Some(file) = self.current_file.lock().unwrap().take() {
             let _ = std::fs::remove_file(file);
@@ -1141,7 +1174,7 @@ impl Player {
         let file = self.current_file.lock().unwrap().take().unwrap_or_else(|| Self::temp_path(generation));
         *self.fading.lock().unwrap() = Some((progress, Some(file)));
         self.active.fetch_xor(1, Ordering::AcqRel);
-        self.output().clear();
+        discard_queue(self.output());
         *self.fade_in.lock().unwrap() = Some((fade_in, dj && fade_in.1 > fade_in.0, brake));
         self.hold.store(false, Ordering::Release);
         let new_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1359,6 +1392,7 @@ impl Player {
 
     fn enqueue(&self, generation: u64, track: Option<&Track>, original: bool,
         ready: impl Source + Send + 'static, offset: f32, seek_failed: bool) -> Result<(), String> {
+        let _decoder = self.decoder_access.lock().unwrap();
         let _access = self.deck_access.lock().unwrap();
         if self.generation.load(Ordering::Acquire) != generation { return Ok(()); }
         // Keep the transition cancellable while the decoder is priming.
@@ -1409,6 +1443,8 @@ impl Player {
     }
 
     /// Открывает устройство вывода заново, как после его пропажи. Нужно только для проверки.
+    pub fn reconnecting(&self) -> bool { self.reconnecting.load(Ordering::Acquire) }
+
     pub fn reopen_device(&self) {
         let _ = self.device_lost.send(());
     }
@@ -1519,7 +1555,8 @@ impl Player {
 
     /// Ждёт, пока докачается нужное место, поэтому зовётся в фоне.
     pub fn seek(&self, generation: u64, position: Duration) -> Result<(), String> {
-        let _access = self.deck_access.lock().unwrap();
+        let _decoder=self.decoder_access.lock().unwrap();
+        let access = self.deck_access.lock().unwrap();
         if self.generation.load(Ordering::Acquire) != generation || self.output().empty() {
             return Ok(());
         }
@@ -1534,7 +1571,11 @@ impl Player {
                 probe.repeated = None;
             }
         }
-        self.output().try_seek(position).map_err(|e| format!("Не удалось перемотать: {e}"))
+        let deck = self.output();
+        drop(access);
+        if self.reconnecting() {return Err("Устройство вывода переподключается".into());}
+        if self.generation.load(Ordering::Acquire) != generation {return Ok(());}
+        deck.try_seek(position).map_err(|e| format!("Не удалось перемотать: {e}"))
     }
 }
 
@@ -1555,6 +1596,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn clearing_a_disconnected_device_does_not_wait_for_render_callbacks() {
+        let (output, _disconnected) = rodio::Player::new();
+        output.append(rodio::source::SineWave::new(440.));
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {discard_queue(&output); let _ = tx.send(output.is_paused());});
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(true));
+    }
+
+    #[test]
+    fn stop_during_unacknowledged_seek_does_not_block_the_window() {
+        let rate=SampleRate::new(48000).unwrap();
+        let channels=ChannelCount::new(2).unwrap();
+        let (mixer,source)=rodio::mixer::mixer(channels,rate);
+        let mut relay=Relay {
+            source:Arc::new(Mutex::new((source,Bands::new(channels,rate,Default::default()),
+                Spectrum::new(channels,rate,Default::default())))),
+            channels,rate, heartbeat:Arc::default(),samples:0,want_levels:Arc::default(),want_spectrum:Arc::default(),
+        };
+        let player=Player::connected(&mixer,&relay,Default::default(),mpsc::channel().0);
+        player.output().append(rodio::source::SineWave::new(440.));
+        let seeking=player.clone();
+        let work=std::thread::spawn(move ||seeking.seek(0,Duration::from_secs(2)));
+        let wait=std::time::Instant::now();
+        while player.decoder_access.try_lock().is_ok() {
+            assert!(wait.elapsed()<Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+        let (tx,rx)=mpsc::channel();
+        let stop=player.clone();
+        std::thread::spawn(move ||{let _=tx.send(stop.stop());});
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)),Ok(1));
+        for _ in 0..8192 {let _=relay.next();}
+        let _=work.join().unwrap();
+    }
+
+    #[test]
     fn first_stereo_block_is_not_replayed_as_mono_on_either_queue() {
         for hz in [44_100, 48_000] {
             let rate = SampleRate::new(hz).unwrap();
@@ -1563,7 +1640,7 @@ mod tests {
             let mut relay = Relay {
                 source: Arc::new(Mutex::new((source, Bands::new(channels, rate, Default::default()),
                     Spectrum::new(channels, rate, Default::default())))),
-                channels, rate, want_levels: Arc::default(), want_spectrum: Arc::default(),
+                channels, rate, heartbeat: Arc::default(), samples: 0, want_levels: Arc::default(), want_spectrum: Arc::default(),
             };
             let player = Player::connected(&mixer, &relay, Default::default(), mpsc::channel().0);
             let expected: Vec<_> = (1..=2048).flat_map(|i| {
@@ -1592,7 +1669,7 @@ mod tests {
         let mut relay = Relay {
             source: Arc::new(Mutex::new((source, Bands::new(channels, rate, Default::default()),
                 Spectrum::new(channels, rate, Default::default())))),
-            channels, rate, want_levels: Arc::default(), want_spectrum: Arc::default(),
+            channels, rate, heartbeat: Arc::default(), samples: 0, want_levels: Arc::default(), want_spectrum: Arc::default(),
         };
         let player = Player::connected(&mixer, &relay, Default::default(), mpsc::channel().0);
         let pcm = |seconds: f32, marker: f32| rodio::buffer::SamplesBuffer::new(
@@ -1649,7 +1726,7 @@ mod tests {
         let mut relay = Relay {
             source: Arc::new(Mutex::new((source,Bands::new(channels,rate,Default::default()),
                 Spectrum::new(channels,rate,Default::default())))),
-            channels, rate, want_levels: Arc::default(), want_spectrum: Arc::default()
+            channels, rate, heartbeat: Arc::default(), samples: 0, want_levels: Arc::default(), want_spectrum: Arc::default()
         };
         let player = Player::connected(&mixer,&relay,Default::default(),mpsc::channel().0);
         let run = Arc::new(AtomicBool::new(true));
@@ -1694,7 +1771,7 @@ mod tests {
         let mut relay = Relay {
             source: Arc::new(Mutex::new((source,Bands::new(channels,rate,Default::default()),
                 Spectrum::new(channels,rate,Default::default())))),
-            channels, rate, want_levels: Arc::default(), want_spectrum: Arc::default()
+            channels, rate, heartbeat: Arc::default(), samples: 0, want_levels: Arc::default(), want_spectrum: Arc::default()
         };
         let player = Player::connected(&mixer,&relay,Default::default(),mpsc::channel().0);
         let run = Arc::new(AtomicBool::new(true));
@@ -1747,7 +1824,7 @@ mod tests {
         let mut relay = Relay {
             source: Arc::new(Mutex::new((source,Bands::new(channels,rate,Default::default()),
                 Spectrum::new(channels,rate,Default::default())))),
-            channels, rate, want_levels: Arc::default(), want_spectrum: Arc::default()
+            channels, rate, heartbeat: Arc::default(), samples: 0, want_levels: Arc::default(), want_spectrum: Arc::default()
         };
         let run = Arc::new(AtomicBool::new(true));
         let running = run.clone();

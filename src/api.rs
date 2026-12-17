@@ -4086,6 +4086,11 @@ fn wave_new_raw(seeds: &[String], interactive: bool, queue: &[String], token: &s
     Ok(Wave { session: session.to_string(), tracks: parse_sequence(v), seeds: wave_seeds(v) })
 }
 
+pub fn stations(token:&str) -> Vec<crate::stations::Station> {
+    let v=get("rotor/stations/list",&[("language","ru")],token).unwrap_or_default();
+    crate::stations::catalogue(result(&v))
+}
+
 pub fn wave_new(seeds: &[String], token: &str) -> Result<Wave, String> {
     let resolved = crate::uncensor::resolve_wave_seeds(seeds);
     let queue = if resolved.synthetic { recent_synthetic_wave_queue() } else { Vec::new() };

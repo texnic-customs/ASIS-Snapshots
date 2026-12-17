@@ -55,6 +55,7 @@ pub struct Playable {
 /// Общее состояние, пришедшее от узла.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shared {
+    pub changed_ms: u64,
     pub devices: Vec<Device>,
     pub active: Option<String>,
     pub queue: Vec<Playable>,
@@ -578,6 +579,7 @@ pub fn parse_state(v: &Value) -> Shared {
     let index = queue["current_playable_index"].as_i64().or_else(|| queue["current_playable_index"].as_str().and_then(|s| s.parse().ok())).and_then(|i| usize::try_from(i).ok()).filter(|i| *i < list.len());
     let status = &player["status"];
     Shared {
+        changed_ms:millis(&status["version"]["timestamp_ms"]).as_millis() as u64,
         devices,
         active: Some(text_of(&v["active_device_id_optional"])).filter(|id| !id.is_empty()),
         queue: list,
@@ -614,7 +616,7 @@ mod tests {
                 "player_queue": {"current_playable_index": 1, "entity_id": "123", "entity_type": "ALBUM",
                     "playable_list": [{"playable_id": "1", "album_id_optional": "123", "title": "A"}, {"playable_id": "2", "album_id_optional": null, "title": "B"}],
                     "version": {"device_id": "phone", "version": "5", "timestamp_ms": "1"}},
-                "status": {"paused": false, "progress_ms": "61000", "duration_ms": 200000, "playback_speed": 1, "version": {"device_id": "phone"}}
+                "status": {"paused": false, "progress_ms": "61000", "duration_ms": 200000, "playback_speed": 1, "version": {"device_id": "phone", "timestamp_ms": "12345"}}
             }
         });
         let state = parse_state(&v);
@@ -625,6 +627,7 @@ mod tests {
         assert_eq!(state.queue[0].album.as_deref(), Some("123"));
         assert_eq!(state.queue[1].album, None);
         assert_eq!(state.progress, Duration::from_secs(61));
+        assert_eq!(state.changed_ms,12345);
         assert!(!state.paused);
         assert_eq!(state.status_by, "phone");
     }

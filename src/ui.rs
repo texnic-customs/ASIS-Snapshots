@@ -251,6 +251,8 @@ pub const WINTER: Colors = Colors {
     on_accent: color!(0x071b32),
     ..AKANE
 };
+pub const LANTERN: Colors = Colors { accent: color!(0xffa66b), accent_hover: color!(0xffc598), ..ECLIPSE };
+pub const ORBIT: Colors = Colors { accent: color!(0xffce77), accent_hover: color!(0xffddaa), ..WINTER };
 pub const ECLIPSE: Colors = Colors {
     base: color!(0x09060c),
     content: rgba8(14, 6, 14, 0.48),
@@ -275,6 +277,8 @@ pub fn palette(skin: Skin) -> &'static Colors {
         Skin::Akane => &AKANE,
         Skin::Sakura => &SAKURA,
         Skin::Eclipse => &ECLIPSE,
+        Skin::Lantern => &LANTERN,
+        Skin::Orbit => &ORBIT,
         Skin::Winter => &WINTER,
     }
 }
@@ -288,7 +292,7 @@ pub fn rim(skin: Skin) -> Color {
         Skin::FrutigerAero => rgba8(255, 255, 255, 0.42),
         Skin::KokouNoSousei => rgba8(189, 204, 216, 0.26),
         Skin::NightOfKnights => rgba8(255, 255, 255, 0.20),
-        Skin::Akane | Skin::Sakura | Skin::Eclipse | Skin::Winter => palette(skin).accent.scale_alpha(0.27),
+        Skin::Akane | Skin::Sakura | Skin::Eclipse | Skin::Winter | Skin::Lantern | Skin::Orbit => palette(skin).accent.scale_alpha(0.27),
     }
 }
 

@@ -310,7 +310,9 @@ impl State {
             .on_press(self.message(action)).into()
     }
 
-    pub fn missing(&self, lrclib: bool, local: bool, uploaded: bool) -> Element<'_, Message> {
+    pub fn missing(&self, lrclib: bool, track: &crate::api::Track, position: std::time::Duration) -> Element<'_, Message> {
+        let local = crate::personal_song::is_local(&track.id);
+        let uploaded = track.ugc;
         let title = if self.failed { "Не удалось загрузить текст" } else { "Текст не найден" };
         let note = if local { "Добавьте слова в редакторе песни или вставьте их здесь." }
             else if uploaded { "Для личных загрузок ASIS не отправляет название песни в сторонние сервисы." }
@@ -330,7 +332,18 @@ impl State {
         } else {
             info = info.push(text("Для сохранения текста войдите в аккаунт.").size(14).color(ui::c().muted));
         }
-        container(info).center(Length::Fill).into()
+        if !local && !uploaded {
+            let mut report = crate::sharing::Report::new(track, position);
+            report.problem = crate::sharing::Problem::Missing;
+            let mut help = row![button(text("Сообщить").size(14)).style(ui::secondary).padding([7,12])
+                .on_press(Message::DialogOpen(crate::Dialog::TrackReport(report)))].spacing(8);
+            if let Ok(url) = crate::lyrics::personal_genius(&track.artists,&track.title) {
+                help = help.push(button(text("Genius ↗").size(14)).style(ui::secondary).padding([7,12]).on_press(Message::OpenUrl(url)));
+            }
+            info=info.push(text("Помогите найти текст для всех. Подтвердите отправку заявки на GitHub.").size(13)
+                .color(ui::c().muted).align_x(Alignment::Center)).push(help.wrap());
+        }
+        ui::scroll(container(info).center_x(Length::Fill)).height(Length::Fill).into()
     }
 
     pub fn editing(&self) -> bool { self.draft.is_some() }

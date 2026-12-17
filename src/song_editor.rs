@@ -525,7 +525,7 @@ impl App {
     }
     pub(super) fn songs_button(&self) -> Option<Element<'_,Message>> {
         let count = self.songs.tracks.len();
-        (count>0).then(|| pill(ui::NOTES,format!("На ПК · {count}"),Some(msg(Action::Library)),false))
+        self.uid.as_ref().map(|_| pill(ui::NOTES,format!("Мои треки · {count}"),Some(msg(Action::Library)),false))
     }
 
     fn song_library(&self) -> Element<'_,Message> {

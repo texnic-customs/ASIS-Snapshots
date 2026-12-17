@@ -767,10 +767,24 @@ fn lookup(sources: Sources, mut fetch: impl FnMut(Provider) -> Result<Option<Lyr
     Ok(fallback)
 }
 
+pub fn community(track: &Track, approved: bool) -> Option<String> {
+    if track.ugc || track.remember || track.smart_preview || track.duration.is_zero() { return None; }
+    let id = catalogue_id(&track.id)?;
+    let album = track.album.as_deref().filter(|s| !s.is_empty() && s.bytes().all(|n| n.is_ascii_digit()))?;
+    let path = if approved { "api/lyrics" } else { "community/" };
+    Some(format!("https://asis-music.pages.dev/{path}?track={id}&album={album}&duration={}",track.duration.as_millis()))
+}
+
+pub fn soundcloud(query: &str) -> Option<String> {
+    let q = query.trim();
+    (!q.is_empty() && q.len() <= 300 && !q.contains("://") && !q.contains('\\'))
+        .then(|| format!("https://soundcloud.com/search/sounds?q={}",enc(q)))
+}
+
 pub fn find(track: &Track, mut sources: Sources, token: &str) -> Result<Option<Lyrics>, String> {
     if crate::personal_song::is_local(&track.id) { return Ok(None); }
     if track.ugc { sources.enabled = false; }
-    lookup(sources, |service| match service {
+    let first = lookup(sources, |service| match service {
         Provider::Yandex => match catalogue_id(&track.id) {
             Some(id) => api::lyrics(id, token),
             None => Ok(None),
@@ -778,7 +792,20 @@ pub fn find(track: &Track, mut sources: Sources, token: &str) -> Result<Option<L
         Provider::Lrc => lrclib(track),
         Provider::Net => netease(track),
         Provider::Mog => mogtext(track),
-    })
+    });
+    if sources.enabled && first.as_ref().is_ok_and(|v| v.as_ref().is_none_or(|t| !t.synced())) {
+        if let Some(url) = community(track,true) {
+            if let Ok(Some(value)) = get(&url,&[]) {
+                if let Some(text) = value["text"].as_str().filter(|t| !t.trim().is_empty() && t.len()<=128_000) {
+                    let approved = external(text,"ASIS");
+                    if !approved.lines.is_empty() && (approved.synced() || matches!(first,Ok(None))) {
+                        return Ok(Some(approved));
+                    }
+                }
+            }
+        }
+    }
+    first
 }
 
 #[cfg(test)]
@@ -792,6 +819,18 @@ mod tests {
         })
     }
 
+    #[test]
+    fn community_uses_only_numeric_edition_and_no_private_uploads() {
+        let mut t = Track {id:"42".into(),album:Some("7".into()),duration:Duration::from_secs(60),..Default::default()};
+        assert_eq!(community(&t,true).unwrap(),"https://asis-music.pages.dev/api/lyrics?track=42&album=7&duration=60000");
+        t.ugc=true;
+        assert!(community(&t,true).is_none());
+        t.ugc=false;
+        t.album=Some("7&arg=1".into());
+        assert!(community(&t,false).is_none());
+        assert!(soundcloud("https://x/").is_none());
+        assert!(soundcloud("A&B").unwrap().ends_with("A%26B"));
+    }
     #[test]
     fn compact_object_returns_immediately_without_search_or_additional_fields() {
         let mut calls = vec![];

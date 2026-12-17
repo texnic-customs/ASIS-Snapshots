@@ -221,6 +221,8 @@ impl App {
                 let count=self.queue.iter().filter(|t|t.unavailable).count();
                 card=card.push(text("Администратор").size(22).font(ui::font_headline()).color(ui::c().text))
                     .push(self.traffic.view())
+                    .push(button(text("Модерация ASIS ↗")).style(ui::secondary).padding([8,14])
+                        .on_press(Message::OpenUrl("https://asis-music.pages.dev/community/".into())))
                     .push(text(format!("В очереди {} · недоступно {} · на диске {} файлов, {}",self.queue.len(),count,self.downloads.len(),crate::offline::size_label(bytes))).color(ui::c().muted).size(14))
                     .push(row![pill("Проверить FLAC",false,Action::Audit),pill("Выключить эффекты",false,Action::ResetDsp)].spacing(8).wrap().vertical_spacing(8));
             }

@@ -92,7 +92,74 @@ pub fn save(track: &Track, quality: &str, token: &str) -> Result<PathBuf, String
 
 /// То же, что `save`, но в любую папку.
 pub fn save_to(track: &Track, quality: &str, token: &str, dir: &Path) -> Result<PathBuf, String> {
-    let info = api::file_info(&track.id, quality, token)?;
+    let info = selected_file(&track.id, quality, token)?;
+    save_resolved(track,quality,dir,info)
+}
+
+fn selected_file(id:&str,quality:&str,token:&str)->Result<api::FileInfo,String>{
+    if crate::uncensor::own(crate::uncensor::Kind::Track,id).get("useServiceAudio")
+        .and_then(serde_json::Value::as_bool)==Some(true){
+        return api::service_info(id,quality,token,0);
+    }
+    if crate::uncensor::enabled() && quality!="flac-only" && crate::uncensor::file(id).is_none(){
+        if let Some(other)=crate::editions::alternate(id){
+            if let Ok(file)=api::service_info(&other,quality,token,0){return Ok(file);}
+        }
+    }
+    api::file_info(id,quality,token)
+}
+
+/// Resolve metadata only for the open menu. Download the file only on demand.
+#[derive(Clone)]
+pub struct Offer {
+    id:String,
+    quality:&'static str,
+    info:api::FileInfo,
+    requested:std::time::Instant,
+}
+impl std::fmt::Debug for Offer {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.debug_struct("Offer").field("codec",&self.info.codec).finish_non_exhaustive()
+    }
+}
+impl Offer {
+    pub fn lookup(id:String,quality:&'static str,token:&str)->Option<Self>{
+        let requested=std::time::Instant::now();
+        let info=selected_file(&id,quality,token).ok()?;
+        Some(Self {id,quality,info,requested})
+    }
+    pub fn valid(&self,id:&str,quality:&str)->bool{
+        id==self.id && quality==self.quality && self.requested.elapsed().as_secs()<45
+    }
+    pub fn label(&self)->&'static str{
+        match self.info.codec.as_str() {
+            "mp3"=>"Скачать файлом .mp3",
+            "flac"|"flac-mp4"=>"Скачать файлом .flac",
+            "aac"|"he-aac"=>"Скачать файлом .aac",
+            "aac-mp4"|"he-aac-mp4"=>"Скачать файлом .m4a",
+            _=>"Скачать файлом",
+        }
+    }
+    pub fn save(self,track:&Track)->Result<PathBuf,String>{
+        save_resolved(track,self.quality,&downloads_dir(),self.info)
+    }
+}
+
+#[test]
+fn export_offer_is_track_specific_and_redacted(){
+    let mut offer=Offer{id:"42".into(),quality:"lossless",info:api::alternative_info("secret".into(),"flac-mp4".into()),requested:std::time::Instant::now()};
+    assert!(offer.valid("42","lossless"));
+    assert!(!offer.valid("44","lossless"));
+    assert!(!offer.valid("42","normal"));
+    assert!(offer.label().ends_with(".flac"));
+    assert!(!format!("{offer:?}").contains("secret"));
+    offer.info.codec="aac-mp4".into();
+    assert!(offer.label().ends_with(".m4a"));
+    offer.requested-=std::time::Duration::from_secs(46);
+    assert!(!offer.valid("42","lossless"));
+}
+
+fn save_resolved(track:&Track,quality:&str,dir:&Path,info:api::FileInfo)->Result<PathBuf,String>{
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

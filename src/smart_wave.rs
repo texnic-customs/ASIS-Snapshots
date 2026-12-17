@@ -17,7 +17,131 @@ fn period()->u16{
     unsafe{let mut t=std::mem::zeroed();GetLocalTime(&mut t);t.wHour/4}
 }
 #[derive(Default)]
-struct Model{owner:String,enabled:bool,events:VecDeque<Value>}
+struct Model {
+    owner: String, enabled: bool, events: VecDeque<Value>,
+    bluetooth: bool, profiles: Value, output: Option<(String, String)>,
+}
+#[derive(Clone, Debug)]
+pub enum Route {
+    Toggle,
+    Company(String),
+    Rename(String,String),
+    Reset(String),
+    Exclude(String,String),
+}
+
+#[derive(Default)]
+pub struct View {
+    pub bluetooth: bool, pub key:String, pub name:String, pub alias:String, pub company:bool,
+    pub muted:bool,
+}
+
+impl Model {
+    fn route(&self)->Option<&str>{
+        self.output.as_ref().filter(|_|self.enabled && self.bluetooth).map(|p|p.0.as_str())
+    }
+    fn profile(&self)->&Value{
+        self.route().map_or(&Value::Null,|key|&self.profiles[key])
+    }
+    fn history(&self)->VecDeque<Value>{
+        self.events.iter().filter(|e|e["output"].as_str()==self.route()).cloned().collect()
+    }
+    fn apply(&mut self,change:Route){
+        match change {
+            Route::Toggle=>{self.bluetooth=!self.bluetooth;self.output=None;}
+            Route::Company(k) if self.route()==Some(k.as_str())=>{
+                self.profiles[&k]["company"]=json!(self.profiles[&k]["company"]!=true);
+            }
+            Route::Rename(k,name) if self.route()==Some(k.as_str())=>{
+                self.profiles[&k]["alias"]=json!(name.chars().filter(|c|!c.is_control()).take(36).collect::<String>());
+            }
+            Route::Reset(k) if self.route()==Some(k.as_str())=>{
+                self.events.retain(|e|e["output"]!=k);
+                self.profiles[&k]=Value::Null;
+            }
+            Route::Exclude(k,id) if self.route()==Some(k.as_str())=>{
+                let mut ids=self.profiles[&k]["muted"].as_array().cloned().unwrap_or_default();
+                let hash=json!(tag(&id));
+                if ids.contains(&hash) {ids.retain(|v|v!=&hash)}
+                else {ids.insert(0,hash);ids.truncate(128);}
+                self.profiles[&k]["muted"]=json!(ids);
+            }
+            _=>{}
+        }
+    }
+}
+
+fn current_output(owner:&str)->Option<(String,String)> {
+    use rodio::cpal::{self, traits::{HostTrait, DeviceTrait}};
+    let device=cpal::default_host().default_output_device()?;
+    let info=device.description().ok()?;
+    if info.interface_type()!=cpal::InterfaceType::Bluetooth {return None;}
+    Some((tag(&format!("{owner}:{}",device.id().ok()?)), info.name().chars().take(48).collect()))
+}
+
+fn monitor(){
+    static WATCH:OnceLock<()>=OnceLock::new();
+    WATCH.get_or_init(||{
+        std::thread::spawn(||loop {
+            let owner=LEARNING.lock().unwrap().as_ref().filter(|m|m.enabled && m.bluetooth).map(|m|m.owner.clone());
+            if let Some(owner)=owner {
+                // Enumeration can wait on a driver. Keep it away from UI and render callbacks.
+                let output=current_output(&owner);
+                if let Some(m)=LEARNING.lock().unwrap().as_mut().filter(|m|m.enabled && m.bluetooth && m.owner==owner) {
+                    m.output=output;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        });
+    });
+}
+
+pub fn change(action:Route) {
+    if let Some(m)=LEARNING.lock().unwrap().as_mut().filter(|m|m.enabled) {
+        m.apply(action);
+        persist(m);
+        if m.bluetooth {monitor();}
+    }
+}
+
+pub fn view(current:Option<&Track>)->View{
+    let lock=LEARNING.lock().unwrap();
+    let Some(m)=lock.as_ref().filter(|m|m.enabled) else{return View::default()};
+    let Some(key)=m.route() else{return View{bluetooth:m.bluetooth,..View::default()}};
+    let p=m.profile();
+    View{bluetooth:true,key:key.to_string(),company:p["company"]==true,
+        name:m.output.as_ref().map(|p|p.1.clone()).unwrap_or_default(),
+        alias:p["alias"].as_str().unwrap_or_default().into(),
+        muted:current.is_some_and(|t|excluded(p,t))}
+}
+
+fn excluded(profile:&Value,t:&Track)->bool{
+    profile["muted"].as_array().is_some_and(|ids|ids.contains(&json!(tag(&t.id))))
+}
+
+pub fn filter(tracks:&mut Vec<Track>){
+    let lock=LEARNING.lock().unwrap();
+    if let Some(m)=lock.as_ref().filter(|m|m.route().is_some()){
+        tracks.retain(|t|!excluded(m.profile(),t));
+    }
+}
+
+pub fn reason(t:&Track)->Option<String>{
+    let artists=json!(artist(t));
+    let lock=LEARNING.lock().unwrap();
+    let m=lock.as_ref().filter(|m|m.enabled)?;
+    let hits=m.events.iter().filter(|e|e["output"].as_str()==m.route() && e["w"].as_f64().unwrap_or_default()>0.
+        && overlap(&e["a"],&artists)).take(2).count();
+    (hits>=2).then(||if m.route().is_some() {"Вы уже слушали этого исполнителя на этом выходе".into()}
+        else {"Вы уже слушали этого исполнителя".into()})
+}
+
+fn energy_penalty(f:&Value,loudness:Option<(f32,f32)>)->f64{
+    let excess=|key:&str,start:f64| f[key].as_f64().map_or(0.,|v|((v-start)/(1.-start)).clamp(0.,1.));
+    let loud=loudness.map_or(0.,|(l,_)|((l as f64+12.)/7.).clamp(0.,1.));
+    5.*excess("e",0.55)+2.*excess("bright",0.55)+3.*loud
+}
+
 static LEARNING:Mutex<Option<Model>>=Mutex::new(None);
 fn path(owner:&str)->std::path::PathBuf{api::data_dir().join(format!("wave-experiment-{owner}.json"))}
 fn persist(m:&Model){
@@ -29,7 +153,7 @@ fn persist(m:&Model){
             if fs::write(&tmp,value.to_string()).is_ok(){let _=fs::rename(tmp,dest);}
         });tx
     });
-    let _=tx.try_send((m.owner.clone(),json!({"on":m.enabled,"events":m.events.iter().collect::<Vec<_>>()})));
+    let _=tx.try_send((m.owner.clone(),json!({"on":m.enabled,"profiles":m.profiles,"bluetooth":m.bluetooth,"events":m.events.iter().collect::<Vec<_>>()})));
 }
 pub fn bind(uid:Option<&str>){
     let mut slot=LEARNING.lock().unwrap();
@@ -38,13 +162,15 @@ pub fn bind(uid:Option<&str>){
     let path=path(&owner);
     let v:Value=fs::metadata(&path).ok().filter(|v|v.len()<1_000_000)
         .and_then(|_|fs::read(path).ok()).and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default();
-    *slot=Some(Model{owner,enabled:v["on"]==true,events:v["events"].as_array().into_iter()
+    if v["on"]==true && v["bluetooth"]==true {monitor();}
+    *slot=Some(Model{owner,enabled:v["on"]==true,bluetooth:v["bluetooth"]==true,
+        profiles:v["profiles"].as_object().cloned().map(Value::Object).unwrap_or_default(),output:None,events:v["events"].as_array().into_iter()
         .flatten().filter(|e|e.is_object()).take(MAX).cloned().collect()})
 }
 pub fn enabled()->bool{LEARNING.lock().unwrap().as_ref().is_some_and(|m|m.enabled)}
 pub fn toggle(reset:bool){
     if let Some(m)=LEARNING.lock().unwrap().as_mut(){
-        if reset{m.events.clear()}else{m.enabled=!m.enabled}
+        if reset{m.events.clear()}else{m.enabled=!m.enabled;m.output=None;if m.enabled&&m.bluetooth{monitor()}}
         persist(m)
     }
 }
@@ -76,6 +202,7 @@ pub fn react(t:&Track,kind:&str,played:Option<f32>){
     if w==0.0||t.smart_preview||!enabled(){return}
     let mut e=features(t);e["w"]=json!(w);e["time"]=json!(now());e["period"]=json!(period());
     if let Some(m)=LEARNING.lock().unwrap().as_mut().filter(|m|m.enabled){
+        if let Some(key)=m.route(){e["output"]=json!(key);}
         m.events.push_front(e);m.events.truncate(MAX);persist(m)
     }
 }
@@ -114,12 +241,12 @@ fn affinity(track:&Value,near:&[String],seeds:&[Value])->f64 {
 }
 pub fn sort(batch:&mut [Track],liked:&HashSet<String>,previous:Option<&Track>,calibration:&[Track]){
     if batch.len()<2{return}
-    let history={
+    let (history,company)={
         let guard=LEARNING.lock().unwrap();
         match guard.as_ref().filter(|m|m.enabled) {
-            Some(m) => m.events.clone(),
+            Some(m) => (m.history(),m.profile()["company"]==true),
             None if calibration.is_empty() => return,
-            None => VecDeque::default(),
+            None => (VecDeque::default(),false),
         }
     };
     let seeds = calibration.iter().map(features).collect::<Vec<_>>();
@@ -130,6 +257,7 @@ pub fn sort(batch:&mut [Track],liked:&HashSet<String>,previous:Option<&Track>,ca
         let mut n=score(&candidate,&near,&history,time,daypart)
             + affinity(&candidate,&near,&seeds) -i as f64*0.15;
         if liked.contains(&t.id){n+=0.35}
+        if company {n-=energy_penalty(&candidate,t.loudness);}
         (n,artist(t))
     }).collect();
     let mut last=previous.map(artist).unwrap_or_default();
@@ -151,6 +279,32 @@ mod tests{
         assert!(affinity(&other,&["19".into()],refs)>affinity(&same_genre,&[],refs));
         assert!(affinity(&anchor,&[],refs)>affinity(&other,&["19".into()],refs));
         assert_eq!(affinity(&anchor,&[],refs),affinity(&anchor,&[],&[anchor.clone(),anchor.clone()]));
+    }
+    #[test]fn independent_routes_and_account_fallback() {
+        let t=Track{id:"123".into(),..Default::default()};
+        let mut m=Model{enabled:true,events:VecDeque::from([json!({"output":"a"}),json!({"output":"b"}),json!({"w":1})]),..Default::default()};
+        assert!(m.route().is_none());
+        m.apply(Route::Toggle);
+        m.output=Some(("a".into(),"Headset".into()));
+        m.apply(Route::Company("a".into()));
+        m.apply(Route::Rename("a".into(),"Дом".into()));
+        m.apply(Route::Exclude("a".into(),t.id.clone()));
+        assert!(excluded(m.profile(),&t));
+        assert_eq!(m.history()[0]["output"],"a");
+        m.output=Some(("b".into(),"Car".into()));
+        assert!(!excluded(m.profile(),&t));
+        assert_ne!(m.profile()["company"],true);
+        assert_eq!(m.history()[0]["output"],"b");
+        m.output=Some(("a".into(),"Headset".into()));
+        assert_eq!(m.profile()["alias"],"Дом");
+        assert_eq!(m.profile()["company"],true);
+        m.apply(Route::Reset("a".into()));
+        assert!(!excluded(m.profile(),&t));
+        assert!(m.history().is_empty());
+        m.apply(Route::Toggle);
+        assert_eq!(m.history()[0]["w"],1);
+        assert_eq!(energy_penalty(&Value::Null,None),0.);
+        assert!(energy_penalty(&json!({"e":0.95}),Some((-6.,0.)))>6.);
     }
     #[test]fn listening_signals(){
         assert!(impact("skip",2.,150.)<0.);assert!(impact("trackFinished",149.,150.)>0.);

@@ -28,6 +28,8 @@ const KOKOU_BYTES: &[u8] = include_bytes!("../assets/themes/kokou-no-sousei.jpg"
 const AKANE_BYTES: &[u8] = include_bytes!("../assets/themes/akane.png");
 const SAKURA_BYTES: &[u8] = include_bytes!("../assets/themes/sakura.png");
 const ECLIPSE_BYTES: &[u8] = include_bytes!("../assets/themes/eclipse.png");
+const LANTERN_BYTES: &[u8] = include_bytes!("../assets/themes/lantern.png");
+const ORBIT_BYTES: &[u8] = include_bytes!("../assets/themes/orbit.png");
 const WINTER_BYTES: &[u8] = include_bytes!("../assets/themes/winter.png");
 const KNIGHTS_BYTES: &[u8] = include_bytes!("../assets/themes/night-of-knights.jpg");
 const KNIGHTS_EYES_BYTES: &[u8] = include_bytes!("../assets/themes/night-of-knights-eyes.png");
@@ -165,6 +167,16 @@ pub fn spec(skin: Skin) -> Spec {
             particles_about: "Лепестки подхватывает вечерний ветер",
             ..spec(Skin::Standard)
         },
+        Skin::Lantern => Spec {
+            about: "Отражения тёплых огней после дождя",
+            glass_glow: [1., 0.65, 0.42],
+            ..spec(Skin::Eclipse)
+        },
+        Skin::Orbit => Spec {
+            about: "Тихая ночь в лунном свете",
+            glass_glow: [1., 0.81, 0.47],
+            ..spec(Skin::Eclipse)
+        },
         Skin::Eclipse => Spec {
             about: "Чёрное небо, малиновая корона и мерцающие звёзды",
             focus: (0.73, 0.42), saturation: 1.0, contrast: 1.02,
@@ -263,6 +275,8 @@ pub fn poster(skin: Skin) -> Option<image::Handle> {
     static AKANE: OnceLock<image::Handle> = OnceLock::new();
     static SAKURA: OnceLock<image::Handle> = OnceLock::new();
     static ECLIPSE: OnceLock<image::Handle> = OnceLock::new();
+    static LANTERN: OnceLock<image::Handle> = OnceLock::new();
+    static ORBIT: OnceLock<image::Handle> = OnceLock::new();
     static WINTER: OnceLock<image::Handle> = OnceLock::new();
     match skin {
         Skin::Standard => None,
@@ -274,6 +288,8 @@ pub fn poster(skin: Skin) -> Option<image::Handle> {
         Skin::Akane => Some(AKANE.get_or_init(|| image::Handle::from_bytes(AKANE_BYTES)).clone()),
         Skin::Sakura => Some(SAKURA.get_or_init(|| image::Handle::from_bytes(SAKURA_BYTES)).clone()),
         Skin::Eclipse => Some(ECLIPSE.get_or_init(|| image::Handle::from_bytes(ECLIPSE_BYTES)).clone()),
+        Skin::Lantern => Some(LANTERN.get_or_init(|| image::Handle::from_bytes(LANTERN_BYTES)).clone()),
+        Skin::Orbit => Some(ORBIT.get_or_init(|| image::Handle::from_bytes(ORBIT_BYTES)).clone()),
         Skin::Winter => Some(WINTER.get_or_init(|| image::Handle::from_bytes(WINTER_BYTES)).clone()),
     }
 }
@@ -295,6 +311,8 @@ pub fn preview(skin: Skin) -> Option<image::Handle> {
     static AKANE: OnceLock<image::Handle> = OnceLock::new();
     static SAKURA: OnceLock<image::Handle> = OnceLock::new();
     static ECLIPSE: OnceLock<image::Handle> = OnceLock::new();
+    static LANTERN: OnceLock<image::Handle> = OnceLock::new();
+    static ORBIT: OnceLock<image::Handle> = OnceLock::new();
     static WINTER: OnceLock<image::Handle> = OnceLock::new();
     match skin {
         Skin::Standard => None,
@@ -306,6 +324,8 @@ pub fn preview(skin: Skin) -> Option<image::Handle> {
         Skin::Akane => Some(AKANE.get_or_init(|| decode_preview(AKANE_BYTES)).clone()),
         Skin::Sakura => Some(SAKURA.get_or_init(|| decode_preview(SAKURA_BYTES)).clone()),
         Skin::Eclipse => Some(ECLIPSE.get_or_init(|| decode_preview(ECLIPSE_BYTES)).clone()),
+        Skin::Lantern => Some(LANTERN.get_or_init(|| decode_preview(LANTERN_BYTES)).clone()),
+        Skin::Orbit => Some(ORBIT.get_or_init(|| decode_preview(ORBIT_BYTES)).clone()),
         Skin::Winter => Some(WINTER.get_or_init(|| decode_preview(WINTER_BYTES)).clone()),
     }
 }
@@ -340,6 +360,8 @@ pub fn backdrop_frame(skin: Skin) -> Option<Arc<StaticFrame>> {
     static AKANE: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static SAKURA: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static ECLIPSE: OnceLock<Arc<StaticFrame>> = OnceLock::new();
+    static LANTERN: OnceLock<Arc<StaticFrame>> = OnceLock::new();
+    static ORBIT: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static WINTER: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     match skin {
         Skin::Standard => None,
@@ -351,6 +373,8 @@ pub fn backdrop_frame(skin: Skin) -> Option<Arc<StaticFrame>> {
         Skin::Akane => Some(AKANE.get_or_init(|| decode_frame(AKANE_BYTES, None)).clone()),
         Skin::Sakura => Some(SAKURA.get_or_init(|| decode_frame(SAKURA_BYTES, None)).clone()),
         Skin::Eclipse => Some(ECLIPSE.get_or_init(|| decode_frame(ECLIPSE_BYTES, None)).clone()),
+        Skin::Lantern => Some(LANTERN.get_or_init(|| decode_frame(LANTERN_BYTES, None)).clone()),
+        Skin::Orbit => Some(ORBIT.get_or_init(|| decode_frame(ORBIT_BYTES, None)).clone()),
         Skin::Winter => Some(WINTER.get_or_init(|| decode_frame(WINTER_BYTES, None)).clone()),
     }
 }

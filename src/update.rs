@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-const LATEST: &str = "https://api.github.com/repos/texnic-customs/ASIS/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/texnic-customs/ASIS/releases?per_page=100";
 /// Файлы берутся только из релизов самого ASIS.
 const DOWNLOADS: &str = "https://github.com/texnic-customs/ASIS/releases/download/";
 pub const RELEASES_PAGE: &str = "https://github.com/texnic-customs/ASIS/releases";
@@ -58,7 +58,20 @@ pub fn check() -> Result<Option<Release>, String> {
         })?;
     let text = response.body_mut().read_to_string().map_err(|e| format!("Не удалось проверить обновления: {e}"))?;
     let release: Value = serde_json::from_str(&text).map_err(|e| format!("Не удалось проверить обновления: {e}"))?;
-    parse_release(&release, VERSION)
+    windows_release(&release, VERSION)
+}
+
+fn windows_release(feed: &Value, current: &str) -> Result<Option<Release>, String> {
+    let list = feed.as_array().ok_or("Неверный список выпусков ASIS")?;
+    let mut latest = None;
+    for item in list {
+        if let Some(release) = parse_release(item, current)? {
+            if latest.as_ref().is_none_or(|old: &Release| newer(&release.version, &old.version)) {
+                latest = Some(release);
+            }
+        }
+    }
+    Ok(latest)
 }
 
 fn parse_release(release: &Value, current: &str) -> Result<Option<Release>, String> {
@@ -235,6 +248,9 @@ mod tests {
                 { "name": "ASIS-0.2.0-Windows-x64.exe", "browser_download_url": "https://github.com/texnic-customs/ASIS/releases/download/v0.2.0/ASIS-0.2.0-Windows-x64.exe", "size": 2000000, "state":"uploaded","digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
             ]
         });
+        let feed = json!([{"tag_name":"v3.0.0","assets":[{"name":"ASIS-3.0.0.apk"}]}, release]);
+        assert_eq!(windows_release(&feed, "0.1.0").unwrap().unwrap().version, "0.2.0");
+        assert!(windows_release(&feed,"0.2.0").unwrap().is_none());
         let found = parse_release(&release, "0.1.0").unwrap().unwrap();
         assert_eq!(found.version, "0.2.0");
         assert_eq!(found.size, 2000000);

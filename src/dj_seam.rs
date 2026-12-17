@@ -83,6 +83,8 @@ pub fn detect(old: &mut dyn Source, new: &mut dyn Source) -> Option<Repeat> {
 }
 
 impl Repeat {
+    pub fn seconds(self) -> f32 { self.frames as f32 / self.rate as f32 }
+
     // Seek positions in compressed files need not be sample-accurate.
     // Consume on the decoder startup worker and verify the actual input.
     // On mismatch the caller must reopen from zero, preserving all notes.

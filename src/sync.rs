@@ -160,10 +160,25 @@ impl App {
     /// Состояние от узла: другие устройства, кто играет и что.
     fn ynison_apply(&mut self, state: Shared) -> Task<Message> {
         let Some(me) = self.ynison.as_ref().map(|y| y.device_id().to_string()) else { return Task::none() };
+        let fresh = self.ynison_state.index.is_none();
         let was = self.ynison_state.active.clone();
         self.ynison_state = state.clone();
         let here = state.active.as_deref() == Some(me.as_str());
         if !here {
+            // Consider the first snapshot only. Never take control of the remote player.
+            if fresh && self.keep_track && state.active.is_some() && state.changed_ms>0
+                && !self.active && !self.starting && self.current_track().is_none_or(shareable) {
+                if let (Some(token),Some(playable))=(self.token(),state.index.and_then(|i|state.queue.get(i)).filter(|p|ynison::public_track(&p.id))) {
+                    let id=playable.id.clone();
+                    let uid=self.uid.clone();
+                    let stamp=state.changed_ms;
+                    return Task::perform(background(move || {
+                        if stamp<=session::last_played_ms() {return None;}
+                        api::tracks_by_ids(std::slice::from_ref(&id),&token).ok()?.into_iter().find(|t|
+                            t.id==id && shareable(t) && !t.unavailable && !t.smart_preview)
+                    }),move |track|Message::YnisonResume(uid.clone(),state.clone(),track));
+                }
+            }
             // Включили на другом устройстве: здесь пауза, как у официального клиента.
             if state.active.is_some() && state.active != was && self.is_playing() {
                 self.ynison_pause();
@@ -235,6 +250,25 @@ impl App {
 
     pub(crate) fn ynison_handle(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::YnisonResume(owner,old,track) => {
+                let Some(track)=track else {return Task::none()};
+                let mut state=self.ynison_state.clone();
+                if self.uid!=owner || !self.keep_track || self.active || self.starting || state.active!=old.active
+                    || self.current_track().is_some_and(|t|!shareable(t)) || state.index.and_then(|i|state.queue.get(i)).is_none_or(|t|t.id!=track.id) {
+                    return Task::none();
+                }
+                state.paused=true;
+                if state.progress>=track.duration {return Task::none();}
+                // Preserve pending tracks. The desktop must stay silent until the user presses Play.
+                self.resume_for=Some(track.id.clone());
+                let index=self.queue.iter().position(|t|t.id==track.id).unwrap_or_else(|| {
+                    self.queue.push(track);
+                    self.queue.len()-1
+                });
+                let task=self.ynison_take(index,&state);
+                self.ynison_sent=Some((self.ynison_local(),Instant::now()));
+                return Task::batch([task,self.visible_covers(),self.fetch_wave_covers(&self.queue[index..=index])]);
+            }
             Message::YnisonQueue(state, Ok(tracks)) => {
                 // Ответ пришёл, когда играет уже другое: не перебиваем.
                 if self.ynison_state.active != state.active {
