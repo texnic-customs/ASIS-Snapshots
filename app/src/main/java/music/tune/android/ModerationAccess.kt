@@ -5,36 +5,21 @@ import android.security.keystore.KeyProperties
 import java.security.KeyStore
 import java.util.Base64
 import java.util.UUID
-import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
-import okhttp3.Authenticator
-import okhttp3.CookieJar
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 
-/** Only the one-use ticket leaves the app for the browser. The PIN never leaves the device. */
+/** The PIN stays on the device. Only the initial request uses the sealed admin credential. */
 internal object ModerationAccess {
     val enabled get() = !BuildConfig.DEBUG && !BuildConfig.IS_WATCH
-    private const val ORIGIN = "https://asis-music.pages.dev"
     private const val PREFIX = "asis.moderation.v1."
     private const val STORE = "AndroidKeyStore"
     private const val AES = "AES/GCM/NoPadding"
     private val idPattern = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
     private val ticketPattern = Regex("[0-9a-f]{64}")
-    private val client by lazy {
-        OkHttpClient.Builder()
-            .followRedirects(false).followSslRedirects(false)
-            .authenticator(Authenticator.NONE).proxyAuthenticator(Authenticator.NONE)
-            .cookieJar(CookieJar.NO_COOKIES).retryOnConnectionFailure(false)
-            .connectTimeout(6, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS)
-            .callTimeout(12, TimeUnit.SECONDS).build()
-    }
 
     private fun keyStore() = KeyStore.getInstance(STORE).apply { load(null) }
 
@@ -96,10 +81,7 @@ internal object ModerationAccess {
     internal fun request(secret: ByteArray): Request {
         require(secret.size == 32)
         val bearer = secret.joinToString("") { "%02x".format(it) }
-        return Request.Builder().url(ORIGIN + "/api/session")
-            .post("{}".toByteArray().toRequestBody("application/json".toMediaType()))
-            .header("Origin",ORIGIN).header("Authorization","Bearer " + bearer)
-            .header("Cache-Control","no-store").build()
+        return ModerationApi.request("session", JSONObject(), bearer)
     }
 
     internal fun ticket(body: String): String? {
@@ -108,27 +90,16 @@ internal object ModerationAccess {
         return candidate?.takeIf(ticketPattern::matches)
     }
 
-    fun link(ticket: String): String {
-        require(ticketPattern.matches(ticket))
-        return ORIGIN + "/community/#start=" + ticket
-    }
-
     fun current(store: MusicStore, uid: String, envelope: String): Boolean =
         enabled && store.profile.value?.uid == uid && store.localRole() == LocalRole.ADMIN &&
             LocalGrants(store.preferences).envelope(uid) == envelope
 
-    fun session(store: MusicStore, uid: String, envelope: String): String? {
-        if (!current(store,uid,envelope)) return null
+    internal fun unlock(uid: String, envelope: String): Request {
+        check(enabled)
         val id = envelope.substringBefore(':')
-        if (!idPattern.matches(id)) return null
-        val key = keyStore().getKey(PREFIX + id,null) as? SecretKey ?: return null
+        require(idPattern.matches(id))
+        val key = requireNotNull(keyStore().getKey(PREFIX + id,null) as? SecretKey)
         val secret = decrypt(uid,envelope,key)
-        val post = try { request(secret) } finally { secret.fill(0) }
-        if (!current(store,uid,envelope)) return null
-        return client.newCall(post).execute().use { response ->
-            if (!response.isSuccessful || !current(store,uid,envelope)) return@use null
-            val preview = response.peekBody(2049).bytes()
-            if (preview.size > 2048) null else ticket(String(preview,Charsets.UTF_8))
-        }
+        return try { request(secret) } finally { secret.fill(0) }
     }
 }

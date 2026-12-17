@@ -1,0 +1,82 @@
+package music.tune.android
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+class ReleaseDownloadsTest {
+    private fun file(name: String, count: Any?) = JSONObject()
+        .put("name", name).put("state", "uploaded").put("download_count", count)
+
+    private fun phone(version: String, count: Any?) = file("ASIS-$version.apk", count)
+
+    private fun release(version: String, vararg files: JSONObject) = JSONObject()
+        .put("tag_name", "v$version").put("draft", false).put("prerelease", false)
+        .put("assets", JSONArray(files.toList()))
+
+    private fun summary(vararg releases: JSONObject): String? {
+        ReleaseDownloads.record(JSONArray(releases.toList()))
+        return requireNotNull(ReleaseDownloads.forRole(LocalRole.ADMIN)).value
+    }
+
+    @Test fun cachedCountersAreRestrictedToAdmin() {
+        val data = release("2.0.2", phone("2.0.2", 0))
+        val text = requireNotNull(summary(data))
+        assertTrue(text.startsWith("Всего · 0\nAndroid · 0  /  2.0.2 · 0"))
+        assertTrue(text.endsWith("Galaxy Watch · нет данных"))
+        assertNull(ReleaseDownloads.forRole(null))
+        assertNull(ReleaseDownloads.forRole(LocalRole.HQ))
+        assertEquals(text, ReleaseDownloads.forRole(LocalRole.ADMIN)?.value)
+    }
+
+    @Test fun numericOrderAndSeparatePlatformReleases() {
+        val text = requireNotNull(summary(
+            release("2.0.9", phone("2.0.9", 11)),
+            release("2.0.0", file("ASIS-Watch-2.0.0.apk", 6)),
+            release("2.0.10", phone("2.0.10", 4), file("ASIS-2.0.10-Windows-x64.exe", 7))
+        ))
+        assertEquals(listOf("Всего · 28", "Android · 15  /  2.0.10 · 4",
+            "Windows · 7  /  2.0.10 · 7", "Galaxy Watch · 6  /  2.0.0 · 6"), text.lines())
+    }
+
+    @Test fun onlyCountExactCompletedFilesOnceAcrossDuplicateRows() {
+        val v = "2.0.2"
+        val row = release(v, phone(v, null), phone(v, 15), phone(v, 15),
+            phone("2.0.1", 99), file("ASIS-$v-original.apk", 80), file("ASIS-$v-SHA256.txt", 40),
+            file("ASIS-$v.zip", 12), file("ASIS-$v-Windows-x64.exe", 99).put("state", "open"))
+        val text = requireNotNull(summary(row, row, release(v, phone(v, 2))))
+        assertTrue(text.startsWith("Всего · 15\nAndroid · 15  /  2.0.2 · 15"))
+        assertTrue(text.contains("Windows · нет данных"))
+    }
+
+    @Test fun omitUnstableAndMalformedReleases() {
+        val v = "2.0.2"
+        fun row() = release(v, phone(v, 10))
+        assertNull(summary(row().put("draft", true), row().put("prerelease", true),
+            row().put("draft", "false"), row().put("prerelease", JSONObject.NULL),
+            row().put("tag_name", "2.0.2"), row().put("tag_name", "v2.0.2-beta"),
+            row().put("assets", "invalid"), JSONObject()))
+    }
+
+    @Test fun unknownDoesNotBecomeZeroOrHideNewestVersion() {
+        for (invalid in listOf(null, JSONObject.NULL, true, "7", -3, 0.5)) {
+            val row = release("2.0.2", phone("2.0.2", invalid))
+            assertNull(summary(row))
+            val text = requireNotNull(summary(row, release("2.0.1", phone("2.0.1", 5))))
+            assertTrue(text.startsWith("Всего · не менее 5\nAndroid · не менее 5  /  2.0.2 · нет данных"))
+        }
+        assertNull(summary())
+    }
+
+    @Test fun restrictToTwentyStableVersionsAndPreventOverflow() {
+        val releases = (1..21).map { n ->
+            val v = "1.0.$n"
+            release(v, phone(v, if (n == 1) 100 else 1))
+        }
+        assertTrue(requireNotNull(summary(*releases.toTypedArray())).startsWith("Всего · 20\n"))
+        val huge = requireNotNull(summary(release("2.0.0", phone("2.0.0", Long.MAX_VALUE)),
+            release("2.0.1", phone("2.0.1", 1))))
+        assertEquals("9223372036854775808", huge.lineSequence().first().filter(Char::isDigit))
+    }
+}

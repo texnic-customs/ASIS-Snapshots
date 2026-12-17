@@ -71,7 +71,7 @@ private enum class Screen(val label: String) {
     HOME("ASIS"), SEARCH("Поиск"), LIBRARY("Коллекция"), LIKES("Мне нравится"), DISLIKES("Не нравится"),
     PERSONAL("Мои треки"), HISTORY("История"), DOWNLOADS("Скачанные треки"), ALBUMS("Альбомы"), ARTISTS("Исполнители"),
     SETTINGS("Настройки"), DETAILS(""), ARTIST_TRACKS("Все треки"), SHELF(""), CLIPS("Клипы"), CONCERTS("Концерты"),
-    WAVE_ROOMS("Моя волна на двоих"), STATIONS("Все волны"), KIDS("Детям"), STATS("Статистика"), DEVICES("Устройства"),
+    WAVE_ROOMS("Моя волна на двоих"), STATIONS("Все волны"), KIDS("Детям"), STATS("Статистика"),
     PODCASTS("Подкасты"), BOOKS("Аудиокниги"), HIDDEN_ARTISTS("Скрытые исполнители"), STORAGE("Занятое место"),
     REPLACEMENT("Подмена"), ARTIST_COLLECTION("У вас в коллекции"), ARTIST_WAVE("Слушали в Волне"),
     CHANGES("Что нового"), ERROR_LOG("Журнал ошибок"), CHART("Чарт Яндекс Музыки")
@@ -223,7 +223,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var loadingHome = false
     private var homeHeader: LinearLayout? = null
     private var hasMiniTrack = false
-    private var homeDevicesButton: IconView? = null
     private var libraryPlaylistFilter = 0
     private var details: MusicPage? = null
     private var reordering = false
@@ -773,15 +772,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 } }
                 launch { store.waveExtras.cards.collect { updateWordCard() } }
                 launch { store.waveExtras.wheel.collect { waveHead?.bindWheel() } }
-                launch { store.ynison.state.collect {
-                    if (route.screen == Screen.DEVICES && userId != null) devices()
-                    if (route.screen == Screen.HOME) updateHomeDevicesButton()
-                } }
-                launch { store.ynison.connection.collect {
-                    if (route.screen == Screen.DEVICES && userId != null) devices()
-                    if (route.screen == Screen.HOME) updateHomeDevicesButton()
-                } }
-                launch { store.ynison.detail.collect { if (route.screen == Screen.DEVICES && userId != null) devices() } }
                 launch { store.files.revision.collect {
                     if (route.screen == Screen.DOWNLOADS && userId != null) downloads()
                     if (route.screen == Screen.SETTINGS && userId != null) refreshSettingsStorage()
@@ -1303,7 +1293,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
         detailToolbar = null
         homeHeader = null
         homeReturn = null
-        homeDevicesButton = null
         detailTone = null
         detailChrome = Color.TRANSPARENT
         statsClearButton = null
@@ -1568,9 +1557,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 contentDescription = "ASIS"
                 scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
                 setPadding(ui.dp(4), 0, ui.dp(4), 0)
-            }, LinearLayout.LayoutParams(ui.dp(cell),ui.dp(34)))
-            homeDevicesButton = action(Symbol.SPEAKER, "Устройства Яндекс Музыки") { openDevices() }
-            updateHomeDevicesButton()
+            }, LinearLayout.LayoutParams(ui.dp(cell), ui.dp(34)).apply {
+                // Balance the two actions on the right without shifting the title.
+                marginEnd = ui.dp(cell)
+            })
             val heading = ui.line(HOME_IDLE_TITLE, 23, ui.palette.text, true).apply {
                 gravity = Gravity.CENTER
                 typeface = ui.display
@@ -1733,15 +1723,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
             })
             else -> Unit
         }
-    }
-
-    private fun updateHomeDevicesButton() {
-        val button = homeDevicesButton ?: return
-        val sync = store.ynison
-        val activeRemote = sync.enabled && sync.connection.value == Ynison.CONNECTED &&
-            sync.state.value.active != null && sync.state.value.active != sync.deviceId
-        setIcon(button, Symbol.SPEAKER, "Устройства Яндекс Музыки",
-            if (activeRemote) ui.palette.accentText else ui.palette.text)
     }
 
     private fun menuButton(open: (View) -> Unit) = ui.glassCircleIcon(Symbol.MORE, "Ещё", sizeDp = 40, iconDp = 19) {}.apply {
@@ -2285,7 +2266,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
             Screen.KIDS -> loadKids()
             Screen.STATS -> stats()
-            Screen.DEVICES -> devices()
             Screen.HIDDEN_ARTISTS -> hiddenArtists()
             Screen.STORAGE -> storage()
             Screen.REPLACEMENT -> current.replacement?.let(::replacement)
@@ -5444,7 +5424,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
             }
         }
-        if (anchor == null) item("Устройства Яндекс Музыки", Symbol.SPEAKER, run = ::openDevices)
         item(if (liked) "Убрать из «Мне нравится»" else "Нравится", if (liked) Symbol.HEART_SLASH else Symbol.HEART) { rate(track) }
         item(if (disliked) "Снять дизлайк" else "Не нравится", Symbol.THUMB_DOWN) { rate(track, true) }
         if (currentTrack()?.id == track.id && (userId?.let { store.allowsPluginAudio(it, track.id) && store.versions.hasAudio(track.id) } == true ||
@@ -5941,9 +5920,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 settingsPicker("При скачивании", store.downloadQuality, qualities) { store.downloadQuality = it; settings(loadAi = false, force = true) }
                 line("Мои FLAC", icon = Symbol.NOTE, chevron = true) { showDownloadAudit() }
             })
-            add(directory.section("Устройства", Symbol.OUTPUT, "Яндекс Музыка, часы и ПК",
-                "Для обмена с ПК подключите устройства к одной сети Wi-Fi. Подключение часов и управление устройствами Яндекс Музыки настраиваются отдельно.") {
-                line("Устройства Яндекс Музыки", icon = Symbol.OUTPUT, chevron = true, click = ::openDevices)
+            add(directory.section("Устройства", Symbol.OUTPUT, "Часы, ПК и синхронизация",
+                "Для обмена с ПК подключите устройства к одной сети Wi-Fi.") {
+                toggle("Синхронизация очереди", store.ynison.enabled,
+                    "Текущий трек и позиция в вашем аккаунте Яндекс Музыки", keywords = "яндекс позиция трек") { enabled ->
+                    if (enabled && controller == null && controllerFuture == null) connectPlayer()
+                    store.ynison.enable(enabled)
+                }
                 line("Часы Galaxy Watch", icon = Symbol.CLOCK, chevron = true, keywords = "wearplay wear os самсунг установка") { showWatchLink() }
                 line("Обмен с ПК", icon = Symbol.OUTPUT, chevron = true, keywords = "windows синхронизация компьютер wifi") { libraryExchange() }
             })
@@ -6219,12 +6202,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 release.phone.forEach { add(note(it)) }
             }
         })
-    }
-
-    internal fun openDevices() {
-        if (controller == null && controllerFuture == null) connectPlayer()
-        store.ynison.ensureConnected()
-        push(Screen.DEVICES)
     }
 
     private fun settingsGroupView(title: String = "", footer: String = "", content: SettingsGroup.() -> Unit): View =
@@ -6595,87 +6572,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 })
             }
         }
-    }
-
-    private fun devices() {
-        val sync = store.ynison
-        val state = sync.state.value
-        val connected = sync.connection.value == Ynison.CONNECTED
-        val here = sync.deviceId
-        val remotes = state.devices.filterNot { it.id == here }
-        val otherDevices = remotes.filterNot { it.kind.contains("SPEAKER") || it.kind.contains("STATION") }
-        val speakers = remotes.filter { it.kind.contains("SPEAKER") || it.kind.contains("STATION") }
-        rows(buildList {
-            add(Row.Layout {
-                settingsGroupView(footer = "Переносите очередь, текущий трек и позицию между устройствами одного аккаунта Яндекса.") {
-                    toggle("Синхронизация устройств", sync.enabled) {
-                        sync.enable(it)
-                        devices()
-                    }
-                }
-            })
-            if (sync.enabled) {
-                if (!connected) {
-                    add(Row.Layout {
-                        settingsGroupView {
-                            line(sync.connection.value, color = ui.palette.muted)
-                            sync.detail.value?.takeIf(String::isNotBlank)?.let {
-                                line(it, color = ui.palette.muted)
-                            }
-                            if (store.offline) line("Для подключения устройств нужен интернет", icon = Symbol.WIFI_OFF, color = ui.palette.muted)
-                            else line("Повторить подключение", icon = Symbol.REPEAT, color = ui.palette.accentText) { sync.reconnect() }
-                        }
-                    })
-                } else {
-                    if (remotes.isEmpty()) {
-                        add(Row.Layout {
-                            settingsGroupView(footer = "Включите музыку на другом устройстве или Станции, подключённой к тому же аккаунту.") {
-                                line("Других устройств в сети пока нет", color = ui.palette.muted)
-                            }
-                        })
-                    }
-                    add(Row.Layout {
-                        settingsGroupView("Воспроизведение") {
-                            val thisDevice = YnisonDevice(here, "Это устройство", "PHONE")
-                            (listOf(thisDevice) + otherDevices).forEach { device ->
-                                val active = state.active == device.id
-                                line(device.name, icon = Symbol.OUTPUT, checked = active, enabled = !active) {
-                                    action { sync.transfer(device.id) }
-                                }
-                            }
-                        }
-                    })
-                    if (speakers.isNotEmpty()) {
-                        add(Row.Layout {
-                            settingsGroupView("Колонки") {
-                                speakers.forEach { device ->
-                                    val active = state.active == device.id
-                                    line(device.name, icon = Symbol.SPEAKER, checked = active, enabled = !active) {
-                                        action { sync.transfer(device.id) }
-                                    }
-                                }
-                            }
-                        })
-                    }
-                    val activeRemote = state.active?.takeIf { it != here }?.let { active -> remotes.firstOrNull { it.id == active } }
-                    val song = state.playback.current
-                    if (activeRemote != null && song != null) {
-                        add(Row.Layout {
-                            settingsGroupView(activeRemote.name) {
-                                line(song.title.ifBlank { "Текущий трек" })
-                                line(if (state.playback.paused) "Продолжить" else "Пауза",
-                                    icon = if (state.playback.paused) Symbol.PLAY else Symbol.PAUSE) {
-                                    sync.control(paused = !state.playback.paused)
-                                }
-                                line("Предыдущий трек", icon = Symbol.PREVIOUS) { sync.control(offset = -1) }
-                                line("Следующий трек", icon = Symbol.NEXT) { sync.control(offset = 1) }
-                            }
-                        })
-                    }
-                }
-            }
-            add(Row.Layout { ui.space(20) })
-        }, keepScroll = true)
     }
 
     private fun stats(): Unit = loadRows {

@@ -58,6 +58,7 @@ internal object AppUpdates {
                 val value = newest(releases, BuildConfig.APPLICATION_ID,
                     if (companion) 0 else BuildConfig.VERSION_CODE, companion || BuildConfig.IS_WATCH)
                 if (companion) return@withContext value
+                if (!BuildConfig.IS_WATCH) ReleaseDownloads.record(releases)
                 last = response.header("ETag")?.takeIf { it.length in 1..160 }?.let { Cached(it, value) }
                 value
             }

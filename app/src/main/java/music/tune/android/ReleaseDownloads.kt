@@ -1,0 +1,86 @@
+package music.tune.android
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import java.math.BigInteger
+import java.text.NumberFormat
+import java.util.Locale
+
+/** Derived from the phone updater's existing response. A 304 never replaces this in-memory snapshot. */
+internal object ReleaseDownloads {
+    private val cache = MutableStateFlow<String?>(null)
+    private val current = cache.asStateFlow()
+    private val stable = Regex("""v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}""")
+
+    fun forRole(role: LocalRole?): StateFlow<String?>? =
+        if (role == LocalRole.ADMIN) current else null
+
+    fun record(releases: JSONArray) {
+        // Unavailable counters must never prevent an update, even for a malformed response.
+        cache.value = try { summary(releases) } catch (_: Exception) { null }
+    }
+
+    private enum class Platform(val label: String) {
+        ANDROID("Android"), WINDOWS("Windows"), WATCH("Galaxy Watch")
+    }
+
+    private class Release(val version: String) {
+        // An absent platform and a published file without a counter are different states.
+        val counts = mutableMapOf<Platform, Long?>()
+    }
+
+    private fun summary(feed: JSONArray): String? {
+        val versions = sortedMapOf<Long, Release>(reverseOrder())
+        for (i in 0 until feed.length()) {
+            val release = feed.optJSONObject(i) ?: continue
+            if (release.opt("draft") != false || release.opt("prerelease") != false) continue
+            val tag = release.opt("tag_name") as? String ?: continue
+            if (!stable.matches(tag)) continue
+            val version = tag.drop(1)
+            // Each component fits six digits, so v2.0.10 sorts after v2.0.9.
+            val order = version.split('.').fold(0L) { key, part -> key * 1_000_000 + part.toLong() }
+            val counts = versions.getOrPut(order) { Release(version) }.counts
+            val assets = release.optJSONArray("assets") ?: continue
+            val names = mapOf(
+                "ASIS-$version.apk" to Platform.ANDROID,
+                "ASIS-$version-Windows-x64.exe" to Platform.WINDOWS,
+                "ASIS-Watch-$version.apk" to Platform.WATCH
+            )
+            for (j in 0 until assets.length()) {
+                val file = assets.optJSONObject(j) ?: continue
+                if (file.opt("state") != "uploaded") continue
+                val platform = names[file.opt("name") as? String ?: continue] ?: continue
+                if (counts[platform] != null) continue
+                counts[platform] = when (val value = file.opt("download_count")) {
+                    is Int -> value.toLong()
+                    is Long -> value
+                    else -> null
+                }?.takeIf { it >= 0 }
+            }
+        }
+        val releases = versions.values.take(20)
+        val format = NumberFormat.getIntegerInstance(Locale.forLanguageTag("ru"))
+        fun total(values: List<Long?>): String {
+            val available = values.filterNotNull()
+            if (available.isEmpty()) return "нет данных"
+            val sum = available.fold(BigInteger.ZERO) { n, count -> n + count.toBigInteger() }
+            return (if (available.size < values.size) "не менее " else "") + format.format(sum)
+        }
+        val all = releases.flatMap { it.counts.values }
+        if (all.none { it != null }) return null
+        return buildString {
+            append("Всего · ").append(total(all))
+            for (platform in Platform.entries) {
+                val rows = releases.filter { platform in it.counts }
+                append("\n").append(platform.label).append(" · ")
+                append(total(rows.map { it.counts[platform] }))
+                val latest = rows.firstOrNull() ?: continue
+                val count = latest.counts[platform]
+                append("  /  ").append(latest.version).append(" · ")
+                append(if (count == null) "нет данных" else format.format(count))
+            }
+        }
+    }
+}

@@ -80,11 +80,9 @@ class ModerationAccessTest {
         val ticket = "ab".repeat(32)
         fun response(value: Any) = JSONObject().put("ticket",value).toString()
         assertEquals(ticket,ModerationAccess.ticket(response(ticket)))
-        assertEquals("https://asis-music.pages.dev/community/#start=" + ticket,ModerationAccess.link(ticket))
         for (invalid in listOf(ticket.uppercase(), ticket + "#x", ticket.dropLast(1), ticket + "\n",
                 "z".repeat(64), true, 123)) assertNull(ModerationAccess.ticket(response(invalid)))
         assertNull(ModerationAccess.ticket("not json"))
         assertNull(ModerationAccess.ticket(response(ticket) + " ".repeat(2048)))
-        assertThrows(IllegalArgumentException::class.java) { ModerationAccess.link(ticket + "&redirect=x") }
     }
 }

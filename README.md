@@ -2,11 +2,16 @@
   <a href="docs/asis.svg"><img src="docs/asis.png" width="116" alt="Знак ASIS"></a>
   <h1>ASIS</h1>
   <p><strong>Своя версия музыки. Одна очередь для любимых треков и личных записей.</strong></p>
-  <p>2.0.1 &nbsp;·&nbsp; Телефон 137 · Часы 136 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Galaxy Watch &nbsp;·&nbsp; Media3</p>
+  <p>2.0.2 &nbsp;·&nbsp; Телефон 138 · Часы 136 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Galaxy Watch &nbsp;·&nbsp; Media3</p>
   <p><a href="https://github.com/texnic-customs/ASIS">Канал обновлений</a> &nbsp;·&nbsp; <a href="https://github.com/texnic-customs/ASIS/blob/main/docs/guide.pdf">Руководство</a> &nbsp;·&nbsp; <a href="PRIVACY.md">Приватность</a> &nbsp;·&nbsp; <a href="LICENSE">GPLv3</a></p>
 </div>
 
-На телефон установите `ASIS-2.0.1.apk`. Для часов актуален [ASIS-Watch-2.0.0.apk](https://github.com/texnic-customs/ASIS/releases/download/v2.0.0/ASIS-Watch-2.0.0.apk). Начиная с 1.1.9 часы могут получать опубликованные обновления с GitHub самостоятельно. [Установка, вход и проверка Galaxy Watch](watch/README.md).
+На телефон установите [ASIS-2.0.2.apk](https://github.com/texnic-customs/ASIS/releases/download/v2.0.2/ASIS-2.0.2.apk). Для часов актуален [ASIS-Watch-2.0.0.apk](https://github.com/texnic-customs/ASIS/releases/download/v2.0.0/ASIS-Watch-2.0.0.apk). Часы с версией 2.0.0 проверяют обновления самостоятельно. Если старая версия не находит обновление, передайте APK с телефона через WearPlay. [Установка, вход и проверка Galaxy Watch](watch/README.md).
+
+### Что нового в 2.0.2
+
+* На главной и в меню трека больше нет кнопки выбора устройства Яндекс Музыки. Убрали и экран дистанционного управления.
+* В «Настройки → Устройства» остались синхронизация очереди, подключение Galaxy Watch и обмен с ПК. Выбор аудиовыхода доступен в самой системе Android.
 
 ### Что нового в 2.0.1
 
@@ -74,17 +79,17 @@
 
 ASIS объединяет «Мою волну» Яндекс Музыки, личные аудиофайлы и альтернативные версии треков. Это неофициальный Android-клиент на основе Tune. Он работает самостоятельно, без изменения официального приложения, отдельного патчера или домашнего сервера.
 
-[Android 137 и Galaxy Watch 136](https://github.com/texnic-customs/ASIS-Snapshots/tree/v2.0.1)
+[Исходники Android 138](https://github.com/texnic-customs/ASIS-Snapshots/tree/v2.0.2) · [Исходники Galaxy Watch 136](https://github.com/texnic-customs/ASIS-Snapshots/tree/v2.0.0)
 
-Снимок соответствует [выпуску для Android](https://github.com/texnic-customs/ASIS/releases/tag/v2.0.1) и [часов](https://github.com/texnic-customs/ASIS/releases/tag/v2.0.0). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
+Снимки соответствуют [выпуску для Android](https://github.com/texnic-customs/ASIS/releases/tag/v2.0.2) и [выпуску для часов](https://github.com/texnic-customs/ASIS/releases/tag/v2.0.0). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
 
 <p align="center">
-  <a href="https://github.com/texnic-customs/ASIS#screenshots"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/home.jpg" width="32%" alt="Моя волна на Samsung Galaxy S23 Ultra"></a>
-  <a href="https://github.com/texnic-customs/ASIS#screenshots"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/player.jpg" width="32%" alt="Полный плеер"></a>
-  <a href="https://github.com/texnic-customs/ASIS#screenshots"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/lyrics.jpg" width="32%" alt="Синхронный текст"></a>
+  <a href="https://github.com/texnic-customs/ASIS/blob/main/docs/home.jpg"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/home.jpg" width="32%" alt="Моя волна на Samsung Galaxy S23 Ultra"></a>
+  <a href="https://github.com/texnic-customs/ASIS/blob/main/docs/player.jpg"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/player.jpg" width="32%" alt="Полный плеер"></a>
+  <a href="https://github.com/texnic-customs/ASIS/blob/main/docs/lyrics.jpg"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/lyrics.jpg" width="32%" alt="Синхронный текст"></a>
 </p>
 
-<p align="center"><a href="https://github.com/texnic-customs/ASIS#screenshots">Все девять снимков с Samsung Galaxy S23 Ultra · ASIS 1.1.4</a></p>
+<p align="center"><a href="https://github.com/texnic-customs/ASIS/tree/main/docs">Архив снимков с Samsung Galaxy S23 Ultra · ASIS 1.1.4</a></p>
 
 **На этой странице** &nbsp; [Обновление](#update) · [Управление](#controls) · [Версии треков](#music) · [Fold и Android Auto](#devices) · [Сборка](#build) · [Лицензии](#license)
 

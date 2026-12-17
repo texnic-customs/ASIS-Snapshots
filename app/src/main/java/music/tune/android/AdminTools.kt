@@ -2,9 +2,7 @@ package music.tune.android
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Intent
 import android.media.AudioManager
-import android.net.Uri
 import android.os.Build
 import android.text.InputType
 import android.text.format.Formatter
@@ -12,17 +10,20 @@ import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.Switch
 import android.widget.Toast
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal fun MainActivity.showAdminTools(refresh:()->Unit) {
-    if (store.localRole()!=LocalRole.ADMIN) return
+    val role = store.localRole()
+    if (role != LocalRole.ADMIN) return
     val account=store.profile.value?.uid ?: return
-    val panel=ToolPanel(this,"Администратор")
+    val downloads = ReleaseDownloads.forRole(role) ?: return
+    var downloadsJob: Job? = null
+    val panel=ToolPanel(this,"Администратор") { downloadsJob?.cancel() }
     val prefs=store.preferences
     val files=store.files
     fun permitted()=panel.sheet.isShowing && store.localRole()==LocalRole.ADMIN && store.profile.value?.uid==account
@@ -87,36 +88,13 @@ internal fun MainActivity.showAdminTools(refresh:()->Unit) {
     }
     panel.row("Обновить показатели",icon=Symbol.STATS){ update() }
     if (ModerationAccess.enabled) {
-        var opening = false
-        panel.row("Модерация","Тексты и цензура",Symbol.BALLOON) {
-            if (opening || !permitted()) return@row
-            val encrypted = LocalGrants(prefs).envelope(account) ?: return@row
-            fun stillOpen() = permitted() && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
-                ModerationAccess.current(store,account,encrypted)
-            lifecycleScope.launch {
-                opening = true
-                try {
-                    if (!stillOpen()) return@launch
-                    val ticket = withContext(Dispatchers.IO) { ModerationAccess.session(store,account,encrypted) }
-                    if (!stillOpen()) return@launch
-                    if (ticket == null) {
-                        alert("Вход в модерацию недоступен. Проверьте сеть или введите код заново")
-                        return@launch
-                    }
-                    startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(ModerationAccess.link(ticket)))
-                        .addCategory(Intent.CATEGORY_BROWSABLE)
-                        .addFlags(Intent.FLAG_ACTIVITY_NO_HISTORY or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS))
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (_: Exception) {
-                    // Intent and networking errors may contain private data. Never forward their text.
-                    if (stillOpen()) alert("Не удалось открыть модерацию. Проверьте подключение и повторите вход")
-                } finally {
-                    opening = false
-                }
-            }
+        panel.row("Модерация","Закрытые заявки ASIS и обращения на GitHub",Symbol.BALLOON) {
+            if (permitted()) showModerationQueue(account)
         }
     }
+    panel.section("Скачивания с GitHub")
+    val figures = panel.note("")
+    panel.note("До 20 последних открытых стабильных выпусков. Учитываются повторные скачивания и обновления. Число пользователей неизвестно.")
     panel.section("Экономия трафика")
     val trafficKey = store.trafficKey(account)
     val saved = prefs.getInt(trafficKey, -DEFAULT_TRAFFIC_LIMIT)
@@ -226,5 +204,15 @@ internal fun MainActivity.showAdminTools(refresh:()->Unit) {
         }
     }
     panel.show()
+    downloadsJob = lifecycleScope.launch {
+        combine(store.profile, downloads) { profile, summary -> profile?.uid to summary }
+            .collect { (uid, summary) ->
+                if (uid != account || !permitted()) {
+                    panel.sheet.dismiss()
+                    return@collect
+                }
+                figures.text = summary ?: "Данные появятся после проверки обновлений."
+            }
+    }
     update()
 }
