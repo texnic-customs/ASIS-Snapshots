@@ -178,9 +178,10 @@ internal class MusicApi(
 
     private fun overrideTrack(track: Track): Track {
         val custom = metadata("track", track.id)
+        val art = if(custom.usePlugin && versions.hasFckAudio(track.id)) SharedAudio.find(track.id)?.cover else null
         return track.copy(title = custom.title.ifBlank { track.title },
             artists = if (custom.artist.isBlank()) track.artists else listOf(Card(Kind.ARTIST, track.artists.firstOrNull()?.id.orEmpty(), custom.artist)),
-            cover = custom.cover.ifBlank { track.cover ?: "" }.takeIf(String::isNotBlank))
+            cover = custom.cover.ifBlank { art ?: track.cover ?: track.album?.cover.orEmpty() }.takeIf(String::isNotBlank))
     }
 
     private fun restoredTrack(id: String, album: Card? = null): Track? {
@@ -642,6 +643,15 @@ internal class MusicApi(
 
     fun album(card: Card): MusicPage {
         personal?.localPage(card)?.let { return it }
+        val page = originalAlbum(card)
+        val prefs = metadata("album",card.id)
+        if (!prefs.usePlugin || prefs.tracks.isNotEmpty() || page.card.isPodcast) return page
+        val candidates = versions.librarySongs().filter { it.album?.id == page.card.id &&
+            metadata("track",it.id).usePlugin }.map(::overrideTrack)
+        return page.withLibrarySongs(candidates)
+    }
+
+    private fun originalAlbum(card: Card): MusicPage {
         if (versions.isSyntheticAlbumId(card.id)) {
             return catalogAlbumPage(card) ?: throw MusicError("Альбом не найден", 404)
         }
@@ -815,6 +825,8 @@ internal class MusicApi(
         return get("artists/${segment(id)}/similar").objectValue()
             .arr("similarArtists").objects().mapNotNull { it.text("id") }
     }
+
+    fun libraryAlbum(id:String) = albumCards(listOf(id)).firstOrNull { it.id==id }
 
     private fun albumCards(ids: List<String>): List<Card> = ids.chunked(100).flatMap { part ->
         val yandexPart = part.filterNot(versions::isSyntheticAlbumId)

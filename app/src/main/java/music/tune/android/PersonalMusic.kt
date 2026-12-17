@@ -39,14 +39,23 @@ internal object PersonalSongs {
         cover = "music-avatars.music.yandex.net/get-music-content/17655650/fe410a6f.a.28026987-4/%%",
         duration = 191_548L, album = Card(Kind.ALBUM, "28026987", "Cristoforo Colombo"),
         explicit = true, originalAvailable = true, alternate = true, year = 2023)
-    private val published by lazy { listOf(now.copy(id = SHARED_NOW, cover = null),
-        london.copy(cover = null), circus) }
+    private val published by lazy { listOf(
+        now.copy(id = SHARED_NOW,cover = "music-avatars.music.yandex.net/get-music-content/9837803/eb558b41.a.26642964-1/%%"),
+        london.copy(cover = "music-avatars.music.yandex.net/get-music-content/17674835/6741de7c.a.41355581-1/%%"), circus) }
 
     fun sharedTrack(id: String, lookup: (String) -> SharedAudio.Entry?): Track? {
-        val song = published.firstOrNull { it.id == id } ?: return null
         val entry = lookup(id) ?: return null
+        val song = published.firstOrNull { it.id == id } ?: run {
+            if (entry.artist.isBlank() || entry.title.isBlank()) return null
+            val album = entry.album.takeUnless { it=="0" }?.let {
+                Card(Kind.ALBUM,it,entry.release.ifBlank { entry.title },cover=entry.cover)
+            }
+            return Track(id,entry.title,listOf(Card(Kind.ARTIST,"",entry.artist)),entry.cover,
+                entry.duration,album,originalAvailable=false,alternate=true)
+        }
         if (entry.album != song.album?.id) return null
-        return song.copy(duration = entry.duration)
+        val cover = entry.cover ?: song.cover
+        return song.copy(duration = entry.duration,cover=cover,album=song.album?.copy(cover=cover))
     }
     fun sharedSearch(text: String, local: List<Track>, lookup: (String) -> SharedAudio.Entry?): List<Track> =
         search(published, text).mapNotNull { candidate ->
@@ -336,21 +345,32 @@ internal class PersonalMusic(private val store: MusicStore) {
             }
         }
 
-    suspend fun remove(track: Track) {
-        val uid = store.requireUser().uid
-        if (!PersonalSongs.imported(track.id)) return
+    suspend fun remove(track: Track, uid: String) {
+        val asset = PersonalSongs.asset(track.id)
+        if (asset == null && !PersonalSongs.imported(track.id)) throw MusicError("Нет личной копии")
         updates.withLock {
             withContext(Dispatchers.IO + NonCancellable) {
                 checkUser(uid)
-                val existing = read(uid).tracks
-                val keep = existing.filterNot { it.id == track.id }
-                val cover = existing.firstOrNull { it.id == track.id }?.cover
-                store.files.removeReplacement(track, uid)
-                store.deleteLyricDocument(track, uid)
-                if (cover != null && keep.none { it.cover == cover }) MetadataOverrides.image(context, cover)?.delete()
-                persist(uid, keep)
+                if (asset != null) {
+                    if (!archive.remove(asset)) throw MusicError("Личная запись уже удалена")
+                    PersonalSongs.track(track.id)?.cover?.let { covers = covers - it }
+                    return@withContext
+                }
+                removeImport(track,uid)
             }
         }
+        store.personalLibraryChanged()
+    }
+
+    private suspend fun removeImport(track: Track, uid: String) {
+        val existing = read(uid).tracks
+        val saved = existing.firstOrNull { it.id == track.id } ?: throw MusicError("Личная запись уже удалена")
+        val keep = existing.filterNot { it.id == track.id }
+        val cover = saved.cover
+        store.files.removeReplacement(track, uid)
+        store.deleteLyricDocument(track, uid)
+        if (cover != null && keep.none { it.cover == cover }) MetadataOverrides.image(context, cover)?.delete()
+        persist(uid, keep)
     }
 
     private fun persist(uid: String, tracks: List<Track>) {
@@ -367,6 +387,10 @@ internal class PersonalMusic(private val store: MusicStore) {
     fun preservedCover(cover: String?): File? = cover?.let(covers::get)
 
     suspend fun prepareForUpdate(): Boolean = withContext(Dispatchers.IO) {
+        updates.withLock { preserveRecordings() }
+    }
+
+    private fun preserveRecordings(): Boolean {
         val complete = archive.preserve()
         covers = included().mapNotNull { track ->
             val key = track.cover ?: return@mapNotNull null
@@ -374,7 +398,7 @@ internal class PersonalMusic(private val store: MusicStore) {
             val picture = optional { extractPicture(file) } ?: return@mapNotNull null
             key to picture
         }.toMap()
-        complete
+        return complete
     }
 
     private fun extractPicture(audio: File): File? {

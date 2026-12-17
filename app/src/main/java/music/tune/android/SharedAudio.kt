@@ -14,11 +14,26 @@ import javax.net.ssl.HttpsURLConnection
 
 internal object SharedAudio {
     const val BASE="https://github.com/texnic-customs/ASIS-Library/releases/download/audio-1/"
-    data class Entry(val album:String,val url:String,val pin:AudioPin,val duration:Long)
+    data class Entry(val album:String,val url:String,val pin:AudioPin,val duration:Long,
+                     val cover:String?=null,val artist:String="",val title:String="",val release:String="")
     data class Library(val version:Long,val tracks:Map<String,Entry>)
     @Volatile private var current=Library(0, emptyMap())
     private val started=AtomicBoolean()
     fun find(id:String)=current.tracks[id]
+    fun entries() = current.tracks
+    val revision get() = current.version
+    private val art = Regex("""(?:music-avatars\.music\.yandex\.net|avatars\.yandex\.net)/get-music-content/[0-9]+/[a-zA-Z0-9_-]+\.a\.([1-9][0-9]{0,8})-[0-9]+/%%""")
+    fun albumCover(album:String, source:String?):String? {
+        val path=source?.removePrefix("https://")?.removePrefix("//") ?: return null
+        return path.takeIf { art.matchEntire(it)?.groupValues?.get(1)==album }
+    }
+    fun customCover(url:String) = url.startsWith(BASE) &&
+        url.removePrefix(BASE).matches(Regex("""cover-[a-f0-9]{64}\.jpg"""))
+    fun artwork(row:JSONObject,album:String):String? {
+        val hash=row.optString("picture")
+        return if(hash.matches(Regex("[a-f0-9]{64}"))) BASE+"cover-"+hash+".jpg"
+            else albumCover(album,row.optString("cover"))
+    }
     fun pin(url:String):AudioPin? {
         if(!url.startsWith(BASE))return null
         return find(url.substringAfterLast('/').substringBefore('-'))?.takeIf{it.url==url}?.pin
@@ -41,22 +56,28 @@ internal object SharedAudio {
         val obj=JSONObject(raw)
         val rows=obj.getJSONArray("tracks")
         val tracks=mutableMapOf<String,Entry>()
-        repeat(rows.length()){i->
-            val row=rows.getJSONObject(i)
+        val singles=obj.optJSONArray("singles") ?: org.json.JSONArray()
+        repeat(rows.length()+singles.length()){i->
+            val standalone=i>=rows.length()
+            val row=if(standalone) singles.getJSONObject(i-rows.length()) else rows.getJSONObject(i)
             val id=row.getString("id")
             val album=row.getString("album")
             val hash=row.getString("hash")
             val ext=row.getString("ext")
             val bytes=row.getLong("bytes")
             val ms=row.getLong("ms")
-            require(id.matches(Regex("[1-9][0-9]{0,9}")) && album.matches(Regex("[1-9][0-9]{0,8}")))
+            require(id.matches(Regex("[1-9][0-9]{0,9}")) && (if(standalone) album=="0" else album.matches(Regex("[1-9][0-9]{0,8}"))))
             require(ext in listOf("flac","mp3") && hash.matches(Regex("[a-f0-9]{64}")))
             require(bytes in 1024..67108864 && ms in 1000..43199999 && id !in tracks)
-            tracks[id]=Entry(album,"$BASE$id-$hash.$ext",AudioPin(id,hash,bytes),ms)
+            val label=row.optString("title").take(240)
+            val artist=row.optString("artist").ifBlank { label.substringBefore(" · ","") }.take(160)
+            val title=row.optString("song").ifBlank { label.substringAfter(" · ","") }.take(160)
+            tracks[id]=Entry(album,"$BASE$id-$hash.$ext",AudioPin(id,hash,bytes),ms,
+                artwork(row,album),artist,title,row.optString("release").take(180))
         }
         return Library(obj.getLong("version"),tracks)
     }
-    fun start(context:Context,offline:()->Boolean) {
+    fun start(context:Context,onChange:()->Unit={},offline:()->Boolean) {
         if(!started.compareAndSet(false,true))return
         val app=context.applicationContext
         val key=app.assets.open("library210.pub").use { it.readBytes() }
@@ -69,6 +90,7 @@ internal object SharedAudio {
                 try{stream.write(data);file.finishWrite(stream)}catch(e:Exception){file.failWrite(stream);throw e}
             }
             current=next
+            if(persist) onChange()
         }
         runCatching { accept(app.assets.open("asis-library.json").use {it.readBytes()}) }
         runCatching { accept(file.readFully()) }
@@ -95,4 +117,24 @@ internal object SharedAudio {
             }
         }
     }
+}
+
+/** Supplement only the matching edition. Preserve official ordering and disc boundaries. */
+internal fun MusicPage.withLibrarySongs(library:List<Track>):MusicPage {
+    if (card.kind!=Kind.ALBUM || card.isPodcast) return this
+    val candidates=library.filter { it.album?.id==card.id }.distinctBy { it.id }
+    if(candidates.isEmpty())return this
+    val known=tracks.mapTo(hashSetOf()) { it.id }
+    val extra=candidates.filter { candidate ->
+        candidate.id !in known && !(candidate.id==PersonalSongs.SHARED_NOW && PersonalSongs.NOW in known) &&
+            tracks.none { it.artistText.equals(candidate.artistText,true) &&
+                it.title.equals(candidate.title,true) }
+    }
+    val album=card.copy(trackCount=tracks.size+extra.size,cover=card.cover ?: candidates.firstNotNullOfOrNull { it.cover })
+    val updated=(tracks + extra).map { track ->
+        val item=candidates.firstOrNull { it.id==track.id }
+        if(item==null) track else track.copy(album=album,cover=track.cover ?: album.cover ?: item.cover)
+    }
+    val sizes=if(disks.isEmpty() || extra.isEmpty()) disks else disks.dropLast(1)+(disks.last()+extra.size)
+    return copy(card=album,tracks=updated,disks=sizes)
 }

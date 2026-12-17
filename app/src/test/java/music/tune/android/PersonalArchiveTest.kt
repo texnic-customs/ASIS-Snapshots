@@ -93,4 +93,58 @@ class PersonalArchiveTest {
             if (name != "london.mp3") assertNotNull(copy.inputStream().use(::embeddedLyrics))
         }
     }
+
+    @Test fun removingOneMigrationDeletesItsOldCachesAndOnlyItsCover() {
+        cache.mkdirs()
+        val picked = samples.getValue("now.mp3")
+        for (ver in listOf(89,112)) File(cache,"$ver-now.mp3").writeText(picked)
+        val unrelated = File(cache,"113-now.mp3").apply { writeText(picked) }
+        val external = File(temp.root,"now.mp3").apply { writeText(picked) }
+        val copy = archive(samples)
+        assertTrue(copy.preserve())
+        val image = File(kept,"now.jpg").apply { writeText("private thumbnail") }
+        val other = File(kept,"london.jpg").apply { writeText("other thumbnail") }
+        assertTrue(copy.remove("now.mp3"))
+        assertFalse(copy.remove("now.mp3"))
+        assertFalse(image.exists())
+        assertTrue(other.exists())
+        assertTrue(unrelated.exists())
+        assertTrue(external.exists())
+        assertFalse(File(kept,"now.mp3").exists())
+        for (ver in listOf(89,112)) assertFalse(File(cache,"$ver-now.mp3").exists())
+        for (after in listOf(copy, archive(),archive(samples))) {
+            assertTrue(after.preserve())
+            assertFalse(after.available("now.mp3"))
+            assertNull(after.file("now.mp3"))
+            assertEquals("sample2",after.file("london.mp3")?.readText())
+            assertEquals("sample3",after.file("circus.mp3")?.readText())
+        }
+    }
+
+    @Test fun staleCacheOrBundledAssetCannotUndoDeletionAndSharedIdIsIndependent() {
+        val privateCopy=archive(samples)
+        for (song in PersonalSongs.tracks) {
+            val name=requireNotNull(PersonalSongs.asset(song.id))
+            assertTrue(privateCopy.remove(name))
+            cache.mkdirs()
+            File(cache,"111-$name").writeText(samples.getValue(name))
+            assertFalse(archive(samples).available(name))
+            assertFalse(archive().available(name))
+        }
+        assertNull(PersonalSongs.asset(PersonalSongs.SHARED_NOW))
+        assertFalse(privateCopy.remove(PersonalSongs.SHARED_NOW))
+        assertFalse(privateCopy.remove("../now.mp3"))
+    }
+
+    @Test fun neverEraseUnrecognizedOrUnrelatedFiles() {
+        cache.mkdirs()
+        val bad=File(cache,"110-now.mp3").apply { writeText("garbage") }
+        val sibling=File(cache,"111-circus.mp3").apply { writeText(samples.getValue("circus.mp3")) }
+        val copy=archive(samples)
+        assertTrue(copy.preserve())
+        assertTrue(copy.remove("now.mp3"))
+        assertEquals("garbage",bad.readText())
+        assertEquals("sample3",sibling.readText())
+        assertTrue(archive().available("circus.mp3"))
+    }
 }

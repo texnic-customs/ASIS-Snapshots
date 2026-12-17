@@ -32,6 +32,7 @@ private const val MDS = "avatars.mds.yandex.net"
 internal fun watchArtwork(cover: String?): String? {
     val url = coverUrl(cover, 200) ?: return null
     if (url.length > 1500) return null
+    if (SharedAudio.customCover(url)) return url
     val uri = runCatching { URI(url) }.getOrNull() ?: return null
     val host = uri.host?.lowercase() ?: return null
     return url.takeIf {

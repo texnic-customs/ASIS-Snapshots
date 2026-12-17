@@ -31,7 +31,9 @@ class WatchTile : TileService() {
         private const val MODE = "watch.tile.phoneOwner"
         private val serial = Mutex()
         private val frames = linkedMapOf<String, ByteArray>()
-        private val buttons = linkedMapOf<Int, TileButtons>()
+        // The system can outlive our process and still display a clickable frame.
+        // Store only its nonce, target/track digests and two flags, never artwork or titles.
+        private fun controls(store: MusicStore) = store.context.getSharedPreferences("asis.watch.tile.buttons",0)
         private var visibleJob: Job? = null
         private var lastUpdate = 0L
 
@@ -43,7 +45,7 @@ class WatchTile : TileService() {
             val owner = if (phone) store.profile.value?.uid?.let(::digest) else null
             if (owner == store.preferences.getString(MODE,null)) return
             store.preferences.edit().putString(MODE,owner).apply()
-            buttons.clear()
+            controls(store).edit().clear().apply()
             update(store)
         }
         private fun update(store: MusicStore) {
@@ -70,7 +72,7 @@ class WatchTile : TileService() {
     override fun onTileLeaveEvent(requestParams: EventBuilders.TileLeaveEvent) = stopPolling()
     override fun onTileRemoveEvent(requestParams: EventBuilders.TileRemoveEvent) {
         stopPolling()
-        buttons.clear()
+        controls(store).edit().clear().apply()
         synchronized(frames) { frames.clear() }
     }
 
@@ -111,8 +113,14 @@ class WatchTile : TileService() {
             val slot = requestParams.tileId
             fun target() = owner?.let { digest(it) + if (remote) "/phone" else "/watch" }.orEmpty()
             val click = requestParams.currentState.lastClickableId
-            val gesture = buttons[slot]?.command(click,target())
-            if (gesture != null) buttons.remove(slot)
+            val prefs = controls(store)
+            val key = "slot.$slot"
+            val saved = prefs.getString(key,null)
+            val previous = TileButtons.restore(saved,target())
+            val gesture = previous?.command(click,target())
+            // Consume before any suspension. A later request carrying lastClickableId
+            // must never toggle back or skip a second track.
+            if (gesture != null) prefs.edit().remove(key).apply()
             if (gesture?.action == "mode" && (remote || link.paired())) {
                 remote = !remote
                 setMode(store,remote)
@@ -135,9 +143,9 @@ class WatchTile : TileService() {
             }
             val state = snap?.first?.takeIf { it.trackId.isNotBlank() &&
                 owner == store.profile.value?.uid && remote == phoneMode(store) }
-            val ctl = owner?.let { TileButtons(WatchWire.id(),target(),state?.trackId.orEmpty(),
-                state?.playing == true,state?.liked == true) }
-            if (ctl == null) buttons.remove(slot) else buttons[slot] = ctl
+            val ctl = owner?.takeIf { it==store.profile.value?.uid && remote==phoneMode(store) }?.let {
+                TileButtons.frame(previous.takeIf { gesture==null },target(),state)
+            }
             val size = requestParams.deviceConfiguration.let { minOf(it.screenWidthDp,it.screenHeightDp) }
                 .takeIf { it in 100..600 }?.toFloat() ?: 192f
             val message = when {
@@ -156,6 +164,9 @@ class WatchTile : TileService() {
                 frames[version] = pixels
                 if (frames.size > 3) frames.remove(frames.keys.first())
             }
+            val packed = ctl?.pack()
+            if (owner==store.profile.value?.uid && remote==phoneMode(store) &&
+                (gesture!=null || packed!=saved)) prefs.edit().putString(key,packed).apply()
             val layout = Layout.Layout.Builder().setRoot(layout(size, state, ctl, message)).build()
             val entry = TimelineBuilders.TimelineEntry.Builder().setLayout(layout).build()
             lastUpdate = android.os.SystemClock.elapsedRealtime()
@@ -192,22 +203,32 @@ class WatchTile : TileService() {
         }
         val root = Layout.Box.Builder().setWidth(dp(size)).setHeight(dp(size))
             .addContent(Layout.Image.Builder().setResourceId("player").setWidth(dp(size)).setHeight(dp(size)).build())
+        // A non-overlapping grid covers the whole dial. No parent click handler
+        // competes with the actual buttons for taps on Wear OS.
+        fun open(w:Int,h:Int) = hit("Открыть управление безелем","open",w,h)
         val mode = hit(if (phoneMode(store)) "Управлять часами" else "Управлять телефоном",
             if (phoneMode(store) || link.paired()) "mode" else "open",90,32)
+        val bottom = Layout.Row.Builder().addContent(open(51,32)).addContent(mode)
+            .addContent(open(51,32)).build()
         if (state == null) {
-            val idle = Layout.Column.Builder().addContent(hit(hint,"open",156,134))
-            if (ctl != null) idle.addContent(mode)
-            return root.addContent(idle.build()).build()
+            if (ctl==null) return root.addContent(hit(hint,"open",192,192)).build()
+            return root.addContent(Layout.Column.Builder().addContent(hit(hint,"open",192,152))
+                .addContent(bottom).addContent(open(192,8)).build()).build()
         }
-        val top = Layout.Row.Builder()
-            .addContent(hit("Открыть управление безелем", "open",74,64))
-            .addContent(hit(if (state.liked) "Убрать из любимых" else "Мне нравится", "like",56,64)).build()
+        val heart = Layout.Column.Builder().addContent(open(54,12))
+            .addContent(hit(if (state.liked) "Убрать из любимых" else "Мне нравится", "like",54,54))
+            .addContent(open(54,8)).build()
+        val top = Layout.Row.Builder().addContent(open(103,74)).addContent(heart)
+            .addContent(open(35,74)).build()
         val transport = Layout.Row.Builder()
-            .addContent(hit("Предыдущий трек","previous",48,44))
-            .addContent(hit(if (state.playing) "Пауза" else "Играть","toggle",50,44))
-            .addContent(hit("Следующий трек","next",48,44)).build()
+            .addContent(open(23,46))
+            .addContent(hit("Предыдущий трек","previous",48,46))
+            .addContent(hit(if (state.playing) "Пауза" else "Играть","toggle",50,46))
+            .addContent(hit("Следующий трек","next",48,46))
+            .addContent(open(23,46)).build()
         val controls = Layout.Column.Builder().addContent(top)
-            .addContent(hit(state.title + ", " + state.artist,"open",164,34)).addContent(transport).addContent(mode).build()
+            .addContent(hit(state.title + ", " + state.artist,"open",192,32))
+            .addContent(transport).addContent(bottom).addContent(open(192,8)).build()
         return root.addContent(controls).build()
     }
 }
@@ -215,6 +236,26 @@ class WatchTile : TileService() {
 internal data class TileCommand(val action: String,val track: String,val state: Boolean)
 internal class TileButtons(private val nonce: String, private val target: String, private val track: String,
                           private val playing: Boolean, private val liked: Boolean) {
+    companion object {
+        // Refreshing elapsed time, volume or art must not invalidate the visible controls.
+        fun frame(previous: TileButtons?, target: String, song: WatchPhoneState?): TileButtons {
+            val track=song?.trackId.orEmpty()
+            val playing=song?.playing==true
+            val liked=song?.liked==true
+            return previous?.takeIf { it.target==target && it.track==track &&
+                it.playing==playing && it.liked==liked }
+                ?: TileButtons(WatchWire.id(),target,track,playing,liked)
+        }
+        fun restore(saved: String?, current: String): TileButtons? {
+            if (saved==null || current.isBlank() || saved.length>220) return null
+            val f=saved.split('|')
+            if(f.size!=5 || f[1]!=current || !WatchWire.validId(f[0]) ||
+                (f[2].isNotEmpty() && !f[2].matches(Regex("[a-f0-9]{64}")))) return null
+            return TileButtons(f[0],current,f[2],f[3].toBooleanStrictOrNull() ?: return null,
+                f[4].toBooleanStrictOrNull() ?: return null)
+        }
+    }
+    fun pack() = "$nonce|$target|$track|$playing|$liked"
     fun id(op: String) = "$nonce/$op"
     fun command(click: String, current: String): TileCommand? {
         if (current != target || target.isBlank()) return null

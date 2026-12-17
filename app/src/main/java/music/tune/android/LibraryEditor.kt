@@ -1,6 +1,7 @@
 package music.tune.android
 
 import android.app.AlertDialog
+import coil.load
 import android.media.MediaMetadataRetriever
 import android.media.MediaPlayer
 import android.widget.*
@@ -31,7 +32,9 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
         hint=h;setText(v);setTextColor(ui.palette.text);setHintTextColor(ui.palette.muted);setSingleLine()
         panel.list.addView(this,ui.full())
     }
-    val target=initial ?: currentTrack()?.takeIf{query==null}
+    val target=(initial ?: currentTrack()?.takeIf{query==null})?.let {
+        if (it.id==PersonalSongs.NOW) it.copy(id=PersonalSongs.SHARED_NOW) else it
+    }
     if(target==null || initial==null && query==null){
         val term=field("Название, артист или ID",query.orEmpty())
         fun search(){
@@ -41,14 +44,14 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
             lifecycleScope.launch{
                 val items=runCatching { store.online {
                     if(q.toLongOrNull()!=null)tracks(listOf(q)).filter{it.id==q} else search(q,"track",0).tracks
-                }}.getOrNull().orEmpty().filter{it.album?.id?.toLongOrNull()!=null && it.duration>0}
+                }}.getOrNull().orEmpty().filter{it.id.matches(Regex("[1-9][0-9]{0,9}")) && it.duration>0}
                 busy=false
                 if(!allowed())return@launch
                 val list=items.filter{edition==null||edition=="0"||q!=query||it.album?.id==edition}
                 if(list.isEmpty()){say("Издание не найдено. Проверьте запрос и сеть.");return@launch}
                 if(list.size==1){panel.sheet.dismiss();showLibraryEditor(list.first(),moment=moment);return@launch}
                 status.text="Выберите издание"
-                AlertDialog.Builder(this@showLibraryEditor).setItems(list.map { "${it.artistText} · ${it.title}\n${it.album?.title} · #${it.id}" }.toTypedArray()){_,n->
+                AlertDialog.Builder(this@showLibraryEditor).setItems(list.map { "${it.artistText} · ${it.title}\n${it.album?.title ?: "Без альбома"} · #${it.id}" }.toTypedArray()){_,n->
                     if(allowed()){panel.sheet.dismiss();showLibraryEditor(list[n],moment=moment)}
                 }.show()
             }
@@ -61,17 +64,72 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
         if(query!=null)search()
         return
     }
-    val album=target.album?.id
-    if(album?.toLongOrNull()==null || target.id.toLongOrNull()==null || target.duration<=0){
-        say("Нужен трек с ID альбома и длительностью.");panel.show();return
+    val album=target.album?.id?.takeIf { it.isNotBlank() } ?: "0"
+    if((album!="0" && !album.matches(Regex("[1-9][0-9]{0,8}"))) ||
+        !target.id.matches(Regex("[1-9][0-9]{0,9}")) || target.duration<=0){
+        say("Выберите трек из каталога с ID и длительностью.");panel.show();return
     }
     val title=(target.artistText+" · "+target.title).take(240)
     panel.section(title)
-    panel.note("ID ${target.id} · альбом $album · ${target.duration} мс")
+    panel.note("ID ${target.id} · ${target.duration} мс")
+    val releaseLabel=panel.note(if(album=="0") "Без альбома" else "${target.album?.title} · #$album")
+    var release=target.album?.title.orEmpty()
+    var art=SharedAudio.albumCover(album,target.album?.cover) ?: SharedAudio.albumCover(album,target.cover)
+    var picture:ByteArray?=null
+    val thumb=ImageView(this).apply {
+        scaleType=ImageView.ScaleType.CENTER_CROP
+        contentDescription="Обложка для публикации"
+        panel.list.addView(this,LinearLayout.LayoutParams(ui.dp(104),ui.dp(104)).apply {
+            gravity=android.view.Gravity.CENTER_HORIZONTAL
+        })
+    }
+    val artNote=panel.note("")
+    fun previewArt() {
+        val existing=SharedAudio.find(target.id)?.cover
+        val data=picture ?: coverUrl(art ?: existing,300)
+        thumb.visibility=if(data==null) android.view.View.GONE else android.view.View.VISIBLE
+        thumb.load(data)
+        artNote.text=when {
+            picture!=null -> "Своя обложка · будет опубликована вместе с аудио"
+            art!=null -> "Обложка альбома"
+            existing!=null -> "Обложка из библиотеки ASIS"
+            else -> "Обложка не найдена. Выберите изображение."
+        }
+    }
+    previewArt()
+    if(album!="0" && art==null) lifecycleScope.launch {
+        val card=runCatching { store.online { libraryAlbum(album) } }.getOrNull()
+        if(allowed() && card!=null && !busy) {
+            art=SharedAudio.albumCover(album,card.cover)
+            release=card.title
+            releaseLabel.text="${card.title} · #$album"
+            previewArt()
+        }
+    }
     val stamp=field("Момент, секунды",(moment.coerceIn(0L,target.duration)/1000.0).toString())
     fun pos()=((stamp.text.toString().replace(',','.').toDoubleOrNull()?:0.0)*1000).toLong().coerceIn(0L,target.duration)
     val metadata=panel.note("Выберите MP3 или FLAC до 48 МБ. Файл вместе с его тегами станет общедоступным.")
     val agree=CheckBox(this).apply{ text="Проверил запись и имею право на распространение";setTextColor(ui.palette.text) }
+    panel.row("Выбрать обложку","С устройства · без данных камеры",icon=Symbol.FILE) {
+        if(!allowed()||busy)return@row
+        onLibraryFile={ uri ->
+            if(allowed()&&!busy) {
+                busy=true
+                agree.isChecked=false
+                lifecycleScope.launch {
+                    val bytes=runCatching { imageJpeg(uri) }.getOrNull()
+                    busy=false
+                    if(!allowed())return@launch
+                    if(bytes==null || bytes.size !in 128..2097152) say("Не удалось подготовить обложку. Выберите другое фото.")
+                    else { picture=bytes; previewArt() }
+                }
+            }
+        }
+        libraryFile.launch(arrayOf("image/*"))
+    }
+    panel.row(if(album=="0") "Сбросить выбранное фото" else "Вернуть обложку альбома") {
+        if(allowed()&&!busy) { picture=null;agree.isChecked=false;previewArt() }
+    }
     panel.row("Выбрать файл",icon=Symbol.FILE){
         if(!allowed()||busy)return@row
         onLibraryFile={uri->
@@ -137,12 +195,18 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
         val params=mapOf("track" to target.id,"album" to album,"title" to title,"duration" to target.duration.toString(),
             "ms" to duration.toString(),"stamp" to pos().toString(),"version" to revision.toString(),"rights" to "1")
         val audio=if(action=="upload")file else null
+        val extra=if(audio==null) emptyMap() else buildMap {
+            put("artist",target.artistText.take(160))
+            put("song",target.title.take(160))
+            put("release",release.take(180))
+            if(picture==null)art?.let { put("cover",it) }
+        }
         busy=true;stop();say("Подключаемся…")
         lifecycleScope.launch{
             try{
                 val result=withContext(Dispatchers.IO){
                     val session=ModerationApi.open(store,uid,grant,true){!closed.get()}
-                    try{session.library(action,params,audio){n->status.post{status.text=if(n==100)"Сверяем файл с GitHub…" else "Загрузка $n%"}}}
+                    try{session.library(action,params+extra,audio,picture.takeIf { audio!=null }){n->status.post{status.text=if(n==100)"Сверяем файл с GitHub…" else "Загрузка $n%"}}}
                     finally{runCatching {session.end()}}
                 }
                 if(!allowed())return@launch
@@ -168,8 +232,10 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
         if(busy||!allowed())return
         if(revision<1)return say("Обновите историю замен")
         if(add&&(file==null||!agree.isChecked||kotlin.math.abs(duration-target.duration)>2500))return say("Проверьте файл, длительность и разрешение")
+        if(add && album=="0" && picture==null && SharedAudio.find(target.id)?.cover==null)
+            return say("Для трека без альбома выберите обложку")
         AlertDialog.Builder(this).setTitle(if(add)"Опубликовать для всех?" else "Вернуть предыдущую запись?")
-            .setMessage("$title · #${target.id}").setNegativeButton("Отмена",null)
+            .setMessage("$title · #${target.id}\n${releaseLabel.text}" + if(add) "\n${artNote.text}" else "").setNegativeButton("Отмена",null)
             .setPositiveButton("Подтвердить"){_,_->request(if(add)"upload" else "revoke")}.show()
     }
     panel.row("Опубликовать для всех"){confirm(true)}

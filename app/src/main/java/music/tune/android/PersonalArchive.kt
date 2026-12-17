@@ -31,7 +31,7 @@ internal class PersonalArchive(
     }.sortedByDescending { it.name.substringBefore('-').toInt() }
     // A snapshot keeps view binding cheap. Verification and copying are IO work.
     @Volatile private var names = recordings.keys.filterTo(mutableSetOf()) { name ->
-        name in packaged || validLength(name, File(directory, name)) || candidates(name).any()
+        !removed(name).isFile && (name in packaged || validLength(name, File(directory, name)) || candidates(name).any())
     }.toSet()
     private val verified = mutableSetOf<String>()
 
@@ -43,6 +43,30 @@ internal class PersonalArchive(
     }
 
     fun available(name: String) = name in names
+
+    private fun removed(name: String) = File(directory, ".$name.removed")
+
+    /** Only the three known, device-wide migrations live here. Neither Downloads nor
+     * per-account files are owned by this archive. Never erase an unrecognized file. */
+    @Synchronized fun remove(name: String): Boolean {
+        val info = recordings[name] ?: return false
+        if (!available(name)) return false
+        if (!directory.isDirectory && !directory.mkdirs()) throw IOException("Не удалось открыть хранилище записей")
+        val audio = File(directory,name)
+        val copies = candidates(name).toList() + audio
+        val matching = copies.filter { it.isFile && validLength(name,it) &&
+            it.inputStream().use { input -> verifiedCopy(input, info) } }
+        for (f in matching) {
+            if (!f.delete() && f.exists()) throw IOException("Не удалось удалить копию из ASIS")
+        }
+        // Keep a small marker across updates, including builds that still contain the asset.
+        val marker = removed(name)
+        if (!marker.createNewFile() && !marker.isFile) throw IOException("Не удалось сохранить удаление")
+        verified -= name
+        names = names - name
+        File(directory, audio.nameWithoutExtension + ".jpg").delete()
+        return true
+    }
 
     private fun verifiedCopy(input: InputStream, info: LegacyRecording, out: java.io.OutputStream? = null): Boolean {
         val hash = MessageDigest.getInstance("SHA-256")

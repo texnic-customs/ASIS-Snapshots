@@ -103,6 +103,7 @@ internal class MusicStore(val context: Context) {
     val savedPlaylists = _savedPlaylists.asStateFlow()
     private val _catalogVersion = MutableStateFlow(0L)
     val catalogVersion = _catalogVersion.asStateFlow()
+    fun personalLibraryChanged() { _catalogVersion.value++ }
     private var baseLikes = emptySet<String>()
     private var baseDislikes = emptySet<String>()
     private var baseSavedCards = emptySet<String>()
@@ -128,7 +129,7 @@ internal class MusicStore(val context: Context) {
     @Volatile private var token: String? = preferences.getString("activeAccount", null)?.let(vault::read) ?: vault.read()
 
     init {
-        SharedAudio.start(context) { offline }
+        SharedAudio.start(context, { scope.launch { personalLibraryChanged() } }) { offline }
         reconcileLocalAccess()
         if (token != null) {
             _profile.value = preferences.getString("profile", null)?.let { raw -> optional { decodeProfile(JSONObject(raw)) } }

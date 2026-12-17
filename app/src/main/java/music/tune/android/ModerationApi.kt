@@ -265,19 +265,24 @@ internal class ModerationSession internal constructor(
     }
 
     /** Closing is the only request permitted after leaving the screen. Revoke locally first. */
-    fun library(action:String,params:Map<String,String> = emptyMap(),audio:java.io.File?=null,progress:(Int)->Unit={}):JSONObject {
+    fun library(action:String,params:Map<String,String> = emptyMap(),audio:java.io.File?=null,picture:ByteArray?=null,progress:(Int)->Unit={}):JSONObject {
         require(action in listOf("history","upload","revoke"))
         val origin="https://asis-music.pages.dev"
         val url="$origin/api/library-$action".toHttpUrl().newBuilder()
         params.forEach { (k,v)->url.addQueryParameter(k,v) }
+        if (picture!=null) {
+            require(action=="upload" && audio!=null && picture.size in 128..2097152)
+            url.addQueryParameter("pictureBytes",picture.size.toString())
+        }
         val payload=if(audio==null)ModerationBody(JSONObject()) else object:RequestBody(){
             override fun contentType()="application/octet-stream".toMediaType()
-            override fun contentLength()=audio.length()
+            override fun contentLength()=audio.length()+(picture?.size ?: 0)
             override fun isOneShot()=true
             override fun writeTo(sink:BufferedSink){
+                picture?.let { sink.write(it) }
                 audio.inputStream().use { input->
                     val bytes=ByteArray(65536)
-                    var done=0L
+                    var done=picture?.size?.toLong() ?: 0L
                     while(true){
                         val n=input.read(bytes)
                         if(n<0)break

@@ -43,4 +43,29 @@ class WatchTileTest {
         assertFalse(tileActionCurrent("like","","",true,true,true))
         assertFalse(tileActionCurrent("wave","song","song",true,true,true))
     }
+
+    private val source = "watchOwner/watch"
+    private val song = WatchPhoneState("Track","Artist",null,true,false,1200,180000,"a".repeat(64),40)
+
+    @Test fun firstTapSurvivesProcessRestartAndBackgroundProgressRefresh() {
+        val rendered = TileButtons.frame(null,source,song)
+        val restored = TileButtons.restore(rendered.pack(),source)
+        val refreshed = TileButtons.frame(restored,source,song.copy(position=6900,volumePercent=60,cover="new"))
+        for(op in listOf("toggle","like","next","previous","mode")) {
+            assertEquals(op,refreshed.command(rendered.id(op),source)?.action)
+        }
+        assertNull(refreshed.command("open",source))
+    }
+    @Test fun consumingOrChangingTheFrameMakesAnOldClickInert() {
+        val old = TileButtons.frame(null,source,song)
+        for (next in listOf(TileButtons.frame(null,source,song),
+            TileButtons.frame(old,source,song.copy(playing=false)),
+            TileButtons.frame(old,source,song.copy(liked=true)),
+            TileButtons.frame(old,source,song.copy(trackId="b".repeat(64))))) {
+            for(op in listOf("toggle","like","previous","next","mode")) assertNull(next.command(old.id(op),source))
+        }
+        assertNull(TileButtons.restore(old.pack(),"another/watch"))
+        assertNull(TileButtons.restore(old.pack(),"watchOwner/phone"))
+        assertNull(TileButtons.restore("bad",source))
+    }
 }

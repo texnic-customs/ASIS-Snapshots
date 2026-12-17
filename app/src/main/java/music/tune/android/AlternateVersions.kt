@@ -59,7 +59,7 @@ internal class AlternateVersions(
     }
     fun hasDiskCachesLoaded(): Boolean = fckDiskLoaded && tuneDiskLoaded
     fun catalogSignature(): String = buildString {
-        if (enabled()) append(fckCatalog?.signature.orEmpty())
+        if (enabled()) append(fckCatalog?.signature.orEmpty()).append("/").append(SharedAudio.revision)
         append('|')
         if (catalogEnabled()) append(tuneCatalog?.signature.orEmpty())
     }
@@ -226,11 +226,29 @@ internal class AlternateVersions(
         return AudioProfile.fromJson(cat.tracks[id]?.optJSONObject("audioProfile"))
     }
 
-    fun sharedSearch(query: String, personal: List<Track>) =
-        if (enabled()) PersonalSongs.sharedSearch(query, personal, ::shared) else emptyList()
+    fun librarySongs():List<Track> {
+        if(!enabled()) return emptyList()
+        val snapshot=SharedAudio.entries()
+        return snapshot.keys.mapNotNull { PersonalSongs.sharedTrack(it,snapshot::get) }
+    }
+    fun sharedSearch(query: String, personal: List<Track>):List<Track> {
+        if(!enabled())return emptyList()
+        val known=PersonalSongs.sharedSearch(query,personal,::shared)
+        val more=PersonalSongs.search(librarySongs(),query).filter { song ->
+            song.id != PersonalSongs.SHARED_NOW && !PersonalSongs.bundled(song.id) &&
+                personal.none { it.id==song.id || (it.artistText.equals(song.artistText,true) &&
+                    it.title.equals(song.title,true)) }
+        }
+        return known + more
+    }
 
     fun synthetic(id: String, album: Card? = null): Track? {
-        if (id == PersonalSongs.SHARED_NOW) return PersonalSongs.sharedTrack(id, ::shared)
+        if (id == PersonalSongs.SHARED_NOW || shared(id)!=null && !PersonalSongs.bundled(id)) {
+            PersonalSongs.sharedTrack(id,::shared)?.let {
+                return if(album==null || album.id!=it.album?.id) it
+                    else it.copy(album=album,cover=it.cover ?: album.cover)
+            }
+        }
         val list = active() ?: return null
         val isCatalog = isCatalogTrack(id)
         val isFck = hasFckAudio(id)

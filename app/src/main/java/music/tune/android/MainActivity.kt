@@ -5446,11 +5446,27 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         item("Добавить в плейлист", Symbol.PLAYLIST_ADD) { pickPlaylist(listOf(track)) }
         if (track.uploaded) item("Редактировать трек", Symbol.EDIT) { editUploadedTrack(track) }
-        if (store.localRole()==LocalRole.ADMIN && track.id.toLongOrNull()!=null && track.album?.id?.toLongOrNull()!=null)
+        if (store.localRole()==LocalRole.ADMIN && (track.id==PersonalSongs.NOW || track.id.matches(Regex("[1-9][0-9]{0,9}"))))
             item("Заменить в библиотеке ASIS",Symbol.EDIT){ showLibraryEditor(track) }
         item("Подменить трек", Symbol.EDIT) { openReplacement(ReplacementTarget("track", track.id, track.title, track)) }
+        val migrated = store.personal.hasBundled(track.id)
+        if (migrated || PersonalSongs.imported(track.id)) userId?.let { owner ->
+            item("Удалить из моих треков", Symbol.TRASH, true) {
+                val note = if (migrated)
+                    "ASIS удалит перенесённую из старой версии копию с этого устройства для всех аккаунтов. Запись в общей библиотеке, загрузки и ваши файлы останутся."
+                else "Исходный файл останется на телефоне."
+                confirm("Удалить «${track.title}» из моих треков?", "Удалить", note) {
+                    action {
+                        store.personal.remove(track,owner)
+                        searchPages.clear()
+                        if (route.screen == Screen.SETTINGS) settings(loadAi=false,force=true)
+                        toast("Удалено из моих треков")
+                    }
+                }
+            }
+        }
         val downloadStatus = store.files.status.value[track.id]
-        if (store.files.has(track)) item("Удалить с устройства", Symbol.TRASH, true) { action { store.files.remove(track) } }
+        if (store.files.has(track)) item(if(migrated) "Удалить загрузку" else "Удалить с устройства", Symbol.TRASH, true) { action { store.files.remove(track) } }
         else if (!track.unavailable && (downloadStatus == null || downloadStatus.error != null)) {
             item(if (downloadStatus == null) "Скачать" else "Повторить загрузку", Symbol.DOWNLOAD) {
                 action { store.files.enqueue(listOf(track)); toast("Трек добавлен в загрузки") }
@@ -5521,17 +5537,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         if (!track.isPodcastEpisode && !unavailable) otherEditions()
         item("Подменить аудиофайл", Symbol.NOTE) { attachRecording(track) }
-        if (PersonalSongs.personalId(track.id) && !store.personal.hasBundled(track.id)) item("Удалить личный трек", Symbol.TRASH, true) {
-            confirm("Удалить трек из приложения?", "Удалить", "Файл, из которого вы добавили песню, останется на телефоне.") {
-                action {
-                    store.personal.remove(track)
-                    searchPages.clear()
-                    if (route.screen == Screen.SEARCH) loadSearch()
-                    if (route.screen == Screen.SETTINGS) settings(loadAi=false,force=true)
-                    toast("Трек удалён")
-                }
-            }
-        }
         if (store.files.hasReplacement(track) && (!PersonalSongs.personalId(track.id) || track.id == PersonalSongs.NOW)) item("Удалить подмену", Symbol.TRASH, true) {
             action { store.files.removeReplacement(track); toast("Подмена удалена") }
         }
