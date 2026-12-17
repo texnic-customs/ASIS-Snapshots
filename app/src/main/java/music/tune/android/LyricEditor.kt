@@ -45,7 +45,7 @@ internal fun plainLyricInput(text: String): String? {
 }
 
 // Never coerce URIs or intents to text. Only read the clipboard after an explicit paste action.
-private fun MainActivity.clipboardLyrics(): String? {
+internal fun MainActivity.clipboardLyrics(): String? {
     val clip = runCatching { getSystemService(ClipboardManager::class.java)?.primaryClip }.getOrNull()
     val value = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text
     if (value.isNullOrBlank()) {
@@ -101,11 +101,15 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, inc
         }
         val height = (resources.displayMetrics.heightPixels / resources.displayMetrics.density * .34f).toInt().coerceIn(112,300)
         content.addView(input,ui.full(height))
-        val hint = if (incoming != null && original != null) "Сохранение заменит ваш текст этой песни. Отмена оставит прежний вариант."
+        val admin = canPublishLyrics(track)
+        val review = admin && fromPlayer
+        val hint = if (review) "Сохраните у себя и проверьте подсветку в плеере. Поделиться текстом можно отдельно."
+            else if (admin) "Только «Сохранить у всех» публикует слова в ASIS."
+            else if (incoming != null && original != null) "Сохранение заменит ваш текст этой песни. Отмена оставит прежний вариант."
             else "Проверьте текст. Он сохранится только на этом устройстве."
         val info = ui.text(hint,13,ui.palette.muted)
         content.addView(info,ui.full().apply { topMargin=ui.dp(8); bottomMargin=ui.dp(8) })
-        val save = ui.button("Сохранить",true) {}
+        val save = ui.button(if (review) "Сохранить и проверить" else "Сохранить у себя", true) {}
         val cancel = ui.button("Отмена") { dialog.dismiss() }
         val pasteAgain = ui.button("Вставить из буфера") {
             val value = clipboardLyrics() ?: return@button
@@ -113,20 +117,22 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, inc
             input.setSelection(0)
         }
         content.addView(pasteAgain,ui.full())
-        Community.form(track)?.let { url ->
-            content.addView(ui.button("Предложить для всех") {
-                val draft = input.text.toString()
-                android.app.AlertDialog.Builder(this@openLyricEditor).setTitle("Открыть форму ASIS?")
-                    .setMessage("Текст скопируется в буфер обмена. Вставьте его на странице проверки и подтвердите отправку. Личная копия сохраняется отдельно.")
-                    .setPositiveButton("Копировать и открыть") { _,_ ->
-                        if (stillHere()) {
-                            getSystemService(android.content.ClipboardManager::class.java)?.setPrimaryClip(
-                                android.content.ClipData.newPlainText("ASIS", draft))
-                            browser(url)
-                        }
-                    }.setNegativeButton("Отмена",null).show()
-            },ui.full())
+        val importFile = ui.button("Файл LRC / TXT") {
+            onLibraryFile = { uri ->
+                if (dialog.isShowing && stillHere()) action {
+                    val text = store.readLyricDocument(uri)
+                    if (dialog.isShowing && stillHere()) {
+                        input.setText(text)
+                        input.setSelection(0)
+                    }
+                }
+            }
+            libraryFile.launch(arrayOf("text/*", "application/octet-stream", "application/x-subrip"))
         }
+        content.addView(importFile, ui.full().apply { topMargin = ui.dp(8) })
+        val publish = if (admin) ui.button("Сохранить у всех") {}.also {
+            content.addView(it, ui.full().apply { topMargin = ui.dp(8) })
+        } else null
         content.addView(ui.row().apply {
             addView(cancel,ui.weight().apply { marginEnd=ui.dp(8) })
             addView(save,ui.weight())
@@ -134,9 +140,14 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, inc
         fun enable(enabled: Boolean) {
             input.isEnabled = enabled
             pasteAgain.isEnabled = enabled
+            importFile.isEnabled = enabled
+            publish?.apply {
+                isEnabled = enabled && input.text.isNotBlank()
+                alpha = if (isEnabled) 1f else .45f
+            }
             cancel.isEnabled = enabled
             dialog.setCancelable(enabled)
-            save.isEnabled = enabled && input.text.isNotBlank() && input.length() <= 80_000 && input.text.toString() != original
+            save.isEnabled = enabled && input.text.isNotBlank() && input.length() <= 80_000 && (input.text.toString() != original || review)
             save.alpha = if (save.isEnabled) 1f else .45f
         }
         input.doAfterTextChanged {
@@ -144,6 +155,18 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, inc
             enable(true)
         }
         enable(true)
+        publish?.setOnClickListener {
+            if (!stillHere() || !canPublishLyrics(track)) {
+                toast("Проверьте выбранный трек и доступ администратора")
+                return@setOnClickListener
+            }
+            confirmSharedLyrics(track, input.text.toString(), original,
+                active = { stillHere() && dialog.isShowing },
+                busy = { enable(!it) }) {
+                dialog.dismiss()
+                applied()
+            }
+        }
         save.setOnClickListener {
             if (!stillHere()) {
                 dialog.dismiss()
@@ -165,8 +188,9 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, inc
                 store.savePrivateLyrics(track,uid,recording,draft)
                 dialog.dismiss()
                 if (stillHere()) {
+                    if (review && canPublishLyrics(track)) previewLyricDraft(track)
                     applied()
-                    toast("Текст сохранён на телефоне")
+                    toast(if (review) "Проверьте подсветку. Пока текст только у вас." else "Текст сохранён на устройстве")
                 }
             }
         }

@@ -1193,9 +1193,83 @@ internal class MusicStore(val context: Context) {
         }
     }
 
+    private val publishedLyrics = java.util.concurrent.atomic.AtomicLong()
+
+    private fun sharedEnabled(inPlayer: Boolean) = !offline && externalLyrics.enabled &&
+        (inPlayer || preferences.getBoolean("lyricsOnDownload", false))
+
+    private fun cacheLyricsFile(uid: String, id: String, recording: LyricsRecording) =
+        AtomicFile(File(context.cacheDir, lyricsPrefix(uid, id) + "-" + digest(recording.key) + ".json"))
+
+    // The catalogue is keyed by edition. Prevent a cached album reissue from
+    // appearing in a different album that happens to carry the same song ID.
+    private fun keepEdition(entry: CachedLyrics?, track: Track): CachedLyrics? {
+        if (entry?.text?.source != LyricsSource.COMMUNITY) return entry
+        val album = track.album?.id?.ifBlank { "0" } ?: "0"
+        return entry.takeIf { optional { JSONObject(it.raw).optString("album") } == album }
+    }
+
+    private fun rememberShared(track: Track, uid: String, recording: LyricsRecording, duration: Long,
+                               text: LyricsText, settings: String, verify: Boolean = false) {
+        val raw = JSONObject(text.toCache(settings, recording.key, duration))
+            .put("album", track.album?.id?.ifBlank { "0" } ?: "0").toString()
+        val file = cacheLyricsFile(uid, track.id, recording)
+        if (verify) {
+            file.writeText(raw)
+            check(file.readFully().decodeToString() == raw)
+        } else optional { file.writeText(raw) }
+        optional { files.saveDownloadLyrics(uid, track.id, recording, raw) }
+    }
+
+    suspend fun cacheSharedLyrics(track: Track, uid: String, text: String) = withContext(Dispatchers.IO) {
+        check(profile.value?.uid == uid && Community.lyricsQuery(track) != null)
+        val result = Community.sharedText(text, track.duration)
+        val recording = files.lyricsRecording(uid, track.id, true)
+        synchronized(lyricsFiles) {
+            check(profile.value?.uid == uid)
+            publishedLyrics.incrementAndGet()
+            // The caller can only remove the draft once the new cache has been read back.
+            rememberShared(track, uid, recording, track.duration, result, externalLyrics.cacheKey, verify = true)
+        }
+    }
+
+    /** Fetch just the ASIS layer while a lyrics page is visible. No periodic
+     * request to third-party providers, and never replace an active local edit. */
+    suspend fun refreshSharedLyrics(track: Track, previous: LyricsText): LyricsText? = withContext(Dispatchers.IO) {
+        val uid = profile.value?.uid ?: return@withContext null
+        if (!sharedEnabled(true) || previous.source in setOf(LyricsSource.LOCAL, LyricsSource.EMBEDDED) ||
+            hasOwnLyrics(track)) return@withContext null
+        val publication = publishedLyrics.get()
+        val recording = files.lyricsRecording(uid, track.id, true)
+        val candidate = communityCandidate(track, recording) ?: return@withContext null
+        val fresh = Community.lyrics(candidate) ?: return@withContext null
+        synchronized(lyricsFiles) {
+            if (!isActive || !sharedEnabled(true) || profile.value?.uid != uid || publication != publishedLyrics.get() ||
+                files.playingLyricsRecording(uid, track.id)?.key?.let { it != recording.key } == true ||
+                hasOwnLyrics(track)) return@synchronized null
+            if (fresh.lines.isEmpty()) {
+                if (previous.source != LyricsSource.COMMUNITY) return@synchronized null
+                removeSharedCache(track, uid, recording)
+            } else {
+                if (fresh == previous || fresh.displayLyrics() == previous) return@synchronized null
+                rememberShared(track, uid, recording, candidate.duration, fresh, externalLyrics.cacheKey)
+            }
+            fresh
+        }
+    }
+
+    private fun removeSharedCache(track: Track, uid: String, recording: LyricsRecording) {
+        listOfNotNull(cacheLyricsFile(uid, track.id, recording), files.savedLyrics(uid, track.id)).forEach { file ->
+            val old = keepEdition(readLyrics(file, true, recording.key), track)
+            if (old?.text?.source == LyricsSource.COMMUNITY &&
+                optional { JSONObject(old.raw).optString("recording") } == recording.key) file.delete()
+        }
+    }
+
     suspend fun lyrics(track: Track, inPlayer: Boolean = false, playerMs: Long = 0,
                        localOnly: Boolean = false, retry: Boolean = false): LyricsText = withContext(Dispatchers.IO) {
         val uid = requireUser().uid
+        val publication = publishedLyrics.get()
         val recording = files.lyricsRecording(uid, track.id, inPlayer)
         val duration = recording.lookupDuration(playerMs, track.duration)
         val own = ownLyrics(track, uid, recording)
@@ -1204,28 +1278,39 @@ internal class MusicStore(val context: Context) {
         // Never send a personal ID, local file contents, or uploaded metadata to a provider.
         if (PersonalSongs.imported(track.id) || track.uploaded || track.isPodcastEpisode ||
             local.timing != LyricsTiming.PLAIN) return@withContext local
-        val file = AtomicFile(File(context.cacheDir, lyricsPrefix(uid, track.id) + "-" + digest(recording.key) + ".json"))
+        val file = cacheLyricsFile(uid, track.id, recording)
         val pinned = files.savedLyrics(uid, track.id)
-        val saved = pinned?.let { readLyrics(it, offline, recording.key, duration) }
-        val cached = readLyrics(file, offline, recording.key, duration)
-        val previous = bestLyrics(local, saved?.text, cached?.text)
-        if (localOnly) return@withContext previous
+        val saved = pinned?.let { keepEdition(readLyrics(it, offline, recording.key, duration), track) }
+        val cached = keepEdition(readLyrics(file, offline, recording.key, duration), track)
+        val settings = externalLyrics.cacheKey
+        val allowExternal = externalLyrics.allowLookup(inPlayer)
+        fun current(): Boolean = isActive && !offline && profile.value?.uid == uid &&
+            publication == publishedLyrics.get() && settings == externalLyrics.cacheKey &&
+            (!inPlayer || files.playingLyricsRecording(uid, track.id)?.key?.let { it == recording.key } != false)
+
+        // Consult the shared edition even when an older provider returned an LRC.
+        // On a confirmed removal discard only that edition and try normal sources.
+        val remote = if (!localOnly && sharedEnabled(inPlayer) && current())
+            communityCandidate(track, recording, playerMs)?.let(Community::lyrics) else null
+        val cachedShared = listOfNotNull(cached?.text, saved?.text).firstOrNull { it.source == LyricsSource.COMMUNITY }
+        if (remote != null && current()) synchronized(lyricsFiles) {
+            if (current()) {
+                if (remote.lines.isNotEmpty()) {
+                    if (remote != cachedShared) rememberShared(track, uid, recording, duration, remote, settings)
+                    return@withContext remote
+                }
+                if (cachedShared != null) removeSharedCache(track, uid, recording)
+            }
+        }
+        val previous = sharedOrFallback(remote, cachedShared, local, saved?.text, cached?.text)
+        if (localOnly || previous.source == LyricsSource.COMMUNITY) return@withContext previous
         if (!lyricsRefreshNeeded(previous,retry,offline,localOnly)) {
             if (cached != null && previous === cached.text && !offline) synchronized(lyricsFiles) {
                 optional { files.saveDownloadLyrics(uid, track.id, recording, cached.raw) }
             }
             return@withContext previous
         }
-        val settings = externalLyrics.cacheKey
-        val allowExternal = externalLyrics.allowLookup(inPlayer)
         if (local.lines.isNotEmpty() && !allowExternal && recording.edition != AudioEdition.ORIGINAL) return@withContext local
-        fun current(): Boolean = isActive && !offline && profile.value?.uid == uid &&
-            settings == externalLyrics.cacheKey &&
-            (!inPlayer || files.playingLyricsRecording(uid, track.id)?.key?.let { it == recording.key } != false)
-        // Plain text is a fallback, never a permanent negative cache for timings.
-        // Re-query permitted sources on the next explicit open, including after a failed lookup.
-        // A replacement may not have reported its length yet. Use the catalogue
-        // length only to reject other editions, never to synchronize that file.
         val candidate = if (duration > 0) track.copy(duration = duration) else track
         fun lookup() = externalLyrics.find(candidate, inPlayer, retry = retry, missing = previous.lines.isEmpty(), current = {
             allowExternal && current()
@@ -1237,14 +1322,8 @@ internal class MusicStore(val context: Context) {
             else text
         }
         val text = try { lookup() } catch (e: java.io.IOException) {
-            if (allowExternal && current() && previous.lines.isEmpty()) Community.lyrics(candidate)?.let { return@withContext it }
             if (previous.lines.isEmpty()) throw e
             return@withContext previous
-        }
-        if (allowExternal && current() && previous.timing == LyricsTiming.PLAIN && text.timing == LyricsTiming.PLAIN) {
-            val shared = Community.lyrics(candidate)
-            if (shared != null && current() && (shared.timing != LyricsTiming.PLAIN ||
-                    (text.lines.isEmpty() && previous.lines.isEmpty()))) return@withContext shared
         }
         if (!current()) return@withContext previous
         if (text.lines.isEmpty()) return@withContext previous
@@ -1252,7 +1331,8 @@ internal class MusicStore(val context: Context) {
             // A download can finish after a foreground retry. Never let a late
             // plain-text response overwrite better timing from the player.
             if (!current()) return@synchronized previous
-            val latest = readLyrics(file, false, recording.key, duration)?.text
+            val latest = keepEdition(readLyrics(file, false, recording.key, duration), track)?.text
+            if (latest?.source == LyricsSource.COMMUNITY) return@synchronized latest
             val selected = bestLyrics(local, text, latest, previous)
             if (selected === text) {
                 val raw = text.toCache(settings, recording.key, duration)

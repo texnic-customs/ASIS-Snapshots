@@ -308,7 +308,17 @@ internal object PhoneRemote {
                 .put("playing",playing).put("liked",song != null && song.id in store.likes.value)
                 .put("position",player.currentPosition.coerceAtLeast(0))
                 .put("duration",player.duration.takeIf { it > 0 } ?: song?.duration ?: 0L)
-                .also { if (localSong != null) localSong(song) else PhoneWatchArtwork.attach(store, song, data, it) }
+                .also {
+                    if (action == "state" && data.optBoolean("lyrics") && song != null) {
+                        val owner = store.profile.value?.uid
+                        val edition = owner?.let { user -> store.files.playingLyricsRecording(user, song.id) }
+                        if (owner != null && edition?.edition != AudioEdition.LOCAL) {
+                            val marks = VocalSync.forPairedWatch(owner, song.id, edition, it.optLong("duration"))
+                            WatchWire.withLyricEdition(it, song, marks)
+                        }
+                    }
+                    if (localSong != null) localSong(song) else PhoneWatchArtwork.attach(store, song, data, it)
+                }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

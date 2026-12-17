@@ -78,14 +78,23 @@ internal class VocalMarks private constructor(private val store: MusicStore, pri
 
 /** The live player always takes precedence over preparation. One decoder owns the PCM tap. */
 internal object VocalSync {
-    private val foreground = MutableStateFlow<Any?>(null)
+    private class Session(val uid: String, val id: String, val recording: String?, val plan: RhythmLyrics)
+    private val foreground = MutableStateFlow<Session?>(null)
     private val decoder = Mutex()
+
+    /** Called on the player thread, like the callbacks that update the plan. */
+    fun forPairedWatch(uid: String, id: String, recording: LyricsRecording?, duration: Long): WatchVocalMarks? {
+        val active = foreground.value ?: return null
+        if (active.uid != uid || active.id != id || recording?.key != active.recording ||
+            recording?.edition == AudioEdition.LOCAL) return null
+        return WatchVocalMarks.create(active.plan, duration)
+    }
 
     suspend fun listen(store: MusicStore, id: String, recording: LyricsRecording?, plan: RhythmLyrics,
                        expected: () -> Int, restored: () -> Unit, cacheReady: (VocalMarks?) -> Unit,
                        preview: (Int, Long) -> Unit, apply: (Int, Long) -> Boolean) {
-        val token = Any()
         val uid = store.profile.value?.uid ?: return
+        val token = Session(uid, id, recording?.key, plan)
         foreground.value = token
         try {
             val cache = if (recording != null && store.preferences.getBoolean("backgroundWords", false))

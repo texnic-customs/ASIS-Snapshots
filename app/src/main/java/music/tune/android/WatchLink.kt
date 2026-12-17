@@ -204,7 +204,7 @@ internal class WatchLink(private val host: Context) {
     }
 
     suspend fun command(action: String = "state", positionMs: Long? = null, trackId: String? = null,
-                        tileState: Boolean? = null): WatchPhoneState {
+                        tileState: Boolean? = null, lyrics: Boolean = false): WatchPhoneState {
         if (!WatchWire.action(action)) throw MusicError("Команда не поддерживается")
         val peer = binding.get()?.takeIf { paired() } ?: throw MusicError("Свяжите часы с телефоном")
         try {
@@ -216,6 +216,7 @@ internal class WatchLink(private val host: Context) {
                 if ((!foreground() && !tile) || binding.get() != peer || !paired())
                     throw MusicError("Пульт отключён")
                 val request = JSONObject().put("id",WatchWire.id()).put("action",action).put("link",peer.link)
+                if (lyrics && !tile && action == "state") request.put("lyrics", true)
                 if (tile && tileState != null) request.put("tileTrack", trackId).put("tileState", tileState)
                 if (action == "seek") {
                     if (positionMs == null || positionMs < 0 || trackId.isNullOrBlank())

@@ -180,6 +180,11 @@ internal class PlayerPanel(
     private var dragging = false
     private var dialog: Dialog? = null
     private var lyricJob: Job? = null
+    private var sharedJob: Job? = null
+    private var previewFor: Pair<String, String>? = null
+    private var reviewBar: View? = null
+    private var syncMenu: (() -> Unit)? = null
+    private var syncDialog: Dialog? = null
     private var showingLyrics = false
     private var lyricMotion: AnimatorSet? = null
     private var scrollAnimator: ValueAnimator? = null
@@ -1057,6 +1062,13 @@ internal class PlayerPanel(
 
     private fun clearLyrics() {
         exitReading()
+        clearReview()
+        syncMenu = null
+        syncDialog?.dismiss()
+        syncDialog = null
+        sharedJob?.cancel()
+        sharedJob = null
+        if (!showingLyrics || previewFor?.second != currentId) previewFor = null
         stopRhythm()
         lyricJob?.cancel()
         scrollAnimator?.cancel()
@@ -1085,6 +1097,74 @@ internal class PlayerPanel(
         if (showingLyrics && activity.currentTrack()?.id == track.id) loadLyrics(track)
     }
 
+    fun previewLyricDraft(track: Track) {
+        val uid = store.profile.value?.uid ?: return
+        if (showingLyrics && currentId == track.id) previewFor = uid to track.id
+    }
+
+    fun checkedLrc(track: Track, text: String): String? {
+        val plan = rhythm ?: return null
+        val uid = store.profile.value?.uid ?: return null
+        if (!showingLyrics || currentId != track.id || track.id != activity.currentTrack()?.id ||
+            store.files.playingLyricsRecording(uid, track.id) != lyricBinding ||
+            lyricBinding?.edition == AudioEdition.LOCAL || abs(plan.duration - track.duration) > 2500) return null
+        return SharedLyricDraft.checkedLrc(text, plan, lyrics, rhythmShift)
+    }
+
+    fun hasSyncControls(track: Track) = showingLyrics && currentId == track.id && syncMenu != null
+
+    fun showSyncControls(track: Track) {
+        if (hasSyncControls(track)) syncMenu?.invoke()
+    }
+
+    private fun clearReview() {
+        reviewBar?.let { lyricStatus.removeView(it) }
+        reviewBar = null
+        rhythmInset(0)
+    }
+
+    private fun reviewDraft(track: Track, uid: String) {
+        if (previewFor != (uid to track.id) || !activity.canPublishLyrics(track)) return
+        val bar = ui.row()
+        reviewBar = bar
+        fun valid() = showingLyrics && reviewBar === bar && bar.isAttachedToWindow && currentId == track.id &&
+            store.profile.value?.uid == uid && activity.currentTrack()?.id == track.id
+        fun finish() {
+            previewFor = null
+            clearReview()
+            padLyrics()
+            recenterLyrics = true
+            lyricScroll.post { progress() }
+        }
+        val done = ui.button("Готово") { finish() }
+        val publish = ui.button("Сохранить у всех", true) {}
+        fun busy(value: Boolean) {
+            publish.isEnabled = !value
+            done.isEnabled = !value
+            publish.text = if (value) "Сохранение…" else "Сохранить у всех"
+        }
+        publish.setOnClickListener {
+            if (!valid()) return@setOnClickListener
+            busy(true)
+            activity.action(onError = { busy(false); activity.toast(it) }) {
+                val draft = store.lyricDraft(track, uid)
+                busy(false)
+                if (!valid() || draft == null) return@action
+                activity.confirmSharedLyrics(track, draft, draft, ::valid, ::busy) {
+                    finish()
+                    refreshLyrics(track)
+                }
+            }
+        }
+        bar.addView(publish, ui.weight().apply { marginEnd = ui.dp(8) })
+        bar.addView(done)
+        lyricStatus.addView(bar, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
+        bar.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
+            if (reviewBar === bar) rhythmInset(bottom - top)
+        }
+        rhythmInset(ui.dp(48))
+    }
+
     private fun loadLyrics(track: Track) = requestLyrics(track, retry = false)
 
     private fun retryLyrics(track: Track) {
@@ -1092,7 +1172,7 @@ internal class PlayerPanel(
         if (showingLyrics) requestLyrics(current, retry = true)
     }
 
-    private fun requestLyrics(track: Track, retry: Boolean) {
+    private fun requestLyrics(track: Track, retry: Boolean, published: LyricsText? = null) {
         clearLyrics()
         val uid = store.profile.value?.uid ?: return
         lyricBinding = store.files.playingLyricsRecording(uid, track.id)
@@ -1101,8 +1181,28 @@ internal class PlayerPanel(
             contentDescription = "Загружается текст песни"
             indeterminateTintList = ColorStateList.valueOf(Palette.accent)
         }, FrameLayout.LayoutParams(ui.dp(27), ui.dp(27), Gravity.CENTER))
+        var previous = LyricsText()
+        fun current() = showingLyrics && currentId == track.id && activity.currentTrack()?.id == track.id &&
+            uid == store.profile.value?.uid && view.isAttachedToWindow
+        sharedJob = activity.lifecycleScope.launch {
+            activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                while (true) {
+                    kotlinx.coroutines.delay(60_000L)
+                    if (!current()) return@repeatOnLifecycle
+                    if (store.offline || previous.source == LyricsSource.LOCAL || lyricJob?.isActive == true) continue
+                    val fresh = try { store.refreshSharedLyrics(track, previous) }
+                        catch (cancel: CancellationException) { throw cancel }
+                        catch (_: Exception) { null }
+                    if (fresh != null && current() && !store.hasOwnLyrics(track)) {
+                        requestLyrics(track, retry = false, published = fresh.takeIf { it.lines.isNotEmpty() })
+                        return@repeatOnLifecycle
+                    }
+                }
+            }
+        }
         lyricJob = activity.action(onError = { emptyLyrics(track, failed = true) }) {
-            val text = store.lyrics(track, inPlayer = true, playerMs = lyricMediaLength, retry = retry)
+            val text = published ?: store.lyrics(track, inPlayer = true, playerMs = lyricMediaLength, retry = retry)
+            previous = text
             if (!showingLyrics || activity.currentTrack()?.id != track.id || uid != store.profile.value?.uid) return@action
             if (store.files.playingLyricsRecording(uid, track.id) != lyricBinding) {
                 if (retry) retryLyrics(track) else refreshLyrics(track)
@@ -1116,76 +1216,14 @@ internal class PlayerPanel(
             }
             val recordingMs = lyricMediaLength.takeIf { it > 0 } ?: track.duration
             val plan = if (display.timing == LyricsTiming.PLAIN) withContext(Dispatchers.Default) {
-                RhythmLyrics.create(lines, recordingMs)
+                RhythmLyrics.create(lines, recordingMs, shared = text.source == LyricsSource.COMMUNITY)
             } else null
             lyricStatus.removeAllViews()
             timedLyrics = display.timing != LyricsTiming.PLAIN
             lyrics = lines
-            var startLocal: (() -> Unit)? = null
-            if (text.source == LyricsSource.LOCAL && store.hasOwnLyrics(track)) {
-                lyricBody.addView(ui.row().apply {
-                    addView(ui.line("Мой текст", 15, subdued, true), ui.weight())
-                    addView(ui.button("Изменить") { activity.editLyrics(track, fromPlayer = true) })
-                }, ui.full().apply { bottomMargin = ui.dp(14) })
-            }
-            if (!timedLyrics) {
-                val prompt = ui.column().apply { gravity = Gravity.CENTER }
-                prompt.addView(ui.text("Текст без синхронизации", 15, subdued, bold = true).apply {
-                    gravity = Gravity.CENTER
-                }, ui.full().apply { bottomMargin = ui.dp(10) })
-                if (plan != null) {
-                    prompt.addView(ui.button("По ритму", primary = true) {
-                        if (showingLyrics && activity.currentTrack()?.id == track.id) startRhythm(track.id, plan, prompt)
-                    })
-                    if (!BuildConfig.IS_WATCH) {
-                        val recognize = ui.button("Распознавать слова") {}
-                        fun valid() = showingLyrics && rhythm == null && activity.currentTrack()?.id == track.id &&
-                            store.profile.value?.uid == uid && prompt.isAttachedToWindow
-                        fun begin() {
-                            if (!valid()) return
-                            store.preferences.edit().putBoolean("syncWords",true).apply()
-                            startRhythm(track.id,plan,prompt,recognize = true)
-                        }
-                        if (PhoneWordSync.installed(activity,plan) && store.preferences.getBoolean("syncWords",false))
-                            startLocal = ::begin
-                        recognize.setOnClickListener {
-                            if (PhoneWordSync.installed(activity,plan)) begin()
-                            else activity.choose("Распознавание на телефоне",listOf(
-                                "Скачать Vosk с GitHub · "+PhoneWordSync.label(plan),
-                                "Отмена"
-                            )) { option ->
-                                if (option != 0 || !valid()) return@choose
-                                recognize.isEnabled = false
-                                wordJob = activity.lifecycleScope.launch {
-                                    try {
-                                        recognize.text = "Загрузка модели…"
-                                        PhoneWordSync.fetch(activity,plan) { pct ->
-                                            activity.runOnUiThread { recognize.text = "Загрузка · $pct %" }
-                                        }
-                                        begin()
-                                    } catch (e: CancellationException) { throw e }
-                                    catch (_: Exception) { activity.toast("Не удалось загрузить модель. Проверьте сеть и свободное место.") }
-                                    finally {
-                                        recognize.isEnabled = true
-                                        recognize.text = "Распознавать слова"
-                                    }
-                                }
-                            }
-                        }
-                        prompt.addView(recognize,ui.full().apply { topMargin = ui.dp(6) })
-                    }
-                    prompt.addView(ui.text("Примерная подсветка. Удерживайте строку, когда она звучит.", 13, subdued).apply {
-                        gravity = Gravity.CENTER
-                    }, ui.full().apply { topMargin = ui.dp(6) })
-                }
-                if (text.source != LyricsSource.LOCAL && store.externalLyrics.canOffer(track)) {
-                    prompt.addView(automaticLyrics(track, sync = true), ui.full().apply { topMargin = ui.dp(18) })
-                } else if (text.source != LyricsSource.LOCAL && !store.offline && lyricsQuery(track) != null) {
-                    prompt.addView(ui.button("Повторить поиск синхронизации") { retryLyrics(track) },
-                        ui.full().apply { topMargin = ui.dp(10) })
-                }
-                lyricBody.addView(prompt, ui.full().apply { bottomMargin = ui.dp(20) })
-            }
+            if (text.source == LyricsSource.LOCAL && store.hasOwnLyrics(track)) reviewDraft(track, uid)
+            else previewFor = null
+            if (plan != null) syncMenu = { offerSync(track, plan) }
             lyricRows = lines.map { line ->
                 ui.text(line.text.ifEmpty { "♪" }, geometry.typeSize, Color.WHITE, bold = true).apply {
                     typeface = ui.lyrics
@@ -1217,7 +1255,8 @@ internal class PlayerPanel(
             }
             val hasAuthors = text.authors.isNotEmpty()
             if (hasAuthors) addCredit("Авторы: ${text.authors.joinToString(", ")}", 14, 0x8cffffff.toInt(), 14)
-            if (text.source != LyricsSource.YANDEX) {
+            if (text.source != LyricsSource.YANDEX && text.source != LyricsSource.LOCAL &&
+                text.source != LyricsSource.COMMUNITY) {
                 text.source?.label?.let { label ->
                     addCredit(label, 13, 0x66ffffff, if (hasAuthors) 6 else 14)
                 }
@@ -1235,22 +1274,47 @@ internal class PlayerPanel(
             lyricScroll.post {
                 if (lyricRows !== renderedRows || !showingLyrics || currentId != track.id ||
                     !lyricScroll.isAttachedToWindow) return@post
-                startLocal?.invoke()
+                if (plan != null && !BuildConfig.IS_WATCH && store.preferences.getBoolean("syncWords",true) &&
+                    store.profile.value?.uid == uid) startRhythm(track, plan, recognize = true)
                 progress()
             }
         }
     }
 
-    private fun startRhythm(id: String, plan: RhythmLyrics, prompt: View, recognize: Boolean = false) {
-        if (timedLyrics || !showingLyrics || currentId != id || !prompt.isAttachedToWindow ||
+    private fun offerSync(track: Track, plan: RhythmLyrics) {
+        if (!showingLyrics || currentId != track.id || !lyricScroll.isAttachedToWindow) return
+        val controls = ui.column().apply { setPadding(ui.dp(16), ui.dp(18), ui.dp(16), ui.dp(18)) }
+        val sheet = activity.bottomSheet(controls, dark = true)
+        syncDialog?.dismiss()
+        syncDialog = sheet
+        controls.addView(ui.text("Синхронизация", 19, Color.WHITE, bold = true), ui.full())
+        fun start(voice: Boolean) {
+            sheet.dismiss()
+            store.preferences.edit().putBoolean("syncWords", voice).apply()
+            startRhythm(track, plan, recognize = voice)
+        }
+        if (!BuildConfig.IS_WATCH) controls.addView(ui.button("По голосу", true) {
+            start(true)
+        }, ui.full().apply { topMargin = ui.dp(10) })
+        controls.addView(ui.button("По ритму") { start(false) }, ui.full().apply { topMargin = ui.dp(8) })
+        if (!store.offline) controls.addView(ui.button("Повторить поиск синхронизации") {
+            sheet.dismiss()
+            retryLyrics(track)
+        }, ui.full().apply { topMargin = ui.dp(8) })
+        sheet.show()
+        sheet.window?.setLayout(minOf(ui.dp(540), activity.resources.displayMetrics.widthPixels), -2)
+    }
+
+    private fun startRhythm(track: Track, plan: RhythmLyrics, recognize: Boolean = false) {
+        val id = track.id
+        if (timedLyrics || !showingLyrics || currentId != id || !lyricScroll.isAttachedToWindow ||
             lyricRows.size != plan.plain.size) return
-        if (!recognize) wordJob?.cancel()
-        listening = recognize
+        wordJob?.cancel()
+        listening = recognize && PhoneWordSync.installed(activity, plan)
         rhythm = plan
         BeatClock.setEnabled(id)
         lyrics = plan.timeline(includeWords = false)
         timedLyrics = true
-        prompt.visibility = View.GONE
         lyricScroll.resetManualScroll()
         val hint = ui.text("Удерживайте строку, когда она звучит", 12, subdued).apply {
             gravity = Gravity.CENTER
@@ -1276,6 +1340,32 @@ internal class PlayerPanel(
         var savedMarks: VocalMarks? = null
         if (recognize) wordJob = activity.lifecycleScope.launch {
             try {
+                if (!PhoneWordSync.installed(activity, plan)) {
+                    val network = activity.getSystemService(android.net.ConnectivityManager::class.java)
+                    fun restricted() = store.offline || network?.activeNetwork == null ||
+                        (store.trafficLimit != null && network.isActiveNetworkMetered)
+                    var retry = true
+                    while (true) {
+                        if (!store.preferences.getBoolean("syncWords", true)) return@launch
+                        if (restricted()) {
+                            rhythmLabel?.text = "Ожидаем сеть"
+                            kotlinx.coroutines.delay(5_000L)
+                            continue
+                        }
+                        rhythmLabel?.text = "Загрузка модели…"
+                        try {
+                            PhoneWordSync.ensure(store, plan)
+                            break
+                        } catch (e: java.io.IOException) {
+                            if (!retry || !restricted()) throw e
+                            retry = false
+                        }
+                    }
+                }
+                if (rhythm !== plan || !showingLyrics || currentId != id ||
+                    !store.preferences.getBoolean("syncWords", true)) return@launch
+                listening = true
+                updateRhythmLabel()
                 activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     VocalSync.listen(store, id, lyricBinding, plan, { activeLine }, {
                         if (showingLyrics && rhythm === plan && activity.currentTrack()?.id == id) applyMarks()
@@ -1366,24 +1456,44 @@ internal class PlayerPanel(
             addView(adjust("−", "Показать текст на полсекунды раньше", -500L), ui.dp(46), ui.dp(48))
             addView(adjust("+", "Показать текст на полсекунды позже", 500L), ui.dp(46), ui.dp(48))
             addView(ui.icon(Symbol.CLOSE, "Отключить примерную подсветку") {
-                if (recognize) store.preferences.edit().putBoolean("syncWords",false).apply()
+                syncDialog?.dismiss()
+                store.preferences.edit().putBoolean("syncWords",false).apply()
                 stopRhythm()
-                prompt.visibility = View.VISIBLE
+                syncMenu = { offerSync(track, plan) }
                 padLyrics()
                 lyricScroll.scrollTo(0, 0)
             })
         }
         updateRhythmLabel()
-        val tools = ui.column().apply {
-            addView(controls, ui.full())
-            addView(hint, ui.full().apply { bottomMargin = ui.dp(6) })
-            addView(edits, ui.full())
+        // The listening surface stays free of editing controls. Access them via the track menu.
+        val options by lazy(LazyThreadSafetyMode.NONE) {
+            val tools = ui.column().apply {
+                setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(16))
+                addView(controls, ui.full())
+                addView(hint, ui.full().apply { bottomMargin = ui.dp(6) })
+                addView(edits, ui.full())
+            }
+            val sheet = activity.bottomSheet(tools, dark = true)
+            val voiceButton = ui.button("По голосу") {
+                sheet.dismiss()
+                store.preferences.edit().putBoolean("syncWords",true).apply()
+                stopRhythm()
+                startRhythm(track, plan, recognize = true)
+            }
+            tools.addView(voiceButton, ui.full())
+            tools.addView(ui.button("Готово", true) { sheet.dismiss() }, ui.full().apply { topMargin = ui.dp(8) })
+            sheet.setOnShowListener {
+                voiceButton.visibility = if (!recognize || wordJob?.isActive != true) View.VISIBLE else View.GONE
+            }
+            sheet
         }
-        lyricStatus.addView(tools, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
-        tools.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
-            if (rhythm != null) rhythmInset(bottom - top)
+        syncMenu = {
+            syncDialog?.dismiss()
+            val sheet = options
+            syncDialog = sheet
+            sheet.show()
+            sheet.window?.setLayout(minOf(ui.dp(540), activity.resources.displayMetrics.widthPixels), -2)
         }
-        rhythmInset(ui.dp(48))
         padLyrics()
         lyricScroll.post { progress() }
     }
@@ -1421,8 +1531,7 @@ internal class PlayerPanel(
         rhythmShift = 0L
         rhythmLabel = null
         scrollAnimator?.cancel()
-        lyricStatus.removeAllViews()
-        rhythmInset(0)
+        if (reviewBar == null) rhythmInset(0)
         lyrics = plan.plain
         timedLyrics = false
         activeLine = -1
@@ -2002,6 +2111,8 @@ internal class PlayerPanel(
         reveal?.cancel()
         quickScene?.let { stage.removeView(it) }
         quickScene = null
+        syncDialog?.dismiss()
+        sharedJob?.cancel()
         stopRhythm()
         bufferRing.buffering = false
         lyricJob?.cancel()

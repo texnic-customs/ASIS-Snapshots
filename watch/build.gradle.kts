@@ -15,14 +15,15 @@ android {
         targetSdk = 35
         buildConfigField("boolean", "IS_WATCH", "true")
         buildConfigField("String", "ASIS_PAGES_HOST", "\"\"")
-        versionCode = 143
-        versionName = "2.1.3"
+        versionCode = 144
+        versionName = "2.1.4"
         buildConfigField("String", "ASIS_ADMIN_VERIFIER", "\"\"")
         buildConfigField("String", "ASIS_HQ_VERIFIER", "\"\"")
         buildConfigField("String", "UPDATE_FEED_URL", "\"https://api.github.com/repos/texnic-customs/ASIS/releases/latest\"")
     }
     sourceSets["main"].apply {
         java.srcDir("../app/src/main/java")
+        java.srcDir("../app/src/main/kotlin")
         res.srcDir("../app/src/main/res")
         assets.srcDir("../app/src/main/assets")
     }
@@ -34,6 +35,7 @@ android {
         }
     }
     buildFeatures { buildConfig = true }
+    packaging { jniLibs.useLegacyPackaging = true }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -42,6 +44,8 @@ android {
 kotlin { jvmToolchain(21); compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
 
 dependencies {
+    implementation("com.alphacephei:vosk-android:0.3.75@aar")
+    implementation("net.java.dev.jna:jna:5.18.1@aar")
     implementation("com.google.android.gms:play-services-wearable:20.0.1")
     implementation("androidx.wear.tiles:tiles:1.4.1")
     implementation("androidx.wear.protolayout:protolayout:1.2.1")

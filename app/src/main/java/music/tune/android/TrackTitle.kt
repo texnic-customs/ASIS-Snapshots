@@ -8,6 +8,13 @@ import android.view.View
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 
+/** These flags are purely visual. Keep the catalogue's content rating intact. */
+internal fun addedRecording(track: Track, attached: Boolean, albumInLibrary: String?): Boolean {
+    if (track.isPodcastEpisode) return false
+    return PersonalSongs.personalId(track.id) || track.uploaded || attached ||
+        (albumInLibrary != null && (track.album?.id.isNullOrBlank() || track.album?.id == albumInLibrary))
+}
+
 @SuppressLint("ViewConstructor")
 internal class TrackTitle(
     private val ui: TuneUi,
@@ -67,10 +74,14 @@ internal class TrackTitle(
             store != null -> store.alternateEnabled && track.alternate
             else -> track.alternate
         }
-        explicit.visibility = visible(track?.explicit == true)
-        val replacement = track != null && !PersonalSongs.personalId(track.id) &&
-            (isUncensored || store?.personal?.hasBundled(track.id) == true) &&
-            (uid == null || store.files.selectedVersion(uid, track.id) != "original")
+        val added = track != null && addedRecording(track,
+            store?.files?.hasReplacement(track) == true || store?.personal?.hasBundled(track.id) == true,
+            SharedAudio.find(track.id)?.album)
+        val replacement = track != null && (added || (isUncensored &&
+            (uid == null || store.files.selectedVersion(uid, track.id) != "original")))
+        explicit.visibility = visible(track?.explicit == true || added)
+        explicit.contentDescription = if (added && track?.explicit != true) "Метка E добавленной записи" else "Ненормативная лексика"
+        uncensored.contentDescription = if (added) "Добавленная запись" else "Без цензуры"
         uncensored.visibility = visible(replacement)
         catalogTrack.visibility = visible(isCatalog)
         val personal = track != null && track.uploaded && !PersonalSongs.personalId(track.id)

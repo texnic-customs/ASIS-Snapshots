@@ -473,6 +473,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         openLyricEditor(track, fromPlayer) { playerPanel?.refreshLyrics(track) }
     }
 
+    internal fun refreshSharedTrack(track: Track) { playerPanel?.refreshLyrics(track) }
+    internal fun checkedLrc(track: Track, text: String): String? = playerPanel?.checkedLrc(track, text)
+    internal fun previewLyricDraft(track: Track) { playerPanel?.previewLyricDraft(track) }
+
     private fun receiveLyrics(intent: Intent) {
         val source = geniusReturn
         geniusReturn = null
@@ -5531,6 +5535,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         item("Поделиться", Symbol.SHARE) { shareTrack(track) }
         item(if (store.hasOwnLyrics(track)) "Изменить свой текст" else "Вставить текст", Symbol.LYRICS) { editLyrics(track) }
+        if (playerPanel?.hasSyncControls(track) == true) {
+            item("Настроить синхронизацию", Symbol.LYRICS) { playerPanel?.showSyncControls(track) }
+        }
         item("Добавить текст из LRC или TXT", Symbol.LYRICS) { chooseLyrics(track) }
         geniusSearchUrl(track)?.takeUnless { store.offline }?.let { url ->
             item("Найти текст на Genius", Symbol.LYRICS) { browser(url) }
@@ -6279,21 +6286,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
             "включить lrclib netease сначала зеркало поиск при скачивании") {
             update("lyricsExternal", it)
         }
-        if (prefs.getBoolean("syncWords", false)) {
+        val byVoice = prefs.getBoolean("syncWords", true)
+        toggle("Синхронизация по голосу", byVoice,
+            "При открытии текста без меток ASIS скачает нужную модель Vosk один раз. Русская занимает 44 МБ, английская 39 МБ. Звук обрабатывается на устройстве.",
+            keywords = "распознавание слов модель vosk автозагрузка") { update("syncWords", it) }
+        if (byVoice) {
             toggle("Синхронизация в фоне", prefs.getBoolean("backgroundWords", false),
                 "На устройстве, с дополнительным расходом заряда", keywords = "распознавание слов фоновая") {
                 prefs.edit().putBoolean("backgroundWords", it).apply()
-            }
-        } else {
-            line("Как включить распознавание", icon = Symbol.MIC, chevron = true,
-                keywords = "синхронизация в фоне фоновая слова") {
-                val body = ui.column().apply {
-                    setPadding(ui.dp(22),ui.dp(20),ui.dp(22),ui.dp(24))
-                    addView(ui.text("Синхронизация на телефоне",18,bold=true))
-                    addView(ui.space(10))
-                    addView(ui.text("Откройте текст без временных меток и нажмите «Распознавать слова». После загрузки модели здесь появится переключатель фоновой синхронизации.",15))
-                }
-                bottomSheet(body).show()
             }
         }
         if (!state.automatic) return

@@ -88,7 +88,7 @@ internal object ModerationApi {
         }
 
     internal fun request(path: String, body: JSONObject, bearer: String? = null): Request {
-        require(path in setOf("session", "redeem", "queue", "decide", "end"))
+        require(path in setOf("session", "redeem", "queue", "decide", "library-lyrics", "end"))
         require(if (path == "redeem") bearer == null else bearer != null && token.matches(bearer))
         // The server requires the exact application/json header, with no charset suffix.
         return Request.Builder().url("$ORIGIN/api/$path")
@@ -264,7 +264,14 @@ internal class ModerationSession internal constructor(
         call<Unit>("decide", body) { if (it.opt("ok") != true) invalid() }
     }
 
-    /** Closing is the only request permitted after leaving the screen. Revoke locally first. */
+    fun publishLyrics(track: Track, words: String, rights: Boolean): Long {
+        val body = SharedLyricDraft.payload(track, words, rights)
+        return call("library-lyrics", body) { result ->
+            if (result.opt("ok") != true) invalid()
+            result.integer("version").takeIf { it in 1..MAX_ID } ?: invalid()
+        }
+    }
+
     fun library(action:String,params:Map<String,String> = emptyMap(),audio:java.io.File?=null,picture:ByteArray?=null,progress:(Int)->Unit={}):JSONObject {
         require(action in listOf("history","upload","revoke"))
         val origin="https://asis-music.pages.dev"
@@ -305,6 +312,7 @@ internal class ModerationSession internal constructor(
         }
     }
 
+    /** Closing is the only request permitted after leaving the screen. */
     fun end() {
         val secret = key.getAndSet(null) ?: return
         try {

@@ -213,7 +213,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         vocalPreparation = null
         if (BuildConfig.IS_WATCH || !player.isPlaying ||
             !store.preferences.getBoolean("backgroundWords", false) ||
-            !store.preferences.getBoolean("syncWords", false)) return
+            !store.preferences.getBoolean("syncWords", true)) return
         val uid = activeUser ?: return
         val track = QueueItems.track(player.currentMediaItem)?.takeUnless { it.isPodcastEpisode } ?: return
         vocalPreparation = scope.launch {

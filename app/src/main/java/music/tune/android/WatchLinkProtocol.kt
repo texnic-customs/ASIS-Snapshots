@@ -23,7 +23,24 @@ internal data class WatchPhoneState(
     val playing: Boolean, val liked: Boolean, val position: Long, val duration: Long,
     val trackId: String = "", val volumePercent: Int? = null,
     val previewPending: Boolean = false,
+    val lyricTrack: Track? = null,
+    val vocalMarks: WatchVocalMarks? = null,
 )
+
+/** Only verified row numbers and song offsets for the exact public text.
+ * No draft, finger calibration, transcript, preview hint or audio on the wire. */
+internal data class WatchVocalMarks(val key: String, val marks: String) {
+    fun restore(plan: RhythmLyrics): Boolean = key == plan.sharedKey && plan.restoreVocals(marks)
+
+    companion object {
+        fun create(plan: RhythmLyrics, duration: Long): WatchVocalMarks? {
+            val key = plan.sharedKey ?: return null
+            if (duration <= 0 || kotlin.math.abs(plan.duration - duration) > 2500L ||
+                plan.anchorCount != 0 || plan.detectedCount == 0) return null
+            return WatchVocalMarks(key, plan.confirmedVocals())
+        }
+    }
+}
 
 internal data class WatchPeer(val node: String, val owner: String, val link: String) {
     fun permits(source: String, user: String?, instance: String) =
@@ -130,8 +147,31 @@ internal object WatchWire {
         } finally { content.fill(0) }
     }
 
+    /** Requested only by the foreground lyrics page. The default status and
+     * tile polls keep the opaque song hash and never include a catalogue ID. */
+    fun withLyricEdition(data: JSONObject, song: Track?, marks: WatchVocalMarks? = null) {
+        if (song == null || Community.lyricsQuery(song) == null) return
+        data.put("lyricId", if (song.id == PersonalSongs.NOW) PersonalSongs.SHARED_NOW else song.id)
+            .put("lyricAlbum", song.album?.id?.ifBlank { "0" } ?: "0")
+        if (marks != null) data.put("lyricKey", marks.key).put("lyricMarks", marks.marks)
+    }
+
+    private fun lyricEdition(data: JSONObject): Track? {
+        val id = data.optString("lyricId").takeIf { it.isNotBlank() } ?: return null
+        val key = data.optString("trackId")
+        if (key != digest(id) && !(id == PersonalSongs.SHARED_NOW && key == digest(PersonalSongs.NOW))) return null
+        val album = data.optString("lyricAlbum")
+        val song = Track(id, "", duration = data.optLong("duration"),
+            album = if (album == "0") null else Card(Kind.ALBUM, album, ""))
+        return song.takeIf { Community.lyricsQuery(it) != null }
+    }
+
     fun state(data: JSONObject): WatchPhoneState {
         require(data.getString("status") == "state")
+        val track = lyricEdition(data)
+        val marks = if (track != null && trackPattern.matches(data.optString("lyricKey")))
+            data.optString("lyricMarks").takeIf { it.length in 1..7500 }
+                ?.let { WatchVocalMarks(data.getString("lyricKey"), it) } else null
         return WatchPhoneState(
             data.getString("title").take(260), data.getString("artist").take(260),
             WatchPreview.source(data),
@@ -139,7 +179,8 @@ internal object WatchWire {
             data.getLong("position").coerceAtLeast(0), data.getLong("duration").coerceAtLeast(0),
             data.optString("trackId").takeIf { trackPattern.matches(it) }.orEmpty(),
             data.optInt("volumePercent", -1).takeIf { it in 0..100 },
-            data.optBoolean("previewPending", false)
+            data.optBoolean("previewPending", false),
+            track, marks
         )
     }
 }

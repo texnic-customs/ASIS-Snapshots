@@ -36,6 +36,9 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -264,7 +267,7 @@ class WatchActivity : ComponentActivity() {
         if (value) engine.pause()
     }
 
-    private fun remote(action: String, seek: WatchScrub? = null) {
+    private fun remote(action: String, seek: WatchScrub? = null, lyrics: Boolean = false) {
         if (!phone || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
         if (action == "state" && scrub != null) return
         if (!link.paired()) {
@@ -286,7 +289,7 @@ class WatchActivity : ComponentActivity() {
                     action in setOf("like","toggle","next","previous")) link.command("state") else null
                 val result = if (check!=null && seen!=null && !tileActionCurrent(action,
                     seen.trackId,check.trackId,if (action=="like") seen.liked else seen.playing,
-                    check.playing,check.liked)) check else link.command(action,seek?.positionMs,seek?.trackId)
+                    check.playing,check.liked)) check else link.command(action,seek?.positionMs,seek?.trackId, lyrics = lyrics)
                 if (!isActive || !phone) return@launch
                 lastPhoneAt = SystemClock.elapsedRealtime()
                 lastPhone = result
@@ -358,6 +361,9 @@ class WatchActivity : ComponentActivity() {
             }
             if (local.signedIn) row("Громкость",Symbol.SPEAKER,if (phone) "Телефон" else "Часы") {
                 volumePanel()
+            }
+            if (local.signedIn && phone && !lastPhone?.trackId.isNullOrBlank()) {
+                row("Текст", Symbol.LYRICS) { lyrics() }
             }
             if (local.signedIn && !phone) {
                 row("Мне нравится",Symbol.HEART_FILLED) { likes() }
@@ -454,8 +460,20 @@ class WatchActivity : ComponentActivity() {
             row("Наушники",Symbol.OUTPUT,"Bluetooth") { headphones() }
             row(if (link.paired()) "Перепривязать" else "Подключить",Symbol.LINK,"Телефон") { intro() }
             if (s.signedIn) {
-                val autoText = store.externalLyrics.hasSources
-                row("Тексты", Symbol.LYRICS, if (autoText) "LRCLIB включён" else "LRCLIB выключен", active=autoText) {
+                val byVoice = store.preferences.getBoolean("syncWords", true)
+                row("По голосу", Symbol.MIC, if (byVoice) "Автоматически" else "Выключено", active = byVoice) {
+                    store.preferences.edit().putBoolean("syncWords", !byVoice).apply()
+                    options()
+                }
+                note("При воспроизведении на часах ASIS скачает модель Vosk для текста без меток. Русская занимает 44 МБ, английская 39 МБ. При экономии трафика дождитесь Wi-Fi.")
+                row("Лицензии Vosk и JNA", Symbol.NOTE) {
+                    screen("Лицензии", ::options) {
+                        val license = resources.openRawResource(R.raw.word_sync_licenses).bufferedReader().use { it.readText() }
+                        license.chunked(1500).forEach { note(it) }
+                    }
+                }
+                val autoText = store.externalLyrics.enabled
+                row("Автопоиск текста", Symbol.LYRICS, if (autoText) "Включён" else "Выключен", active=autoText) {
                     store.preferences.edit().putBoolean("lyricsExternal", !autoText).apply()
                     options()
                 }
@@ -718,76 +736,136 @@ class WatchActivity : ComponentActivity() {
         }
     }
 
+    private suspend fun remoteLyrics(track: Track): LyricsText? {
+        if (store.offline || !store.externalLyrics.enabled) return null
+        return withContext(Dispatchers.IO) { Community.lyrics(track)?.displayLyrics() }
+    }
+
     private fun lyrics(retry: Boolean = false) {
+        if (phone) {
+            load("Текст", ::menu, {
+                val state = link.command(lyrics = true)
+                val song = state.lyricTrack
+                val at = SystemClock.elapsedRealtime()
+                Triple(state, at, song?.let { remoteLyrics(it) })
+            }) { (state, at, shared) ->
+                if (!phone) return@load player()
+                lastPhoneAt = at
+                lastPhone = state
+                val track = state.lyricTrack
+                if (track == null) {
+                    screen("Текст", ::menu) {
+                        note("Для этой записи текст с телефона недоступен. Проверьте обновления ASIS на телефоне.")
+                    }
+                } else showLyrics(track, shared ?: LyricsText(), state.trackId)
+            }
+            return
+        }
         val track = engine.state.track ?: return player()
-        val id = track.id
-        // The generic error screen calls the same fetch lambda again.
         var refresh = retry
-        load("Текст",::menu,{
+        load("Текст", ::menu, {
             val force = refresh
             refresh = true
             engine.lyrics(force)
         }) { data ->
-            if (engine.state.track?.id != id) return@load player()
-            val lines = data.lines.filter { it.text.isNotBlank() }.take(500)
-            val labels = mutableListOf<TextView>()
-            val list = screen("Текст",::menu) {
-                if (lines.isEmpty()) note("Для этой песни нет текста")
-                if (data.timing == LyricsTiming.PLAIN && data.source != LyricsSource.LOCAL &&
-                    !store.offline && lyricsQuery(track) != null) {
-                    if (store.externalLyrics.hasSources || !AlternateVersions.isSyntheticTrackId(id)) {
-                        val detail = when {
-                            !store.externalLyrics.hasSources -> "Только Яндекс"
-                            lines.isEmpty() -> "Поиск текста"
-                            else -> "Поиск синхронизации"
-                        }
-                        row("Повторить",Symbol.HISTORY,detail) { lyrics(retry = true) }
-                    }
-                    if (store.externalLyrics.canOffer(track)) {
-                        note("LRCLIB выключен. При поиске часы передадут сервису название песни и имена исполнителей. Отключить можно в настройках.")
-                        row("Включить LRCLIB",Symbol.LYRICS) {
-                            if (engine.state.track?.id == id) {
-                                store.externalLyrics.enableAutomatic(track)
-                                lyrics(retry = true)
-                            } else player()
-                        }
-                    }
-                }
-                for (line in lines) {
-                    val text = note(line.text,15,Color.WHITE)
-                    text.typeface = ui.strong
-                    text.setPadding(0,ui.dp(6),0,ui.dp(6))
-                    line.position?.let { time ->
-                        text.setOnClickListener {
-                            if (engine.state.track?.id == id) engine.seekTo(time)
-                        }
-                    }
-                    labels.add(text)
-                }
-                row("К плееру",Symbol.BACK) { player() }
+            if (phone || engine.state.track?.id != track.id) return@load player()
+            showLyrics(track, data, null)
+        }
+    }
+
+    private fun showLyrics(track: Track, data: LyricsText, phoneId: String?) {
+        val uid = store.profile.value?.uid ?: return player()
+        fun current(): Boolean = store.profile.value?.uid == uid && if (phoneId != null)
+            phone && lastPhone?.trackId == phoneId else !phone && engine.state.track?.id == track.id
+        val rows = data.lines.filter { it.text.isNotBlank() }.take(800)
+        val duration = if (phoneId != null) track.duration else engine.state.durationMs
+        val plan = if (data.timing == LyricsTiming.PLAIN && rows.isNotEmpty() &&
+            store.preferences.getBoolean("syncWords", true))
+            RhythmLyrics.create(rows, duration, shared = data.source == LyricsSource.COMMUNITY) else null
+        var lines = plan?.timeline(includeWords = false) ?: rows
+        val labels = mutableListOf<TextView>()
+        val list = screen("Текст", ::menu) {
+            if (rows.isEmpty()) {
+                note("Для этой песни нет текста")
+                if (!store.offline) row("Повторить", Symbol.HISTORY) { lyrics(retry = true) }
+                if (!store.externalLyrics.enabled) row("Настройки", Symbol.GEAR) { options() }
             }
-            if (lines.none { it.position != null }) return@load
-            var manualUntil = 0L
-            list.setOnTouchListener { _,_ -> manualUntil = SystemClock.elapsedRealtime()+5000; false }
-            pageJob = lifecycleScope.launch {
-                repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                    var active = -1
-                    delay(100)
-                    while (isActive && page === list) {
-                        val s = engine.state
-                        if (s.track?.id != id) { player(); break }
-                        val i = lines.indexOfLast { (it.position ?: Long.MAX_VALUE) <= s.positionMs }
-                        if (i != active) {
-                            labels.getOrNull(active)?.setTextColor(Color.WHITE)
-                            labels.getOrNull(i)?.let {
-                                it.setTextColor(Palette.accent)
-                                if (SystemClock.elapsedRealtime() > manualUntil) list.smoothScrollTo(0,
-                                    (it.top+it.bottom-list.height)/2)
-                            }
-                            active = i
+            for ((i, line) in rows.withIndex()) {
+                val text = note(line.text, 15, Color.WHITE)
+                text.typeface = ui.strong
+                text.setPadding(0, ui.dp(6), 0, ui.dp(6))
+                if (lines[i].position != null) text.setOnClickListener {
+                    val time = lines[i].position ?: return@setOnClickListener
+                    if (!current()) return@setOnClickListener
+                    if (phoneId == null) engine.seekTo(time)
+                    else remote("seek", WatchScrub(true, phoneId, time))
+                }
+                labels.add(text)
+            }
+            row("К плееру", Symbol.BACK) { player() }
+        }
+        var manualUntil = 0L
+        list.setOnTouchListener { _, _ ->
+            manualUntil = SystemClock.elapsedRealtime() + 5_000
+            false
+        }
+        val expected = AtomicInteger(-1)
+        pageJob = lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                if (phoneId != null) launch {
+                    var previous: WatchVocalMarks? = null
+                    while (isActive && page === list && current()) {
+                        val packet = lastPhone
+                        val marks = packet?.vocalMarks
+                        if (plan != null && marks != null && marks != previous &&
+                            packet.lyricTrack?.album?.id == track.album?.id &&
+                            kotlin.math.abs(packet.duration - duration) <= 2500L) {
+                            previous = marks
+                            if (marks.restore(plan)) lines = plan.timeline(includeWords = false)
                         }
-                        delay(450L)
+                        if (SystemClock.elapsedRealtime() >= pollAt) remote("state", lyrics = plan?.sharedKey != null)
+                        delay(1_000)
                     }
+                }
+                if (plan != null && phoneId == null) launch {
+                    WatchWordSync.listen(store, track, plan, expected) {
+                        lines = plan.timeline(includeWords = false)
+                    }
+                }
+                if (data.source != LyricsSource.LOCAL) launch {
+                    while (isActive && page === list && current()) {
+                        delay(60_000)
+                        if (!isActive || page !== list || !current()) break
+                        val fresh = if (phoneId == null) store.refreshSharedLyrics(track, data)?.displayLyrics()
+                            else remoteLyrics(track)
+                        if (fresh != null && fresh != data && page === list && current()) {
+                            if (fresh.lines.isEmpty() && phoneId == null) lyrics(retry = true)
+                            else showLyrics(track, fresh, phoneId)
+                            break
+                        }
+                    }
+                }
+                var active = -1
+                var centered = -1
+                delay(100)
+                while (isActive && page === list) {
+                    if (!current()) { player(); break }
+                    val state = if (phoneId == null) engine.state else null
+                    val position = state?.positionMs ?: phonePosition(lastPhone)
+                    val index = lines.lineAt(position)
+                    expected.set(index)
+                    val next = plan?.liveLine(lines, index, position, state?.playing ?: (lastPhone?.playing == true)) ?: index
+                    if (next != active) {
+                        labels.getOrNull(active)?.setTextColor(Color.WHITE)
+                        labels.getOrNull(next)?.setTextColor(Palette.accent)
+                        active = next
+                    }
+                    if (SystemClock.elapsedRealtime() < manualUntil) centered = -1
+                    else if (active != centered) {
+                        labels.getOrNull(active)?.let { list.smoothScrollTo(0, (it.top + it.bottom - list.height) / 2) }
+                        centered = active
+                    }
+                    delay(if (labels.isEmpty()) 1_000L else 220L)
                 }
             }
         }

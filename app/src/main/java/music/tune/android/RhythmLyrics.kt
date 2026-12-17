@@ -7,6 +7,7 @@ internal class RhythmLyrics private constructor(
     val plain: List<LyricsLine>,
     private val rows: List<Row>,
     val duration: Long,
+    val sharedKey: String?,
 ) {
     private data class Token(val start: Int, val end: Int, val weight: Double, val pause: Double)
     private data class Row(val tokens: List<Token>, val weight: Double)
@@ -244,7 +245,7 @@ internal class RhythmLyrics private constructor(
         private val token = Regex("""\S+""")
         private const val VOWELS = "аеёиоуыэюяaeiouy"
 
-        fun create(lines: List<LyricsLine>, duration: Long): RhythmLyrics? {
+        fun create(lines: List<LyricsLine>, duration: Long, shared: Boolean = false): RhythmLyrics? {
             if (duration < maxOf(1_000L, lines.size.toLong()) ||
                 lines.any { it.position != null && it.text.isNotBlank() }) return null
             val rows = lines.map { line ->
@@ -265,7 +266,9 @@ internal class RhythmLyrics private constructor(
                 }.toList()
                 Row(tokens, .8 + tokens.sumOf { it.weight + it.pause })
             }
-            return if (rows.any { it.tokens.isNotEmpty() }) RhythmLyrics(lines, rows, duration) else null
+            if (rows.none { it.tokens.isNotEmpty() }) return null
+            val key = if (shared) digest(lines.joinToString("\n") { it.text }) else null
+            return RhythmLyrics(lines, rows, duration, key)
         }
     }
 }

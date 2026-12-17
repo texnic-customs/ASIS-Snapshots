@@ -26,10 +26,42 @@ internal object Community {
         return "track="+track.id+"&album="+track.album?.id+"&duration="+track.duration
     }
     fun form(track:Track):String? = query(track)?.let { "$HOST/community/?$it" }
-    fun lyrics(track:Track):LyricsText? {
-        val params = query(track) ?: return null
-        val words = get("$HOST/api/lyrics?$params")?.optString("text") ?: return null
-        return optional { privateLyrics(words).copy(source=LyricsSource.COMMUNITY) }
+    /** Only public catalogue identifiers and a duration may leave the device.
+     * A migrated copy of СЕЙЧАС has a different private ID on older installations. */
+    fun lyricsQuery(track: Track): String? {
+        if (track.uploaded || track.isPodcastEpisode || track.duration !in 1000..43_199_999L ||
+            track.artists.any { PersonalSongs.privateArtist(it.id) }) return null
+        val id = when (track.id) {
+            PersonalSongs.NOW -> PersonalSongs.SHARED_NOW
+            else -> track.id
+        }
+        val album = track.album?.id?.takeIf { it.isNotBlank() } ?: "0"
+        if (!id.matches(Regex("[1-9][0-9]{0,9}")) || !album.matches(Regex("0|[1-9][0-9]{0,8}"))) return null
+        return "track=$id&album=$album&duration=${track.duration}"
+    }
+
+    /** Empty lyrics mean the server confirmed there is no approved entry.
+     * A timeout, server error or malformed payload must not erase a good copy. */
+    fun lyrics(track: Track): LyricsText? {
+        val params = lyricsQuery(track) ?: return null
+        return optional {
+            val request = Request.Builder().url("$HOST/api/lyrics?$params")
+                .header("Cache-Control", "no-cache").build()
+            http.newCall(request).execute().use { response ->
+                if (response.code == 404) return@use LyricsText()
+                if (!response.isSuccessful) return@use null
+                val stream = response.body?.source() ?: return@use null
+                if (stream.request(256 * 1024L + 1)) return@use null
+                val json = JSONObject(stream.readUtf8())
+                if (json.optLong("version") <= 0L) return@use null
+                sharedText(json.getString("text"), track.duration)
+            }
+        }
+    }
+
+    fun sharedText(raw: String, duration: Long): LyricsText {
+        val parsed = privateLyrics(raw).copy(source = LyricsSource.COMMUNITY)
+        return if (parsed.lines.any { (it.position ?: 0L) > duration + 2_500L }) parsed.withoutTiming() else parsed
     }
     @Volatile private var lastAttempt=0L
     @Volatile private var table = emptyMap<String,String>()
@@ -70,4 +102,20 @@ internal object Community {
             }
         }
     }
+}
+
+/** Do not send the length of a user-supplied audio file. A bundled entry has
+ * a published counterpart, for which only the catalogue metadata is needed. */
+internal fun communityCandidate(track: Track, recording: LyricsRecording, playerMs: Long = 0): Track? {
+    if (recording.edition == AudioEdition.LOCAL && !PersonalSongs.bundled(track.id)) return null
+    val ms = if (recording.edition == AudioEdition.LOCAL) track.duration
+        else recording.lookupDuration(playerMs, track.duration).takeIf { it > 0 } ?: track.duration
+    val candidate = if (ms == track.duration) track else track.copy(duration = ms)
+    return candidate.takeIf { Community.lyricsQuery(it) != null }
+}
+
+internal fun sharedOrFallback(remote: LyricsText?, shared: LyricsText?, vararg fallback: LyricsText?): LyricsText {
+    val current = remote ?: shared
+    return current?.takeIf { it.lines.isNotEmpty() }
+        ?: bestLyrics(*fallback.filterNot { it?.source == LyricsSource.COMMUNITY }.toTypedArray())
 }

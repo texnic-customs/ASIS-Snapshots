@@ -17,7 +17,7 @@ import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
-/** Audio never goes to the download host. Only a fixed model URL is requested, on explicit consent. */
+/** Audio never goes to the download host. Only the selected language pack is downloaded. Verify the pinned archive before installation. */
 internal object PhoneWordSync {
     private val lock = Mutex()
     private val client by lazy {
@@ -44,6 +44,38 @@ internal object PhoneWordSync {
         Pack.EN -> "EN · 39 МБ"
     }
     fun installed(context: Context, plan: RhythmLyrics) = File(pack(plan).folder(context),"am/final.mdl").isFile
+
+    private val pending = mutableMapOf<Pack, Deferred<Unit>>()
+
+    /** All open players await one verified archive. Closing a lyrics panel
+     * only cancels its waiter, never another screen's installation. */
+    suspend fun ensure(store: MusicStore, plan: RhythmLyrics) {
+        val pack = pack(plan)
+        val job = synchronized(pending) {
+            pending[pack] ?: store.scope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                val network = store.context.getSystemService(android.net.ConnectivityManager::class.java)
+                val economy = if (BuildConfig.IS_WATCH) store.preferences.getBoolean("watch.economy", true)
+                    else store.trafficLimit != null
+                fun allowed() = !store.offline && store.preferences.getBoolean("syncWords", true) &&
+                    (!economy || network?.isActiveNetworkMetered == false)
+                if (installed(store.context, plan)) return@async
+                if (!allowed() || store.context.noBackupFilesDir.usableSpace < pack.size + 128L * 1024 * 1024)
+                    throw IOException("Нет места или загрузка ограничена")
+                fetch(store.context, plan) {
+                    if (!allowed()) throw IOException("Загрузка приостановлена")
+                }
+                Unit
+            }.also { next ->
+                pending[pack] = next
+                next.invokeOnCompletion {
+                    synchronized(pending) {
+                        if (pending[pack] === next) pending.remove(pack)
+                    }
+                }
+            }
+        }
+        job.await()
+    }
 
     suspend fun fetch(context: Context, plan: RhythmLyrics, progress: (Int) -> Unit) = withContext(Dispatchers.IO) {
         lock.withLock {
