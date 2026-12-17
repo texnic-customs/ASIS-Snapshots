@@ -263,7 +263,7 @@ impl App {
                 .push(text_input("Код",&self.studio.code).secure(true).on_input(|s|msg(Action::Code(s))).on_submit(msg(Action::Unlock)).style(ui::input).padding(12))
                 .push(row![pill("Открыть",true,Action::Unlock),pill("Отмена",false,Action::Close)].spacing(8));
         } else {
-            if self.studio.role==Some(Role::Admin) {
+            if self.studio.admin() {
                 let bytes:u64=self.downloads.iter().map(|s|s.bytes).sum();
                 let count=self.queue.iter().filter(|t|t.unavailable).count();
                 card=card.push(text("Администратор").size(22).font(ui::font_headline()).color(ui::c().text))
@@ -271,7 +271,8 @@ impl App {
                     .push(button(text(if self.studio.moderating.is_some() {"Подключаемся…"} else {"Модерация ASIS ↗"})).style(ui::secondary).padding([8,14])
                         .on_press_maybe(self.studio.moderating.is_none().then_some(msg(Action::Moderate))))
                     .push(text(format!("В очереди {} · недоступно {} · на диске {} файлов, {}",self.queue.len(),count,self.downloads.len(),crate::offline::size_label(bytes))).color(ui::c().muted).size(14))
-                    .push(row![pill("Проверить FLAC",false,Action::Audit),pill("Выключить эффекты",false,Action::ResetDsp)].spacing(8).wrap().vertical_spacing(8));
+                    .push(row![pill("Проверить FLAC",false,Action::Audit),pill("Выключить эффекты",false,Action::ResetDsp)].spacing(8).wrap().vertical_spacing(8))
+                    .push(github_downloads());
             }
             card=card.push(row![button(text("HQ Audio")).on_press(Message::SettingsTabSet(SettingsTab::Sound)).style(ui::accent).padding([9,16]),pill("Заблокировать",false,Action::Close)].spacing(8).wrap().vertical_spacing(8));
         }
@@ -313,6 +314,53 @@ impl App {
         }
         panel.push(pill("Заблокировать HQ Audio",false,Action::Close)).into()
     }
+}
+
+fn download_total(total: crate::update::DownloadTotal) -> String {
+    match total.known {
+        None => "Нет данных".into(),
+        Some(n) if total.partial => format!("Не менее {}", crate::grouped(n)),
+        Some(n) => crate::grouped(n),
+    }
+}
+
+fn github_downloads() -> Element<'static, Message> {
+    use iced::alignment::Horizontal::Right;
+    let colors = ui::c();
+    let mut body = column![
+        text("Скачивания с GitHub").font(ui::font_medium()).size(18).color(colors.text),
+    ].spacing(8);
+    if let Some(stats) = crate::update::download_counts() {
+        body = body.push(row![
+            text("Платформа").size(13).color(colors.muted).width(Length::FillPortion(3)),
+            text("Последняя версия").size(13).color(colors.muted).width(Length::FillPortion(4)),
+            text("Всего").size(13).color(colors.muted).width(Length::FillPortion(3)).align_x(Right),
+        ].spacing(8));
+        for (label, platform) in ["Android", "Windows", "Galaxy Watch"].into_iter().zip(stats.platforms) {
+            let latest = match platform.latest {
+                Some(([a, b, c], count)) => {
+                    let value = count.map(crate::grouped).unwrap_or_else(|| "нет данных".into());
+                    format!("{a}.{b}.{c} · {value}")
+                }
+                None => "Нет данных".into(),
+            };
+            body = body.push(row![
+                text(label).size(14).color(colors.text).width(Length::FillPortion(3)),
+                text(latest).size(14).color(colors.text).width(Length::FillPortion(4)),
+                text(download_total(platform.total)).size(14).font(ui::font_medium()).color(colors.text)
+                    .width(Length::FillPortion(3)).align_x(Right),
+            ].spacing(8));
+        }
+        body = body.push(row![
+            text(format!("Итого · выпусков {}", stats.releases)).size(15).font(ui::font_medium()).color(colors.text).width(Length::Fill),
+            text(download_total(stats.total)).size(16).font(ui::font_medium()).color(colors.accent),
+        ].spacing(8).align_y(iced::Alignment::Center))
+        .push(text("До 20 последних публичных выпусков. Включены обновления и повторные скачивания. Число пользователей неизвестно.")
+            .size(13).color(colors.muted));
+    } else {
+        body = body.push(text("Данные появятся после проверки обновлений.").size(14).color(colors.muted));
+    }
+    container(body).width(Length::Fill).style(ui::tile).padding(14).into()
 }
 
 fn pill(label:&'static str,on:bool,a:Action)->Element<'static,Message>{
@@ -361,6 +409,21 @@ impl canvas::Program<Message> for Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn github_downloads_are_admin_only_and_mark_missing_data() {
+        use crate::update::DownloadTotal;
+        let mut studio = Studio::default();
+        assert!(!studio.admin());
+        studio.role = Some(Role::Hq);
+        assert!(!studio.admin());
+        studio.role = Some(Role::Admin);
+        assert!(studio.admin());
+        studio.close();
+        assert!(!studio.admin());
+        assert_eq!(download_total(DownloadTotal::default()), "Нет данных");
+        assert_eq!(download_total(DownloadTotal {known: Some(0), partial: false}), "0");
+        assert_eq!(download_total(DownloadTotal {known: Some(1041), partial: true}), "Не менее 1 041");
+    }
     #[test] fn requires_twelve_taps_with_no_long_gap(){
         let mut state=Studio::default();
         let t=Instant::now();

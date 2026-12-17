@@ -84,7 +84,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use iced::futures::channel::{mpsc, oneshot};
 use iced::widget::text::Wrapping;
 use iced::keyboard;
-use iced::widget::{button, canvas, column, container, image, mouse_area, operation, pick_list, pin, responsive, row, scrollable, slider, stack, text, text_input, tooltip, vertical_slider, Id, Space};
+use iced::widget::{button, canvas, column, container, image, mouse_area, operation, pick_list, responsive, row, scrollable, slider, stack, text, text_input, tooltip, vertical_slider, Id, Space};
 use anim::{hover_line, reveal, smooth, Fade};
 use glow::{glow, shine};
 use iced::{event, mouse, time, window, Alignment, Event, Element, Length, Padding, Size, Subscription, Task};
@@ -213,6 +213,7 @@ const HISTORY_HEAD: f32 = 40.0;
 const ROW_MARGIN: usize = 6;
 const LIST: &str = "list";
 const WAVE_SCROLL: &str = "wave-home";
+const PICKS_SCROLL: &str = "wave-picks";
 /// Ширина окна настроек волны.
 const TUNE_WIDTH: f32 = 560.0;
 /// Страница текста: размер строк и как быстро она догоняет звучащую строку.
@@ -236,14 +237,10 @@ const INFO_MARGIN: f32 = 80.0;
 const HISTORY_LIMIT: usize = 200;
 /// Сколько подсказок колеса видно сразу: о них Яндекс узнаёт как о показанных.
 const WHEEL_SEEN: usize = 8;
-/// Ширина подписи ближней подсказки колеса.
-const WHEEL_LABEL: f32 = 520.0;
-/// Сколько пикселей прокрутки тачпада — один щелчок колёсика.
-const WHEEL_SCROLL_PIXELS: f32 = 60.0;
 /// На сколько шагов колесо может убежать вперёд от видимого.
 const WHEEL_RUN: f32 = 8.0;
 /// Высота свёрнутой карточки «Слов в волне»: столько места оставлено под неё заранее.
-const WORD_SLOT: f32 = 196.0;
+const WORD_SLOT: f32 = 158.0;
 /// За сколько секунд проявляются стрелка колеса и карточка «Слов в волне».
 const APPEAR: f32 = 0.35;
 /// За сколько секунд раскрывается рассказ «Слов в волне» и сколько места под строкой «Свернуть».
@@ -320,8 +317,6 @@ const NOTICE_CLOSE: f32 = 0.18;
 const FRAME_LIMIT: f32 = 0.05;
 /// Самая длинная подпись волны.
 const WAVE_LABEL: usize = 56;
-/// Заголовок страницы волны: пределы размера, ширина буквы в долях размера и поля по бокам.
-const WAVE_TITLE_GAP: f32 = 80.0;
 const WAVE_CARD: &str = "wave:";
 /// Сколько треков показать в блоке главной.
 const HOME_TRACKS: usize = 5;
@@ -1129,8 +1124,6 @@ enum Preview {
     News,
     /// Страница «Клипы».
     Clips,
-    /// Волна с открытым списком устройств.
-    Devices,
     /// Страница текста: у трека без текста Яндекса (`true`) или с ним, на такой секунде.
     LyricsOf(bool, u64),
     /// Раздел «Концерты»; с `city` — окно выбора города.
@@ -1681,8 +1674,6 @@ struct App {
     shown_track: Option<String>,
     menu_fade: Fade<(Track, f32, f32, bool, bool)>,
     eq_fade: Fade<(f32, f32)>,
-    /// Список устройств появляется и исчезает, как остальные всплывающие меню.
-    devices_fade: Fade<f32>,
     dialog_fade: Fade<Dialog>,
     /// Плеер на всё окно: открыт ли и как далеко выехал.
     player_full: bool,
@@ -1697,8 +1688,6 @@ struct App {
     ynison: Option<ynison::Ynison>,
     ynison_state: ynison::Shared,
     ynison_sent: Option<(ynison::Local, Instant)>,
-    /// Список устройств открыт: место кнопки по горизонтали.
-    devices_menu: Option<f32>,
     clips_liked: Vec<api::Clip>,
     clips_like: Vec<api::Clip>,
     clips_loading: bool,
@@ -1796,8 +1785,6 @@ enum Message {
     /// Очередь с другого устройства: общее состояние и её треки.
     YnisonResume(Option<String>,ynison::Shared,Option<Track>),
     YnisonQueue(ynison::Shared, Result<Vec<Track>, String>),
-    DevicesOpen,
-    DeviceSelect(String),
     ClipOpen(Vec<api::Clip>, usize),
     /// Клипы по ссылке `/video?ids=…`.
     ClipLink(Result<Vec<api::Clip>, String>, usize),
@@ -2597,7 +2584,6 @@ impl App {
             shown_track: None,
             menu_fade: Fade::new(POPUP_OPEN, POPUP_CLOSE),
             eq_fade: Fade::new(POPUP_OPEN, POPUP_CLOSE),
-            devices_fade: Fade::new(POPUP_OPEN, POPUP_CLOSE),
             dialog_fade: Fade::new(DIALOG_OPEN, DIALOG_CLOSE),
             player_full: false,
             full_lyrics: false,
@@ -2609,7 +2595,6 @@ impl App {
             ynison: None,
             ynison_state: ynison::Shared::default(),
             ynison_sent: None,
-            devices_menu: None,
             clips_liked: Vec::new(),
             clips_like: Vec::new(),
             clips_loading: false,
@@ -2687,7 +2672,7 @@ impl App {
             return false;
         }
         if self.lyric_motion.busy() { return true; }
-        self.splash.is_some() || self.pin_fade.busy() || self.drag.is_some() || self.queue_scroll.is_some() || self.page_veil > 0.0 || self.area_veil > 0.0 || self.track_veil > 0.0 || self.bar_top != self.bar_top_target() || !self.cover_fades.is_empty() || self.menu_fade.busy() || self.eq_fade.busy() || self.devices_fade.busy() || self.chips_shown < 1.0 || self.lyrics_closing.is_some() || self.page_menu_fade.busy() || self.dialog_fade.busy() || self.full_fade.busy() || self.vibe_moving() || (self.full_fade.item.is_some() && !same_color(self.full_tint, self.full_target())) || self.notice_fade.busy() || self.wheel_turn != self.wheel_target || self.wheel_reveal != if self.wheel_open { 1.0 } else { 0.0 }
+        self.splash.is_some() || self.pin_fade.busy() || self.drag.is_some() || self.queue_scroll.is_some() || self.page_veil > 0.0 || self.area_veil > 0.0 || self.track_veil > 0.0 || self.bar_top != self.bar_top_target() || !self.cover_fades.is_empty() || self.menu_fade.busy() || self.eq_fade.busy() || self.chips_shown < 1.0 || self.lyrics_closing.is_some() || self.page_menu_fade.busy() || self.dialog_fade.busy() || self.full_fade.busy() || self.vibe_moving() || (self.full_fade.item.is_some() && !same_color(self.full_tint, self.full_target())) || self.notice_fade.busy() || self.wheel_turn != self.wheel_target || self.wheel_reveal != if self.wheel_open { 1.0 } else { 0.0 }
             || (self.wheel_ready() && self.wheel_arrow < 1.0)
             || self.word_now() != self.word_for
             || (self.word_for.is_some() && self.word_level < 1.0)
@@ -3167,7 +3152,6 @@ impl App {
         self.station_loaded=false;
         self.station_query.clear();
         self.ynison_sent = None;
-        self.devices_menu = None;
         if let Some(p) = &self.player {
             self.play_id = p.stop();
         }
@@ -3558,7 +3542,7 @@ impl App {
     }
 
     /// Карточка играющего трека волны: факт, рассказ подробнее и оценка.
-    fn view_word(&self) -> Option<Element<'_, Message>> {
+    fn view_word(&self, available: f32) -> Option<Element<'_, Message>> {
         if !self.words_on {
             return None;
         }
@@ -3567,16 +3551,21 @@ impl App {
         // Карточка проявляется на месте, которое для неё уже оставлено.
         let a = smooth_step(if self.word_for.as_ref() == Some(&card.id) { self.word_level } else { 0.0 });
         let c = |color: iced::Color| color.scale_alpha(a);
-        let width = (self.main_width() - 80.0).clamp(260.0, WORD_WIDTH);
+        let width = available.min(WORD_WIDTH);
         let open = self.word_open.as_ref().filter(|(id, _)| *id == card.id);
         let story = open.and_then(|(_, big)| big.as_ref());
         // Рассказ выезжает плавно: карточка растёт на его высоту, текст проявляется.
         let grow = smooth_step(if open.is_some() { self.word_grow } else { 0.0 });
-        let badge = container(row![ui::icon(ui::WAVE, 14.0, c(ui::c().accent)), text("Слова в волне").size(12).font(ui::font_medium()).color(c(ui::c().accent))].spacing(6).align_y(Alignment::Center)).padding([4, 10]).style(ui::word_badge(a));
-        let header = row![badge, Space::new().width(Length::Fill), text("ИИ").size(12).color(c(ui::c().faint))].align_y(Alignment::Center);
-        let title = text(&card.text).size(19).font(ui::font_medium()).color(c(ui::c().strong)).wrapping(Wrapping::WordOrGlyph);
-        // Заголовок занимает ровно оставленное место, рассказ раскрывается под ним целиком.
-        let head = container(column![header, title].spacing(14)).height(WORD_SLOT - 40.0 - WORD_ACTIONS - 14.0).clip(true);
+        let badge = container(row![
+            ui::icon(ui::WAVE, 14.0, c(ui::c().accent)),
+            text("ИИ-подсказка о треке").size(12).font(ui::font_medium()).color(c(ui::c().accent))
+        ].spacing(6).align_y(Alignment::Center)).padding([4, 10]).style(ui::word_badge(a));
+        let close = hint(button(ui::icon(ui::WINDOW_CLOSE, 15.0, c(ui::c().muted)))
+            .padding(7).style(ui::ghost).on_press(Message::WordsToggle), "Выключить ИИ-подсказки о треках");
+        let header = row![badge, Space::new().width(Length::Fill), close].align_y(Alignment::Center);
+        let title = text(&card.text).size(16).font(ui::font_medium()).color(c(ui::c().strong)).wrapping(Wrapping::WordOrGlyph);
+        // Длинный текст может растянуть карточку. Прокрутка остаётся только у левой части.
+        let head = column![header, title].spacing(7).width(Length::Fill);
         let area: Element<'_, Message> = match story.filter(|_| grow > 0.0) {
             Some(big) => {
                 let shown = c(ui::c().text).scale_alpha(grow);
@@ -3589,14 +3578,15 @@ impl App {
             }
             None => Space::new().height(0).into(),
         };
+        let narrow = width < 420.0;
         let pill = |icon, label: &'static str, active: bool, press: Message| {
             let tint = c(if active { ui::c().on_accent } else { ui::c().text });
-            shine(button(row![ui::icon(icon, 16.0, tint), text(label).size(13).color(tint)].spacing(6).align_y(Alignment::Center)).padding([7, 14]).style(ui::word_rate(active, a)).on_press(press), 18.0)
+            shine(button(row![ui::icon(icon, 16.0, tint), text(label).size(13).color(tint)].spacing(5).align_y(Alignment::Center)).padding([7, if narrow { 8 } else { 13 }]).style(ui::word_rate(active, a)).on_press(press), 18.0)
         };
         let liked = card.feedback == "like";
         let disliked = card.feedback == "dislike";
         let mut actions = row![
-            pill(if liked { ui::HEART } else { ui::HEART_OUTLINE }, "Больше такого", liked, Message::WordRate(track.id.clone(), "like")),
+            pill(if liked { ui::HEART } else { ui::HEART_OUTLINE }, if narrow { "Ещё" } else { "Больше такого" }, liked, Message::WordRate(track.id.clone(), "like")),
             pill(ui::DISLIKE, "Мимо", disliked, Message::WordRate(track.id.clone(), "dislike")),
             Space::new().width(Length::Fill),
         ]
@@ -3617,7 +3607,7 @@ impl App {
             _ => {}
         }
         let actions = container(actions).height(WORD_ACTIONS).align_y(Alignment::Center);
-        let card = container(column![head, Space::new().height(14), area, actions]).padding([20, 22]).width(width).style(ui::word_card(a));
+        let card = container(column![head, Space::new().height(10), area, actions]).padding([12, 16]).width(width).style(ui::word_card(a));
         Some(card.into())
     }
 
@@ -5601,7 +5591,6 @@ impl App {
             self.menu_fade.step(elapsed);
             self.pin_fade.step(elapsed);
             self.eq_fade.step(elapsed);
-            self.devices_fade.step(elapsed);
             self.chips_shown = (self.chips_shown + elapsed / APPEAR).min(1.0);
             if let Some(level) = self.lyrics_closing {
                 let level = level + elapsed / LYRICS_CLOSE;
@@ -5801,7 +5790,6 @@ impl App {
     fn sync_overlays(&mut self) {
         self.menu_fade.sync(self.menu.as_ref().map(|(track, x, y)| (track.clone(), *x, *y, self.menu_artists, self.menu_lists)));
         self.eq_fade.sync(self.eq_menu);
-        self.devices_fade.sync(self.devices_menu);
         self.pin_fade.sync(self.pin_menu);
         self.dialog_fade.sync(self.dialog.clone());
         self.full_fade.sync(self.player_full.then_some(()));
@@ -6007,7 +5995,7 @@ impl App {
             }
             Message::Studio(action) => return self.studio_action(action),
             Message::YnisonTick => return self.ynison_tick(),
-            message @ (Message::YnisonResume(..) | Message::YnisonQueue(..) | Message::DevicesOpen | Message::DeviceSelect(_)) => return self.ynison_handle(message),
+            message @ (Message::YnisonResume(..) | Message::YnisonQueue(..)) => return self.ynison_handle(message),
             message @ (Message::ClipsLoaded(_)
                 | Message::ClipOpen(..)
                 | Message::ClipLink(..)
@@ -6105,10 +6093,6 @@ impl App {
                 let pins = Task::batch([pins, alert, restored, dl_sync]);
                 let page = match self.preview.clone() {
                     Some(Preview::Wave | Preview::WaveSeek | Preview::WaveWords | Preview::WaveWheel | Preview::WaveWheelHalf) => self.wave_load(vec![api::MY_WAVE.to_string()], None, false),
-                    Some(Preview::Devices) => {
-                        let wave = self.wave_load(vec![api::MY_WAVE.to_string()], None, false);
-                        Task::batch([wave, Task::perform(background(|| std::thread::sleep(Duration::from_secs(4))), |()| Message::DevicesOpen)])
-                    }
                     Some(Preview::Lyrics | Preview::LyricsFull | Preview::LyricsOf(..)) => self.wave_load(vec!["artist:3121".to_string()], None, false),
                     Some(Preview::WaveTune) => {
                         self.preview = None;
@@ -6751,8 +6735,11 @@ impl App {
                 self.player_full = false;
                 if self.section == section {
                     self.list_offset = 0.0;
-                    let list = if section == Section::Wave { WAVE_SCROLL } else { LIST };
-                    return operation::scroll_to(Id::new(list), scrollable::AbsoluteOffset { x: 0.0, y: 0.0 });
+                    if section == Section::Wave {
+                        return Task::batch([WAVE_SCROLL, PICKS_SCROLL].map(|id|
+                            operation::snap_to(Id::new(id), scrollable::RelativeOffset::START)));
+                    }
+                    return operation::scroll_to(Id::new(LIST), scrollable::AbsoluteOffset { x: 0.0, y: 0.0 });
                 }
                 self.history.clear();
                 self.forward.clear();
@@ -7988,6 +7975,7 @@ impl App {
                     }
                 };
             }
+            Message::WordsLoaded(..) if !self.words_on => return Task::none(),
             Message::WordsLoaded(asked, result) => match result {
                 Ok(cards) => {
                     self.words.extend(cards);
@@ -8315,7 +8303,6 @@ impl App {
             Message::MenuAction(action, command) => {
                 self.menu_usage.record(action);
                 self.save_settings();
-                if matches!(action, track_menu::Action::Devices) { self.menu = None; }
                 return self.handle(*command);
             }
             Message::FocusMove(forward) => return if forward { operation::focus_next() } else { operation::focus_previous() },
@@ -8327,7 +8314,7 @@ impl App {
             }
             Message::MenuClose => {
                 // Esc сначала закрывает меню и окна, потом плеер на всё окно, потом текст песни и очередь.
-                if self.menu.is_none() && self.pin_menu.is_none() && self.eq_menu.is_none() && self.devices_menu.is_none() && self.page_menu.is_none() && self.dialog.is_none() {
+                if self.menu.is_none() && self.pin_menu.is_none() && self.eq_menu.is_none() && self.page_menu.is_none() && self.dialog.is_none() {
                     if self.player_full && self.full_lyrics {
                         if self.cancel_lyric_edit() { return Task::none(); }
                         return self.handle(Message::LyricsToggle);
@@ -8355,7 +8342,6 @@ impl App {
                 self.menu = None;
                 self.pin_menu = None;
                 self.eq_menu = None;
-                self.devices_menu = None;
                 self.page_menu = None;
                 self.dialog = None;
             }
@@ -9104,7 +9090,20 @@ impl App {
             Message::WordsToggle => {
                 self.words_on = !self.words_on;
                 self.save_settings();
-                return self.words_load(self.current.unwrap_or(0));
+                if self.words_on {
+                    return self.words_load(self.current.unwrap_or(0));
+                }
+                self.words_asked.clear();
+                self.words.clear();
+                self.word_bigs.clear();
+                self.word_open = None;
+                self.word_for = None;
+                self.word_shut = false;
+                self.word_grow = 0.0;
+                self.word_level = 0.0;
+                if self.section == Section::Wave {
+                    return self.notify("ИИ-подсказки выключены. Включить снова можно в разделе «Рекомендации»".into());
+                }
             }
             Message::LiteToggle => {
                 self.lite = !self.lite;
@@ -10541,7 +10540,7 @@ impl App {
         if !caption::hidden() {
             layers = layers.push(self.view_caption());
         }
-        if self.menu.is_some() || self.eq_menu.is_some() || self.page_menu.is_some() || self.pin_menu.is_some() || self.devices_menu.is_some() {
+        if self.menu.is_some() || self.eq_menu.is_some() || self.page_menu.is_some() || self.pin_menu.is_some() {
             layers = layers.push(mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)).on_press(Message::MenuClose).on_right_press(Message::MenuClose));
         }
         if let Some((track, x, y, artists, lists)) = &self.menu_fade.item {
@@ -10549,9 +10548,6 @@ impl App {
         }
         if let Some((index, x, y)) = self.pin_fade.item {
             layers = layers.push(self.view_pin_menu(index, x, y));
-        }
-        if let Some(devices) = self.devices_fade.item.and_then(|x| self.view_devices(x)) {
-            layers = layers.push(devices);
         }
         if let Some((x, _)) = self.eq_fade.item {
             layers = layers.push(self.view_eq_popup(x));
@@ -11317,9 +11313,6 @@ impl App {
             let finished = self.listened(track);
             actions.push((A::Finished, ui::CHECK, if finished { "Отметить непрослушанным" } else { "Отметить прослушанным" }, Message::EpisodeFinished(track.clone(), !finished)));
         }
-        if self.ynison.is_some() {
-            actions.push((A::Devices, ui::DEVICES, "Устройства", Message::DevicesOpen));
-        }
         if self.section == Section::Playlists && self.playlist.as_ref().is_some_and(|list| self.is_own(list)) {
             actions.push((A::RemovePlaylist, ui::DELETE, "Удалить из плейлиста", Message::DialogOpen(Dialog::RemoveTrack(track.clone()))));
         }
@@ -12058,6 +12051,10 @@ impl App {
             let note = if self.error.is_some() { "Не удалось загрузить волну" } else { "Настраиваем волну…" };
             return placeholder(note, None);
         }
+        responsive(move |area| self.wave_columns(area)).into()
+    }
+
+    fn wave_columns(&self, area: Size) -> Element<'_, Message> {
         let tuned = settings::wave_names(self.wave_tuning).join(", ");
         let title = match &self.wave_title {
             Some(title) if self.wave_queue => clipped(title, WAVE_LABEL),
@@ -12068,17 +12065,19 @@ impl App {
             self.queue_title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "Моя волна".to_string())
         };
         let playing = self.is_playing();
-        let room = (self.main_width() - WAVE_TITLE_GAP).max(280.0);
-        let height = WINDOW.lock().unwrap().1;
-        // На узком окне название и громкость переезжают в дополнительную строку плеера.
-        let space = height - if self.current_track().is_some() { BAR_TOP_LINE * self.bar_top_target() } else { 0.0 };
-        let compact = space < 755.0;
-        let short = space < 640.0 && active.is_some();
-        let side = home_art_size(space, room, self.wave_queue && !tuned.is_empty())
-            .max(if active.is_some() { 106.0 } else { 148.0 });
+        let layout = WaveLayout::new(area, self.wheel_ready());
+        let room = layout.stage;
+        let height = area.height;
+        let word = self.view_word(room);
+        let compact = height < 540.0 || room < 480.0;
+        let short = height < 410.0;
+        let smart = active.is_some() && self.wave_queue && self.wave_base == [api::MY_WAVE] && smart_wave::enabled();
+        let side = layout.art(height, compact, short, self.wave_queue && !tuned.is_empty(), smart, word.is_some())
+            .max(if active.is_some() { 116.0 } else { 152.0 });
         let moving = !self.lite && !self.player_full && self.wheel_reveal < 0.01 && playing;
         let mut tools = row![].spacing(8).align_y(Alignment::Center);
-        if (!self.wave_queue && active.is_some()) || (self.wave_queue && self.wave_base != [api::MY_WAVE]) {
+        let has_tools = if self.wave_queue { self.wave_base != [api::MY_WAVE] } else { active.is_some() };
+        if has_tools {
             if self.wave_queue {
                 let target = PinRef::Wave(self.wave_base.clone());
                 let pinned = self.pins.iter().any(|pin| target.matches(pin));
@@ -12102,12 +12101,12 @@ impl App {
             container(row![
                 caption,
                 tools
-            ].spacing(10).align_y(Alignment::Center)).center_x(Length::Fill),
+            ].spacing(if has_tools { 10 } else { 0 }).align_y(Alignment::Center)).center_x(Length::Fill),
             container(tune).center(44)
         ].align_y(Alignment::Center).width(room);
         let mut body = column![head].spacing(0).align_x(Alignment::Center);
         let tint = active.and_then(|t| self.cover_tints.get(&t.id).copied()).unwrap_or(ui::c().accent);
-        let stage_width = (side * 2.25).min(room);
+        let stage_width = room.min(side * 1.78);
         let stage_height = side + if short { 16.0 } else if compact { 32.0 } else { 52.0 };
         let glow_art = canvas(ui::CoverLight { moving, tint }).width(stage_width).height(stage_height);
         let mut stage = stack![glow_art].width(stage_width).height(stage_height);
@@ -12147,7 +12146,7 @@ impl App {
         if !tuned.is_empty() && self.wave_queue {
             body = body.push(Space::new().height(8)).push(text(format!("По настройкам волны · {tuned}")).size(13).color(ui::c().muted));
         }
-        if let Some(track)=active.filter(|_|self.wave_queue && self.wave_base==[api::MY_WAVE] && smart_wave::enabled()) {
+        if let Some(track)=active.filter(|_| smart) {
             let bt=smart_wave::view(Some(track));
             let mut context=row![].spacing(10).align_y(Alignment::Center);
             let reason=smart_wave::reason(track);
@@ -12161,16 +12160,25 @@ impl App {
             }
             if reason.is_some() || !bt.key.is_empty(){ body=body.push(context.wrap()); }
         }
-        if let Some((_, hints)) = self.wheel.as_ref().filter(|_| self.wheel_ready()) {
-            let (columns, card_w) = home_grid(room, hints.len());
-            let h = if compact { 72.0_f32 } else { 94.0 };
+        if let Some(note) = word {
+            body = body.push(Space::new().height(14)).push(note);
+        }
+        // Две независимые области. Длинные названия и развёрнутая заметка не двигают подборки.
+        let stage = ui::scroll_y_thin(container(body).center_x(Length::Fill).padding([4, 0]))
+            .id(Id::new(WAVE_SCROLL)).height(Length::Shrink);
+        let stage = container(stage).width(Length::Fill).center_y(Length::Fill);
+        let mut page = row![stage].spacing(layout.gap).height(Length::Fill).width(Length::Fill);
+        if let Some((_, hints)) = self.wheel.as_ref().filter(|_| layout.rail > 0.0) {
+            let card_w = layout.rail - 12.0;
+            let slim = height < 425.0;
+            let h = if slim { 74.0_f32 } else { (card_w * 0.27).clamp(89.0, 108.0) };
             let header = row![
                 text("Подборки").size(21).font(ui::font_headline()).color(ui::c().strong),
                 Space::new().width(Length::Fill),
                 button(text("Все").size(17).font(ui::font_headline()).color(ui::c().accent))
                     .padding([3,5]).style(ui::ghost).on_press(Message::WheelShow(true))
-            ].width(room).align_y(Alignment::Center);
-            let mut cards = column![].spacing(WAVE_CARD_GAP).width(room);
+            ].width(card_w).align_y(Alignment::Center);
+            let mut cards = column![].spacing(WAVE_CARD_GAP).width(card_w);
             let palette = [0x6046a7u32, 0xab304f, 0x16777b, 0x354c96, 0xb25835];
             let card = |at: usize, item: &api::WheelItem| {
                 let active = self.wave_queue && matches!(&item.action, api::WheelAction::Wave(seeds) if *seeds == self.wave_base);
@@ -12197,11 +12205,11 @@ impl App {
                     api::WheelAction::Setting => "Настройки",
                     _ => "Подборка",
                 };
-                if !compact {
+                if !slim {
                     label = label.push(text(kind).size(12).font(ui::font_medium()).color(iced::Color::WHITE.scale_alpha(0.82)));
                 }
-                label = label.push(fit(&item.title).size(if compact { 14 } else { 15 })
-                    .lines(3).font(ui::font_headline()).color(iced::Color::WHITE));
+                label = label.push(fit(&item.title).size(if card_w < 280.0 { 14 } else if slim { 15 } else { 17 })
+                    .lines(if !slim && h < 96.0 { 2 } else { 3 }).font(ui::font_headline()).color(iced::Color::WHITE));
                 let mut line = row![container(label).width(Length::Fill).clip(true)].spacing(6).align_y(Alignment::Center);
                 let s = (h-18.0).min(card_w * 0.27);
                 if let Some(pic) = self.covers.get(&format!("{WHEEL_COVER}{}", item.id)) {
@@ -12214,23 +12222,12 @@ impl App {
                     .style(color).on_press(Message::WheelPick(at));
                 shine(card, 14.0)
             };
-            for (line, entries) in hints.chunks(columns).enumerate() {
-                let mut strip = row![].spacing(WAVE_CARD_GAP);
-                for (slot, item) in entries.iter().enumerate() {
-                    strip = strip.push(card(line * columns + slot, item));
-                }
-                cards = cards.push(strip);
+            for (at, item) in hints.iter().enumerate() {
+                cards = cards.push(card(at, item));
             }
-            body = body.push(Space::new().height(if short {8} else if compact {14} else {22}))
-                .push(header).push(Space::new().height(if short {6} else {10})).push(cards);
+            let list = ui::scroll_y_thin(cards).width(Length::Fill).height(Length::Fill).id(Id::new(PICKS_SCROLL));
+            page = page.push(column![header, list].spacing(12).width(layout.rail).height(Length::Fill));
         }
-
-        if let Some(word) = self.view_word() {
-            body = body.push(Space::new().height(20)).push(word);
-        }
-        let page = ui::scroll(container(body).center_x(Length::Fill).padding(Padding::ZERO.top(if short { 6 } else { 16 }).bottom(16)))
-            .id(Id::new(WAVE_SCROLL)).height(Length::Shrink);
-        let page = container(page).center(Length::Fill);
         // Постоянное дерево страницы сохраняет позицию прокрутки при выходе из «Все».
         let shown = if self.wheel_ready() { smooth_step(self.wheel_reveal) } else { 0.0 };
         let page = reveal(page).shift(0.0, shown * height).scale(1.0 - 0.1 * shown, 0.5, 1.0).inert(shown > 0.0);
@@ -12334,9 +12331,6 @@ impl App {
             tools = tools.push(shine(button(face).padding([9, 13]).style(ui::secondary).on_press(lyrics), 18.0));
         }
         let tool_size = if small { 20.0 } else { 23.0 };
-        if let Some(devices) = self.devices_tool(tool_size) {
-            tools = tools.push(devices);
-        }
         tools = tools.push(mode(ui::TUNE, matches!(self.playback_quality(), Quality::Lossless | Quality::PreferFlac | Quality::OnlyFlac) || self.eq.enabled, Message::EqOpen, "Настройки звука"));
         if let Some(speed) = self.speed_tool(tool_size) {
             tools = tools.push(speed);
@@ -12862,7 +12856,7 @@ impl App {
                     toggle("Удалённые треки в «Моей волне»", "ASIS подбирает записи по лайкам, пропускам и похожим артистам. Одна песня на каждые 10-15 треков, без повторов неделю.", Some(self.restored_in_wave), Some(Message::RestoredInWaveToggle)),
                     toggle("Меньше ИИ", "Настройка аккаунта Яндекса. Сокращает долю музыки, созданной с помощью ИИ.", self.ai_less, self.ai_less.map(|enabled| Message::AiLessSet(!enabled))),
                     toggle("Подборки", "Музыка по настроению, жанрам и артистам на экране Моей волны", Some(self.wheel_on), Some(Message::WheelToggle)),
-                    toggle("Слова в волне", "Короткие факты о треках от ИИ на экране Моей волны", Some(self.words_on), Some(Message::WordsToggle)),
+                    toggle("ИИ-подсказки о треках", "Показывать факты о треках под обложкой в «Моей волне»", Some(self.words_on), Some(Message::WordsToggle)),
                 ]).into()
             }
             SettingsTab::Downloads => self.mark("Скачанное",self.view_stored()),
@@ -15690,7 +15684,7 @@ fn tracks_word(n: usize) -> &'static str {
     }
 }
 
-const WAVE_CARD_GAP: f32 = 14.0;
+const WAVE_CARD_GAP: f32 = 11.0;
 
 fn wave_placeholder(side: f32, radius: f32, alpha: f32) -> Element<'static, Message> {
     let accent = ui::c().accent;
@@ -15720,51 +15714,51 @@ fn wheel_reserves_header_caption_and_action_on_short_desktops() {
     }
 }
 
-fn home_grid(room: f32, count: usize) -> (usize, f32) {
-    // Оставляем место для заголовка и обложки, не растягиваем неполную строку.
-    let fit = ((room + WAVE_CARD_GAP) / (218.0 + WAVE_CARD_GAP)).floor() as usize;
-    let columns = fit.min(count).clamp(1, 6);
-    (columns, (room - WAVE_CARD_GAP * (columns - 1) as f32) / columns as f32)
+/// Размер видимой области уже учитывает системный масштаб, заголовок окна и мини-плеер.
+struct WaveLayout {
+    stage: f32,
+    rail: f32,
+    gap: f32,
 }
 
-#[test]
-fn wave_grid_keeps_all_picks_and_partial_rows_in_bounds() {
-    for window in [900.0, 960.0, 1024.0, 1280.0, 1440.0, 1920.0, 2560.0] {
-        let room = window - SIDEBAR - 12.0 - WAVE_TITLE_GAP;
-        for count in 0..=48 {
-            let (columns, width) = home_grid(room, count);
-            assert!((1..=6).contains(&columns) && width >= 218.0);
-            assert!((width * columns as f32 + WAVE_CARD_GAP * (columns - 1) as f32 - room).abs() < 0.01);
-            let entries: Vec<_> = (0..count).collect();
-            for (row, group) in entries.chunks(columns).enumerate() {
-                for (i, pick) in group.iter().enumerate() {
-                    assert_eq!(*pick, row * columns + i);
-                }
-            }
-        }
+impl WaveLayout {
+    fn new(area: Size, has_picks: bool) -> Self {
+        let rail = if has_picks { (area.width * 0.35).clamp(244.0, 476.0) } else { 0.0 };
+        let gap = if has_picks { (area.width * 0.03).clamp(16.0, 44.0) } else { 0.0 };
+        // Резерв под полосу прокрутки в левой панели.
+        let stage = (area.width - rail - gap - 10.0).max(1.0);
+        Self { stage, rail, gap }
+    }
+
+    fn art(&self, height: f32, compact: bool, short: bool, tuned: bool, smart: bool, has_note: bool) -> f32 {
+        let chrome = if short { 146.0 } else if compact { 164.0 } else { 206.0 };
+        let info = if tuned { 28.0 } else { 0.0 } + if smart { 32.0 } else { 0.0 };
+        let available = height - chrome - info - if has_note { WORD_SLOT + 14.0 } else { 0.0 };
+        available.min(self.stage * 0.85).clamp(116.0, 620.0)
     }
 }
 
-// Reserve the desktop chrome, player and cards before sizing the artwork.
-fn home_art_size(space: f32, room: f32, tuned: bool) -> f32 {
-    let reserved = if space < 640.0 { 454.0 } else if space < 755.0 { 490.0 } else { 568.0 };
-    (space - reserved - if tuned { 26.0 } else { 0.0 }).clamp(106.0, 426.0).min(room * 0.56)
+#[test]
+fn wave_rail_and_stage_fit_the_smallest_window_and_wide_screens() {
+    for w in [900.0, 960.0, 1024.0, 1280.0, 1440.0, 1920.0, 2560.0] {
+        let area = Size::new(w - SIDEBAR - 12.0 - 48.0, 460.0);
+        let split = WaveLayout::new(area, true);
+        let single = WaveLayout::new(area, false);
+        assert!(split.stage >= 340.0 && split.rail >= 244.0 && split.gap >= 16.0);
+        assert!((split.stage + split.gap + split.rail - single.stage).abs() < 0.01);
+        assert_eq!((single.rail, single.gap), (0.0, 0.0));
+        assert!(SIDEBAR + 24.0 + split.stage * 0.5 < w * 0.5);
+    }
 }
 
 #[test]
-fn desktop_home_keeps_suggestions_above_player() {
-    for h in [600.0, 640.0, 660.0, 675.0, 720.0, 754.0, 755.0, 768.0, 820.0, 851.0, 900.0, 1080.0, 1440.0] {
-        for w in [900.0, 1024.0, 1280.0, 1920.0] {
-            for tuned in [false, true] {
-                let room = w - SIDEBAR - 12.0 - WAVE_TITLE_GAP;
-                for space in [h, h - BAR_TOP_LINE] {
-                    let side = home_art_size(space, room, tuned);
-                    let chrome = if space < 640.0 { 449.0 } else if space < 755.0 { 485.0 } else { 562.0 };
-                    assert!(side + chrome + if tuned { 26.0 } else { 0.0 } <= space + 5.0);
-                    assert!(side <= room * 0.56 && side >= 106.0);
-                }
-            }
-        }
+fn wave_art_accounts_for_notes_and_preserves_readable_minimum() {
+    for h in [295.0, 350.0, 440.0, 540.0, 720.0, 980.0, 1420.0] {
+        let split = WaveLayout::new(Size::new(996.0, h), true);
+        let side = |note| split.art(h, h < 540.0, h < 410.0, false, false, note);
+        assert!(side(true) >= 116.0 && side(false) >= side(true));
+        assert!(side(false) <= split.stage * 0.85 && side(false) <= 620.0);
+        if (440.0..=720.0).contains(&h) { assert!(side(false) > side(true)); }
     }
 }
 
@@ -15837,7 +15831,6 @@ fn main() -> iced::Result {
             "wave" => Preview::Wave,
             "wave-words" => Preview::WaveWords,
             "clips" => Preview::Clips,
-            "devices" => Preview::Devices,
             "concerts" => Preview::Concerts(false),
             "concerts-city" => Preview::Concerts(true),
             what if what.starts_with("concert:") => Preview::Concert(what["concert:".len()..].to_string()),

@@ -3,12 +3,10 @@
 //! но видят его очередь и могут им управлять.
 
 use crate::*;
-use iced::widget::{column, row};
 use ynison::{Local, Playable, Shared};
 
 /// Такой разрыв между ожидаемым и настоящим местом в треке — уже перемотка.
 const SEEK_JUMP: Duration = Duration::from_secs(3);
-const DEVICES_WIDTH: f32 = 320.0;
 
 fn shareable(track: &Track) -> bool {
     !track.ugc && ynison::public_track(&track.id)
@@ -103,13 +101,6 @@ impl App {
             (Some(y), Some(active)) => active == y.device_id(),
             _ => false,
         }
-    }
-
-    /// Другое устройство играет: его название.
-    pub(crate) fn ynison_elsewhere(&self) -> Option<&ynison::Device> {
-        let y = self.ynison.as_ref()?;
-        let active = self.ynison_state.active.as_deref().filter(|id| *id != y.device_id())?;
-        self.ynison_state.devices.iter().find(|device| device.id == active)
     }
 
     /// На каждом такте: принять пришедшее, отправить своё изменившееся.
@@ -267,7 +258,7 @@ impl App {
                 });
                 let task=self.ynison_take(index,&state);
                 self.ynison_sent=Some((self.ynison_local(),Instant::now()));
-                return Task::batch([task,self.visible_covers(),self.fetch_wave_covers(&self.queue[index..=index])]);
+                Task::batch([task,self.visible_covers(),self.fetch_wave_covers(&self.queue[index..=index])])
             }
             Message::YnisonQueue(state, Ok(tracks)) => {
                 // Ответ пришёл, когда играет уже другое: не перебиваем.
@@ -283,106 +274,10 @@ impl App {
                 self.queue_order = Default::default();
                 let task = self.ynison_take(index, &state);
                 self.ynison_sent = Some((self.ynison_local(), Instant::now()));
-                return task;
+                task
             }
-            Message::YnisonQueue(_, Err(e)) => return self.fail(e),
-            Message::DevicesOpen => {
-                // В предпросмотре мыши нет: список встаёт там, где кнопка в широком окне.
-                let x = if matches!(self.preview, Some(Preview::Devices)) { WINDOW.lock().unwrap().0 - 250.0 } else { CURSOR.lock().unwrap().0 };
-                self.devices_menu = Some(x);
-            }
-            Message::DeviceSelect(id) => {
-                self.devices_menu = None;
-                let Some(y) = &self.ynison else { return Task::none() };
-                if id == y.device_id() {
-                    // Сюда: продолжаем чужую очередь с того же места.
-                    let state = self.ynison_state.clone();
-                    let same = state.queue.iter().map(|p| &p.id).eq(self.queue.iter().filter(|t| shareable(t)).map(|t| &t.id));
-                    if state.queue.is_empty() || same {
-                        let index = state.index.and_then(|i| local_index(&self.queue, i)).or(self.current).unwrap_or(0);
-                        let mut state = state;
-                        state.paused = false;
-                        return self.ynison_take(index, &state);
-                    }
-                    let Some(token) = self.token() else { return Task::none() };
-                    let ids: Vec<String> = state.queue.iter().map(|p| p.id.clone()).collect();
-                    let mut state = state;
-                    state.paused = false;
-                    state.active = Some(y.device_id().to_string());
-                    self.ynison_state.active = state.active.clone();
-                    return Task::perform(background(move || api::tracks_by_ids(&ids, &token)), move |result| Message::YnisonQueue(state.clone(), result));
-                }
-                // Туда: сначала наше состояние, чтобы устройство продолжило с того же места.
-                let local = self.ynison_local();
-                if self.current.is_some() && local.index.is_none() {
-                    return self.notify("Личную запись нельзя передать через Яндекс".into());
-                }
-                y.send_state(&local, false);
-                y.send_active(Some(&id));
-                self.ynison_state.active = Some(id);
-                self.ynison_pause();
-            }
-            _ => {}
+            Message::YnisonQueue(_, Err(e)) => self.fail(e),
+            _ => Task::none(),
         }
-        Task::none()
-    }
-
-    /// Кнопка устройств в трекбаре: видна, когда кроме Tune есть куда передать музыку.
-    pub(crate) fn devices_tool<'a>(&self, size: f32) -> Option<Element<'a, Message>> {
-        // Кнопка есть всегда, как в оригинале: без связи или без других устройств список это и скажет.
-        self.ynison.as_ref()?;
-        let elsewhere = self.ynison_elsewhere();
-        let label = if elsewhere.is_some() { "Играет на другом устройстве" } else { "Устройства" };
-        let color = if elsewhere.is_some() { ui::c().accent } else { ui::c().muted };
-        Some(hint(glow(button(ui::icon(ui::DEVICES, size, color)).padding(4).style(ui::ghost).on_press(Message::DevicesOpen), 20.0), label))
-    }
-
-    /// Окно со списком устройств над трекбаром.
-    pub(crate) fn view_devices(&self, x: f32) -> Option<Element<'_, Message>> {
-        let y = self.ynison.as_ref()?;
-        let (alpha, live) = (self.devices_fade.shown(), self.devices_fade.live);
-        let fade = |color: iced::Color| color.scale_alpha(alpha);
-        let me = y.device_id();
-        let active = self.ynison_state.active.as_deref();
-        let mut list = column![text("Устройства").size(16).font(ui::font_medium()).color(fade(ui::c().text))].spacing(4);
-        let connected = y.connected();
-        let mut devices: Vec<ynison::Device> = if connected { self.ynison_state.devices.iter().filter(|device| device.id != me && device.can_play).cloned().collect() } else { Vec::new() };
-        let note = match (connected, devices.is_empty()) {
-            (false, _) => Some("Нет связи с Ynison: другие устройства не видны. Tune подключается заново сам"),
-            (true, true) => Some("Других устройств нет. Откройте Яндекс Музыку на телефоне или колонке — они появятся здесь"),
-            _ => None,
-        };
-        devices.insert(0, ynison::Device { id: me.to_string(), title: "Это устройство".to_string(), kind: "WEB_DESKTOP".to_string(), can_play: true });
-        for device in devices {
-            let playing = active == Some(device.id.as_str());
-            let tint = fade(if playing { ui::c().accent } else { ui::c().text });
-            let mut words = column![text(device.title.clone()).size(14).color(tint)];
-            let kind = if playing { "Играет сейчас".to_string() } else { device_kind(&device.kind).to_string() };
-            if !kind.is_empty() {
-                words = words.push(text(kind).size(12).color(fade(ui::c().muted)));
-            }
-            let line = row![ui::icon(ui::DEVICES, 22.0, tint), words].spacing(10).align_y(Alignment::Center);
-            list = list.push(glow(button(line).width(Length::Fill).padding([8, 8]).style(ui::button_faded(ui::row, alpha)).on_press(Message::DeviceSelect(device.id.clone())), 8.0));
-        }
-        if let Some(note) = note {
-            list = list.push(container(text(note).size(13).color(fade(ui::c().muted))).padding([4, 8]));
-        }
-        let bottom = self.bar_top_y() - 12.0;
-        Some(popup_above(list.into(), x - DEVICES_WIDTH / 2.0, bottom, DEVICES_WIDTH, alpha, live))
     }
 }
-
-fn device_kind(kind: &str) -> &'static str {
-    match kind {
-        "ANDROID" => "Телефон на Android",
-        "IOS" => "iPhone или iPad",
-        "WEB" => "Браузер",
-        "WEB_DESKTOP" => "Компьютер",
-        "SMART_SPEAKER" => "Умная колонка",
-        "ANDROID_TV" | "APPLE_TV" | "WEB_TV" => "Телевизор",
-        "ANDROID_AUTO" | "CARPLAY" => "Автомобиль",
-        "ANDROID_WEAR" => "Часы",
-        _ => "",
-    }
-}
-

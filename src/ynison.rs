@@ -74,7 +74,6 @@ pub struct Shared {
 /// Что видно окну: связь, ошибка и пришедшие состояния по порядку.
 #[derive(Default)]
 struct Inbox {
-    connected: bool,
     error: Option<String>,
     states: Vec<Shared>,
 }
@@ -147,10 +146,6 @@ impl Ynison {
         &self.device_id
     }
 
-    pub fn connected(&self) -> bool {
-        self.inbox.lock().unwrap().connected
-    }
-
     /// Пришедшие с прошлого раза состояния.
     pub fn take(&self) -> Vec<Shared> {
         std::mem::take(&mut self.inbox.lock().unwrap().states)
@@ -169,11 +164,6 @@ impl Ynison {
         *self.full.lock().unwrap() = local.clone();
         let status = status(local, &self.device_id);
         let _ = self.out.send(envelope(json!({ "update_playing_status": { "playing_status": status } }), false));
-    }
-
-    /// Передать воспроизведение другому устройству; `None` — никому.
-    pub fn send_active(&self, device: Option<&str>) {
-        let _ = self.out.send(envelope(json!({ "update_active_device": { "device_id_optional": device } }), false));
     }
 
     /// Прочитать общий узел заново: после ошибки или долгой паузы.
@@ -203,7 +193,6 @@ impl Worker {
                 Err(Failure { message, go_away }) => {
                     crate::api::log(&format!("Ynison: {message}"));
                     let mut inbox = self.inbox.lock().unwrap();
-                    inbox.connected = false;
                     inbox.error = Some(message);
                     drop(inbox);
                     wake();
@@ -212,7 +201,6 @@ impl Worker {
                     wait
                 }
             };
-            self.inbox.lock().unwrap().connected = false;
             wake();
             // Ждём частями, чтобы закрытие программы не висело на паузе.
             let until = Instant::now() + wait;
@@ -320,7 +308,6 @@ impl Worker {
         }
         let state = parse_state(&v);
         let mut inbox = self.inbox.lock().unwrap();
-        inbox.connected = true;
         inbox.error = None;
         inbox.states.push(state);
         drop(inbox);

@@ -1,7 +1,9 @@
 //! Portable ASIS builds are fetched only from the public ASIS releases feed.
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -58,7 +60,97 @@ pub fn check() -> Result<Option<Release>, String> {
         })?;
     let text = response.body_mut().read_to_string().map_err(|e| format!("Не удалось проверить обновления: {e}"))?;
     let release: Value = serde_json::from_str(&text).map_err(|e| format!("Не удалось проверить обновления: {e}"))?;
+    // Reuse the normal check, including checks that don't find a newer Windows build.
+    let counts = count_downloads(&release);
+    if let Ok(mut slot) = DOWNLOAD_COUNTS.lock() {
+        *slot = counts;
+    }
     windows_release(&release, VERSION)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct DownloadTotal {
+    pub known: Option<u64>,
+    pub partial: bool,
+}
+
+impl DownloadTotal {
+    fn add(&mut self, count: Option<u64>) -> Option<()> {
+        if let Some(n) = count {
+            self.known = Some(self.known.unwrap_or_default().checked_add(n)?);
+        } else {
+            self.partial = true;
+        }
+        Some(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PlatformDownloads {
+    pub total: DownloadTotal,
+    pub latest: Option<([u32; 3], Option<u64>)>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DownloadCounts {
+    pub releases: usize,
+    pub platforms: [PlatformDownloads; 3],
+    pub total: DownloadTotal,
+}
+
+static DOWNLOAD_COUNTS: Mutex<Option<DownloadCounts>> = Mutex::new(None);
+
+pub(crate) fn download_counts() -> Option<DownloadCounts> {
+    // Copy the small summary before building any UI. No network or disk access.
+    *DOWNLOAD_COUNTS.lock().ok()?
+}
+
+fn stable_version(tag: &str) -> Option<(&str, [u32; 3])> {
+    let version = tag.strip_prefix('v')?;
+    let mut parts = version.split('.');
+    let mut key = [0; 3];
+    for n in &mut key {
+        let part = parts.next()?;
+        if part.len() > 6 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *n = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some((version, key))
+}
+
+fn count_downloads(feed: &Value) -> Option<DownloadCounts> {
+    // No slot means no file for this platform. A slot with Null means an unknown count.
+    let mut releases = BTreeMap::<[u32; 3], [Option<&Value>; 3]>::new();
+    for item in feed.as_array()? {
+        if item["draft"] == true || item["prerelease"] == true { continue; }
+        let Some((version, key)) = item["tag_name"].as_str().and_then(stable_version) else { continue };
+        let counts = releases.entry(key).or_default();
+        let names = [
+            format!("ASIS-{version}.apk"),
+            format!("ASIS-{version}{SETUP_SUFFIX}"),
+            format!("ASIS-Watch-{version}.apk"),
+        ];
+        for asset in item["assets"].as_array().into_iter().flatten() {
+            if asset["state"] != "uploaded" { continue; }
+            let Some(i) = names.iter().position(|name| asset["name"] == name.as_str()) else { continue };
+            if counts[i].and_then(Value::as_u64).is_none() {
+                counts[i] = Some(&asset["download_count"]);
+            }
+        }
+    }
+    let mut summary = DownloadCounts::default();
+    for (version, counts) in releases.into_iter().rev().take(20) {
+        summary.releases += 1;
+        for (platform, slot) in summary.platforms.iter_mut().zip(counts) {
+            let Some(value) = slot else { continue };
+            let count = value.as_u64();
+            platform.latest.get_or_insert((version, count));
+            platform.total.add(count)?;
+            summary.total.add(count)?;
+        }
+    }
+    summary.total.known.map(|_| summary)
 }
 
 fn windows_release(feed: &Value, current: &str) -> Result<Option<Release>, String> {
@@ -227,6 +319,81 @@ pub fn news_current() -> Vec<(String, Vec<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn build(name: &str, count: Value) -> Value {
+        json!({"name":name, "state":"uploaded", "download_count":count})
+    }
+
+    #[test]
+    fn download_counts_keep_platform_versions_independent() {
+        let stats = count_downloads(&json!([
+            {"tag_name":"v2.0.9", "assets":[
+                build("ASIS-2.0.9.apk",json!(5)),
+                build("ASIS-2.0.9-Windows-x64.exe",json!(11))]},
+            {"tag_name":"v2.0.10", "assets":[build("ASIS-2.0.10.apk",json!(0))]},
+            {"tag_name":"v2.0.0", "assets":[build("ASIS-Watch-2.0.0.apk",json!(3))]}
+        ])).unwrap();
+        let [android, windows, watch] = stats.platforms;
+        assert_eq!(android.latest, Some(([2, 0, 10], Some(0))));
+        assert_eq!(android.total.known, Some(5));
+        assert_eq!(windows.latest, Some(([2, 0, 9], Some(11))));
+        assert_eq!(watch.latest, Some(([2, 0, 0], Some(3))));
+        assert_eq!(stats.total, DownloadTotal { known: Some(19), partial: false });
+    }
+
+    #[test]
+    fn download_counts_deduplicate_files_and_releases_and_reject_unrelated_assets() {
+        let stats = count_downloads(&json!([
+            {"tag_name":"v2.0.1", "assets":[
+                build("ASIS-2.0.1.apk",Value::Null),
+                build("ASIS-2.0.1.apk",json!(5)),
+                build("ASIS-2.0.1.apk",json!(6)),
+                build("ASIS-2.0.1-Windows-x64.zip",json!(50)),
+                build("ASIS-2.0.1-SHA256.txt",json!(50)),
+                build("ASIS-2.0.0-Windows-x64.exe",json!(50)),
+                build("ASIS-2.0.1-Watch.apk",json!(50)),
+                {"name":"ASIS-Watch-2.0.1.apk","state":"starter","download_count":90}]},
+            {"tag_name":"v2.0.1","assets":[build("ASIS-2.0.1.apk",json!(5))]}
+        ])).unwrap();
+        assert_eq!(stats.releases, 1);
+        assert_eq!(stats.total, DownloadTotal { known: Some(5), partial: false });
+        assert!(stats.platforms[1].latest.is_none() && stats.platforms[2].latest.is_none());
+    }
+
+    #[test]
+    fn unknown_counts_are_not_zero_or_an_older_version() {
+        let absent = json!({"tag_name":"v2.0.1","assets":[
+            {"name":"ASIS-2.0.1.apk", "state":"uploaded"},
+            build("ASIS-Watch-2.0.1.apk",json!(-1)),
+            build("ASIS-2.0.1-Windows-x64.exe",json!("4"))]});
+        assert!(count_downloads(&json!([absent])).is_none());
+        assert!(count_downloads(&json!([])).is_none());
+        let zero = json!({"tag_name":"v2.0.0","assets":[build("ASIS-2.0.0.apk",json!(0))]});
+        assert_eq!(count_downloads(&json!([zero])).unwrap().total, DownloadTotal { known: Some(0), partial: false });
+        let stats = count_downloads(&json!([absent,zero])).unwrap();
+        assert_eq!(stats.platforms[0].latest, Some(([2, 0, 1], None)));
+        assert_eq!(stats.platforms[0].total, DownloadTotal { known: Some(0), partial: true });
+        assert_eq!(stats.platforms[1].total.known, None);
+        assert_eq!(stats.total, DownloadTotal { known: Some(0), partial: true });
+    }
+
+    #[test]
+    fn download_counts_use_twenty_newest_unique_stable_versions() {
+        let mut items = vec![
+            json!({"tag_name":"v5.0.0","draft":true,"assets":[build("ASIS-5.0.0.apk",json!(100))]}),
+            json!({"tag_name":"v4.0.0","prerelease":true,"assets":[build("ASIS-4.0.0.apk",json!(100))]}),
+            json!({"tag_name":"v3.0.0-beta","assets":[build("ASIS-3.0.0-beta.apk",json!(100))]}),
+            json!({"tag_name":"2.2.2","assets":[build("ASIS-2.2.2.apk",json!(100))]}),
+        ];
+        for n in 1..=21 {
+            items.push(json!({"tag_name":format!("v2.0.{n}"),
+                "assets":[build(&format!("ASIS-2.0.{n}.apk"),json!(n))]}));
+        }
+        let stats = count_downloads(&Value::Array(items)).unwrap();
+        assert_eq!(stats.releases, 20);
+        assert_eq!(stats.total.known, Some(230));
+        assert_eq!(stats.platforms[0].latest, Some(([2, 0, 21], Some(21))));
+    }
 
     #[test]
     fn compares_versions() {

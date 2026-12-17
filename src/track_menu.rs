@@ -7,7 +7,8 @@ use crate::{api::Track, ui, Dialog, Message};
 pub enum Action {
     Wave, Album, Download, Next, Last, Report,
     Playlist, Artist, Lyrics, Link, File, Flac, Info, Spoof, Upload, Edit, Finished, Embed,
-    Devices, Like, Dislike,
+    // trackMenuCounts stores indices on disk. Keep slot 18 reserved for older clients.
+    Like = 19, Dislike,
     RemoveSaved, RemoveQueue, RemovePlaylist, Complaint,
 }
 
@@ -33,7 +34,7 @@ impl Usage {
         self.0[action as usize] += 1;
     }
 
-    /// Move only after repeated use. Keep ratings, devices and removals below shortcuts.
+    /// Move only after repeated use. Keep ratings and removals below shortcuts.
     pub fn key(&self, action: Action) -> (u8, Reverse<u16>, usize) {
         let index = action as usize;
         let group = if index <= Action::Report as usize { 0 }
@@ -61,15 +62,24 @@ mod tests {
     }
 
     #[test]
+    fn stored_counts_keep_their_indices_after_the_device_picker_is_removed() {
+        let mut usage = Usage::default();
+        usage.0[18] = 9;
+        usage.record(Like);
+        usage.record(Dislike);
+        assert_eq!(&usage.0[18..21], &[9, 1, 1]);
+    }
+
+    #[test]
     fn first_open_and_repeated_clicks_keep_the_groups_stable() {
         let mut usage = Usage::default();
-        let mut menu = [Like, Last, Complaint, Devices, Album, Report, Next, Wave, Lyrics, Download, Link];
+        let mut menu = [Like, Last, Complaint, Album, Report, Next, Wave, Lyrics, Download, Link];
         usage.record(Next);
         menu.sort_by_key(|&id| usage.key(id));
         assert_eq!(&menu[..6], &[Wave, Album, Download, Next, Last, Report]);
         for _ in 0..3 { usage.record(Next); usage.record(Link); }
         for _ in 0..50 { usage.record(Like); usage.record(Complaint); }
         menu.sort_by_key(|&id| usage.key(id));
-        assert_eq!(menu, [Next, Wave, Album, Download, Last, Report, Link, Lyrics, Like, Devices, Complaint]);
+        assert_eq!(menu, [Next, Wave, Album, Download, Last, Report, Link, Lyrics, Like, Complaint]);
     }
 }
