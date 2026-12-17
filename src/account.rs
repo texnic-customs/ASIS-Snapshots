@@ -49,11 +49,15 @@ pub(super) fn valid_token(token: &str) -> bool {
 }
 
 fn transform(bytes: &[u8], protect: bool) -> io::Result<Vec<u8>> {
+    protected_bytes(bytes, protect, PURPOSE)
+}
+
+pub(crate) fn protected_bytes(bytes: &[u8], protect: bool, purpose: &[u8]) -> io::Result<Vec<u8>> {
     if bytes.is_empty() || bytes.len() > MAX_BLOB {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let input = Blob { len: bytes.len() as u32, data: bytes.as_ptr().cast_mut() };
-    let entropy = Blob { len: PURPOSE.len() as u32, data: PURPOSE.as_ptr().cast_mut() };
+    let entropy = Blob { len: purpose.len() as u32, data: purpose.as_ptr().cast_mut() };
     let mut out = Blob { len: 0, data: null_mut() };
     // Both input buffers are read-only and live through these synchronous calls.
     let success = unsafe {

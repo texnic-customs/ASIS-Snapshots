@@ -3,6 +3,7 @@
 mod api;
 mod hires;
 mod studio;
+mod studio_grant;
 mod sq;
 mod sq_remote;
 mod artist_wave;
@@ -88,6 +89,7 @@ use anim::{hover_line, reveal, smooth, Fade};
 use glow::{glow, shine};
 use iced::{event, mouse, time, window, Alignment, Event, Element, Length, Padding, Size, Subscription, Task};
 
+use api::discography::{self, Kind as ReleaseKind};
 use api::{Album, AlbumKind, Artist, Card, Found, Home, HomeBlock, HomeItem, Pin, PinRef, PinTarget, Playlist, Profile, Source, Track, Wave, NEED_LOGIN};
 use media::Media;
 use player::Player;
@@ -1111,6 +1113,7 @@ enum LyricHeader {
 /// Куда возвращает кнопка «назад».
 #[derive(Clone)]
 struct Place {
+    discography: (ReleaseKind, bool),
     section: Section,
     playlist: Option<Playlist>,
     artist: Option<Artist>,
@@ -1758,8 +1761,8 @@ struct App {
     album_others: Vec<Card>,
     /// Новые альбомы в жанре открытого альбома.
     album_genre: Vec<Card>,
-    discography_total: u64,
-    discography_also: bool,
+    discography_partial: bool,
+    discography_kind: ReleaseKind,
     discography_by_year: bool,
     /// Какой запрос релизов ждём: старые ответы отбрасываются.
     discography_key: Option<String>,
@@ -2044,16 +2047,17 @@ enum Message {
     OpenLink(&'static str),
     /// Ссылка из ответа Яндекса, например официальная страница исполнителя.
     OpenUrl(String),
-    /// Все релизы исполнителя; `true` — сборники.
-    DiscographyOpen(bool),
+    /// Все релизы выбранного типа.
+    DiscographyOpen(ReleaseKind),
+    ArtistRecords(String, Option<String>, Result<discography::Groups,String>),
     /// Сортировка по дате выхода или по популярности.
     DiscographySort(bool),
-    DiscographyMore,
+    RetryDiscography,
     TagLoaded(String, Result<(Option<String>, Vec<HomeItem>), String>),
     /// Повторить недавний запрос.
     SearchAgain(String),
     SearchHistoryClear,
-    DiscographyLoaded(String, Result<api::Releases, String>),
+    DiscographyLoaded(String, Result<discography::Groups, String>),
     /// Другие альбомы исполнителя для страницы альбома.
     AlbumOthers(String, Result<api::Releases, String>),
     AlbumGenre(String, Result<Vec<Card>, String>),
@@ -2650,8 +2654,8 @@ impl App {
             searches: session::searches(),
             album_others: Vec::new(),
             album_genre: Vec::new(),
-            discography_total: 0,
-            discography_also: false,
+            discography_partial: false,
+            discography_kind: ReleaseKind::Album,
             discography_by_year: false,
             discography_key: None,
             wave_wanted: 0,
@@ -3690,7 +3694,7 @@ impl App {
         let keep: HashSet<String> = around.chain(queue).chain(home).chain(searched).map(|t| t.id.clone()).collect();
         let mut cards: HashSet<String> = HashSet::new();
         let page = self.artist.as_ref();
-        cards.extend(self.liked_albums.iter().chain(&self.found.albums).chain(page.into_iter().flat_map(|a| a.albums.iter().chain(&a.also))).map(|c| format!("{ALBUM_COVER}{}", c.id)));
+        cards.extend(self.liked_albums.iter().chain(&self.found.albums).chain(page.into_iter().flat_map(|a| a.records.iter())).map(|c| format!("{ALBUM_COVER}{}", c.id)));
         cards.extend(self.liked_artists.iter().chain(&self.disliked_artists).chain(&self.found.artists).chain(page.into_iter().flat_map(|a| &a.similar)).map(|c| format!("{ARTIST_COVER}{}", c.id)));
         cards.extend(self.home.blocks.iter().enumerate().flat_map(|(index, block)| block.items[self.home_shown(index, block)].iter()).map(home_item_key));
         cards.extend(self.album.iter().map(|a| format!("{ALBUM_COVER}{}", a.id)));
@@ -5105,7 +5109,7 @@ impl App {
             Section::Playlists if self.playlists.is_empty() => self.playlists_load(),
             Section::Search => operation::focus(Id::new(SEARCH_INPUT)),
             Section::Wave => Task::batch([self.wheel_load(), self.words_load(self.current.unwrap_or(0))]),
-            Section::Discography => self.discography_load(0),
+            Section::Discography => self.discography_load(),
             Section::Clips => {
                 let covers = Task::batch([self.clip_covers(&self.clips_liked), self.clip_covers(&self.clips_like)]);
                 Task::batch([covers, self.clips_load(), self.clip_feed_load()])
@@ -5142,7 +5146,7 @@ impl App {
     }
 
     fn here(&self) -> Place {
-        Place { section: self.section, playlist: self.playlist.clone(), artist: self.artist.clone(), block: self.block.clone(), landing: self.landing.clone(), concert: self.concert.clone() }
+        Place { discography: (self.discography_kind,self.discography_by_year), section: self.section, playlist: self.playlist.clone(), artist: self.artist.clone(), block: self.block.clone(), landing: self.landing.clone(), concert: self.concert.clone() }
     }
 
     fn remember(&mut self) {
@@ -5151,20 +5155,49 @@ impl App {
         self.shelf_pages.retain(|key, _| key.starts_with(HOME_SHELF));
     }
 
-    fn discography_load(&mut self, page: u64) -> Task<Message> {
-        let (Some(artist), Some(token)) = (self.artist.as_ref(), self.token()) else { return Task::none() };
-        if page == 0 {
-            self.discography.clear();
-            self.discography_total = 0;
+    fn artist_record_covers(&self) -> Task<Message> {
+        let Some(artist)=&self.artist else {return Task::none()};
+        let mut jobs=Vec::new();
+        for kind in ReleaseKind::ALL {
+            let cards=artist.records.cards(kind);
+            jobs.extend(cards[self.shelf_shown(kind.key(),cards.len())].iter().filter_map(|c|
+                Some((format!("{ALBUM_COVER}{}",c.id),c.cover.clone()?))));
         }
-        let (id, also, by_year) = (artist.id.clone(), self.discography_also, self.discography_by_year);
-        let key = format!("{id}:{also}:{by_year}:{page}");
+        self.fetch_cover_jobs(jobs,"300x300")
+    }
+
+    fn refresh_artist_records(&mut self) -> Task<Message> {
+        let Some(token)=self.token() else {return Task::none()};
+        let Some(artist)=&mut self.artist else {return Task::none()};
+        if artist.records.complete || uncensor::is_synthetic_artist_id(&artist.id) {return Task::none();}
+        artist.records.failed=false;
+        let id=artist.id.clone();
+        let wanted=id.clone();
+        let owner=self.uid.clone();
+        Task::perform(background(move || discography::load(&id,false,true,&token)),
+            move |r| Message::ArtistRecords(wanted.clone(),owner.clone(),r))
+    }
+
+    fn discography_load(&mut self) -> Task<Message> {
+        let (Some(artist), Some(token)) = (self.artist.as_ref(), self.token()) else { return Task::none() };
+        let (id,kind,by_year)=(artist.id.clone(),self.discography_kind,self.discography_by_year);
+        let also=kind==ReleaseKind::Also;
+        self.discography=artist.records.cards(kind).to_vec();
+        self.discography_partial=false;
+        self.discography_key=None;
+        let jobs=self.discography.iter().filter_map(|c|Some((format!("{ALBUM_COVER}{}",c.id),c.cover.clone()?))).collect();
+        let covers=self.fetch_cover_jobs(jobs,"300x300");
+        if uncensor::is_synthetic_artist_id(&id) || (by_year && artist.records.complete && !also) {return covers;}
+        let key = format!("{id}:{kind:?}:{by_year}");
         self.discography_key = Some(key.clone());
-        Task::perform(background(move || api::releases(&id, also, by_year, page, &token)), move |result| Message::DiscographyLoaded(key.clone(), result))
+        let reload=Task::perform(background(move || discography::load(&id,also,by_year,&token)),
+            move |result| Message::DiscographyLoaded(key.clone(),result));
+        Task::batch([covers,reload])
     }
 
     fn go(&mut self, place: Place) -> Task<Message> {
         self.section = place.section;
+        (self.discography_kind,self.discography_by_year)=place.discography;
         self.artist = place.artist;
         self.songs.attach_artist(&mut self.artist);
         self.block = place.block;
@@ -5189,7 +5222,10 @@ impl App {
         }
         self.prune_covers();
         if place.section == Section::Discography {
-            return self.discography_load(0);
+            return self.discography_load();
+        }
+        if place.section == Section::Artist {
+            return self.artist_record_covers();
         }
         if place.section == Section::Likes {
             let ids = self.liked_ids.clone();
@@ -6033,7 +6069,11 @@ impl App {
                     offline::flush_plays(token);
                 }
                 self.disliked = disliked.into_iter().collect();
-                if self.uid.as_ref() != Some(&profile.uid) { self.bridge.reset(); }
+                if self.uid.as_ref() != Some(&profile.uid) {
+                    self.bridge.reset();
+                    if self.uid.is_some() { self.studio_lock(); }
+                    self.restore_studio(&profile.uid);
+                }
                 self.uid = Some(profile.uid.clone());
                 smart_wave::bind(self.uid.as_deref());
                 if self.uncensor && !self.offline {editions::refresh();}
@@ -6396,15 +6436,15 @@ impl App {
                     return self.fail(e);
                 }
             }
-            Message::DiscographyOpen(also) => {
-                self.discography_also = also;
-                self.discography_by_year = false;
+            Message::DiscographyOpen(kind) => {
+                self.discography_kind = kind;
+                self.discography_by_year = true;
                 return self.handle(Message::Open(Section::Discography));
             }
             Message::DiscographySort(by_year) => {
                 if by_year != self.discography_by_year {
                     self.discography_by_year = by_year;
-                    return self.discography_load(0);
+                    return self.discography_load();
                 }
             }
             Message::SearchAgain(query) => {
@@ -6432,10 +6472,9 @@ impl App {
                     Err(e) => return self.fail(e),
                 }
             }
-            Message::DiscographyMore => {
-                if self.discography_key.is_none() && (self.discography.len() as u64) < self.discography_total {
-                    return self.discography_load(self.discography.len() as u64 / api::RELEASES_PAGE);
-                }
+            Message::RetryDiscography => {
+                if self.section==Section::Artist { return self.refresh_artist_records(); }
+                if self.discography_key.is_none() { return self.discography_load(); }
             }
             Message::AlbumOthers(id, result) => {
                 let Some(album) = self.album.as_ref().filter(|album| album.id == id) else { return Task::none() };
@@ -6514,19 +6553,43 @@ impl App {
                 self.album_genre = cards;
                 return self.fetch_cover_jobs(jobs, "300x300");
             }
+            Message::ArtistRecords(id,owner,result) => {
+                if self.uid!=owner {return Task::none();}
+                let patch=|artist: &mut Artist| {
+                    if artist.id!=id || artist.records.complete {return;}
+                    if let Ok(ref full)=result {
+                        let mut records=full.clone();
+                        records.supplement(std::mem::take(&mut artist.records));
+                        artist.records=records;
+                    }
+                    artist.records.failed=!artist.records.complete;
+                };
+                if let Some(artist)=self.artist.as_mut() {patch(artist);}
+                for place in self.history.iter_mut().chain(&mut self.forward).chain(self.tabs.values_mut().flat_map(|tab|
+                    std::iter::once(&mut tab.here).chain(&mut tab.history).chain(&mut tab.forward))) {
+                    if let Some(a)=place.artist.as_mut() {patch(a);}
+                }
+                if self.section==Section::Artist && self.artist.as_ref().is_some_and(|a|a.id==id) {
+                    return self.artist_record_covers();
+                }
+            }
             Message::DiscographyLoaded(key, result) => {
-                if self.discography_key.as_ref() != Some(&key) {
+                if self.discography_key.as_ref() != Some(&key) {return Task::none();}
+                self.discography_key=None;
+                let Some(artist)=self.artist.as_ref() else {return Task::none()};
+                let kind=self.discography_kind;
+                if self.section!=Section::Discography || key!=format!("{}:{kind:?}:{}",artist.id,self.discography_by_year) {
                     return Task::none();
                 }
-                self.discography_key = None;
                 match result {
-                    Ok(releases) => {
-                        let jobs = releases.albums.iter().filter_map(|c| Some((format!("{ALBUM_COVER}{}", c.id), c.cover.clone()?))).collect();
-                        self.discography.extend(releases.albums);
-                        self.discography_total = releases.total;
-                        return self.fetch_cover_jobs(jobs, "300x300");
+                    Ok(mut groups) => {
+                        self.discography_partial=!groups.complete;
+                        groups.supplement(artist.records.clone());
+                        self.discography=groups.cards(kind).to_vec();
+                        let jobs=self.discography.iter().filter_map(|c|Some((format!("{ALBUM_COVER}{}",c.id),c.cover.clone()?))).collect();
+                        return self.fetch_cover_jobs(jobs,"300x300");
                     }
-                    Err(e) => return self.fail(e),
+                    Err(_) => self.discography_partial=true,
                 }
             }
             Message::OpenLink(link) => {
@@ -6800,8 +6863,10 @@ impl App {
             }
             Message::ShelfPage(key, forward, total) => {
                 let step = self.cards_in_row();
+                let releases=ReleaseKind::ALL.iter().any(|kind|kind.key()==key);
                 let from = self.shelf_pages.entry(key).or_insert(0);
                 *from = if forward { (*from + step).min(total.saturating_sub(step)) } else { from.saturating_sub(step) };
+                if releases { return self.artist_record_covers(); }
             }
             Message::HomeMore(index) => {
                 let Some(block) = self.home.blocks.get(index) else { return Task::none() };
@@ -7248,7 +7313,7 @@ impl App {
                 self.artist_loading = None;
                 match result {
                     Ok(artist) => {
-                        let albums = artist.albums.iter().chain(&artist.also).filter_map(|c| Some((format!("{ALBUM_COVER}{}", c.id), c.cover.clone()?)));
+                        let albums = artist.records.iter().filter_map(|c| Some((format!("{ALBUM_COVER}{}", c.id), c.cover.clone()?)));
                         let artists = artist.similar.iter().filter_map(|c| Some((format!("{ARTIST_COVER}{}", c.id), c.cover.clone()?)));
                         let main = artist.cover.clone().map(|uri| (format!("{ARTIST_COVER}{}", artist.id), uri));
                         let release = artist.release.iter().chain(&artist.upcoming).filter_map(|c| Some((format!("{ALBUM_COVER}{}", c.id), c.cover.clone()?)));
@@ -7267,11 +7332,11 @@ impl App {
                         }
                         self.artist = Some(artist);
                         self.songs.attach_artist(&mut self.artist);
-                        let covers = Task::batch([self.fetch_cover_jobs(jobs, "300x300"), self.artist_familiar_covers(), self.artist_extra_covers(), clip_covers]);
+                        let covers = Task::batch([self.fetch_cover_jobs(jobs, "300x300"), self.artist_familiar_covers(), self.artist_extra_covers(), clip_covers, self.refresh_artist_records()]);
                         return match self.preview.clone() {
                             Some(Preview::Discography(_)) => {
                                 self.preview = None;
-                                Task::batch([covers, self.handle(Message::DiscographyOpen(false))])
+                                Task::batch([covers, self.handle(Message::DiscographyOpen(ReleaseKind::Album))])
                             }
                             Some(Preview::ArtistFamiliar(_)) => {
                                 self.preview = None;
@@ -14120,9 +14185,17 @@ impl App {
             let concerts = self.shelf("artist:concerts", "Концерты", None, artist.concerts.len(), |shown| artist.concerts[shown].iter().map(|concert| self.concert_card(concert)).collect());
             page = page.push(Space::new().height(8)).push(concerts);
         }
-        if !artist.albums.is_empty() {
-            let albums = self.shelf("artist:albums", "Альбомы", Some(Message::DiscographyOpen(false)), artist.albums.len(), |shown| self.album_cards(&artist.albums[shown], ALBUM_COVER, false, open_album));
-            page = page.push(Space::new().height(8)).push(albums);
+        for kind in ReleaseKind::ALL {
+            let cards=artist.records.cards(kind);
+            if cards.is_empty() {continue;}
+            let releases=self.shelf(kind.key(),kind.title(),Some(Message::DiscographyOpen(kind)),cards.len(),
+                |shown| self.album_cards(&cards[shown],ALBUM_COVER,false,open_album));
+            page=page.push(Space::new().height(8)).push(releases);
+        }
+        if artist.records.failed {
+            page=page.push(button(text("Загрузить остальные релизы")).padding([8,14]).style(ui::secondary).on_press(Message::RetryDiscography));
+        } else if !artist.records.complete {
+            page=page.push(text("Загружаем дискографию…").size(14).color(ui::c().muted));
         }
         if !artist.extra_tracks.is_empty() {
             let shown = if self.extra_tracks_all { artist.extra_tracks.len() } else { FAMILIAR_SHOWN };
@@ -14140,10 +14213,6 @@ impl App {
         if let Some(link) = &artist.bandlink {
             let label = column![text(&link.title).color(ui::c().text), text(&link.subtitle).size(12).color(ui::c().muted)];
             page = page.push(shine(button(label).padding([8, 16]).style(ui::secondary).on_press(Message::OpenUrl(link.url.clone())), 20.0));
-        }
-        if !artist.also.is_empty() {
-            let also = self.shelf("artist:also", "Сборники", Some(Message::DiscographyOpen(true)), artist.also.len(), |shown| self.album_cards(&artist.also[shown], ALBUM_COVER, false, open_album));
-            page = page.push(Space::new().height(8)).push(also);
         }
         if !artist.similar.is_empty() {
             let all = self.more_than_row(artist.similar.len(), Message::ShowAll(Shelf::Similar));
@@ -14203,7 +14272,7 @@ impl App {
 
     fn view_discography(&self) -> Element<'_, Message> {
         let back = back_button();
-        let title = if self.discography_also { "Сборники" } else { "Альбомы и синглы" };
+        let title = self.discography_kind.title();
         let name = self.artist.as_ref().map_or(String::new(), |artist| artist.name.clone());
         let head = row![back, column![text(title).size(36).font(ui::font_headline()).color(ui::c().text), text(name).color(ui::c().muted)]].spacing(12).align_y(Alignment::Center);
         let chip = |label, by_year: bool| {
@@ -14212,10 +14281,10 @@ impl App {
         };
         let sort = row![chip("По популярности", false), chip("По дате выхода", true)].spacing(8);
         let mut list = column![self.view_cards(&self.discography, ALBUM_COVER, false, open_album)].spacing(16);
-        if (self.discography.len() as u64) < self.discography_total && self.discography_key.is_none() {
-            list = list.push(container(shine(button(text("Показать ещё")).padding([9, 18]).style(ui::secondary).on_press(Message::DiscographyMore), 20.0)).center_x(Length::Fill));
+        if self.discography_partial && self.discography_key.is_none() {
+            list = list.push(container(shine(button(text("Загрузить остальные релизы")).padding([9, 18]).style(ui::secondary).on_press(Message::RetryDiscography), 20.0)).center_x(Length::Fill));
         }
-        let center: Element<'_, Message> = if self.discography.is_empty() && self.discography_key.is_none() {
+        let center: Element<'_, Message> = if self.discography.is_empty() && self.discography_key.is_none() && !self.discography_partial {
             placeholder("Пока пусто", Some("У исполнителя нет таких релизов"))
         } else {
             ui::scroll(container(list).padding(Padding::ZERO.right(SCROLLBAR))).id(LIST).on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y)).width(Length::Fill).height(Length::Fill).into()

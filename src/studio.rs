@@ -1,4 +1,6 @@
-//! Local controls. The two access roles unlock for this process only.
+//! Local controls with account-bound grants.
+use crate::studio_grant::{self, Grant, Ticket};
+use zeroize::{Zeroize, Zeroizing};
 use crate::{ui, App, Message, SettingsTab, Quality};
 use iced::widget::{button, canvas, column, container, row, text, text_input, Space};
 use iced::{Element, Task, Length};
@@ -12,7 +14,7 @@ pub enum Role { Admin, Hq }
 #[derive(Default)]
 pub struct Studio {
     pub pure: bool, pub position:u8, taps:u8, tapped:Option<Instant>, visible:bool,
-    role:Option<Role>, code:String, failures:u8, blocked:Option<Instant>, pending:Option<Instant>,
+    role:Option<Role>, stamp:Option<String>, moderating:Option<Instant>, code:String, failures:u8, blocked:Option<Instant>, pending:Option<Instant>,
     note:String, references: Vec<PathBuf>, pub playing:Option<usize>, auditing:bool,
     pub online: crate::sq_remote::Online,
 }
@@ -23,6 +25,17 @@ impl Studio {
     }
     pub fn unlocked(&self) -> bool { self.role.is_some() }
     pub fn admin(&self) -> bool { self.role==Some(Role::Admin) }
+    pub fn admin_stamp(&self) -> Option<&str> {
+        self.stamp.as_deref().filter(|_| self.admin())
+    }
+    fn activate(&mut self, grant:Grant) {
+        self.close();
+        self.visible=true;
+        self.failures=0;
+        self.role=Some(grant.role);
+        self.stamp=Some(grant.stamp);
+        self.references=references();
+    }
     pub fn pan(&self)->u8 { if self.unlocked() && !self.pure {self.position} else {0} }
     fn tap(&mut self,now:Instant)->bool {
         if self.tapped.is_none_or(|t| now.saturating_duration_since(t)>Duration::from_secs(2)){ self.taps=0; }
@@ -31,7 +44,10 @@ impl Studio {
         if self.taps==12 {self.taps=0; self.visible=true; true} else {false}
     }
     fn close(&mut self){
-        self.code.clear();
+        self.code.zeroize();
+        self.stamp=None;
+        self.moderating=None;
+        self.auditing=false;
         self.position=0;
         self.role=None;
         self.visible=false;
@@ -60,21 +76,11 @@ fn unhex<const N:usize>(value:&str)->Option<[u8;N]>{
     Some(out)
 }
 
-fn valid(code:&str, verifier:Option<&str>)->bool {
+pub(crate) fn valid(code:&str, verifier:Option<&str>)->bool {
     let Some((salt,hash))=verifier.and_then(|s|s.split_once(':')) else {return false;};
     let (Some(salt),Some(hash))=(unhex::<16>(salt), unhex::<32>(hash)) else {return false;};
     ring::pbkdf2::verify(ring::pbkdf2::PBKDF2_HMAC_SHA256,NonZeroU32::new(210_000).unwrap(),&salt,code.as_bytes(),&hash).is_ok()
 }
-fn check(mut code:String)->Option<Role>{
-    let role=match code.len() {
-        12 if valid(&code,option_env!("ASIS_ADMIN_VERIFIER")) => Some(Role::Admin),
-        6 if valid(&code,option_env!("ASIS_HQ_VERIFIER")) => Some(Role::Hq),
-        _=>None,
-    };
-    code.clear();
-    role
-}
-
 fn references()->Vec<PathBuf>{
     let Some(root)=std::env::current_exe().ok().and_then(|p|p.parent().map(|p|p.join("треки"))) else{return Vec::new();};
     let mut files:Vec<_>=std::fs::read_dir(root).into_iter().flatten().flatten()
@@ -90,7 +96,7 @@ fn references()->Vec<PathBuf>{
 
 #[derive(Clone)]
 pub enum Action {
-    Tap, Code(String), Unlock, Checked(Instant,Option<Role>), Close, Pure, Position(u8),
+    Tap, Code(String), Unlock, Checked(Instant,Option<Grant>), Moderate, Moderated(Instant,String,String,Option<Ticket>), Close, Pure, Position(u8),
     Refresh, Play(usize), Stop, Audit, Audited(String), ResetDsp, RefreshStatus,
     Online(crate::sq_remote::Action),
 }
@@ -109,33 +115,56 @@ impl App {
                     return self.update(Message::SettingsTabSet(SettingsTab::Account));
                 }
             }
-            Action::Code(code) if self.studio.visible && self.studio.pending.is_none()=>{
+            Action::Code(mut code) if self.studio.visible && !self.studio.unlocked() && self.studio.pending.is_none()=>{
+                self.studio.code.zeroize();
                 self.studio.code=code.chars().filter(char::is_ascii_digit).take(12).collect();
+                code.zeroize();
             }
-            Action::Unlock if self.studio.visible && self.studio.pending.is_none()=>{
+            Action::Unlock if self.studio.visible && !self.studio.unlocked() && self.studio.pending.is_none()=>{
+                let Some(uid)=self.uid.clone() else { return self.notify_quick("Дождитесь загрузки аккаунта".into()); };
                 if self.studio.blocked.is_some_and(|v| v>Instant::now()){
                     self.studio.note="Подождите минуту после последней попытки.".into();
                     return Task::none();
                 }
-                let code=std::mem::take(&mut self.studio.code);
+                let code=Zeroizing::new(std::mem::take(&mut self.studio.code));
                 let now=Instant::now();
                 self.studio.pending=Some(now);
                 self.studio.note="Проверяем…".into();
-                return Task::perform(crate::background(move||check(code)),move|r|msg(Action::Checked(now,r)));
+                return Task::perform(crate::background(move||studio_grant::unlock(uid,code)),move|r|msg(Action::Checked(now,r)));
             }
-            Action::Checked(at,role) if self.studio.visible && self.studio.pending==Some(at)=>{
+            Action::Checked(at,result) if self.studio.visible && self.studio.pending==Some(at)=>{
                 self.studio.pending=None;
-                if let Some(role)=role {
-                    self.studio.failures=0;
-                    self.studio.role=Some(role);
-                    self.studio.note.clear();
-                    self.studio.references=references();
-                    if role==Role::Hq {return self.update(Message::SettingsTabSet(SettingsTab::Sound));}
+                if let Some(grant)=result {
+                    if self.uid.as_ref()!=Some(&grant.uid) {return Task::none();}
+                    if grant.save().is_err() {
+                        self.studio.note="Windows не смогла сохранить доступ. Попробуйте ещё раз.".into();
+                        return Task::none();
+                    }
+                    self.studio.activate(grant);
+                    if !self.studio.admin() {return self.update(Message::SettingsTabSet(SettingsTab::Sound));}
                 } else { self.studio.failure(); }
             }
+            Action::Moderate if self.studio.moderating.is_none()=>{
+                let (Some(uid),Some(stamp))=(self.uid.clone(),self.studio.admin_stamp().map(str::to_owned)) else{return Task::none()};
+                let now=Instant::now();
+                self.studio.moderating=Some(now);
+                self.studio.note.clear();
+                return Task::perform(crate::background(move || {
+                    let result=studio_grant::request(&uid,&stamp);
+                    (uid,stamp,result)
+                }), move |(uid,stamp,ticket)|msg(Action::Moderated(now,uid,stamp,ticket)));
+            }
+            Action::Moderated(at,uid,stamp,result) if self.studio.moderating==Some(at)=>{
+                self.studio.moderating=None;
+                if self.uid.as_ref()!=Some(&uid) || self.studio.admin_stamp()!=Some(stamp.as_str()) {return Task::none();}
+                if !result.is_some_and(|ticket|ticket.open(&uid,&stamp)) {
+                    self.studio.note="Не удалось открыть модерацию. Проверьте подключение и доступ.".into();
+                }
+            }
             Action::Close=>{
-                self.studio.close();
-                if let Some(p)=&self.player {p.end_reference(); p.set_pan(0);}
+                let limited=self.traffic.cap().is_some();
+                self.studio_lock();
+                if limited {return self.restart_audio();}
             }
             Action::Pure=>{
                 let previous=self.playback_quality();
@@ -203,8 +232,26 @@ impl App {
         }
         Task::none()
     }
+    pub fn restore_studio(&mut self,uid:&str) {
+        self.studio.close();
+        self.traffic.lock();
+        if let Some(grant)=studio_grant::restore(uid) {
+            self.studio.activate(grant);
+            self.traffic=crate::traffic::Settings::load_for(self.studio.admin_stamp());
+        } else {
+            // Different account, invalid ciphertext or a changed verifier.
+            let _=studio_grant::revoke();
+        }
+    }
     pub fn studio_lock(&mut self) {
         self.studio.close();
+        if studio_grant::revoke().is_err() {
+            self.studio.visible=true;
+            self.studio.note="Не удалось сбросить сохранённый доступ на диске.".into();
+        }
+        let limited=self.traffic.cap().is_some();
+        self.traffic.lock();
+        if limited { self.invalidate_source(); }
         if let Some(p)=&self.player {p.end_reference();p.set_pan(0);}
     }
     pub fn studio_access(&self)->Element<'_,Message>{
@@ -212,7 +259,7 @@ impl App {
         let mut card=column![].spacing(12);
         if !self.studio.unlocked() {
             card=card.push(text("Доступ · ASIS").size(22).font(ui::font_headline()).color(ui::c().text))
-                .push(text("Введите личный код. Доступ действует до закрытия программы.").size(14).color(ui::c().muted))
+                .push(text("Введите личный код. Доступ сохранится для этого аккаунта до блокировки или выхода.").size(14).color(ui::c().muted))
                 .push(text_input("Код",&self.studio.code).secure(true).on_input(|s|msg(Action::Code(s))).on_submit(msg(Action::Unlock)).style(ui::input).padding(12))
                 .push(row![pill("Открыть",true,Action::Unlock),pill("Отмена",false,Action::Close)].spacing(8));
         } else {
@@ -221,8 +268,8 @@ impl App {
                 let count=self.queue.iter().filter(|t|t.unavailable).count();
                 card=card.push(text("Администратор").size(22).font(ui::font_headline()).color(ui::c().text))
                     .push(self.traffic.view())
-                    .push(button(text("Модерация ASIS ↗")).style(ui::secondary).padding([8,14])
-                        .on_press(Message::OpenUrl("https://asis-music.pages.dev/community/".into())))
+                    .push(button(text(if self.studio.moderating.is_some() {"Подключаемся…"} else {"Модерация ASIS ↗"})).style(ui::secondary).padding([8,14])
+                        .on_press_maybe(self.studio.moderating.is_none().then_some(msg(Action::Moderate))))
                     .push(text(format!("В очереди {} · недоступно {} · на диске {} файлов, {}",self.queue.len(),count,self.downloads.len(),crate::offline::size_label(bytes))).color(ui::c().muted).size(14))
                     .push(row![pill("Проверить FLAC",false,Action::Audit),pill("Выключить эффекты",false,Action::ResetDsp)].spacing(8).wrap().vertical_spacing(8));
             }
@@ -324,6 +371,16 @@ mod tests {
         for _ in 0..5 {state.failure();}
         assert!(state.blocked.is_some_and(|time|time>Instant::now()));
     }
+    #[test] fn lock_rejects_pending_moderation_and_unverified_stamps() {
+        let now=Instant::now();
+        let mut st=Studio{role:Some(Role::Hq),stamp:Some("id".into()),moderating:Some(now),pending:Some(now),..Studio::default()};
+        assert!(st.admin_stamp().is_none());
+        st.role=Some(Role::Admin);
+        assert_eq!(st.admin_stamp(),Some("id"));
+        st.close();
+        assert!(st.admin_stamp().is_none() && st.pending.is_none() && st.moderating.is_none());
+        assert!(!st.unlocked());
+    }
     #[test] fn pure_restores_saved_quality_and_hq_is_not_admin(){
         let mut st=Studio{role:Some(Role::Hq),position:3,..Studio::default()};
         assert!(st.unlocked() && st.role!=Some(Role::Admin));
@@ -340,7 +397,7 @@ mod tests {
     }
     #[test] fn fails_closed_and_guards_pan(){
         assert!(!valid("",None) && !valid("a",Some("x:y")));
-        assert_eq!(check(String::new()),None);
+        assert_eq!(studio_grant::role(""),None);
         let mut st=Studio{position:4,..Studio::default()};
         assert_eq!(st.pan(),0);
         st.role=Some(Role::Admin);

@@ -13,8 +13,12 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 
+#[path = "discography.rs"]
+pub mod discography;
+
 #[path = "account.rs"]
 mod account;
+pub(crate) use account::protected_bytes;
 
 const API: &str = "https://api.music.yandex.net";
 const CLIENT: &str = "YandexMusicDesktopAppWindows/5.120.0";
@@ -1663,8 +1667,7 @@ pub struct Artist {
     pub listeners: u64,
     pub popular: Vec<Track>,
     pub extra_tracks: Vec<Track>,
-    pub albums: Vec<Card>,
-    pub also: Vec<Card>,
+    pub records: discography::Groups,
     pub similar: Vec<Card>,
     /// «Об исполнителе»: текст и официальные страницы.
     pub about: String,
@@ -1823,8 +1826,7 @@ fn parse_artist(v: &Value) -> Option<Artist> {
         listeners: v["stats"]["lastMonthListeners"].as_u64().unwrap_or(0),
         popular: v["popularTracks"].as_array().into_iter().flatten().filter_map(parse_track).collect(),
         extra_tracks: Vec::new(),
-        albums: parse_cards(&v["albums"], album_card),
-        also: parse_cards(&v["alsoAlbums"], album_card),
+        records: discography::Groups::brief(v),
         similar: parse_cards(&v["similarArtists"], artist_card),
         about: String::new(),
         links: Vec::new(),
@@ -2049,6 +2051,9 @@ fn catalog_artist(id: &str, token: &str) -> Option<Artist> {
         .map(|(card, _)| card)
         .collect();
     let release = albums.first().cloned();
+    let mut records=discography::Groups::default();
+    records.local(albums);
+    records.complete=true;
     Some(Artist {
         id: id.to_string(),
         name: raw["name"].as_str().unwrap_or("Без имени").to_string(),
@@ -2056,8 +2061,7 @@ fn catalog_artist(id: &str, token: &str) -> Option<Artist> {
         listeners: 0,
         popular,
         extra_tracks: Vec::new(),
-        albums,
-        also: Vec::new(),
+        records,
         similar: Vec::new(),
         about: raw["description"].as_str().unwrap_or_default().to_string(),
         links: Vec::new(),
@@ -2118,8 +2122,8 @@ pub fn artist(id: &str, token: &str) -> Result<Artist, String> {
                 .collect();
         }
     }
-    if let Ok(found) = albums_by_ids(&albums, token).map(|found| found.into_iter().map(|(card, _)| card).filter(|card| !artist.albums.iter().any(|known| known.id == card.id)).collect::<Vec<_>>()) {
-        artist.albums.splice(0..0, found);
+    if let Ok(found) = albums_by_ids(&albums, token) {
+        artist.records.local(found.into_iter().map(|(card, _)| card));
     }
     Ok(artist)
 }
@@ -5702,9 +5706,9 @@ mod tests {
             "albums":[{"id":2,"title":"А","year":2012,"coverUri":"b/%%"},{"id":3}],
             "alsoAlbums":[{"id":4,"title":"Б"}],"similarArtists":[{"id":5,"name":"Другой"}]}"#).unwrap();
         let artist = parse_artist(&v).unwrap();
-        assert_eq!((artist.id.as_str(), artist.listeners, artist.popular.len(), artist.albums.len()), ("1", 5, 1, 1));
-        assert_eq!(artist.albums[0].subtitle, "2012");
-        assert_eq!(artist.also[0].subtitle, "Альбом");
+        assert_eq!((artist.id.as_str(), artist.listeners, artist.popular.len(), artist.records.cards(discography::Kind::Album).len()), ("1", 5, 1, 1));
+        assert_eq!(artist.records.cards(discography::Kind::Album)[0].subtitle, "2012");
+        assert_eq!(artist.records.cards(discography::Kind::Also)[0].subtitle, "Альбом");
         assert_eq!(artist.similar[0].title, "Другой");
         assert!(parse_artist(&Value::Null).is_none());
 
