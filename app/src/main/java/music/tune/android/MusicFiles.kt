@@ -98,7 +98,7 @@ internal class MusicFiles(private val store: MusicStore) {
     private val downloadAssets = Semaphore(2)
     private val activeAssets = mutableSetOf<Pair<String, String>>()
     private val forcedReplace = ConcurrentHashMap.newKeySet<String>()
-    private val streamCache = ConcurrentHashMap<String, Pair<Long, Stream>>()
+    private val streamCache = StreamLookup(SystemClock::elapsedRealtime)
     private data class PlayingSource(val format: String?, val edition: AudioEdition?, val label: String?,
                                      val proof: StreamProof = StreamProof())
     private val formats = object : LinkedHashMap<Pair<String, String>, PlayingSource>() {
@@ -973,16 +973,22 @@ internal class MusicFiles(private val store: MusicStore) {
             val other = Community.replacement(track)
             if (other != null) {
                 try {
-                    val source = originalSource(uid,other,store.streamQuality,limit)
+                    val quality = store.streamQuality
+                    val directory = streamDirectory(uid)
+                    val id = key(track,"edition:$other:$quality:$limit")
+                    val recording = LyricsRecording.alternate(null,other,0L)
+                    existing(directory,id)?.let { copy ->
+                        copy.setLastModified(System.currentTimeMillis())
+                        return resolved(Uri.fromFile(copy), recording, "Другое издание Яндекса")
+                    }
+                    val source = originalSource(uid,other,quality,limit)
                     val url = source.urls.firstOrNull { it.startsWith("https://") }
                     if (url != null && source.key == null && !forceFile) {
-                        return resolved(Uri.parse(url), LyricsRecording.alternate(null,other,0L),"Другое издание Яндекса",source.labelWithRate())
+                        return resolved(Uri.parse(url), recording,"Другое издание Яндекса",source.labelWithRate())
                     }
-                    val directory = streamDirectory(uid)
-                    val id = key(track,"edition:$other:"+store.streamQuality+":"+limit)
                     val copy = existing(directory,id) ?: fetch(source,directory,id)
                     trim(directory,copy)
-                    return resolved(Uri.fromFile(copy), LyricsRecording.alternate(null,other,0L),"Другое издание Яндекса")
+                    return resolved(Uri.fromFile(copy), recording, "Другое издание Яндекса")
                 } catch (error: IOException) {
                     if (error is MusicError && error.status in listOf(401,429)) throw error
                     store.message("Другое издание недоступно. Играет исходная версия")
@@ -1198,14 +1204,13 @@ internal class MusicFiles(private val store: MusicStore) {
     private fun originalSource(uid: String, id: String, quality: String, limit: Int?): Stream {
         if (store.profile.value?.uid != uid) throw MusicError("Войдите через Яндекс", 401)
         if (store.versions.isSyntheticTrackId(id)) throw MusicError("Трек из каталога Tune недоступен")
-        val cacheKey = "$uid:$id:" + (limit?.let { "cap:$it" } ?: quality)
-        val now = SystemClock.elapsedRealtime()
-        streamCache[cacheKey]?.takeIf { now - it.first < 90_000L }?.second?.let { return it }
-        val api = store.api()
-        val resolved = if (limit == null) selectOriginalAudio(quality) { transport -> api.file(id, quality, transport) }
-        else selectCappedAudio(limit) { tier, transport, mp3 -> api.file(id, tier, transport, onlyMp3 = mp3) }
-        streamCache[cacheKey] = SystemClock.elapsedRealtime() to resolved
-        return resolved
+        val source = streamCache.get(uid, id, quality, limit) {
+            val api = store.api()
+            if (limit == null) selectOriginalAudio(quality) { transport -> api.file(id, quality, transport) }
+            else selectCappedAudio(limit) { tier, transport, mp3 -> api.file(id, tier, transport, onlyMp3 = mp3) }
+        }
+        if (store.profile.value?.uid != uid) throw MusicError("Аккаунт изменился", 401)
+        return source
     }
 
     private fun fetch(source: Stream, directory: File, id: String, wifi: Network? = null, progress: (Int) -> Unit = {}): File {

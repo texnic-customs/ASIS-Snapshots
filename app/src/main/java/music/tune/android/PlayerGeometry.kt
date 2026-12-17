@@ -13,6 +13,9 @@ internal data class PlayerGeometry(val widthDp: Int, val heightDp: Int, val pane
             (available - 2 * maxOf(left, right)).coerceAtLeast(0)
     }
 
+    // SQ borrows the full-width radio layout without changing the user's player preferences.
+    fun forScene() = if (car) this else copy(car = true)
+
     val supportsSidePanel = !car && widthDp >= 616 && heightDp >= 500
     val sidePanel = supportsSidePanel && !panelHidden
     val tallPhone = !sidePanel && heightDp >= 730 && 100L * heightDp >= 192L * widthDp
@@ -44,5 +47,7 @@ internal data class PlayerGeometry(val widthDp: Int, val heightDp: Int, val pane
         controlsWidth < 376 -> 23
         else -> 25
     }
-    val layoutMode get() = listOf(supportsSidePanel,sidePanel,sideBySide,tallPhone,short,compact,inset,playDiameter,typeSize)
+    val layoutMode get() = listOf(supportsSidePanel,sidePanel,sideBySide,tallPhone,short,compact,inset,playDiameter,typeSize,
+        car, car && widthDp >= 450, car && widthDp >= 480, car && widthDp >= 526,
+        car && heightDp >= 376, car && heightDp >= 420, car && heightDp >= 462)
 }

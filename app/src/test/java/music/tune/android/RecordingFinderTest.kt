@@ -26,6 +26,20 @@ class RecordingFinderTest {
             RecordingFinder.matches(missing, listOf(clean, unknown, longer, other)) { true })
     }
 
+    @Test fun onlyAdminCanOfferAReplacementForAPublicSong() {
+        assertTrue(RecordingFinder.sharedTarget(missing, LocalRole.ADMIN))
+        assertTrue(RecordingFinder.sharedTarget(missing.copy(album = Card(Kind.ALBUM, "678", "Издание")), LocalRole.ADMIN))
+        assertFalse(RecordingFinder.sharedTarget(missing, null))
+        for (role in LocalRole.entries.filterNot { it == LocalRole.ADMIN }) {
+            assertFalse(RecordingFinder.sharedTarget(missing, role))
+        }
+        for (track in listOf(missing.copy(uploaded = true), PersonalSongs.now, missing.copy(id="820000000000026"),
+                missing.copy(id="0"), missing.copy(duration=0), missing.copy(mediaType="podcast_episode"),
+                missing.copy(album = Card(Kind.ALBUM,"private","Собственные записи")))) {
+            assertFalse(RecordingFinder.sharedTarget(track, LocalRole.ADMIN))
+        }
+    }
+
     @Test fun privateFilesAreNeverOnlineQueriesAndOnlyChosenRowsArePlayable() {
         assertTrue(RecordingFinder.canAskYandex(missing))
         assertFalse(RecordingFinder.canAskYandex(missing.copy(uploaded = true)))

@@ -50,19 +50,29 @@ internal fun lyricScrollTarget(top: Int, bottom: Int, viewportHeight: Int, conte
     (top + (bottom - top) / 2 - lyricViewportCenter(viewportHeight))
         .coerceIn(0, (contentHeight - viewportHeight).coerceAtLeast(0))
 
-internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: Boolean, val geometry: PlayerGeometry) {
+internal class PlayerPanel(
+    private val activity: MainActivity, startWithLyrics: Boolean, val geometry: PlayerGeometry,
+    val sceneOpen: Boolean = false
+) {
     private val ui = TuneUi(activity)
     private val margin = ui.dp(geometry.inset)
     private val subdued = 0xcaffffff.toInt()
     private val carMode = geometry.car
     private val carTop = if (carMode) CarDisplay.mode(activity.store.preferences) else CarDisplay.COVER
     private val backgroundOnly = carTop == CarDisplay.BACKGROUND
-    private var restoreLyrics = startWithLyrics || carTop == CarDisplay.LYRICS
+    private val lyricsBeforeScene = startWithLyrics
+    val returnToLyrics get() = if (sceneOpen) lyricsBeforeScene else lyricsVisible
+    private var restoreLyrics = !sceneOpen && (startWithLyrics || carTop == CarDisplay.LYRICS)
     private var quickScene: SqQuickView? = null
     private val stage = object : FrameLayout(activity) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             // The stage never grows to the full length of the lyrics.
-            val preferred = if (!carMode) 128 else if (geometry.widthDp < 480) 106 else 86
+            val preferred = when {
+                sceneOpen -> if (geometry.widthDp >= 480) 120 else 238
+                !carMode -> 128
+                geometry.widthDp < 480 -> 106
+                else -> 86
+            }
             val h = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) heightMeasureSpec
                 else MeasureSpec.makeMeasureSpec(ui.dp(preferred), MeasureSpec.EXACTLY)
             super.onMeasure(widthMeasureSpec, h)
@@ -363,9 +373,10 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     private fun carControls() = ui.column().apply {
         val roomy = geometry.heightDp >= 462
         val wide = geometry.widthDp >= 526
-        val diameter = if (roomy) 76 else 60
+        val lowScene = sceneOpen && geometry.heightDp < 420 && geometry.widthDp >= 480
+        val diameter = if (roomy) 76 else if (lowScene) 54 else 60
         val wheel = diameter + 10
-        val touch = if (roomy) 64 else 50
+        val touch = if (roomy) 64 else if (lowScene) 48 else 50
         clipChildren = false
         setPadding(margin, 0, margin, ui.dp(if (roomy) 10 else 4))
         addView(ui.row().apply {
@@ -388,7 +399,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
             addView(elapsed)
             addView(seek, LinearLayout.LayoutParams(0, -1, 1f))
             addView(duration)
-        }, ui.full(if (roomy) 54 else 42))
+        }, ui.full(if (roomy) 54 else if (lowScene) 36 else 42))
         addView(ui.row().apply {
             clipChildren = false
             fun key(button: View, size: Int = 25, weight: Float = 1f) {
@@ -410,26 +421,25 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     }
 
     private fun showScene() {
-        if (quickScene != null || !view.isAttachedToWindow || store.localRole() == null) return
-        lyricMotion?.end()
+        if (sceneOpen || !view.isAttachedToWindow || store.localRole() == null) return
+        activity.setPlayerLayout(this, tune = true)
+    }
+
+    fun attachScene() {
+        if (!sceneOpen || quickScene != null) return
         art.visibility = View.INVISIBLE
-        if (side == null) lyricPane.visibility = View.INVISIBLE
-        quickScene = SqQuickView(activity) { hideScene() }.also {
-            stage.addView(it, FrameLayout.LayoutParams(-1, -1).apply {
-                if (carMode) {
-                    val padding = ui.dp(if (geometry.widthDp >= 480) 16 else 6)
-                    setMargins(padding, 0, padding, 0)
-                }
-            })
-        }
+        lyricPane.visibility = View.GONE
+        val panel = SqQuickView(activity) { hideScene() }
+        quickScene = panel
+        stage.addView(panel, FrameLayout.LayoutParams(-1, -1).apply {
+            val padding = ui.dp(if (geometry.widthDp >= 480) 16 else 8)
+            setMargins(padding, ui.dp(4), padding, ui.dp(8))
+        })
     }
 
     fun hideScene(): Boolean {
-        val panel = quickScene ?: return false
-        quickScene = null
-        stage.removeView(panel)
-        art.visibility = if (backgroundOnly || showingLyrics && side == null) View.INVISIBLE else View.VISIBLE
-        if (side == null) lyricPane.visibility = if (showingLyrics) View.VISIBLE else View.GONE
+        if (!sceneOpen) return false
+        activity.setPlayerLayout(this, tune = false)
         return true
     }
 
@@ -437,7 +447,7 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         clipChildren = false
         clipToPadding = false
         addView(ui.column().apply {
-            addView(toolbar, ui.full(48))
+            if (!sceneOpen || geometry.heightDp >= 376 || geometry.widthDp < 480) addView(toolbar, ui.full(48))
             addView(layout, LinearLayout.LayoutParams(-1, 0, 1f))
         }, LinearLayout.LayoutParams(0, -1, 1f))
         side?.let { addView(it.root, LinearLayout.LayoutParams(0, -1, 1f)) }
@@ -674,7 +684,8 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
                 setPadding(ui.dp(6),0,ui.dp(6),0)
                 background = ui.touch(ColorUtils.setAlphaComponent(color, 35), 10)
                 gravity = Gravity.CENTER
-                contentDescription = "Задержка · ${sq.name} · ${sq.label()}"
+                contentDescription = listOfNotNull("Сцена SQ", sq.name, sq.label(),
+                    sq.scene?.takeIf { it.hasLevels }?.levelsText()).joinToString(" · ")
                 setOnClickListener { activity.editDelay() }
             }, LinearLayout.LayoutParams(-2, ui.dp(20)).apply { marginStart = ui.dp(3) })
         }
@@ -983,8 +994,11 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     }
 
     private fun toggleLyrics() {
+        if (sceneOpen) {
+            activity.setPlayerLayout(this, tune = false, lyrics = true)
+            return
+        }
         exitReading()
-        hideScene()
         val track = activity.currentTrack() ?: return
         showingLyrics = !showingLyrics
         view.keepScreenOn = showingLyrics
@@ -1986,7 +2000,8 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
     fun dismiss() {
         lyricScroll.removeCallbacks(endReading)
         reveal?.cancel()
-        hideScene()
+        quickScene?.let { stage.removeView(it) }
+        quickScene = null
         stopRhythm()
         bufferRing.buffering = false
         lyricJob?.cancel()

@@ -11,6 +11,13 @@ import kotlin.random.Random
 private val sideRatio = 10.0.pow(-7.85 / 20).toFloat()
 private val dominant = 1f / sqrt(1f + sideRatio * sideRatio)
 private val middle = 1f / sqrt(2f)
+internal const val SQ_MIN_LEVEL = -120 // Tenths of a decibel. Never boost the source.
+private val amplitudes = FloatArray(1 - SQ_MIN_LEVEL) { 10.0.pow(-it / 200.0).toFloat() }
+
+internal fun sqLevelText(level: Int): String {
+    val n = kotlin.math.abs(level)
+    return (if (level < 0) "−" else "") + (n / 10) + "," + (n % 10) + " дБ"
+}
 
 internal enum class SqPoint(val title: String, val left: Float, val right: Float) {
     L("Левое зеркало", 1f, 0f),
@@ -24,25 +31,82 @@ internal data class SqMix(
     val point: SqPoint? = null,
     // Positive delays the right channel, negative delays the left. Unit 0.01 ms.
     val delay: Int = 0,
-    val invertRight: Boolean = false
+    val invertRight: Boolean = false,
+    private val fine: Int? = null,
+    val leftLevel: Int = 0,
+    val rightLevel: Int = 0
 ) {
-    val active get() = point != null || delay != 0 || invertRight
+    // 0, 500, 1000, 1500, 2000 coincide exactly with the five measured points.
+    val position = point?.let { it.ordinal * 500 } ?: fine
+    val hasLevels get() = leftLevel != 0 || rightLevel != 0
+    val calibration get() = position != null || delay != 0 || invertRight
+    val active get() = calibration || hasLevels
+    val gainL: Float
+    val gainR: Float
+    val directL: Float
+    val directR: Float
+    val sumL: Float
+    val sumR: Float
+    init {
+        require(leftLevel in SQ_MIN_LEVEL..0 && rightLevel in SQ_MIN_LEVEL..0)
+        val pos = position ?: 1000
+        val a = SqPoint.entries[pos / 500]
+        val b = SqPoint.entries[(pos / 500 + 1).coerceAtMost(4)]
+        val t = (pos % 500) / 500f
+        val l = a.left + (b.left - a.left) * t
+        val r = a.right + (b.right - a.right) * t
+        val norm = if (t == 0f) 1f else sqrt(l*l + r*r)
+        gainL = l / norm
+        gainR = r / norm
+        // Apply each output trim after the pan law. A trim alone never folds stereo.
+        val left = amplitudes[-leftLevel]
+        val right = amplitudes[-rightLevel] * if (invertRight) -1f else 1f
+        directL = if (position == null) left else 0f
+        directR = if (position == null) right else 0f
+        sumL = if (position == null) 0f else gainL * .5f * left
+        sumR = if (position == null) 0f else gainR * .5f * right
+    }
+    fun at(pos: Int?): SqMix {
+        val n = pos?.coerceIn(0,2000)
+        return if (n == null) copy(point=null,fine=null)
+            else if(n % 500 == 0) copy(point=SqPoint.entries[n/500],fine=null)
+            else copy(point=null,fine=n)
+    }
+    fun describe(): String {
+        point?.let { return it.title }
+        val diff = (position ?: return "Стерео") - 1000
+        return String.format(java.util.Locale.forLanguageTag("ru"), "%s · %.1f%%",
+            if (diff < 0) "Влево" else "Вправо", kotlin.math.abs(diff)/10f)
+    }
+    fun levelsText() = "L " + sqLevelText(leftLevel) + " · R " + sqLevelText(rightLevel)
+
     fun encode(): String {
+        if (hasLevels) return "v4:" + listOf(position ?: "-", delay, if (invertRight) 1 else 0,
+            leftLevel, rightLevel).joinToString(",")
+        if (point == null && fine != null) return "v3:$fine,$delay," + if(invertRight) "1" else "0"
         val body = listOf(point?.name ?: "-", delay, if (invertRight) 1 else 0).joinToString(",")
         return "v2:$body"
     }
     companion object {
         fun decode(text: String?): SqMix? {
             val raw = text ?: return null
-            val v2 = raw.startsWith("v2:")
-            val body = if (v2) raw.substring(3) else raw
+            val v4 = raw.startsWith("v4:")
+            val v3 = raw.startsWith("v3:")
+            val precise = raw.startsWith("v2:") || v3 || v4
+            val body = if (precise) raw.substring(3) else raw
             val parts = body.split(',')
-            if (parts.size != 3 || parts[2] !in listOf("0","1")) return null
-            val point = if (parts[0] == "-") null else SqPoint.entries.find { it.name == parts[0] } ?: return null
+            if (parts.size != (if (v4) 5 else 3) || parts[2] !in listOf("0","1")) return null
             val rawDelay = parts[1].toIntOrNull() ?: return null
-            val delay = if (v2) rawDelay.takeIf { it in -1000..1000 } ?: return null
+            val delay = if (precise) rawDelay.takeIf { it in -1000..1000 } ?: return null
                 else (rawDelay.takeIf { it in -100..100 } ?: return null) * 10
-            return SqMix(point, delay, parts[2] == "1")
+            val position = when {
+                !v3 && parts[0] == "-" -> null
+                v3 || v4 -> parts[0].toIntOrNull()?.takeIf { it in 0..2000 } ?: return null
+                else -> (SqPoint.entries.find { it.name == parts[0] } ?: return null).ordinal * 500
+            }
+            fun level(index: Int) = if (v4) parts[index].toIntOrNull()?.takeIf { it in SQ_MIN_LEVEL..0 } else 0
+            return SqMix(delay = delay, invertRight = parts[2] == "1",
+                leftLevel = level(3) ?: return null, rightLevel = level(4) ?: return null).at(position)
         }
     }
 }
@@ -64,9 +128,17 @@ internal class SqMixer(private val rate: Int, initial: SqMix = SqMix()) {
     private var cursor = 0
     private val window = (rate / 25).coerceAtLeast(1)
     private var transition = 0
-    private var previous = initial
+    // Retarget from the actual current matrix, even during a rapid drag.
+    private var dryL = initial.directL
+    private var dryR = initial.directR
+    private var monoL = initial.sumL
+    private var monoR = initial.sumR
+    private var delayTransition = 0
+    private var leavingCalibration = false
+    private var previousDelay = initial.delay
     private var current = initial
     val active get() = transition > 0 || current.active
+    val calibrating get() = current.calibration || (transition > 0 && leavingCalibration)
 
     fun configure(next: SqMix) {
         if (next == current) return
@@ -75,7 +147,11 @@ internal class SqMixer(private val rate: Int, initial: SqMix = SqMix()) {
             l.fill(0f)
             r.fill(0f)
         }
-        previous = current
+        if (next.delay != current.delay) {
+            previousDelay = current.delay
+            delayTransition = window
+        }
+        leavingCalibration = calibrating
         current = next
         transition = window
     }
@@ -90,31 +166,35 @@ internal class SqMixer(private val rate: Int, initial: SqMix = SqMix()) {
         return data[a] + (data[b] - data[a]) * (frames - whole)
     }
 
-    private fun left(mix: SqMix): Float {
-        val x = read(l, -mix.delay)
-        return if (mix.point == null) x else (x + read(r, -mix.delay)) * (.5f * mix.point.left)
+    private fun channel(data: FloatArray, offset: Int, old: Int, t: Float): Float {
+        val x = read(data, offset)
+        if (offset == old || t == 0f) return x
+        return x + (read(data, old) - x) * t
     }
 
-    private fun right(mix: SqMix): Float {
-        val y = read(r, mix.delay)
-        val value = if (mix.point == null) y else (y + read(l, mix.delay)) * (.5f * mix.point.right)
-        return if (mix.invertRight) -value else value
-    }
-
-    // Equal-power pan for a mono fold-down. Stereo bypass retains the original channels.
     fun process(frame: FloatArray) {
         l[cursor] = frame[0]
         r[cursor] = frame[1]
-        val x = left(current)
-        val y = right(current)
+        val m = current
+        val t = if (delayTransition > 0) (delayTransition--).toFloat() / window else 0f
         if (transition > 0) {
-            val t = (transition--).toFloat() / window
-            frame[0] = x + (left(previous) - x) * t
-            frame[1] = y + (right(previous) - y) * t
-        } else {
-            frame[0] = x
-            frame[1] = y
+            val step = 1f / transition
+            dryL += (m.directL - dryL) * step
+            dryR += (m.directR - dryR) * step
+            monoL += (m.sumL - monoL) * step
+            monoR += (m.sumR - monoR) * step
+            if (--transition == 0) {
+                dryL = m.directL
+                dryR = m.directR
+                monoL = m.sumL
+                monoR = m.sumR
+            }
         }
+        val x = channel(l, -m.delay, -previousDelay, t)
+        val y = channel(r, m.delay, previousDelay, t)
+        frame[0] = x * dryL + (x + channel(r, -m.delay, -previousDelay, t)) * monoL
+        frame[1] = y * dryR + (y + channel(l, m.delay, previousDelay, t)) * monoR
+        if (delayTransition == 0) previousDelay = m.delay
         if (++cursor == length) cursor = 0
     }
 }

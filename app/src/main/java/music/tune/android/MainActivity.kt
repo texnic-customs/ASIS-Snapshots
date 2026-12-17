@@ -12,6 +12,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -200,9 +201,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var pendingVoiceSearch: String? = null
     private var openPlayerOnConnect = false
     private var restoreLyrics = false
+    private var restoreSqScene = false
     private var reopenSettings = false
     private var pageJob: Job? = null
     private var waveJob: Job? = null
+    private val waveReturn = WaveReturn()
     private var playRequest = 0L
     private var homeReturn: IconView? = null
     private var loginJob: Job? = null
@@ -693,6 +696,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         cityName = store.preferences.getString("cityName", "").orEmpty()
         openPlayerOnConnect = savedInstanceState?.getBoolean("player") == true
         restoreLyrics = savedInstanceState?.getBoolean("playerLyrics") == true
+        restoreSqScene = savedInstanceState?.getBoolean("playerSqScene") == true
         trending = savedInstanceState?.getBoolean("trending") == true
         savedInstanceState?.getString("savedRoute")?.let { saved ->
             restoreRoute(saved)
@@ -873,7 +877,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         outState.putString("audioOwner", audioOwner)
         outState.putString("mediaPickerPlaylist", mediaPickerPlaylist?.cached()?.toString())
         outState.putBoolean("player", playerPanel != null || openPlayerOnConnect)
-        outState.putBoolean("playerLyrics", playerPanel?.lyricsVisible == true || restoreLyrics)
+        outState.putBoolean("playerLyrics", playerPanel?.returnToLyrics == true || restoreLyrics)
+        outState.putBoolean("playerSqScene", playerPanel?.sceneOpen == true || restoreSqScene)
         outState.putBoolean("trending", trending)
         outState.putString("savedRoute", persistRoute())
         outState.putString("pendingMusicLink", pendingLink?.toString()?.takeIf { it.length <= 2048 })
@@ -945,6 +950,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             downloadsDiskJob?.cancel()
             downloadsDiskJob = null
             cancelWaveRequest()
+            waveReturn.clear()
             fileExportJob?.cancel()
             suggestionJob?.cancel()
             pendingPlayback = null
@@ -2336,7 +2342,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun returnToWave() {
-        startWave(listOf(MY_WAVE), HOME_LABEL)
+        startWave(listOf(MY_WAVE), HOME_LABEL, resumeHome = true)
         if (route.screen == Screen.HOME) list?.setSelection(0)
     }
 
@@ -2579,7 +2585,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             clipToPadding = false
         }
         private val deck = HomeDeck(this@MainActivity,geometry,
-            { startWave(listOf(MY_WAVE), "Моя волна") }, ::showPlayer)
+            { startWave(listOf(MY_WAVE), "Моя волна", resumeHome = true) }, ::showPlayer)
         private val signal get() = deck.signal
         private val side = if (geometry.split) FoldWaveRail(ui, ::openMix,
             { store.waveExtras.wheelEvent(it,"VIEW") }) else null
@@ -6021,6 +6027,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     tuneConfirm("Сбросить обучение?", "Сбросить",
                         "Удалятся сигналы за последние 14 дней на этом устройстве. Лайки и выбранные песни сохранятся.", destructive = true) {
                         if (store.profile.value?.uid == account.uid) {
+                            waveReturn.clear()
                             store.clearWaveLearning()
                             toast("История обучения очищена")
                         }
@@ -6050,6 +6057,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 toggle("Меньше ИИ в аккаунте Яндекса", reduceAi == true, enabled = reduceAi != null && !store.offline) { enabled ->
                     action(onError = { toast(it); settings(loadAi = false, force = true) }) {
                         store.online { setReduceAi(enabled) }
+                        waveReturn.clear()
                         reduceAi = enabled
                         if (route.screen == Screen.SETTINGS) settings(loadAi = false, force = true)
                     }
@@ -6077,6 +6085,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 toggle("Только по Wi-Fi", store.wifiOnly, keywords = "wifi вайфай сеть трафик") { store.wifiOnly = it }
                 toggle("Скачивать «Мне нравится»", store.autoDownload()) { store.setAutoDownload(enabled = it) }
                 toggle("Офлайн-режим", store.offline) {
+                    waveReturn.clear()
                     store.offline = it
                     homeLoaded = false
                     settings(loadAi = !it, force = true)
@@ -6676,7 +6685,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         waveJob = null
     }
 
-    private fun startWave(seeds: List<String>, name: String, color: String? = null, lookupArtist: Boolean = false) {
+    private fun startWave(seeds: List<String>, name: String, color: String? = null, lookupArtist: Boolean = false,
+                          resumeHome: Boolean = false) {
         cancelWaveRequest()
         val request = playRequest
         val account = userId ?: return
@@ -6702,7 +6712,18 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 commitPlayback(ready.wave.tracks, 0, source, false, request)
                 return@action
             }
-            val settings = if (seeds == listOf(MY_WAVE)) store.preferences.getStringSet("waveSettings", emptySet()).orEmpty() else emptySet()
+            val homeKey = if (seeds == listOf(MY_WAVE) && !store.offline) store.waveReturnKey(account) else null
+            if (resumeHome && homeKey != null && current()) {
+                val ready = waveReturn.take(homeKey, SystemClock.elapsedRealtime(), controller?.currentMediaItem?.mediaId) {
+                    it.id !in store.dislikes.value && it.id !in homeKey.hidden && store.canPlay(it)
+                }
+                if (ready != null) {
+                    val origin = PlayContext("radio", MY_WAVE, HOME_LABEL, ready.session, color)
+                    commitPlayback(ready.tracks, 0, origin, false, request, homeKey, resumed = true)
+                    return@action
+                }
+            }
+            val settings = homeKey?.seeds.orEmpty()
             val wave = if (store.offline) null else try {
                 store.online { startWave(seeds + settings) }
             } catch (error: MusicError) {
@@ -6726,7 +6747,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 tuned = store.withPersonalWave(source,next).filter(store::canPlay)
             }
             if (tuned.isEmpty()) throw MusicError("В этом наборе нет подходящих треков. Попробуйте ещё раз")
-            commitPlayback(tuned, 0, source, false, request)
+            if (current()) commitPlayback(tuned, 0, source, false, request, homeKey)
         }
     }
 
@@ -6737,7 +6758,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         commitPlayback(tracks, index, source, shuffle, playRequest)
     }
 
-    private fun commitPlayback(tracks: List<Track>, index: Int, source: PlayContext, shuffle: Boolean?, request: Long) {
+    private fun commitPlayback(tracks: List<Track>, index: Int, source: PlayContext, shuffle: Boolean?, request: Long,
+                               homeKey: WaveReturn.Key? = null, resumed: Boolean = false) {
         if (request != playRequest) return
         val track = tracks.getOrNull(index) ?: return
         if (!store.canPlay(track)) {
@@ -6755,6 +6777,21 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val items = selected.map { QueueItems.make(it.value, source) }
         withPlayer {
             if (request != playRequest) return@withPlayer
+            if (homeKey != null && homeKey.uid != store.profile.value?.uid) return@withPlayer
+            if (store.offline) waveReturn.clear()
+            else if (homeKey != null && source.wave != null) waveReturn.started(source.wave, homeKey)
+            else {
+                val previous = QueueItems.context(currentMediaItem)
+                waveReturn.leave(previous, SystemClock.elapsedRealtime()) {
+                    // Never restore a manual insertion, a different station or an already played entry.
+                    val from = currentMediaItemIndex + 1
+                    (from until minOf(mediaItemCount, from + WaveReturn.LIMIT)).mapNotNull { i ->
+                        val item = getMediaItemAt(i)
+                        if (item.mediaId == currentMediaItem?.mediaId || QueueItems.context(item) != previous) null
+                        else QueueItems.track(item)
+                    }
+                }
+            }
             if (shuffle != null) shuffleModeEnabled = shuffle
             setMediaItems(items, start, 0)
             prepare()
@@ -6772,7 +6809,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     list?.setSelection(0)
                 }
             }
-            if (source.kind == "radio") source.wave?.let { session ->
+            if (!resumed && source.kind == "radio") source.wave?.let { session ->
                 store.scope.launch { optional { store.online { waveFeedback(session, "radioStarted") } } }
             }
         }
@@ -6862,12 +6899,18 @@ class MainActivity : ComponentActivity(), Player.Listener {
     internal fun adaptOpenPlayer() {
         val panel = playerPanel ?: return
         if (isFinishing || isDestroyed || !root.isAttachedToWindow) return
-        val next = measuredGeometry()
+        val next = measuredGeometry().let { if (panel.sceneOpen) it.forScene() else it }
         if (panel.geometry.layoutMode == next.layoutMode) return
-        val showLyrics = panel.lyricsVisible
-        closePlayer()
-        restoreLyrics = showLyrics
-        presentPlayer(false)
+        setPlayerLayout(panel, panel.sceneOpen)
+    }
+
+    // Only the view changes. Keep the media session, queue and background screens untouched.
+    internal fun setPlayerLayout(panel: PlayerPanel, tune: Boolean, lyrics: Boolean = panel.returnToLyrics) {
+        if (panel !== playerPanel || isFinishing || isDestroyed || !root.isAttachedToWindow) return
+        if (tune && store.localRole() == null) return
+        panel.dismiss()
+        root.removeView(panel.view)
+        mountPlayer(animate = false, lyrics = lyrics, tune = tune)
     }
 
     private fun showPlayer() = presentPlayer(!openPlayerOnConnect)
@@ -6882,8 +6925,17 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (::miniPager.isInitialized) miniPager.covered = true
         scene?.covered = true
         shakeGesture.listen(false)
-        playerPanel = PlayerPanel(this, restoreLyrics, measuredGeometry()).also {
-            restoreLyrics = false
+        val tune = restoreSqScene && store.localRole() != null
+        restoreSqScene = false
+        mountPlayer(animate, restoreLyrics, tune)
+        restoreLyrics = false
+    }
+
+    private fun mountPlayer(animate: Boolean, lyrics: Boolean, tune: Boolean) {
+        val geometry = measuredGeometry().let { if (tune) it.forScene() else it }
+        val panel = PlayerPanel(this, lyrics, geometry, tune)
+        playerPanel = panel
+        panel.let {
             content.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             bottomDock?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             root.addView(it.view, FrameLayout.LayoutParams(-1, -1))
@@ -6893,6 +6945,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 it.view.animate().translationY(0f).setDuration(250).start()
             }
             it.update()
+            if (tune) it.attachScene()
         }
         reattachToast()
         updateSystemBars()
@@ -7033,6 +7086,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     override fun onEvents(player: Player, events: Player.Events) {
         if (events.size() == 1 && events.contains(Player.EVENT_VOLUME_CHANGED)) return
+        if (events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION) ||
+            (events.contains(Player.EVENT_IS_PLAYING_CHANGED) && player.isPlaying)) {
+            player.currentMediaItem?.mediaId?.let(waveReturn::played)
+        }
         updatePlaying()
         if (events.containsAny(Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_IS_PLAYING_CHANGED, Player.EVENT_PLAYBACK_STATE_CHANGED)) {
             if (route.screen == Screen.HOME) waveHead?.bindHero()

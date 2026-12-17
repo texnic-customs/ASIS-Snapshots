@@ -11,11 +11,14 @@ import android.graphics.Shader
 import android.util.TypedValue
 import android.view.Gravity
 import android.widget.FrameLayout
+import android.widget.SeekBar
+import android.view.MotionEvent
+import android.view.View
 import androidx.core.graphics.PathParser
 import kotlin.math.roundToInt
 
 /** Dashboard viewBox 360 x 228. The end targets sit on the side mirrors. */
-internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, select: (SqPoint) -> Unit) : FrameLayout(ui.context) {
+internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, select: (Int) -> Unit) : FrameLayout(ui.context) {
     private lateinit var dashboard: SqDashboard
     private val labels = SqPoint.entries.map { point ->
         ui.line(point.name, 17, Color.WHITE, true).apply {
@@ -24,7 +27,7 @@ internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, sele
             setAutoSizeTextTypeUniformWithConfiguration(11, 18, 1, TypedValue.COMPLEX_UNIT_DIP)
             isFocusable = true
             pressFeedback()
-            setOnClickListener { select(point) }
+            setOnClickListener { select(point.ordinal * 500) }
             this@SqCarView.addView(this)
         }
     }
@@ -45,40 +48,130 @@ internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, sele
     private var indicator = 2f
     private var motion: ValueAnimator? = null
 
+    // Retain native keyboard and accessibility range actions. Draw just the moving
+    // loudspeaker, with its centre sharing the exact x axis of the five targets.
+    private val speaker = object : SeekBar(ui.context) {
+        private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            strokeJoin = Paint.Join.ROUND
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val cone = Path().apply {
+            moveTo(-10f,-3f); lineTo(-6f,-3f); lineTo(-1f,-8f); lineTo(-1f,8f)
+            lineTo(-6f,3f); lineTo(-10f,3f); close()
+        }
+        private var dragOffset = 0f
+
+        init {
+            max = 2000
+            progress = 1000
+            keyProgressIncrement = 1
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            background = null
+            progressDrawable = null
+            thumb = null
+            setOnSeekBarChangeListener(object : OnSeekBarChangeListener {
+                override fun onStartTrackingTouch(bar: SeekBar?) = Unit
+                override fun onStopTrackingTouch(bar: SeekBar?) = Unit
+                override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+                    if (fromUser) select(progress)
+                }
+            })
+        }
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            if (!isEnabled) return false
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    parent.requestDisallowInterceptTouchEvent(true)
+                    val diff = e.x - dashboard.speakerX(progress)
+                    dragOffset = if (kotlin.math.abs(diff) < height / 2f) diff else 0f
+                    isPressed = true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    isPressed = false
+                    parent.requestDisallowInterceptTouchEvent(false)
+                    if (e.actionMasked == MotionEvent.ACTION_CANCEL) return true
+                }
+                MotionEvent.ACTION_MOVE -> Unit
+                else -> return true
+            }
+            val value = dashboard.positionAt(e.x - dragOffset)
+            if (value != progress || active < 0) select(value)
+            if (e.actionMasked == MotionEvent.ACTION_UP) performClick()
+            invalidate()
+            return true
+        }
+        override fun performClick(): Boolean {
+            super.performClick()
+            return true
+        }
+
+        override fun onDraw(c: Canvas) {
+            val x = dashboard.speakerX((indicator * 500).roundToInt())
+            val k = height / 48f
+            c.save()
+            c.translate(x, height / 2f)
+            c.scale(k, k)
+            ink.style = Paint.Style.FILL
+            ink.color = 0xff15161d.toInt()
+            c.drawCircle(0f,0f,22f,ink)
+            ink.color = if (active >= 0 || isPressed) accent else 0xff373b49.toInt()
+            c.drawCircle(0f,0f,19f,ink)
+            ink.color = if (active >= 0 || isPressed) Color.BLACK else Color.WHITE
+            c.drawPath(cone,ink)
+            ink.style = Paint.Style.STROKE
+            ink.strokeWidth = 2f
+            c.drawArc(-6f,-6f,6f,6f,-45f,90f,false,ink)
+            c.drawArc(-10f,-10f,10f,10f,-45f,90f,false,ink)
+            ink.color = 0xcaffffff.toInt()
+            for (dir in -1..1 step 2) {
+                if (x * dir + 34f * k > (if (dir > 0) width.toFloat() else 0f)) continue
+                c.drawLine(27f * dir,-4f,31f * dir,0f,ink)
+                c.drawLine(31f * dir,0f,27f * dir,4f,ink)
+            }
+            c.restore()
+        }
+    }
     init {
+        addView(speaker)
         setWillNotDraw(false)
         background = ui.shape(if (embedded) 0x66000000 else 0xff121318.toInt(), 20)
         clipToOutline = true
     }
 
-    fun setPoint(point: SqPoint?) {
-        val index = point?.ordinal ?: -1
+    fun setPosition(position: Int?, label: String) {
+        speaker.progress = position ?: 1000
+        speaker.contentDescription = "Положение сцены · " + label
+        val index = position ?: -1
         if (index == active) return
         motion?.cancel()
         val previous = active
         active = index
         labels.forEachIndexed { i, v ->
-            v.isSelected = i == active
-            v.setTextColor(if (i == active) Color.BLACK else Color.WHITE)
+            v.isSelected = i * 500 == active
+            v.setTextColor(if (i * 500 == active) Color.BLACK else Color.WHITE)
         }
-        if (index >= 0) {
-            if (previous < 0 || !ValueAnimator.areAnimatorsEnabled()) {
-                indicator = index.toFloat()
-            } else motion = ValueAnimator.ofFloat(indicator, index.toFloat()).apply {
+        if (index < 0) indicator = 2f
+        else {
+            if (previous < 0 || index % 500 != 0 || kotlin.math.abs(index-previous)<100 || !ValueAnimator.areAnimatorsEnabled()) {
+                indicator = index / 500f
+            } else motion = ValueAnimator.ofFloat(indicator, index / 500f).apply {
                 duration = 190
                 addUpdateListener {
                     indicator = it.animatedValue as Float
+                    speaker.invalidate()
                     invalidate()
                 }
                 start()
             }
         }
+        speaker.invalidate()
         invalidate()
     }
 
     override fun onDetachedFromWindow() {
         motion?.cancel()
-        if (active >= 0) indicator = active.toFloat()
+        if (active >= 0) indicator = active / 500f
         super.onDetachedFromWindow()
     }
 
@@ -89,9 +182,12 @@ internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, sele
         dashboard = SqDashboard(width, height, resources.displayMetrics.density)
         val spec = MeasureSpec.makeMeasureSpec(dashboard.touch, MeasureSpec.EXACTLY)
         labels.forEach { it.measure(spec, spec) }
+        speaker.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(dashboard.speakerHeight, MeasureSpec.EXACTLY))
     }
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+        speaker.layout(0, dashboard.speakerTop, dashboard.width, dashboard.speakerTop + dashboard.speakerHeight)
         labels.forEachIndexed { i, v ->
             val size = v.measuredWidth
             val x = dashboard.targetLeft(i)
@@ -165,7 +261,7 @@ internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, sele
         path(c,"M25,88 Q180,52 335,88",if (active < 0) 0x60ffffff else AppAccents.tint(0xa0).toLong(),1.7f)
         if (active >= 0) {
             c.save()
-            c.translate(dashboard.x(indicator), dashboard.y(indicator))
+            c.translate(dashboard.x(indicator), (dashboard.projectedY(indicator) - dashboard.top) / k)
             paint.shader = glow
             paint.color = Color.WHITE
             paint.style = Paint.Style.FILL
@@ -184,11 +280,11 @@ internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, sele
             val x = (label.left + label.right) / 2f
             val y = (label.top + label.bottom) / 2f
             paint.style = Paint.Style.FILL
-            paint.color = if (active == i) accent else 0xff16181e.toInt()
+            paint.color = if (active == i * 500) accent else 0xff16181e.toInt()
             c.drawCircle(x,y,radius,paint)
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = resources.displayMetrics.density * 1.5f
-            paint.color = if (active == i) accent else 0xff717987.toInt()
+            paint.color = if (active == i * 500) accent else 0xff717987.toInt()
             c.drawCircle(x,y,radius,paint)
         }
     }

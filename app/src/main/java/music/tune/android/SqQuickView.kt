@@ -33,11 +33,25 @@ internal class SqQuickView(
     private val owner = host.store.profile.value?.uid
     private val pure get() = prefs.getBoolean("pureAudio", false)
     private val preview = SqPreview()
-    private val car = SqCarView(ui, embedded = true) { point ->
+    private val current get() = if (SqScene.mix === preview.mix) preview.mix else SqScene.saved
+    private fun move(position: Int) {
         if (allowed() && !pure) {
-            preview.apply(SqMix(point))
+            preview.apply(current.at(position))
             refresh()
         } else checkAccess()
+    }
+    private val car = SqCarView(ui, embedded = true, select = ::move)
+    private val leftStep = action("‹  Левее") { move((current.position ?: 1000) - 1) }.apply {
+        contentDescription = "Левее на 0,1 процента"
+    }
+    private val rightStep = action("Правее  ›") { move((current.position ?: 1000) + 1) }.apply {
+        contentDescription = "Правее на 0,1 процента"
+    }
+    private val caption = ui.text("", 15, Palette.accent, bold = true).apply {
+        gravity = Gravity.CENTER
+        maxLines = 2
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        setAutoSizeTextTypeUniformWithConfiguration(11, 16, 1, TypedValue.COMPLEX_UNIT_DIP)
     }
     private val warning = ui.text("Для настройки сцены выключите Pure Audio в студии SQ", 15, bold = true).apply {
         background = ui.shape(0x88000000.toInt(), 16)
@@ -45,9 +59,9 @@ internal class SqQuickView(
         setPadding(ui.dp(8), 0, ui.dp(8), 0)
         setAutoSizeTextTypeUniformWithConfiguration(11, 16, 1, TypedValue.COMPLEX_UNIT_DIP)
     }
-    private val stereo = action("Стерео") { reset() }
+    private val stereo = action("Стерео") { if (allowed() && !pure) preview.apply(current.at(null)); refresh() }
     private val studio = action("Студия SQ") {
-        val point = preview.mix.point
+        val point = current
         dismiss()
         if (allowed()) host.showHqAudio(startAt = point)
     }.apply {
@@ -64,6 +78,9 @@ internal class SqQuickView(
 
     init {
         addView(car)
+        addView(leftStep)
+        addView(rightStep)
+        addView(caption)
         addView(warning)
         addView(stereo)
         addView(studio)
@@ -89,8 +106,19 @@ internal class SqQuickView(
         val bypass = pure
         warning.visibility = if (bypass) VISIBLE else GONE
         car.visibility = if (bypass) GONE else VISIBLE
-        car.setPoint(preview.mix.point)
-        stereo.isSelected = !preview.mix.active
+        leftStep.visibility = car.visibility
+        rightStep.visibility = car.visibility
+        leftStep.isEnabled = current.position != 0
+        rightStep.isEnabled = current.position != 2000
+        leftStep.alpha = if (leftStep.isEnabled) 1f else .4f
+        rightStep.alpha = if (rightStep.isEnabled) 1f else .4f
+        caption.text = when {
+            bypass -> "Pure Audio"
+            current.position == null -> "Выберите точку"
+            else -> current.describe()
+        }
+        car.setPosition(current.position, current.describe())
+        stereo.isSelected = current.position == null
         stereo.setTextColor(if (stereo.isSelected) Color.BLACK else Color.WHITE)
         stereo.background = ui.glassTouch(16, stereo.isSelected)
     }
@@ -114,7 +142,7 @@ internal class SqQuickView(
 
     override fun onVisibilityAggregated(isVisible: Boolean) {
         super.onVisibilityAggregated(isVisible)
-        if (!isVisible && preview.mix.active) reset()
+        if (!isVisible) reset()
     }
 
     override fun onDetachedFromWindow() {
@@ -129,24 +157,16 @@ internal class SqQuickView(
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
         val h = MeasureSpec.getSize(heightMeasureSpec)
-        val layout = SqLayout(w, h, resources.displayMetrics.density, quick = true)
-        with(layout) {
-            car.sqBounds(0, 0, stageWidth, stageHeight)
-            warning.sqBounds(0, 0, stageWidth, stageHeight)
-            val size = minOf(ui.dp(54), if (twoRows) (h - gap) / 2 else controlsHeight, controlsWidth / 3)
-            val left = w - controlsWidth
-            val top = when {
-                twoRows -> (h - size * 2 - gap) / 2
-                side -> (h - size) / 2
-                else -> h - size
-            }
-            val free = (controlsWidth - size - gap).coerceAtLeast(0)
-            val stereoWidth = if (twoRows) free else (free - gap) * 4 / 9
-            stereo.sqBounds(left, top, stereoWidth, size)
-            exit.sqBounds(w - size, top, size, size)
-            if (twoRows) studio.sqBounds(left, top + size + gap, controlsWidth, size)
-            else studio.sqBounds(left + stereoWidth + gap, top, free - stereoWidth - gap, size)
-        }
+        val layout = SqQuickLayout(w, h, resources.displayMetrics.density)
+        fun View.place(box: SqBox) = sqBounds(box.x, box.y, box.width, box.height)
+        car.place(layout.car)
+        leftStep.place(layout.leftStep)
+        rightStep.place(layout.rightStep)
+        caption.place(layout.caption)
+        warning.place(layout.car)
+        stereo.place(layout.stereo)
+        studio.place(layout.studio)
+        exit.place(layout.close)
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 }

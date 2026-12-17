@@ -168,7 +168,8 @@ internal class SoundProcessor(
         val mixer = stage
         mixer?.configure(target)
         val stageActive = mixer?.active == true
-        val options = if (stageActive) neutral else tuning()
+        // Keep the existing EQ and effects in stereo when only the L/R levels change.
+        val options = if (mixer?.calibrating == true) neutral else tuning()
         val dsp = renderer
         dsp?.update(options)
         if ((!mono && !options.active && !stageActive) || dsp == null) {
@@ -180,8 +181,8 @@ internal class SoundProcessor(
                     frame[0] = inputBuffer.short / 32768f
                     frame[1] = frame[0]
                 } else for (index in frame.indices) frame[index] = inputBuffer.short / 32768f
+                if (options.active) dsp.process(frame)
                 if (stageActive) mixer?.process(frame)
-                else if (options.active) dsp.process(frame)
                 for (sample in frame) output.putShort((sample * 32768f).roundToInt().coerceIn(-32768, 32767).toShort())
             }
             if (inputBuffer.hasRemaining()) output.put(inputBuffer)

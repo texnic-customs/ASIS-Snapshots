@@ -35,7 +35,8 @@ internal fun hqRenderers(context: Context): DefaultRenderersFactory =
     }
 
 internal fun MusicStore.disableHqAudio() {
-    SqScene.mix = SqMix()
+    SqScene.restore(SqMix(), true)
+    SqRouteDisplay.value = null
     preferences.edit().putBoolean("pureAudio", false).apply()
 }
 

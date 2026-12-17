@@ -10,7 +10,9 @@ import kotlinx.coroutines.*
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,edition:String?=null,moment:Long=0){
+internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,edition:String?=null,moment:Long=0,
+                                           pickAudio: Boolean = false){
+    if (pickAudio && (initial == null || !RecordingFinder.sharedTarget(initial, store.localRole()))) return
     val uid=store.profile.value?.uid ?: return
     val grant=LocalGrants(store.preferences).envelope(uid) ?: return
     if(!ModerationAccess.current(store,uid,grant))return
@@ -18,6 +20,7 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
     var file:File?=null
     var playing:MediaPlayer?=null
     var busy=false
+    var publishing=false
     var revision=-1L
     var duration=0L
     fun stop(){ playing?.release();playing=null }
@@ -99,7 +102,7 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
     previewArt()
     if(album!="0" && art==null) lifecycleScope.launch {
         val card=runCatching { store.online { libraryAlbum(album) } }.getOrNull()
-        if(allowed() && card!=null && !busy) {
+        if(allowed() && card!=null && !publishing) {
             art=SharedAudio.albumCover(album,card.cover)
             release=card.title
             releaseLabel.text="${card.title} · #$album"
@@ -130,8 +133,8 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
     panel.row(if(album=="0") "Сбросить выбранное фото" else "Вернуть обложку альбома") {
         if(allowed()&&!busy) { picture=null;agree.isChecked=false;previewArt() }
     }
-    panel.row("Выбрать файл",icon=Symbol.FILE){
-        if(!allowed()||busy)return@row
+    fun chooseAudio(ready: () -> Unit) {
+        if(!allowed()||busy)return
         onLibraryFile={uri->
             if(allowed()&&!busy){
                 busy=true;stop();agree.isChecked=false;file?.delete();file=null
@@ -164,13 +167,18 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
                     file=info.first;duration=info.second
                     metadata.text="${info.third} · $duration мс · ${info.first.length()} байт"
                     if(kotlin.math.abs(duration-target.duration)>2500)say("Длительность отличается более чем на 2,5 с. Выберите то же издание.")
-                    else say("Сравните звучание и текст перед публикацией.")
+                    else {
+                        say("Проверьте запись и подтвердите публикацию в общей библиотеке.")
+                        if (revision < 1) ready()
+                    }
                 }
             }
         }
         libraryFile.launch(arrayOf("audio/*","application/octet-stream"))
     }
-    panel.row("Слушать текущую запись","С выбранной отметки в плеере ASIS"){
+    lateinit var checkRevision: () -> Unit
+    panel.row("Выбрать файл",icon=Symbol.FILE) { chooseAudio(checkRevision) }
+    if (store.canPlay(target)) panel.row("Слушать текущую запись","С выбранной отметки в плеере ASIS"){
         stop()
         if(currentTrack()?.id==target.id)hqController()?.apply { seekTo(pos());play() }
         else {playTracks(listOf(target),0,PlayContext());say("После загрузки нажмите ещё раз для перехода к отметке.")}
@@ -201,7 +209,7 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
             put("release",release.take(180))
             if(picture==null)art?.let { put("cover",it) }
         }
-        busy=true;stop();say("Подключаемся…")
+        busy=true;publishing=action!="history";stop();say("Подключаемся…")
         lifecycleScope.launch{
             try{
                 val result=withContext(Dispatchers.IO){
@@ -217,15 +225,20 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
                         "#"+it.getLong("version")+" · "+it.getString("actor")+" · "+java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it.getLong("at")*1000))+
                             if(it.getString("action")=="publish")" · публикация" else " · отзыв"
                     }.ifEmpty{"Нет замен среди последних 50 изменений"}
-                    status.text="Каталог · версия $revision"
+                    status.text=if (file == null) "Каталог · версия $revision"
+                        else "Файл проверен. Подтвердите права на запись и нажмите «Опубликовать для всех»."
                 }else{
                     revision=result.getLong("version")
                     agree.isChecked=false
-                    say(if(result.optBoolean("duplicate"))"Этот файл уже опубликован" else "Готово · каталог $revision. Обновите историю.")
+                    say(when {
+                        result.optBoolean("duplicate") -> "Этот файл уже опубликован"
+                        action == "upload" -> "Опубликовано в ASIS-Library на GitHub. Каталог обновится у слушателей автоматически."
+                        else -> "Замена отозвана. Каталог $revision."
+                    })
                 }
             }catch(e:Exception){
                 if(allowed())say((e as? ModerationFailure)?.message ?: "Сервер не ответил. Проверьте историю перед повтором.")
-            }finally{busy=false;if(closed.get())file?.delete()}
+            }finally{busy=false;publishing=false;if(closed.get())file?.delete()}
         }
     }
     fun confirm(add:Boolean){
@@ -242,5 +255,7 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
     panel.row("Отозвать замену"){confirm(false)}
     panel.row("Обновить историю замен"){request("history")}
     panel.list.addView(history,ui.full())
-    panel.show();request("history")
+    checkRevision = { request("history") }
+    panel.show()
+    if (pickAudio) chooseAudio(checkRevision) else checkRevision()
 }

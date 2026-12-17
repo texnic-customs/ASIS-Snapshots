@@ -4,6 +4,7 @@ import android.content.ComponentName
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
@@ -12,6 +13,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaController
@@ -47,6 +49,7 @@ internal class WatchEngine(
     private var controller: MediaController? = null
     private var pending: ((MediaController) -> Unit)? = null
     private var account: String? = store.profile.value?.uid
+    private val waveReturn = WaveReturn()
     private var loading: Job? = null
     private var rating: Job? = null
     private var started = false
@@ -94,6 +97,7 @@ internal class WatchEngine(
         scope.launch {
             store.profile.collect { profile ->
                 if (account != profile?.uid) {
+                    waveReturn.clear()
                     cancelPending()
                     rating?.cancel()
                     disconnect()
@@ -138,6 +142,7 @@ internal class WatchEngine(
 
     override fun onDestroy(owner: LifecycleOwner) {
         destroyed = true
+        waveReturn.clear()
         handler.removeCallbacks(notifyUi)
         cancelPending()
         rating?.cancel()
@@ -146,6 +151,10 @@ internal class WatchEngine(
     }
 
     override fun onEvents(player: Player, events: Player.Events) = changed()
+
+    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        mediaItem?.mediaId?.let(waveReturn::played)
+    }
 
     private fun disconnect() {
         controller?.removeListener(this)
@@ -221,11 +230,26 @@ internal class WatchEngine(
         if (loading?.isActive == true) return
         val uid = account ?: return error("Войдите с телефона")
         cancelPending()
+        if (store.profile.value?.uid != uid || destroyed) return
+        val key = store.waveReturnKey(uid)
+        // Only consume the previous session when returning from another source.
+        // A second tap while listening to radio still requests a fresh wave.
+        val current = controller?.takeIf { it.isConnected }?.currentMediaItem
+        if (store.offline || current == null || QueueItems.context(current).wave != null) waveReturn.clear()
+        val resume = waveReturn.take(key, SystemClock.elapsedRealtime(), current?.mediaId) {
+            it.id !in store.dislikes.value && store.canPlay(it)
+        }
+        if (resume != null) {
+            val source = PlayContext("radio", WatchEnginePolicy.STATION, WatchEnginePolicy.WAVE, resume.session)
+            queue(resume.tracks, 0, source, key, resumed = true)
+            return
+        }
+        connect()
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val seeds = listOf(WatchEnginePolicy.STATION)
-                val settings = store.preferences.getStringSet("waveSettings", emptySet()).orEmpty()
-                val wave = store.online { startWave(seeds + settings) }
+                val wave = store.online { startWave(seeds + key.seeds) }
+                currentCoroutineContext().ensureActive()
                 if (uid != store.profile.value?.uid) return@launch
                 val source = PlayContext("radio", seeds.single(), WatchEnginePolicy.WAVE, wave.session)
                 var batch = store.withPersonalWave(source, wave.tracks)
@@ -238,11 +262,11 @@ internal class WatchEngine(
                 currentCoroutineContext().ensureActive()
                 if (uid != store.profile.value?.uid) return@launch
                 if (songs.isEmpty()) return@launch error("Волна не нашла треков")
-                queue(songs, 0, source)
+                queue(songs, 0, source, key)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (uid == account) error(WatchEnginePolicy.error(e))
+                if (loading === currentCoroutineContext()[Job] && uid == account) error(WatchEnginePolicy.error(e))
             } finally {
                 if (loading === currentCoroutineContext()[Job]) {
                     loading = null
@@ -260,6 +284,7 @@ internal class WatchEngine(
         if(toPhone){
             val info=QueueHandoff.snapshot(p) ?: throw MusicError("Нужен трек каталога",404)
             link.move("movePlay",info)
+            waveReturn.clear()
             p.pause()
         }else{
             val info=link.move("moveRead") ?: throw MusicError("Очередь недоступна",404)
@@ -268,6 +293,7 @@ internal class WatchEngine(
             val last=link.move("movePause",expected=info.current) ?: throw MusicError("Трек изменился",404)
             if(controller!==p || !p.isConnected || store.profile.value?.uid!=uid) throw MusicError("Связь прервана")
             cancelPending()
+            waveReturn.clear()
             ready.start(p,last.ms,last.playing)
         }
     }
@@ -284,16 +310,33 @@ internal class WatchEngine(
         queue(songs, start, context)
     }
 
-    private fun queue(tracks: List<Track>, index: Int, source: PlayContext) {
+    private fun queue(
+        tracks: List<Track>, index: Int, source: PlayContext,
+        waveKey: WaveReturn.Key? = null, resumed: Boolean = false
+    ) {
         val uid = account ?: return
         withPlayer { player ->
             if (store.profile.value?.uid != uid) return@withPlayer
+            if (waveKey != null) {
+                source.wave?.let { waveReturn.started(it, waveKey) }
+            } else {
+                val previous = QueueItems.context(player.currentMediaItem)
+                if (previous.wave != null) {
+                    val first = player.currentMediaItemIndex + 1
+                    val remaining = (first until minOf(first + 12, player.mediaItemCount)).asSequence()
+                        .map(player::getMediaItemAt)
+                        .filter { QueueItems.nextToken(it) == null && QueueItems.context(it) == previous }
+                        .mapNotNull(QueueItems::track)
+                    waveReturn.leaveWatchQueue(previous, SystemClock.elapsedRealtime(), remaining)
+                }
+                waveReturn.played(tracks[index].id)
+            }
             player.shuffleModeEnabled = false
             player.repeatMode = Player.REPEAT_MODE_OFF
             player.setMediaItems(tracks.map { QueueItems.make(it, source) }, index, 0L)
             player.prepare()
             player.play()
-            source.wave?.let { session ->
+            if (!resumed) source.wave?.let { session ->
                 store.scope.launch {
                     if (store.profile.value?.uid == uid) optional { store.online { waveFeedback(session, "radioStarted") } }
                 }
@@ -320,6 +363,7 @@ internal class WatchEngine(
     }
 
     fun pause() {
+        waveReturn.clear()
         cancelPending()
         if (account != null) withPlayer {
             it.pause()
@@ -330,6 +374,7 @@ internal class WatchEngine(
     }
 
     fun stop() {
+        waveReturn.clear()
         cancelPending()
         if (account != null) withPlayer {
             it.stop()

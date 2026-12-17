@@ -10,10 +10,14 @@ internal fun offsetText(n: Int) = when(n) {
     0 -> "0,00 мс"
     else -> (if(n < 0) "L " else "R ") + String.format(Locale.forLanguageTag("ru"), "%.2f мс",abs(n)/100f)
 }
-internal data class SqDevice(val key:String,val name:String,val delay:Int?,val enabled:Boolean,val pure:Boolean) {
+internal data class SqDevice(val key:String,val name:String,val delay:Int?,val enabled:Boolean,val pure:Boolean,val scene:SqMix?=null) {
+    fun effective():SqMix = if(!enabled || pure) SqMix() else
+        (scene ?: SqMix()).copy(delay=delay ?: 0)
     fun label() = when {
-        !enabled -> "Δ выкл."
-        pure -> "Δ пауза"
+        !enabled -> if (scene?.hasLevels == true) "SQ выкл." else "Δ выкл."
+        pure -> if (scene?.hasLevels == true) "SQ пауза" else "Δ пауза"
+        scene?.hasLevels == true -> if ((delay ?: 0) == 0) "SQ L/R" else "L/R · " + offsetText(delay ?: 0)
+        scene?.active==true && delay==0 -> "SQ"
         else -> offsetText(delay ?: 0)
     }
 }
@@ -26,6 +30,7 @@ internal fun MusicStore.sqDevice(): SqDevice? {
             val r=MediaRouter2.getInstance(context).systemController.selectedRoutes.singleOrNull() ?: return null
             val rid=when(r.type) {
                 MediaRoute2Info.TYPE_BUILTIN_SPEAKER -> "speaker"
+                MediaRoute2Info.TYPE_WIRED_HEADPHONES, MediaRoute2Info.TYPE_WIRED_HEADSET -> "wired:" + r.type
                 MediaRoute2Info.TYPE_BLUETOOTH_A2DP, MediaRoute2Info.TYPE_BLE_HEADSET, MediaRoute2Info.TYPE_USB_DEVICE,
                 MediaRoute2Info.TYPE_USB_HEADSET, MediaRoute2Info.TYPE_HEARING_AID -> {
                     if (r.id.substringAfterLast(':') in listOf("DEFAULT_ROUTE","DEVICE_ROUTE","BLUETOOTH_ROUTE","")) return null
@@ -36,20 +41,38 @@ internal fun MusicStore.sqDevice(): SqDevice? {
             rid to r.name.toString()
         } else {
             val outs=context.getSystemService(AudioManager::class.java)?.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: return null
-            if (outs.none { it.type==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ||
-                outs.any { it.type !in listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,AudioDeviceInfo.TYPE_TELEPHONY) }) return null
-            "speaker" to "Встроенный выход"
+            val external = outs.filter { it.type !in listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,AudioDeviceInfo.TYPE_TELEPHONY) }
+            when {
+                external.isEmpty() && outs.any { it.type==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ->
+                    "speaker" to "Встроенный выход"
+                external.size==1 && external[0].type in listOf(AudioDeviceInfo.TYPE_BUS,
+                    AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_LINE_DIGITAL,
+                    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,AudioDeviceInfo.TYPE_WIRED_HEADSET) ->
+                    "wired:" + external[0].type to "Проводной выход"
+                else -> return null
+            }
         }
     }.getOrNull() ?: return null
     val key="delay2."+digest("$uid:$id")
     return SqDevice(key,name,preferences.getInt(key,2000).takeIf { it in -1000..1000 },
-        preferences.getBoolean("$key.on",true),preferences.getBoolean("pureAudio",false))
+        preferences.getBoolean("$key.on",true),preferences.getBoolean("pureAudio",false),
+        SqMix.decode(preferences.getString("$key.scene", null)))
+}
+internal fun MusicStore.saveScene(device:SqDevice, value:SqMix):Boolean {
+    val current=sqDevice() ?: return false
+    if (current.key!=device.key || current.pure) return false
+    val k=current.key
+    preferences.edit().putString("$k.scene",value.encode()).putInt(k,value.delay).putBoolean("$k.on",true).apply()
+    SqScene.restore(value,true)
+    SqRouteDisplay.value=current.copy(scene=value, delay=value.delay, enabled=true)
+    return true
 }
 internal fun MusicStore.saveDelay(device:SqDevice, value:Int?, on:Boolean):Boolean {
     if(sqDevice()?.key!=device.key) return false
     val k=device.key
     preferences.edit().apply {
-        if(value==null) remove(k).remove("$k.on")
+        if(value==null) remove(k).remove("$k.on").remove("$k.scene")
         else putInt(k,value.coerceIn(-1000,1000)).putBoolean("$k.on",on)
     }.apply()
     return true
@@ -77,7 +100,7 @@ internal class DelayMonitor(private val store:MusicStore):AudioDeviceCallback(),
         if(next==device && !force)return
         device=next
         SqRouteDisplay.value=next?.takeIf{it.delay!=null}
-        SqScene.restore(SqMix(delay=next?.takeIf {it.enabled && !it.pure}?.delay ?: 0),true)
+        SqScene.restore(next?.effective() ?: SqMix(),true)
     }
 }
 internal fun MainActivity.editDelay(){
@@ -87,6 +110,8 @@ internal fun MainActivity.editDelay(){
     val root=ui.column().apply { setPadding(ui.dp(20),ui.dp(16),ui.dp(20),ui.dp(20)) }
     lateinit var sheet:android.app.Dialog
     root.addView(ui.text(d.name,20,bold=true))
+    d.scene?.let { root.addView(ui.text("Сцена · " + it.describe() + if(it.invertRight) " · Инверсия R" else "",14,Palette.muted)) }
+    d.scene?.takeIf { it.hasLevels }?.let { root.addView(ui.text(it.levelsText(), 15, Palette.accent, true)) }
     if(d.pure) root.addView(ui.text("Pure Audio временно отключает обработку",14,Palette.muted))
     val label=ui.text(offsetText(value),22,Palette.accent,true).apply{gravity=Gravity.CENTER}
     root.addView(label,ui.full(56))
@@ -95,7 +120,7 @@ internal fun MainActivity.editDelay(){
         if(store.sqDevice()?.key!=d.key){sheet.dismiss();return}
         value=if(step==0)0 else (value+step).coerceIn(-1000,1000)
         label.text=offsetText(value)
-        if(!d.pure && d.enabled)preview.apply(SqMix(delay=value))
+        if(!d.pure && d.enabled)preview.apply(d.effective().copy(delay=value))
     }
     root.addView(ui.row().apply {
         for((n,title) in listOf(-1 to "L +0,01",0 to "Сброс",1 to "R +0,01"))

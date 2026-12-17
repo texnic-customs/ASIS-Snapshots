@@ -25,6 +25,9 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.LoadControl
+import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
@@ -344,10 +347,21 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             })
         fun makeDeck(active: Boolean): PlaybackDeck {
             val signals = DjBus().apply { foreground = active }
+            val meter = DefaultBandwidthMeter.getSingletonInstance(this)
+            val startup = object : DefaultLoadControl(
+                DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
+                15_000, 50_000, 3_000, 4_000, DefaultLoadControl.DEFAULT_TARGET_BUFFER_BYTES, true,
+                DefaultLoadControl.DEFAULT_BACK_BUFFER_DURATION_MS, DefaultLoadControl.DEFAULT_RETAIN_BACK_BUFFER_FROM_KEYFRAME
+            ) {
+                override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
+                    if (super.shouldStartPlayback(parameters)) return true
+                    if (!parameters.playWhenReady) return false
+                    return canStartAudioEarly(parameters.bufferedDurationUs, parameters.playbackSpeed,
+                        parameters.rebuffering, meter.bitrateEstimate)
+                }
+            }
             val engine = ExoPlayer.Builder(this, soundRenderers(signals)).setMediaSourceFactory(mediaSources)
-                .setLoadControl(DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(15_000, 50_000, 3_000, 4_000)
-                    .setPrioritizeTimeOverSizeThresholds(true).build())
+                .setLoadControl(startup)
                 .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA)
                     .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), active)
                 .setHandleAudioBecomingNoisy(true)

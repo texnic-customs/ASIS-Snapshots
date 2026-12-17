@@ -18,6 +18,17 @@ internal object RecordingFinder {
         return !track.uploaded && !PersonalSongs.personalId(track.id) && !SearchAliases.privateQuery(text)
     }
 
+    // An unavailable public song is a valid target. Imported files and user uploads
+    // must never turn into public library entries just because the listener is an admin.
+    fun sharedTarget(track: Track, role: LocalRole?): Boolean {
+        if (role != LocalRole.ADMIN || track.isPodcastEpisode || track.uploaded ||
+            track.duration <= 0 || PersonalSongs.personalId(track.id)) return false
+        val albumId = track.album?.id.orEmpty()
+        return track.id.matches(Regex("[1-9][0-9]{0,9}")) &&
+            (albumId.isBlank() || albumId == "0" || albumId.matches(Regex("[1-9][0-9]{0,8}"))) &&
+            track.artists.none { PersonalSongs.privateArtist(it.id) }
+    }
+
     fun matches(original: Track, candidates: List<Track>, playable: (Track) -> Boolean): List<Track> {
         if (query(original) == null) return emptyList()
         val title = creditKey(original.title)
@@ -60,7 +71,26 @@ internal fun MainActivity.findRecording(
         content.addView(find, dark.full())
         content.addView(dark.space(8))
     }
-    content.addView(dark.button("Привязать свой аудиофайл", primary = !remote) {
+    val shared = ModerationAccess.enabled && RecordingFinder.sharedTarget(original, store.localRole())
+    if (shared) {
+        content.addView(dark.button("Привязать для всех", primary = true) {
+            if (!active()) return@button
+            if (store.offline) {
+                message.text = "Для публикации в ASIS подключитесь к сети и выключите офлайн-режим."
+                return@button
+            }
+            if (!RecordingFinder.sharedTarget(original, store.localRole())) {
+                message.text = "Войдите в админку и откройте трек заново."
+                return@button
+            }
+            dialog.dismiss()
+            showLibraryEditor(original, pickAudio = true)
+        }, dark.full())
+        content.addView(dark.space(6))
+        content.addView(dark.text("После подтверждения файл будет доступен всем на GitHub в ASIS-Library.", 14, dark.palette.muted))
+        content.addView(dark.space(8))
+    }
+    content.addView(dark.button(if (shared) "Только на этом устройстве" else "Привязать свой аудиофайл", primary = !remote && !shared) {
         if (active()) { dialog.dismiss(); attachFile() }
     }, dark.full())
     dialog.window?.setWindowAnimations(R.style.TuneSheetAnimation)
@@ -96,6 +126,7 @@ internal fun MainActivity.findRecording(
             message.text = when {
                 choices.isNotEmpty() -> "Выберите, что включить. Плейлист останется без изменений."
                 !online && remote -> "На устройстве совпадений нет. Можно проверить другие издания в Яндекс Музыке."
+                shared -> "Другого издания нет. Выберите запись для этого трека."
                 else -> "Других доступных записей не найдено. Можно привязать файл на телефоне."
             }
             for (recording in choices) {
