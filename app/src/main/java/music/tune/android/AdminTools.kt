@@ -80,6 +80,9 @@ internal fun MainActivity.showAdminTools(refresh:()->Unit) {
         }
     }
     panel.row("Обновить показатели",icon=Symbol.STATS){ update() }
+    panel.row("Модерация","Тексты и цензура · отдельный вход",Symbol.BALLOON) {
+        if (permitted()) browser("https://asis-music.pages.dev/community/")
+    }
     panel.section("Экономия трафика")
     val trafficKey = store.trafficKey(account)
     val saved = prefs.getInt(trafficKey, -DEFAULT_TRAFFIC_LIMIT)

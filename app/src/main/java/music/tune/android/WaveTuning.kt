@@ -64,16 +64,15 @@ internal suspend fun MusicStore.tuneWave(batch: List<Track>, recent: List<Track>
             settings.examples, recent.takeLast(8), likes.value, dislikes.value,
             if (settings.learn) learning.acousticHistory() else emptyList(), audioProfiles::get
         ) else null
-        val dj = !BuildConfig.IS_WATCH && preferences.getBoolean("smartDj", false) &&
-            !preferences.getBoolean("pureAudio", false) && preferences.getInt("crossfade", -1) != 0
-        val albums = preferences.getBoolean("gaplessAlbums", false)
+        val deviceScore = routeScore(settings,uid)
+        val dj = djEnabled(preferences) && !preferences.getBoolean("pureAudio", false)
         val mix: ((Track, Track) -> Double?)? = if (!dj) null else { a,b ->
-            if (skipAlbumBlend(a,b,albums) || a.isPodcastEpisode || b.isPodcastEpisode) null
+            if (a.isPodcastEpisode || b.isPodcastEpisode) null
             else djCompatibility(a,b)
         }
         WaveTuning.rank(batch,recent,settings,likes.value,dislikes.value,played,favorites,avoid,avoidGenres,
             diversity.contains("settingDiversity:discover"),diversity.contains("settingDiversity:favorite"),learning.skipped,learning::score,
-            acoustic = { adaptive?.score(it) ?: 0.0 }, transition = mix)
+            acoustic = { (adaptive?.score(it) ?: 0.0) + deviceScore(it) }, transition = mix)
     }
     if (uid != profile.value?.uid) throw MusicError("Аккаунт сменился")
     return tuned

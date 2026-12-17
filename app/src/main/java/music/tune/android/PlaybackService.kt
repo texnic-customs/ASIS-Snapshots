@@ -253,7 +253,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             key == "normalize" -> volume(QueueItems.track(player.currentMediaItem))
             key == "backgroundWords" || key == "syncWords" -> prepareVocals()
             key == "pitchWithSpeed" || key == "speed" -> speed()
-            key == "crossfade" || key == "smartDj" || key == "gaplessAlbums" -> crossfade?.settingsChanged()
+            key == "crossfade" || key == "smartDj" || key == "autoBlend" -> crossfade?.settingsChanged()
             key?.startsWith("tuning:") == true && !store.learningEnabled() -> listen?.progress?.invalidate()
             key == "offline" && !store.offline -> restoreOnlineWave()
         }
@@ -360,12 +360,11 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             it.addListener(this)
         }
         crossfade = Crossfade(initial, scope, create = { makeDeck(false) }, promote = ::switchDeck,
-            setting = { djFadeSetting(store.preferences.getInt("crossfade", -1),
-                store.preferences.getBoolean("smartDj", false), pureAudio) },
+            setting = { djFadeSetting(ordinaryBlendSeconds(store.preferences),
+                djEnabled(store.preferences), pureAudio) },
             gain = { SoundSettings.gain(it.takeIf(::canNormalize)) },
             restoreGain = { volume(QueueItems.track(player.currentMediaItem)) },
-            analyzeEdges = { a, b -> !pureAudio && store.preferences.getBoolean("smartDj", false) &&
-                !skipAlbumBlend(a, b, store.preferences.getBoolean("gaplessAlbums", false)) },
+            analyzeEdges = { _, _ -> !pureAudio && djEnabled(store.preferences) },
             warm = warm@{ item, head, album, keep ->
                 val uid = activeUser
                 val track = QueueItems.track(item)
@@ -389,8 +388,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             },
             refine = { a, b, w, albumDuration ->
                 when {
-                    pureAudio || skipAlbumBlend(a, b, store.preferences.getBoolean("gaplessAlbums", false)) -> null
-                    store.preferences.getBoolean("smartDj", false) -> withContext(Dispatchers.IO) {
+                    pureAudio -> null
+                    djEnabled(store.preferences) -> withContext(Dispatchers.IO) {
                         store.adaptiveFade(a, b, w, albumDuration)?.copy(dj = true)
                     }
                     else -> w
@@ -885,7 +884,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
 
     private fun updateWidget(playing: Boolean = player.isPlaying) {
         NowPlayingWidget.update(this, QueueItems.track(player.currentMediaItem), playing,
-            player.currentPosition, player.playbackParameters.speed)
+            player.currentPosition, player.playbackParameters.speed, QueueItems.context(player.currentMediaItem))
     }
 
     private fun updateMediaButtons() {
@@ -1120,11 +1119,21 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 // Keep extra decoded PCM ready for the second decoder's startup.
                 // This reservoir is independent of the compressed network buffer.
                 .apply {
-                    if (!BuildConfig.IS_WATCH) setAudioTrackBufferSizeProvider(
-                        DefaultAudioTrackBufferSizeProvider.Builder()
+                    if (!BuildConfig.IS_WATCH) {
+                        val budget = DefaultAudioTrackBufferSizeProvider.Builder()
                             .setMinPcmBufferDurationUs(520_000)
                             .setMaxPcmBufferDurationUs(800_000).build()
-                    )
+                        setAudioTrackBufferSizeProvider { minimum, encoding, mode, frameSize, rate, bitrate, speed ->
+                            // Media3 requests an 8x reserve when platform playback parameters are enabled.
+                            // The PCM budget is already in output time. Retain twice the hardware minimum
+                            // for ASIS's 2x speed without multiplying the entire queue (4.16 to 6.4 s).
+                            val pcm = mode == DefaultAudioSink.OUTPUT_MODE_PCM
+                            budget.getBufferSizeInBytes(
+                                if (pcm) minimum * 2 else minimum, encoding, mode, frameSize, rate, bitrate,
+                                if (pcm) 1.0 else speed
+                            )
+                        }
+                    }
                 }
                 // Continuous changes on the muted deck used to flush Sonic with
                 // partial pitch periods. API 26+ can change rate on AudioTrack.
@@ -1361,7 +1370,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             val progress = last.progress
             progress?.result(finished, manual)?.let { signal ->
                 val group = last.djGroup?.takeIf {
-                    !pureAudio && store.preferences.getBoolean("smartDj", false) &&
+                    !pureAudio && djEnabled(store.preferences) &&
                         (signal == WaveSignal.COMPLETED || (manual?.heardMs ?: Double.MAX_VALUE) <= 20_000.0)
                 }
                 store.recordWaveSignal(uid, last.track, signal, progress.generation, group)

@@ -189,7 +189,9 @@ internal class SoundProcessor(
         output.flip()
         val channels = outputAudioFormat.channelCount
         if (publish()) AudioMeter.sample(output, channels)
-        if (publish() && !BuildConfig.IS_WATCH && inputTimestampUs != null) {
+        // Normal output is measured in DjTransitionProcessor after its filters.
+        // Keep this fallback only for channel layouts bypassing that processor.
+        if (channels > 8 && publish() && !BuildConfig.IS_WATCH && inputTimestampUs != null) {
             PlayedSpectrum.sample(output, inputAudioFormat.sampleRate, channels, publish, inputTimestampUs)
         }
         val beatSink = onHapticBeat

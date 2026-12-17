@@ -8,6 +8,65 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlayedSpectrumTest {
+    @Test fun decayTracksTimeOnSlowDisplays() {
+        assertEquals(.8f, spectrumDecay(40), .001f)
+        assertEquals(.64f, spectrumDecay(80), .001f)
+        assertTrue(spectrumDecay(320) < .17f)
+        assertEquals(0f, spectrumDecay(700), .001f)
+    }
+
+    @Test fun streamOffsetCapturedWithPcmSurvivesAStaleRendererAndAnAlreadyChangedGaplessOffset() {
+        val offset = 1_000_000_000_000L
+        val now = 5_000_000_000L
+        val capture = SpectrumCapture()
+        val out = FloatArray(SpectrumCapture.BANDS)
+        // A genuine low transient followed by decoded treble still in the queue.
+        repeat(30) { i ->
+            val songUs = 12_000_000L + i * 1024_000_000L / 48_000
+            capture.accept(tone(if (i == 0) 94 else 9000), 48_000, 1, offset + songUs, now, songUs)
+        }
+        assertEquals(SpectrumSignal.NONE, capture.readPlayback(0, 11_995, out, now))
+        assertEquals(SpectrumSignal.CLOCK, capture.readPlayback(0, 12_015, out, now))
+        assertTrue(out.take(5).max() > .8f)
+        assertTrue(out.takeLast(8).max() < .05f)
+        assertEquals(SpectrumSignal.CLOCK, capture.readPlayback((offset/1000)+400_000, 12_480, out, now))
+        assertTrue(out.takeLast(8).max() > .8f)
+    }
+
+    @Test fun noTimestampStillShowsRealPcmAndRecoversToPreciseClock() {
+        val now = 5_000_000_000L
+        val capture = SpectrumCapture()
+        val out = FloatArray(SpectrumCapture.BANDS)
+        capture.accept(tone(1500), 48_000, 1, -1L, now)
+        assertEquals(SpectrumSignal.BUFFER, capture.readPlayback(400, 400, out, now))
+        assertTrue(out.max() > .8f)
+        assertEquals(SpectrumSignal.NONE, capture.readPlayback(400, 400, out, now + 600_000_000L))
+        capture.accept(tone(0), 48_000, 1, 200_000L, now + 700_000_000L)
+        assertEquals(SpectrumSignal.CLOCK, capture.readPlayback(215, 215, out, now + 700_000_000L))
+        assertTrue(out.all { it == 0f })
+    }
+
+    @Test fun fallbackUsesMeasuredQueueDepthAndIgnoresInactiveDeck() {
+        val now = 11_000_000_000L
+        val offset = 1_000_000_000_000L
+        val token = Any()
+        val capture = PlayedSpectrum.request(token, false)
+        try {
+            val bus = DjBus()
+            PlayedSpectrum.sampleDeck(tone(500), 48_000, 1, bus)
+            assertNull(capture.format)
+            val out = FloatArray(SpectrumCapture.BANDS)
+            repeat(32) { i ->
+                val songUs = i * 1024_000_000L / 48_000
+                capture.accept(tone(if (i < 9) 94 else 9000), 48_000, 1, offset + songUs, now)
+            }
+            assertEquals(SpectrumSignal.CLOCK, capture.readPlayback(offset/1000 + 60, 60, out, now))
+            assertEquals(SpectrumSignal.BUFFER, capture.readPlayback(9400, 9400, out, now + 20_000_000L))
+            assertTrue(out.take(5).max() > .8f)
+            assertTrue(out.takeLast(8).max() < .05f)
+        } finally { PlayedSpectrum.release(token) }
+    }
+
     private fun tone(hz: Int, rate: Int = 48_000, stereo: Boolean = false): ByteBuffer {
         val pcm = ByteBuffer.allocate(6 + PcmFft.SIZE * if (stereo) 4 else 2).order(ByteOrder.LITTLE_ENDIAN)
         pcm.position(6)

@@ -113,6 +113,20 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, inc
             input.setSelection(0)
         }
         content.addView(pasteAgain,ui.full())
+        Community.form(track)?.let { url ->
+            content.addView(ui.button("Предложить для всех") {
+                val draft = input.text.toString()
+                android.app.AlertDialog.Builder(this@openLyricEditor).setTitle("Открыть форму ASIS?")
+                    .setMessage("Текст скопируется в буфер обмена. Вставьте его на странице проверки и подтвердите отправку. Личная копия сохраняется отдельно.")
+                    .setPositiveButton("Копировать и открыть") { _,_ ->
+                        if (stillHere()) {
+                            getSystemService(android.content.ClipboardManager::class.java)?.setPrimaryClip(
+                                android.content.ClipData.newPlainText("ASIS", draft))
+                            browser(url)
+                        }
+                    }.setNegativeButton("Отмена",null).show()
+            },ui.full())
+        }
         content.addView(ui.row().apply {
             addView(cancel,ui.weight().apply { marginEnd=ui.dp(8) })
             addView(save,ui.weight())

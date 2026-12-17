@@ -1,0 +1,15 @@
+<resources>
+    <string name="widget_cover_label">ASIS · Обложка</string>
+    <string name="widget_cover_description">Большая обложка, исполнитель и кнопка воспроизведения.</string>
+    <string name="widget_console_label">ASIS · Пульт</string>
+    <string name="widget_console_description">Крупные кнопки переключения треков, паузы и лайка.</string>
+    <string name="widget_wave_label">ASIS · Моя волна</string>
+    <string name="widget_wave_description">Запуск волны и две любимые подборки.</string>
+    <string name="widget_recent_label">ASIS · Недавние</string>
+    <string name="widget_recent_description">Вернуться к трём последним альбомам и плейлистам.</string>
+    <string name="widget_pin">Закрепить</string>
+    <string name="widget_pin_edit">Выбрать подборки</string>
+    <string name="widget_recent">Недавние</string>
+    <string name="widget_album_hint">Альбом</string>
+    <string name="widget_playlist_hint">Плейлист</string>
+</resources>

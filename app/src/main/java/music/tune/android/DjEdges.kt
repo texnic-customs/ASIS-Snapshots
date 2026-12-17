@@ -11,6 +11,7 @@ internal data class DjEdge(
     val grid: DjGrid? = null, val peak: Float = 1f,
     val audibleMs: Long = DJ_AUTO_SECONDS * 1000L,
     val signature: DjSignature? = null,
+    val phrases: DjPhrases? = null,
 )
 
 // One frame spans 25 ms. Require sustained music rather than one click in the silence.

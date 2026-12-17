@@ -45,6 +45,8 @@ internal object AsisThemes {
     val all = listOf(
         AsisTheme(STANDARD, "Стандартная", 0xffff2885.toInt()),
         AsisTheme("eclipse", "Красная луна", 0xffff315f.toInt(), .73f, .42f),
+        AsisTheme("lantern", "После дождя", 0xffffa66b.toInt(), .75f, .32f),
+        AsisTheme("orbit", "Лунный кот", 0xffffce77.toInt(), .5f, .27f),
         AsisTheme("akane", "Аканэ Курокава", 0xffbb91ff.toInt(), .73f, .34f),
         AsisTheme("sakura", "Ночная сакура", 0xffff97be.toInt(), .68f, .45f),
         AsisTheme("winter", "Новый год", 0xff9de9ff.toInt(), .66f, .42f),

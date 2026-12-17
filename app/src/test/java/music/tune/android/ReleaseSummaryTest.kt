@@ -8,8 +8,10 @@ class ReleaseSummaryTest {
         val current = releaseHistory.first()
         assertEquals(BuildConfig.VERSION_NAME, current.version)
         assertTrue(current.phone.isNotEmpty() && current.watch.isNotEmpty())
-        val patch = current.version.substringAfterLast('.').toInt()
-        assertEquals((patch downTo 3).map { "1.1.$it" }, releaseHistory.map { it.version })
+        assertEquals((20 downTo 3).map { "1.1.$it" }, releaseHistory.takeLast(18).map { it.version })
+        val versions = releaseHistory.map { it.version.split('.').map(String::toInt) }
+        assertTrue(versions.all { it.size == 3 })
+        assertTrue(versions.zipWithNext().all { (a,b) -> a.zip(b).firstOrNull { it.first != it.second }?.let { it.first > it.second } == true })
         releaseHistory.forEach {
             assertTrue(it.phone.isNotEmpty())
             assertTrue((it.phone + it.watch).all { line -> line.isNotBlank() })

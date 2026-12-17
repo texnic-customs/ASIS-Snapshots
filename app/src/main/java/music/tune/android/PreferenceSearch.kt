@@ -19,7 +19,7 @@ internal class PreferenceSearch(val title: String, val section: String, keywords
 
     companion object {
         private val separators = Regex("[^\\p{L}\\p{N}]+")
-        private fun normalize(value: String) = value.lowercase().replace('ё','е')
+        private fun normalize(value: String) = value.lowercase().replace('ё','е').replace("флак", "flac")
             .replace(separators, " ").trim()
         fun words(query: String) = normalize(query).split(' ').filter(String::isNotBlank).distinct()
     }

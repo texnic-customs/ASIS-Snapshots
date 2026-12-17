@@ -18,8 +18,12 @@ class DjSweepTest {
         assertEquals(600L, mixed.incomingStart)
         assertEquals(159_000L, mixed.end)
         assertEquals(40_000L, mixed.incomingEnd - mixed.incomingStart)
-        assertEquals(3, djFadeSetting(3,true,false))
-        assertEquals(0, djFadeSetting(0,true,false))
+        assertEquals(DJ_AUTO_SECONDS, djFadeSetting(3,true,false))
+        assertEquals(DJ_AUTO_SECONDS, djFadeSetting(0,true,false))
+        assertEquals(0, djFadeSetting(0,false,false))
+        assertEquals(3, djFadeSetting(3,false,false))
+        assertEquals(FadeWindow(159_600L,160_000L,0,400L), ordinaryWindow(plain,160_000,b.duration,-1))
+        assertEquals(FadeWindow(145_000L,160_000L,0,15_000L), ordinaryWindow(plain,160_000,b.duration,15))
         assertEquals(0, djFadeSetting(-1,true,true))
     }
 

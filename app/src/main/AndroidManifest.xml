@@ -150,6 +150,30 @@
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/large_playing_widget" />
         </receiver>
+        <receiver android:name=".CoverAsisWidget" android:exported="false" android:label="@string/widget_cover_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/cover_asis_widget" />
+        </receiver>
+        <receiver android:name=".ConsoleAsisWidget" android:exported="false" android:label="@string/widget_console_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/console_asis_widget" />
+        </receiver>
+        <receiver android:name=".WaveAsisWidget" android:exported="false" android:label="@string/widget_wave_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/wave_asis_widget" />
+        </receiver>
+        <receiver android:name=".RecentAsisWidget" android:exported="false" android:label="@string/widget_recent_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/recent_asis_widget" />
+        </receiver>
         <service android:name=".DownloadService" android:exported="false" android:foregroundServiceType="dataSync" />
         <service android:name=".WatchLinkPhoneService" android:exported="true">
             <intent-filter>

@@ -5,11 +5,20 @@ import kotlin.math.abs
 import kotlin.math.roundToLong
 import kotlin.math.roundToInt
 
-// Provider fades can be silence trims as short as 0.4 s. Use them as cue
-// points rather than limits on the duration of a DJ mix.
+// DJ and the ordinary fader retain separate preferences. Keep earlier explicit
+// choices (including users who previously turned off every fade) on upgrade.
+internal fun djEnabled(prefs: SharedPreferences) = !BuildConfig.IS_WATCH &&
+    prefs.getBoolean("smartDj", !prefs.contains("crossfade") && !prefs.getBoolean("gaplessAlbums", false))
+
+internal fun ordinaryBlendSeconds(prefs: SharedPreferences): Int {
+    val seconds = prefs.getInt("crossfade", -1)
+    if (!prefs.getBoolean("autoBlend", seconds != 0)) return 0
+    return seconds.takeIf { it in 1..15 } ?: -1
+}
+
 internal fun djFadeSetting(setting: Int, dj: Boolean, pure: Boolean): Int = when {
-    pure || setting == 0 -> 0
-    dj && setting < 0 -> DJ_AUTO_SECONDS
+    pure -> 0
+    dj -> DJ_AUTO_SECONDS
     else -> setting
 }
 
@@ -50,7 +59,16 @@ internal fun MusicStore.adaptiveFade(a: Track, b: Track, base: FadeWindow, album
     val head = djEdge(b.id,true)
     if (albumDuration != null) {
         when (val join = albumJoin(tail, head, albumDuration)) {
-            AlbumJoin.Native -> return null
+            AlbumJoin.Native -> {
+                // Only a positively identified continuous master should use the
+                // in-place bridge. Missing scan data (metered link, late seek)
+                // gets a gentle unwarped crossfade instead.
+                if (tail?.signature != null && head?.signature != null &&
+                    abs(tail.durationMs-albumDuration) <= 40L) {
+                    return FadeWindow(albumDuration-500, albumDuration, 0,160, join=true)
+                }
+                return ordinaryWindow(base, albumDuration, b.duration, 2)
+            }
             AlbumJoin.Regular -> Unit
             is AlbumOverlap -> return FadeWindow(albumDuration - join.spanMs, albumDuration, 0,
                 join.spanMs, albumOverlap = join)
@@ -61,7 +79,7 @@ internal fun MusicStore.adaptiveFade(a: Track, b: Track, base: FadeWindow, album
     val to = head?.profile ?: audioProfiles.get(b.id)
     val raw = smartDjWindow(a,b,cues,from,to)
     val automatic = albumDuration != null || base.end - base.start > 15_000L
-    val planned = timeDjMix(raw,tail,head,automatic)
+    val planned = phraseMix(raw,tail,head,automatic)
     val uid = profile.value?.uid ?: return planned
     if (!learningEnabled()) return planned
     val tempo = from?.tempo?.takeIf { from.pulse >= .15f } ?: a.waveBpm ?: return planned
@@ -70,7 +88,7 @@ internal fun MusicStore.adaptiveFade(a: Track, b: Track, base: FadeWindow, album
     val group = (if (distance > .055f) 2 else 0) + (if (voices) 1 else 0)
     val memory = DjFeedback.read(preferences.getInt(djKey(uid, group), 0))
     val learned = memory.shorten(raw, tempo)
-    return (if (learned == raw) planned else timeDjMix(learned,tail,head,automatic)).copy(djGroup = group)
+    return (if (learned == raw) planned else phraseMix(learned,tail,head,automatic)).copy(djGroup = group)
 }
 
 /** Never move a cue outside the selected fade or stretch either recording. */
@@ -106,19 +124,32 @@ internal fun smartDjWindow(a: Track, b: Track, base: FadeWindow, from: AudioProf
     return base.copy(start = base.end - span, incomingEnd = base.incomingStart + span)
 }
 
-internal fun SettingsGroup.mixOptions(prefs: SharedPreferences, refresh: () -> Unit) {
-    val transitionOff = prefs.getInt("crossfade", -1) == 0
+internal fun SettingsGroup.mixOptions(prefs: SharedPreferences, activity: MainActivity,
+                                      dark: Boolean = false, refresh: () -> Unit) {
+    val smart = djEnabled(prefs)
     val pure = prefs.getBoolean("pureAudio",false)
-    toggle("Умный DJ", prefs.getBoolean("smartDj", false) && !transitionOff,
+    toggle("Умный DJ", smart && !pure,
         if (pure) "Недоступен в Pure Audio" else "Сведение по ритму. Дополнительный трафик",
-        enabled = !pure, keywords = "диджей диджэй сведение микс ритм") {
-        val edit = prefs.edit().putBoolean("smartDj", it)
-        if (it && transitionOff) edit.putInt("crossfade", -1)
-        edit.apply()
-        if (it && transitionOff) refresh()
+        enabled = !pure, keywords = "диджей диджэй сведение микс ритм плавный переход автосведение") {
+        prefs.edit().putBoolean("smartDj", it).apply()
+        refresh()
     }
-    toggle("Альбомы без пауз", prefs.getBoolean("gaplessAlbums", false),
-        "Без наложения внутри альбома", keywords = "gapless") {
-        prefs.edit().putBoolean("gaplessAlbums", it).apply()
+    if (smart || pure) return
+    val seconds = ordinaryBlendSeconds(prefs)
+    toggle("Автосведение", seconds != 0,
+        if (seconds == 0) "Слушать треки целиком" else "Плавный переход без эффектов и перемотки",
+        keywords = "кроссфейд crossfade длительность секунды плавный переход") {
+        prefs.edit().putBoolean("autoBlend", it).apply()
+        refresh()
+    }
+    if (seconds == 0) return
+    val choices = listOf(-1) + (1..15)
+    val labels = choices.map { if (it == -1) "Авто" else "$it с" }
+    val index = choices.indexOf(seconds)
+    line("Длительность", labels[index], chevron = true, keywords = "плавный переход секунды автосведение") {
+        activity.tuneChoices("Плавный переход", labels, index, dark) { selected ->
+            prefs.edit().putInt("crossfade", choices[selected]).apply()
+            refresh()
+        }
     }
 }

@@ -1,0 +1,46 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root" style="@style/AsisWidgetSurface">
+    <ImageView android:id="@+id/widget_background" style="@style/AsisWidgetWallpaper" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="match_parent"
+        android:orientation="vertical" android:padding="8dp">
+        <TextView android:id="@+id/widget_recent" style="@style/AsisWidgetLine.Title"
+            android:text="@string/widget_recent" android:textColor="#FF2885"
+            android:layout_marginStart="5dp" android:layout_marginBottom="6dp" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="0dp"
+            android:layout_weight="1" android:orientation="horizontal">
+            <LinearLayout android:id="@+id/widget_slot1" android:orientation="vertical"
+                android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1"
+                android:layout_marginStart="4dp" android:layout_marginEnd="4dp"
+                android:background="@drawable/widget_press">
+                <ImageView android:id="@+id/widget_image1" style="@style/AsisWidgetCover"
+                    android:layout_width="match_parent" android:layout_height="0dp"
+                    android:layout_weight="1" android:layout_marginEnd="0dp"/>
+                <TextView android:id="@+id/widget_label1" style="@style/AsisWidgetLine.Title"
+                    android:text="@string/widget_album_hint" android:layout_marginTop="4dp"
+                    android:textSize="13sp" android:gravity="center" />
+            </LinearLayout>
+            <LinearLayout android:id="@+id/widget_slot2" android:orientation="vertical"
+                android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1"
+                android:layout_marginStart="4dp" android:layout_marginEnd="4dp"
+                android:background="@drawable/widget_press">
+                <ImageView android:id="@+id/widget_image2" style="@style/AsisWidgetCover"
+                    android:layout_width="match_parent" android:layout_height="0dp"
+                    android:layout_weight="1" android:layout_marginEnd="0dp"/>
+                <TextView android:id="@+id/widget_label2" style="@style/AsisWidgetLine.Title"
+                    android:text="@string/widget_playlist_hint" android:layout_marginTop="4dp"
+                    android:textSize="13sp" android:gravity="center" />
+            </LinearLayout>
+            <LinearLayout android:id="@+id/widget_slot3" android:orientation="vertical"
+                android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1"
+                android:layout_marginStart="4dp" android:layout_marginEnd="4dp"
+                android:background="@drawable/widget_press">
+                <ImageView android:id="@+id/widget_image3" style="@style/AsisWidgetCover"
+                    android:layout_width="match_parent" android:layout_height="0dp"
+                    android:layout_weight="1" android:layout_marginEnd="0dp"/>
+                <TextView android:id="@+id/widget_label3" style="@style/AsisWidgetLine.Title"
+                    android:text="@string/widget_album_hint" android:layout_marginTop="4dp"
+                    android:textSize="13sp" android:gravity="center" />
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

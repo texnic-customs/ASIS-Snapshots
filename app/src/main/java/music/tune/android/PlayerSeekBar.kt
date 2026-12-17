@@ -30,7 +30,7 @@ internal enum class TrackScale(val id: String, val title: String, val animated: 
     CLASSIC("classic", "Классика", animated = false);
 
     companion object {
-        fun from(id: String?) = entries.firstOrNull { it.id == id } ?: COMET
+        fun from(id: String?) = entries.firstOrNull { it.id == id } ?: RIBBON
     }
 }
 
@@ -59,7 +59,7 @@ private class PositionWave(private val host: View, preview: TrackScale? = null) 
     private val motion = PlaybackMotion.forProgress(host)
     // A picker owns a draft. Only the live player listens for committed changes.
     private val preferences = if (preview == null) (host.context.applicationContext as? TuneApp)?.store?.preferences else null
-    private var scale = preview ?: TrackScale.COMET
+    private var scale = preview ?: TrackScale.RIBBON
     private val styleListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == null || key == STYLE) readStyle()
     }

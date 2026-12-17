@@ -1,0 +1,9 @@
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="150dp" android:minHeight="126dp"
+    android:minResizeWidth="150dp" android:minResizeHeight="126dp"
+    android:targetCellWidth="2" android:targetCellHeight="2"
+    android:resizeMode="horizontal|vertical"
+    android:initialLayout="@layout/cover_asis_widget"
+    android:previewLayout="@layout/cover_asis_widget"
+    android:description="@string/widget_cover_description"
+    android:updatePeriodMillis="0" android:widgetCategory="home_screen" />

@@ -969,6 +969,26 @@ internal class MusicFiles(private val store: MusicStore) {
             if (policy.flac == FlacMode.STRICT && details?.flac != true) throw incompatible()
             return resolved(Uri.fromFile(manual), LyricsRecording.fromFile(manual), "на устройстве", details?.label)
         }
+        if (!offline && preference == "auto" && store.allowsAlternate(uid,track) && policy.flac != FlacMode.STRICT) {
+            val other = Community.replacement(track)
+            if (other != null) {
+                try {
+                    val source = originalSource(uid,other,store.streamQuality,limit)
+                    val url = source.urls.firstOrNull { it.startsWith("https://") }
+                    if (url != null && source.key == null && !forceFile) {
+                        return resolved(Uri.parse(url), LyricsRecording.alternate(null,other,0L),"Другое издание Яндекса",source.labelWithRate())
+                    }
+                    val directory = streamDirectory(uid)
+                    val id = key(track,"edition:$other:"+store.streamQuality+":"+limit)
+                    val copy = existing(directory,id) ?: fetch(source,directory,id)
+                    trim(directory,copy)
+                    return resolved(Uri.fromFile(copy), LyricsRecording.alternate(null,other,0L),"Другое издание Яндекса")
+                } catch (error: IOException) {
+                    if (error is MusicError && error.status in listOf(401,429)) throw error
+                    store.message("Другое издание недоступно. Играет исходная версия")
+                }
+            }
+        }
         // Never allow a verified original FLAC, on disk or online, to win over an active replacement.
         if (policy.probeFlac(edition)) {
             val result = try {

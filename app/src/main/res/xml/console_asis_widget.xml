@@ -1,0 +1,9 @@
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:minWidth="224dp" android:minHeight="64dp"
+    android:minResizeWidth="224dp" android:minResizeHeight="64dp"
+    android:targetCellWidth="4" android:targetCellHeight="1"
+    android:resizeMode="horizontal|vertical"
+    android:initialLayout="@layout/console_asis_widget"
+    android:previewLayout="@layout/console_asis_widget"
+    android:description="@string/widget_console_description"
+    android:updatePeriodMillis="0" android:widgetCategory="home_screen" />

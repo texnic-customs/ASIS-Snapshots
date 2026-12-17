@@ -11,6 +11,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.Player
 import java.util.Locale
 import kotlin.math.roundToInt
+import kotlin.math.pow
 
 internal fun analysisLabel(track: Track, profile: AudioProfile?, original: Boolean): String = buildList {
     val bpm = profile?.tempo ?: track.waveBpm?.takeIf { original }
@@ -64,6 +65,11 @@ internal fun Player.decoderInfo(trackId: String): String? = selectedAudio(trackI
     decoderLabel(it.sampleMimeType, it.sampleRate, it.channelCount, it.averageBitrate)
 }
 
+// Scale the fall time by elapsed audio display time. A slow frame must not
+// leave an old peak drawn over a later note for several hundred milliseconds.
+internal fun spectrumDecay(deltaMs: Long): Float =
+    if (deltaMs !in 0L..400L) 0f else .80f.pow(deltaMs / 40f)
+
 internal fun missingSignalLabel(elapsedMs: Long, gotPcm: Boolean): String = when {
     elapsedMs < 2500L -> "Ожидаем сигнал"
     gotPcm -> "Не удалось синхронизировать звук"
@@ -80,6 +86,7 @@ internal class TrackSpectrum(private val host: MainActivity, private val trackId
     private val labelSize = host.ui.dp(12).toFloat()
     private val colors = host.ui.palette
     private var waitingSince = -1L
+    private var lastDrawMs = -1L
     var measuredFormat: SpectrumFormat? = null
         private set
     var buffered = false
@@ -156,9 +163,11 @@ internal class TrackSpectrum(private val host: MainActivity, private val trackId
             paint.textSize = labelSize
         } else {
             paint.color = colors.accentText
+            val decay = spectrumDecay(now - lastDrawMs)
+            lastDrawMs = now
             for (i in bars.indices) {
                 val x = i * step
-                bars[i] = maxOf(fft[i], bars[i] * if (saving) .56f else .80f)
+                bars[i] = maxOf(fft[i], bars[i] * decay)
                 if (bars[i] > 0) canvas.drawRoundRect(x + step * .1f, bottom * (1f - bars[i]),
                     x + step * .9f, bottom, step / 3, step / 3, paint)
             }

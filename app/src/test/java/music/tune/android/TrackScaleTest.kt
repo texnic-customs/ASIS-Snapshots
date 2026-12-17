@@ -25,8 +25,8 @@ class TrackScaleTest {
     }
 
     @Test fun oldPreferencesRemainValidAndCometIsTheFallback() {
-        assertEquals(TrackScale.COMET, TrackScale.from(null))
-        assertEquals(TrackScale.COMET, TrackScale.from("unknown"))
+        assertEquals(TrackScale.RIBBON, TrackScale.from(null))
+        assertEquals(TrackScale.RIBBON, TrackScale.from("unknown"))
         assertEquals(TrackScale.COMET, TrackScale.from("comet"))
         assertEquals(TrackScale.EQUALIZER, TrackScale.from("played"))
         assertFalse(TrackScale.from("classic").animated)

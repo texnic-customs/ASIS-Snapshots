@@ -74,6 +74,17 @@ internal object PlayedSpectrum {
         if (System.nanoTime() - requestedNs !in 0L..250_000_000L) return
         current.accept(pcm, rate, channels, stamp())
     }
+
+    // The final per-deck PCM stage calls this before Media3 consumes the buffer.
+    // Do not read the public clock of the other deck during a DJ handoff.
+    fun sampleDeck(pcm: ByteBuffer, rate: Int, channels: Int, bus: DjBus) {
+        val current = capture.get() ?: return
+        val now = System.nanoTime()
+        if (!bus.foreground || now - requestedNs !in 0L..1_500_000_000L) return
+        val clock = bus.clock
+        current.accept(pcm, rate, channels, clock?.lastInputPresentationUs ?: -1L, now,
+            clock?.trackInputUs ?: -1L)
+    }
 }
 
 /** Short Hann windows of the real PCM signal, one every 40 ms (100 ms on battery saver).
@@ -87,6 +98,7 @@ internal class SpectrumCapture {
 
     private class Frame {
         @Volatile var at = -1L
+        @Volatile var trackMs = -1L
         @Volatile var queuedNs = 0L
         val levels = FloatArray(BANDS)
     }
@@ -104,8 +116,9 @@ internal class SpectrumCapture {
     private var originUs = 0L
     private var inputFrames = 0L
     private var lastHintUs = -1L
-    private var firstNs = 0L
-    @Volatile private var latestNs = 0L
+    private var offsetUs: Long? = null
+    @Volatile private var newest: Frame? = null
+    @Volatile private var observedLeadMs = -1L
     @Volatile private var retired = false
     @Volatile var saving = false
     @Volatile var format: SpectrumFormat? = null
@@ -123,12 +136,13 @@ internal class SpectrumCapture {
         skip = 0
         inputFrames = 0
         lastHintUs = -1L
-        latestNs = 0L
-        firstNs = 0L
+        offsetUs = null
+        newest = null
+        observedLeadMs = -1L
     }
 
     fun accept(pcm: ByteBuffer, sampleRate: Int, channelCount: Int, hintUs: Long,
-               nowNs: Long = System.nanoTime()) {
+               nowNs: Long = System.nanoTime(), trackHintUs: Long = -1L) {
         if (retired) return
         if (sampleRate !in 8_000..384_000 || channelCount !in 1..32) return
         if (sampleRate != rate || channelCount != channels) {
@@ -157,7 +171,10 @@ internal class SpectrumCapture {
             }
             lastHintUs = hintUs
         }
-        if (lastHintUs < 0) return
+        if (hintUs >= 0 && trackHintUs >= 0) offsetUs = hintUs - trackHintUs
+        // A missing decoder timestamp need not discard real PCM. Keep those
+        // frames outside either playback timebase until a valid stamp arrives.
+        if (lastHintUs < 0L) originUs = Long.MAX_VALUE / 4
         if (format == null) format = SpectrumFormat(sampleRate, channelCount)
         val stride = channels * 2
         val count = pcm.remaining() / stride
@@ -201,27 +218,34 @@ internal class SpectrumCapture {
             dst.levels[band] = if (power <= 1e-6f) 0f else (1f + log10(power) / 6f).coerceIn(0f, 1f)
         }
         dst.queuedNs = queuedNs
+        dst.trackMs = offsetUs?.let { centerMs - it / 1000L } ?: -1L
         dst.at = centerMs
-        if (firstNs == 0L) firstNs = queuedNs
-        latestNs = queuedNs
+        newest = dst
         next = (next + 1) % frames.size
     }
 
     /** Never block the audio thread or show future audio. Discard a concurrent overwrite. */
-    fun read(positionMs: Long, into: FloatArray): Boolean {
-        if (retired) return false
+    fun read(positionMs: Long, into: FloatArray): Boolean =
+        frameAt(positionMs, into, relative = false) != null
+
+    private fun frameAt(positionMs: Long, into: FloatArray, relative: Boolean): Frame? {
+        if (retired) return null
         var selected: Frame? = null
         var latest = -1L
+        var stamp = -1L
         for (frame in frames) {
-            val at = frame.at
+            val raw = frame.at
+            if (raw < 0L) continue
+            val at = if (relative) frame.trackMs else raw
             if (at > latest && at <= positionMs) {
                 selected = frame
                 latest = at
+                stamp = raw
             }
         }
-        if (selected == null || positionMs - latest > 180L) return false
+        if (selected == null || positionMs - latest > 180L) return null
         selected.levels.copyInto(into)
-        return selected.at == latest && !retired
+        return selected.takeIf { it.at == stamp && !retired }
     }
 
     /** Prefer the audible clock, then track-relative PTS (some decoders
@@ -231,24 +255,28 @@ internal class SpectrumCapture {
     fun readPlayback(rendererMs: Long, mediaMs: Long, into: FloatArray,
                      nowNs: Long = System.nanoTime()): SpectrumSignal {
         if (retired) return SpectrumSignal.NONE
-        if (read(rendererMs, into) || (rendererMs != mediaMs && read(mediaMs, into))) return SpectrumSignal.CLOCK
-        val recent = latestNs
-        if (recent == 0L || nowNs - recent !in 0L..400_000_000L ||
-            nowNs - firstNs < 1_100_000_000L) return SpectrumSignal.NONE
-        val target = nowNs - 800_000_000L
-        var best: Frame? = null
-        var age = 240_000_000L
-        for (frame in frames) {
-            if (frame.at < 0L) continue
-            val gap = target - frame.queuedNs
-            if (gap in 0L until age) {
-                best = frame
-                age = gap
+        val tail = newest ?: return SpectrumSignal.NONE
+        val end = tail.at
+        if (end < 0L) return SpectrumSignal.NONE
+        val elapsedMs = (nowNs - tail.queuedNs) / 1_000_000L
+        // Prefer the sink clock and then the stream offset recorded with each
+        // block. On a gapless boundary the global offset can already have moved.
+        val exact = frameAt(rendererMs, into, relative = false)
+            ?: frameAt(mediaMs, into, relative = true)
+            ?: if (rendererMs != mediaMs) frameAt(mediaMs, into, relative = false) else null
+        if (exact != null) {
+            val lead = end - exact.at + elapsedMs
+            if (lead in 0L..4000L && elapsedMs in 0L..400L) {
+                observedLeadMs = if (observedLeadMs < 0L) lead else (observedLeadMs * 3 + lead) / 4
             }
+            return SpectrumSignal.CLOCK
         }
-        val selected = best ?: return SpectrumSignal.NONE
-        selected.levels.copyInto(into)
-        return if (!retired && selected.at >= 0L && selected.queuedNs == target - age) SpectrumSignal.BUFFER
-        else SpectrumSignal.NONE
+        if (elapsedMs !in 0L..400L || tail.at != end) return SpectrumSignal.NONE
+        // Wait for known future samples to reach the output. If clocks really
+        // differ, reuse the observed decoder lead, never a fixed 800 ms offset.
+        if (end - rendererMs in 1L..4000L || tail.trackMs - mediaMs in 1L..4000L ||
+            end - mediaMs in 1L..4000L) return SpectrumSignal.NONE
+        val target = end - (observedLeadMs - elapsedMs).coerceAtLeast(0L)
+        return if (read(target, into)) SpectrumSignal.BUFFER else SpectrumSignal.NONE
     }
 }

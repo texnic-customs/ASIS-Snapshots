@@ -6,7 +6,7 @@ import org.junit.Test
 class ThemeWidgetTest {
     @Test fun galleryContainsOnlyBundledThemes() {
         val ids = AsisThemes.all.map { it.id }
-        assertEquals(10, ids.distinct().size)
+        assertEquals(12, ids.distinct().size)
         assertEquals("standard", AsisThemes.find("old_theme").id)
         assertEquals("standard", AsisThemes.find(null).id)
         val folder = java.io.File("src/main/assets/themes")

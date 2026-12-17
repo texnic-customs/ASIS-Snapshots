@@ -1,0 +1,24 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root" style="@style/AsisWidgetSurface">
+    <ImageView android:id="@+id/widget_background" style="@style/AsisWidgetWallpaper" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="match_parent"
+        android:layoutDirection="ltr" android:orientation="horizontal" android:gravity="center_vertical"
+        android:paddingStart="6dp" android:paddingEnd="6dp">
+        <ImageButton android:id="@+id/widget_previous" style="@style/AsisWidgetAction"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent"
+            android:padding="7dp" android:scaleType="fitCenter"
+            android:src="@drawable/widget_previous" android:contentDescription="@string/widget_previous"/>
+        <ImageButton android:id="@+id/widget_play" style="@style/AsisWidgetAction"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent"
+            android:padding="3dp" android:scaleType="fitCenter"
+            android:src="@drawable/widget_play" android:contentDescription="@string/widget_play"/>
+        <ImageButton android:id="@+id/widget_next" style="@style/AsisWidgetAction"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent"
+            android:padding="7dp" android:scaleType="fitCenter"
+            android:src="@drawable/widget_next" android:contentDescription="@string/widget_next"/>
+        <ImageButton android:id="@+id/widget_like" style="@style/AsisWidgetAction"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent"
+            android:padding="7dp" android:scaleType="fitCenter"
+            android:src="@drawable/widget_like" android:contentDescription="@string/widget_like"/>
+    </LinearLayout>
+</FrameLayout>

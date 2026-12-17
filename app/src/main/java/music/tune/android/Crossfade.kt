@@ -28,7 +28,17 @@ import kotlin.math.sqrt
 
 internal data class FadeWindow(val start: Long, val end: Long, val incomingStart: Long, val incomingEnd: Long,
                                val djGroup: Int? = null, val dj: Boolean = false,
-                               val mixPlan: DjPlan? = null, val albumOverlap: AlbumOverlap? = null)
+                               val mixPlan: DjPlan? = null, val albumOverlap: AlbumOverlap? = null,
+                               val join: Boolean = false, val effect: DjEffect = DjEffect.CLEAN,
+                               val levels: DjLevelMatch? = null)
+
+/** Service cues inform the automatic duration, never the offset of ordinary playback. */
+internal fun ordinaryWindow(window: FadeWindow, durationMs: Long, nextMs: Long, seconds: Int): FadeWindow {
+    val duration = durationMs.takeIf { it > 0 } ?: window.end
+    val requested = if (seconds > 0) seconds * 1000L else window.end - window.start
+    val length = minOf(requested, duration / 3, if (nextMs > 0) nextMs / 3 else Long.MAX_VALUE)
+    return FadeWindow(duration - length, duration, 0, length)
+}
 
 // Unequal intro and outro lengths can put both tracks near full scale at
 // once. Preserve their ratio and never amplify a quiet part of a transition.
@@ -48,7 +58,7 @@ internal fun fadeWindow(current: Track, next: Track, duration: Long, setting: In
             .any { it in setOf("podcast", "audiobook", "podcast_episode", "audiobook_chapter") }) return null
     val currentLength = (duration.takeIf { it > 0 } ?: current.duration) / 1000.0
     val extended = setting == DJ_AUTO_SECONDS || setting == 15
-    val minLength = if (extended) 16.0 else 30.0
+    val minLength = if (setting == DJ_AUTO_SECONDS) 4.0 else if (extended) 16.0 else 30.0
     if (currentLength < minLength) return null
     val nextLength = next.duration / 1000.0
     if (nextLength > 0.0 && nextLength < minLength) return null
@@ -151,7 +161,9 @@ internal class Crossfade(
         val context = QueueItems.context(from)
         val mix = context.kind == "radio" && context.item?.split(',')?.any { it.startsWith("mix-") } == true
         val mode = setting()
-        var window = fadeWindow(current, next, main.duration, mode, mix) ?: return
+        val duration = main.duration.takeIf { it > 0L } ?: current.duration
+        val suggested = fadeWindow(current, next, duration, mode, mix) ?: return
+        var window = if (mode == DJ_AUTO_SECONDS) suggested else ordinaryWindow(suggested, duration, next.duration, mode)
         if (main.currentPosition > window.end - 500) return
         // Publish the job before the first callback on Dispatchers.Main.immediate.
         val task = scope.launch(start = CoroutineStart.LAZY) {
@@ -163,7 +175,6 @@ internal class Crossfade(
                 val analyze = analyzeEdges(current,next)
                 val album = analyze && isDjAlbumPair(current, next, context, QueueItems.context(to),
                     !main.shuffleModeEnabled && nextIndex == main.currentMediaItemIndex + 1, mode)
-                val duration = main.duration.takeIf { it > 0L } ?: current.duration
                 // Album analysis reuses the next item resolved by Media3's
                 // 50-second buffer. Never ask it to open the next file early.
                 val scanAt = if (album) duration - 48_000L else window.start - if (analyze) 32_000L else 12_000L
@@ -192,7 +203,15 @@ internal class Crossfade(
                 }
                 window = refine(current, next, window, duration.takeIf { album }) ?: return@launch
                 if (!stillOn(from, to, nextIndex) || sleepAtEnd() || main.currentPosition >= window.end - 300) return@launch
+                if (window.join) {
+                    // Same timeline, no duplicated bars. Pass a short, decorrelated
+                    // tail to the incoming PCM without cutting either recording.
+                    deck.signals.window = window
+                    while (isActive && stillOn(from, to, nextIndex) && !sleepAtEnd()) delay(120)
+                    return@launch
+                }
                 window = window.fitDjWindow(main.currentPosition, main.playbackParameters.speed) ?: return@launch
+                window = window.withVariation(previousEffect)
                 attempted = from to nextIndex
                 val prepareAt = window.start - if (window.dj) 12_000 else 6_000
                 while (isActive && stillOn(from, to, nextIndex) && main.currentPosition < prepareAt) {
@@ -213,7 +232,7 @@ internal class Crossfade(
                 incoming.repeatMode = outgoing.repeatMode
                 incoming.shuffleModeEnabled = outgoing.shuffleModeEnabled
                 val overlap = window.albumOverlap
-                val effects = window.dj && overlap == null
+                val effects = window.dj && overlap == null && window.effect != DjEffect.CLEAN
                 if (effects) prepared.signals.window = window
                 val items = List(outgoing.mediaItemCount) { outgoing.getMediaItemAt(it) }
                 incoming.setMediaItems(items, nextIndex, window.incomingStart)
@@ -302,10 +321,14 @@ internal class Crossfade(
                     val progress = if (done) 1f else mixProgress(inPos, remaining, inSpan,
                         lastRatio, lastProgress, main.isPlaying, window.dj)
                     lastProgress = progress
-                    val phase = if (timing == null) progress else progress * progress * (3f - 2f * progress)
-                    val outVolume = outGain * if (effects) sqrt(easeOut(phase)) else easeOut(phase)
-                    val inVolume = inGain * if (effects) sqrt(easeIn(phase)) else easeIn(phase)
-                    val scale = timing?.mixScale(outVolume, inVolume) ?: crossfadeScale(outVolume, inVolume)
+                    val balance = window.levels
+                    val phase = djFaderPhase(if (window.effect == DjEffect.DROP) progress else
+                        balance?.balance(progress) ?: progress, timing != null, window.effect)
+                    val power = effects || balance != null
+                    val outVolume = outGain * if (power) sqrt(easeOut(phase)) else easeOut(phase)
+                    val inVolume = inGain * if (power) sqrt(easeIn(phase)) else easeIn(phase)
+                    val scale = balance?.scale(outVolume,inVolume) ?: timing?.mixScale(outVolume, inVolume)
+                        ?: crossfadeScale(outVolume, inVolume)
                     outgoing.volume = if (progress >= 1f) 0f else outVolume * scale
                     main.volume = inVolume * scale
                     if (progress >= 1f) {
@@ -317,6 +340,7 @@ internal class Crossfade(
                 }
                 reschedule = isActive && main.currentMediaItem == to && main.playWhenReady
                 if (reschedule && completed && main.playerError == null && outgoing.playerError == null) {
+                    if (window.dj) previousEffect = window.effect
                     window.djGroup?.let { blended(next, it) }
                 }
             } finally {
@@ -340,6 +364,8 @@ internal class Crossfade(
         running = task
         if (!task.start() && running === task) running = null
     }
+
+    private var previousEffect = DjEffect.CLEAN
 
     // Both players run through the duplicated passage. Only the muted deck
     // can change speed. If their clocks do not converge before the chosen

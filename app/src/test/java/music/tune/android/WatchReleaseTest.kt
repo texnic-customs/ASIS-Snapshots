@@ -6,6 +6,11 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WatchReleaseTest {
+    @Test fun exportedWatchNameFollowsWatchRelease() {
+        assertEquals("ASIS-Watch-2.0.1.apk", UpdateInstaller.watchExportName("2.0.1"))
+        assertTrue(runCatching { UpdateInstaller.watchExportName("../2.0.1") }.isFailure)
+    }
+
     private val pkg = "ru.texnic.music"
     private val version = "1.1.8"
     private val phone = "ASIS-$version.apk"
@@ -18,6 +23,14 @@ class WatchReleaseTest {
     private fun feed(vararg files:JSONObject) = JSONObject().put("tag_name","v$version")
         .put("draft",false).put("prerelease",false).put("body","<!-- asis:$pkg:121 -->\r\nОбновление")
         .put("assets",JSONArray().apply { files.forEach { put(it) } })
+
+    @Test fun splitReleaseTracksOnlyMatchingAssets() {
+        val feeds = JSONArray().put(feed(asset(phone))).put(feed(asset(watch)))
+        assertTrue(AppUpdates.newest(feeds,pkg,120,true)!!.watch)
+        assertFalse(AppUpdates.newest(feeds,pkg,120,false)!!.watch)
+        assertNull(AppUpdates.newest(feeds,pkg,121,false))
+        assertNull(AppUpdates.newest(JSONArray().put(feed(asset(phone))),pkg,120,true))
+    }
 
     @Test fun twoDigitPatchSelectsTheRightApkForBothDevices() {
         val next = "1.1.20"

@@ -281,7 +281,7 @@ internal fun MainActivity.artistPicker(artists: List<Card>, dark: Boolean, selec
     dialog.setOnDismissListener { job.cancel() }
 }
 
-internal fun MainActivity.reportTrack(track: Track, dark: Boolean) {
+internal fun MainActivity.reportTrack(track: Track, dark: Boolean, initial: String? = null) {
     val style = if (dark) TuneUi(this) else ui
     val dialog = tuneDialog(style)
     val current = if (currentTrack()?.id == track.id) controller?.currentPosition ?: 0L else 0L
@@ -298,8 +298,13 @@ internal fun MainActivity.reportTrack(track: Track, dark: Boolean) {
         minLines = 2
         maxLines = 4
     }
+    Community.form(track)?.let { url ->
+        form.addView(style.button("Закрытая заявка в ASIS") {
+            browser(url+"&kind=mute&ms="+(timestampMs(time.text.toString()) ?: current))
+        },style.full())
+    }
     val reasons = TrackReport.problems
-    var reason = reasons.first()
+    var reason = initial?.takeIf { it in reasons } ?: reasons.first()
     form.addView(style.text(track.shareCaption(), 16, bold = true), style.full())
     form.addView(style.space(12))
     form.addView(style.text("Момент в треке, мин:сек", 13, style.palette.muted))

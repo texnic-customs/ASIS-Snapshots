@@ -84,8 +84,8 @@ internal class SoundSheet(private val activity: MainActivity, private val quickC
         addEqualizer()
         if (quickControls) {
             addQuality()
-            rows.addView(SettingsGroup(ui, "Переходы", "Длительность можно изменить в настройках звука.").apply {
-                mixOptions(prefs, ::render)
+            rows.addView(SettingsGroup(ui, "Переходы", "").apply {
+                mixOptions(prefs, activity, dark = true, refresh = ::render)
             }.view, ui.full())
         }
         addSpatialEffects()

@@ -256,8 +256,8 @@ internal class WatchFace(context: Context, private val onAction: (Action) -> Uni
         cover.center(.5f,.188f)
         volume.center(.5f,.188f)
         brand.center(.5f,.207f)
-        menu.center(.242f,.226f)
-        mode.center(.758f,.226f)
+        menu.center(.242f,.25f)
+        mode.center(.758f,.25f)
         name.center(.5f,if (idle) .394f else .384f)
         artist.center(.5f,if (idle) .503f else .473f)
         val baseline = if (idle) .713f else .654f

@@ -18,7 +18,7 @@ internal data class AppUpdate(val version: String, val downloadUrl: String, val 
 
 internal object AppUpdates {
     private const val ENDPOINT = "https://api.github.com/repos/texnic-customs/ASIS/releases/latest"
-    private const val MAX_FEED_BYTES = 192L * 1024
+    private const val MAX_FEED_BYTES = 1024L * 1024
     private val marker = Regex("""(?m)^<!-- asis:([A-Za-z0-9._]+):([1-9][0-9]{0,8}) -->[ \t]*$""")
     private val http by lazy {
         OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
@@ -37,7 +37,7 @@ internal object AppUpdates {
     private suspend fun request(companion: Boolean): AppUpdate? = withContext(Dispatchers.IO) {
         if (!configured) throw invalidFeed()
         val previous = if (companion) null else last
-        val endpoint = if (companion) ENDPOINT.removeSuffix("latest") + "tags/v" + BuildConfig.VERSION_NAME else ENDPOINT
+        val endpoint = ENDPOINT.removeSuffix("/latest") + "?per_page=20"
         val request = Request.Builder().url(endpoint)
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "ASIS-Android-Updater")
@@ -54,11 +54,10 @@ internal object AppUpdates {
                 }
                 val source = response.body?.source() ?: throw invalidFeed()
                 if (source.request(MAX_FEED_BYTES + 1)) throw invalidFeed()
-                val json = JSONObject(source.readUtf8())
-                if (companion) return@withContext parse(json, BuildConfig.APPLICATION_ID,
-                    BuildConfig.VERSION_CODE, BuildConfig.VERSION_NAME)
-                val value = parse(json, BuildConfig.APPLICATION_ID, BuildConfig.VERSION_CODE,
-                    watchSelf = BuildConfig.IS_WATCH)
+                val releases = org.json.JSONArray(source.readUtf8())
+                val value = newest(releases, BuildConfig.APPLICATION_ID,
+                    if (companion) 0 else BuildConfig.VERSION_CODE, companion || BuildConfig.IS_WATCH)
+                if (companion) return@withContext value
                 last = response.header("ETag")?.takeIf { it.length in 1..160 }?.let { Cached(it, value) }
                 value
             }
@@ -66,6 +65,12 @@ internal object AppUpdates {
         catch (e: MusicError) { throw e }
         catch (_: Exception) { throw MusicError("Не удалось проверить обновления ASIS. Проверьте сеть.") }
     }
+
+    internal fun newest(releases: org.json.JSONArray, id: String, installed: Int, watch: Boolean): AppUpdate? =
+        (0 until releases.length()).mapNotNull { i ->
+            val feed = releases.optJSONObject(i) ?: return@mapNotNull null
+            try { parse(feed, id, installed, watchSelf = watch) } catch (_: MusicError) { null }
+        }.maxByOrNull { it.archiveCode }
 
     /** Only the exact APK published with a stable release is eligible. GitHub's
      * digest is checked again after download, and Android verifies the signer. */

@@ -25,10 +25,10 @@ internal class ThemeEffectsView(context: Context, themeId: String, private val m
     private val style = when (themeId) {
         "winter" -> Style.SNOW
         "akane", "sakura" -> Style.PETALS
-        "eclipse" -> Style.STARS
+        "eclipse", "orbit" -> Style.STARS
         "aquarium" -> Style.BUBBLES
         "freeze" -> Style.ICE
-        "aero" -> Style.LIGHTS
+        "aero", "lantern" -> Style.LIGHTS
         "kokou", "knights" -> Style.EMBERS
         else -> Style.NONE
     }

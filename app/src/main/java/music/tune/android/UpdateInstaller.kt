@@ -156,7 +156,7 @@ internal object UpdateInstaller {
         allowed(update) && update.watch == watchOnly &&
             when {
                 onWatch -> watchOnly && update.archiveCode > code
-                watchOnly -> update.code.toLong() == code && update.version == version
+                watchOnly -> (code >= 136 && update.code >= 136) || (update.code.toLong() == code && update.version == version)
                 else -> update.code > code
             }
 
@@ -168,8 +168,16 @@ internal object UpdateInstaller {
 
     // Kept separate from both FileProvider and ACTION_VIEW. Never offer the
     // watch package to the installer on the phone, even with a valid signature.
-    fun watchExport(context: Context) = File(File(context.cacheDir, WATCH_DIRECTORY),
-        "ASIS-Watch-${BuildConfig.VERSION_NAME}.apk")
+    internal fun watchExportName(version: String): String {
+        if (!versionPattern.matches(version)) invalidFile()
+        return "ASIS-Watch-$version.apk"
+    }
+
+    fun watchExport(context: Context): File = File(context.cacheDir, WATCH_DIRECTORY)
+        .listFiles()?.singleOrNull {
+            it.isFile && it.name.startsWith("ASIS-Watch-") && it.name.endsWith(".apk") &&
+                versionPattern.matches(it.name.removePrefix("ASIS-Watch-").removeSuffix(".apk"))
+        } ?: throw MusicError("Скачайте APK часов ещё раз")
 
     private suspend fun verifiedFile(context: Context, update: AppUpdate, watch: Boolean,
                                      progress: (Int) -> Unit): File = withContext(Dispatchers.IO) {
@@ -188,7 +196,7 @@ internal object UpdateInstaller {
                     currentCoroutineContext().ensureActive()
                     verifyArchive(context, part, update)
                     currentCoroutineContext().ensureActive()
-                    val target = if (watch) watchExport(context)
+                    val target = if (watch) File(folder, watchExportName(update.version))
                         else File(folder, "ASIS-${update.code}-${update.sha256.lowercase()}.apk")
                     if (!part.renameTo(target)) throw IOException()
                     folder.listFiles()?.filter { it != target && it.isFile && it.extension == "apk" }

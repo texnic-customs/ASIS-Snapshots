@@ -216,6 +216,7 @@ internal class MusicStore(val context: Context) {
     suspend fun refreshCatalogOnResume() = withContext(Dispatchers.IO) {
         versions.ensureLoaded(network = false)
         files.syncReplacements()
+        if (alternateEnabled && !offline) Community.refresh(this@MusicStore)
     }
 
     fun allowsAlternate(uid: String, id: String) = alternateEnabled && overrides.read(uid, "track", id).usePlugin
@@ -1229,7 +1230,16 @@ internal class MusicStore(val context: Context) {
             if (duration <= 0 && text.source in setOf(LyricsSource.LRCLIB, LyricsSource.NETEASE)) text.withoutTiming()
             else text
         }
-        val text = if (previous.lines.isEmpty()) lookup() else optional { lookup() } ?: return@withContext previous
+        val text = try { lookup() } catch (e: java.io.IOException) {
+            if (allowExternal && current() && previous.lines.isEmpty()) Community.lyrics(candidate)?.let { return@withContext it }
+            if (previous.lines.isEmpty()) throw e
+            return@withContext previous
+        }
+        if (allowExternal && current() && previous.timing == LyricsTiming.PLAIN && text.timing == LyricsTiming.PLAIN) {
+            val shared = Community.lyrics(candidate)
+            if (shared != null && current() && (shared.timing != LyricsTiming.PLAIN ||
+                    (text.lines.isEmpty() && previous.lines.isEmpty()))) return@withContext shared
+        }
         if (!current()) return@withContext previous
         if (text.lines.isEmpty()) return@withContext previous
         synchronized(lyricsFiles) {

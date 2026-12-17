@@ -3,6 +3,8 @@ package music.tune.android
 import kotlin.math.abs
 import kotlin.math.log10
 import kotlin.math.round
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 /** Only consecutive, unshuffled album playback in automatic Smart DJ. Queue
@@ -20,9 +22,51 @@ private const val STEP = 5 // milliseconds
 private const val BINS = 8_000 / STEP
 private const val BANDS = 3
 
-/** Downsample the existing edge decoder's filter outputs, never audio from the microphone.
- * Only three log powers per 5 ms remain in the session cache, no raw samples. */
+/** A polarity fingerprint refines a high-confidence duplicate to a sample
+ * offset. Store a single bit per frame in RAM, no audio buffers or files. */
+internal class DjPolarity(private val rate: Int) {
+    private val capacity = rate * 8
+    private val bits = IntArray((capacity + 31) / 32)
+    private var n = 0
+    fun push(x: Float) {
+        val i = n++ % capacity
+        val mask = 1 shl (i and 31)
+        val slot = i ushr 5
+        bits[slot] = if (x > 0) bits[slot] or mask else bits[slot] and mask.inv()
+    }
+
+    private fun sign(i: Int): Int {
+        val p = i % capacity
+        return (bits[p ushr 5] ushr (p and 31)) and 1
+    }
+
+    fun match(other: DjPolarity, ms: Int): Int? {
+        if (rate != other.rate) return null
+        val nominal = (ms * rate / 1000.0).roundToInt()
+        val radius = rate * 6 / 1000
+        val limit = minOf(n, other.n, capacity, nominal + radius)
+        var best = 0
+        var bestScore = .90
+        // Evenly distributed probes across the entire passage, not a local kick.
+        for (samples in nominal-radius..limit) {
+            var matches = 0
+            var positive = 0
+            for (p in 0 until 1536) {
+                val j = (samples * p.toLong() / 1536).toInt()
+                val bit = sign(n - samples + j)
+                positive += bit
+                if (bit == other.sign(j)) matches++
+            }
+            val score = matches / 1536.0
+            if (positive in 340..1196 && score > bestScore) { bestScore = score; best = samples }
+        }
+        return best.takeIf { it > 0 }
+    }
+}
+
+/** Downsample the existing edge decoder's three filter outputs. */
 internal class DjEnvelope(private val rate: Int, private val head: Boolean) {
+    private val polarity = if (rate in 8000..48000) DjPolarity(rate) else null
     private val bins = ByteArray(BINS * BANDS)
     private var count = 0
     private var phase = 0
@@ -31,8 +75,9 @@ internal class DjEnvelope(private val rate: Int, private val head: Boolean) {
     private var mid = 0f
     private var treble = 0f
 
-    fun push(low: Float, voice: Float, high: Float) {
+    fun push(low: Float, voice: Float, high: Float, signal: Float) {
         if (head && count >= BINS) return
+        polarity?.push(signal)
         bass += low * low
         mid += voice * voice
         treble += high * high
@@ -54,11 +99,12 @@ internal class DjEnvelope(private val rate: Int, private val head: Boolean) {
 
     fun finish(): DjSignature {
         val start = (count - BINS).coerceAtLeast(0) * BANDS
-        return DjSignature(ByteArray(minOf(count, BINS) * BANDS) { bins[(it + start) % bins.size] })
+        return DjSignature(ByteArray(minOf(count, BINS) * BANDS) { bins[(it + start) % bins.size] },polarity,rate)
     }
 }
 
-internal class DjSignature(private val bins: ByteArray) {
+internal class DjSignature(private val bins: ByteArray, private val polarity: DjPolarity? = null,
+                           private val rate: Int = 0) {
     val size = bins.size / BANDS
     operator fun get(i: Int, band: Int) = bins[i * BANDS + band].toInt()
 
@@ -152,7 +198,9 @@ internal class DjSignature(private val bins: ByteArray) {
             for (j in i - 4..i + 19) for (band in 0 until BANDS) power += other[j, band]
             power
         }
-        return AlbumOverlap(best * STEP.toLong(), cue * STEP.toLong())
+        val samples = if (other.polarity != null) polarity?.match(other.polarity,best * STEP) else null
+        val spanMs = samples?.let { (it * 1000.0 / rate).roundToLong() } ?: best * STEP.toLong()
+        return AlbumOverlap(spanMs, cue * STEP.toLong(), samples)
     }
 }
 
@@ -161,7 +209,7 @@ internal sealed interface AlbumJoin {
     data object Regular : AlbumJoin
 }
 
-internal data class AlbumOverlap(val spanMs: Long, val cueMs: Long) : AlbumJoin
+internal data class AlbumOverlap(val spanMs: Long, val cueMs: Long, val samples: Int? = null) : AlbumJoin
 
 internal fun albumLockRate(errorMs: Long): Float =
     if (abs(errorMs) <= 8L) 1f else 1f + (errorMs / 280f).coerceIn(-.15f, .15f)

@@ -1,0 +1,21 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root" style="@style/AsisWidgetSurface">
+    <ImageView android:id="@+id/widget_background" style="@style/AsisWidgetWallpaper" />
+    <ImageView android:id="@+id/widget_cover" style="@style/AsisWidgetWallpaper"
+        android:scaleType="centerCrop" android:src="@drawable/asis_mono"/>
+    <ImageView style="@style/AsisWidgetWallpaper" android:src="@drawable/widget_shade" />
+    <LinearLayout android:id="@+id/widget_open" android:layout_width="match_parent"
+        android:layout_height="match_parent" android:layout_gravity="bottom"
+        android:orientation="horizontal" android:gravity="bottom"
+        android:background="@drawable/widget_press" android:paddingStart="12dp"
+        android:paddingEnd="6dp" android:paddingBottom="8dp">
+        <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content"
+            android:layout_weight="1" android:orientation="vertical" android:paddingBottom="5dp">
+            <TextView android:id="@+id/widget_title" style="@style/AsisWidgetLine.Title"
+                android:maxLines="2" android:textSize="18sp"/>
+            <TextView android:id="@+id/widget_artist" style="@style/AsisWidgetLine"
+                android:text="@string/shortcut_wave" android:layout_marginTop="2dp"/>
+        </LinearLayout>
+        <ImageButton android:id="@+id/widget_play" style="@style/AsisWidgetAction.Play" />
+    </LinearLayout>
+</FrameLayout>

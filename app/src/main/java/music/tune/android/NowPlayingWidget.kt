@@ -42,6 +42,10 @@ import org.json.JSONObject
 // Keep the original component and broadcast actions for widgets already on the launcher.
 class CompactPlayingWidget : NowPlayingWidget()
 class LargePlayingWidget : NowPlayingWidget()
+class CoverAsisWidget : NowPlayingWidget()
+class ConsoleAsisWidget : NowPlayingWidget()
+class WaveAsisWidget : NowPlayingWidget()
+class RecentAsisWidget : NowPlayingWidget()
 
 @OptIn(UnstableApi::class)
 open class NowPlayingWidget : AppWidgetProvider() {
@@ -117,8 +121,9 @@ open class NowPlayingWidget : AppWidgetProvider() {
         }
 
     companion object {
-        internal fun update(context: Context, track: Track?, playing: Boolean, position: Long = 0L, speed: Float = 1f) {
-            Widgets.changed(context, track, playing, position, speed)
+        internal fun update(context: Context, track: Track?, playing: Boolean, position: Long = 0L, speed: Float = 1f,
+                            source: PlayContext = PlayContext()) {
+            Widgets.changed(context, track, playing, position, speed, source)
         }
 
         internal fun refresh(context: Context) { Widgets.refresh(context) }
@@ -146,7 +151,18 @@ internal data class WidgetState(
 internal enum class WidgetSize(val provider: Class<out NowPlayingWidget>, val width: Int, val height: Int, val layout: Int) {
     COMPACT(CompactPlayingWidget::class.java, 180, 48, R.layout.compact_playing_widget),
     CLASSIC(NowPlayingWidget::class.java, 250, 110, R.layout.now_playing_widget),
-    LARGE(LargePlayingWidget::class.java, 250, 180, R.layout.large_playing_widget);
+    LARGE(LargePlayingWidget::class.java, 250, 180, R.layout.large_playing_widget),
+    COVER(CoverAsisWidget::class.java, 150, 126, R.layout.cover_asis_widget),
+    CONSOLE(ConsoleAsisWidget::class.java, 224, 64, R.layout.console_asis_widget),
+    WAVE(WaveAsisWidget::class.java, 232, 108, R.layout.wave_asis_widget),
+    RECENT(RecentAsisWidget::class.java, 246, 134, R.layout.recent_asis_widget);
+
+    fun resized(width: Int, height: Int) = when (this) {
+        COMPACT, CLASSIC, LARGE -> fit(width, height)
+        else -> this
+    }
+
+    val hasCover get() = this == COMPACT || this == CLASSIC || this == LARGE || this == COVER
 
     companion object {
         fun fit(width: Int, height: Int) = when {
@@ -166,7 +182,11 @@ private object Widgets {
     private var coverKey: WatchArtwork? = null
     private var cover: Bitmap? = null
 
-    fun changed(context: Context, track: Track?, playing: Boolean, position: Long, speed: Float) {
+    private val slots = intArrayOf(R.id.widget_slot1, R.id.widget_slot2, R.id.widget_slot3)
+    private val labels = intArrayOf(R.id.widget_label1, R.id.widget_label2, R.id.widget_label3)
+    private val images = intArrayOf(R.id.widget_image1, R.id.widget_image2, R.id.widget_image3)
+
+    fun changed(context: Context, track: Track?, playing: Boolean, position: Long, speed: Float, source: PlayContext) {
         val store = (context.applicationContext as? TuneApp)?.store ?: return
         val uid = store.profile.value?.uid
         val display = when {
@@ -174,6 +194,10 @@ private object Widgets {
             // Temporary files can have personal filenames. Do not copy their metadata to a launcher.
             OpenAudio.temporary(track.id) -> Track(track.id, "Аудио с устройства", duration = track.duration)
             else -> track
+        }
+        if (playing && uid != null && display != null &&
+            (current?.track?.id != display.id || current?.playing != true || current?.owner != uid)) {
+            WidgetShelf.current(display, source)?.let { WidgetShelf.record(store, uid, it) }
         }
         current = WidgetState(uid, display, playing, position, speed)
         refresh(context)
@@ -227,6 +251,8 @@ private object Widgets {
                 val thumbnail = cover
                 val liked = state.track?.id?.let { it in store.likes.value } == true
                 val accent = WidgetArt.accent(app)
+                val recent = if (uid != null && targets.any { it.second == WidgetSize.RECENT })
+                    WidgetShelf.recents(store, uid) else emptyList()
                 val layouts = withContext(Dispatchers.IO) {
                     val rendered = mutableMapOf<Int, Int>()
                     for ((id, preferred) in targets) {
@@ -236,18 +262,41 @@ private object Widgets {
                             else AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH).takeIf { it > 0 } ?: preferred.width
                         val height = options.getInt(if (landscape) AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT
                             else AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT).takeIf { it > 0 } ?: preferred.height
-                        val size = WidgetSize.fit(width, height)
-                        val views = render(app, size, state, liked, accent, thumbnail, width)
+                        val size = preferred.resized(width, height)
+                        val views = render(app, size, state, liked, accent, thumbnail, width, recent)
                         WidgetArt.background(app, width, height)?.let { views.setImageViewBitmap(R.id.widget_background, it) }
                         currentCoroutineContext().ensureActive()
                         manager.updateAppWidget(id, views)
-                        rendered[id] = size.layout
+                        if (size.hasCover) rendered[id] = size.layout
                     }
                     rendered
                 }
                 // The first draw never waits for the network. Only a bounded thumbnail
                 // crosses the launcher boundary, never the original URI or the user's token.
-                if (artwork != null && thumbnail == null) {
+                recent.forEachIndexed { index, card ->
+                    val url = card.cover ?: return@forEachIndexed
+                    launch(Dispatchers.IO) {
+                        try {
+                            val src = withTimeoutOrNull(3_500L) {
+                                loadWatchCover(store, app.imageLoader, WatchArtwork(url), 112)
+                            } ?: return@launch
+                            val edge = maxOf(src.width, src.height)
+                            val icon = if (edge <= 112) src else Bitmap.createScaledBitmap(src,
+                                (src.width * 112 / edge).coerceAtLeast(1), (src.height * 112 / edge).coerceAtLeast(1), true)
+                            val patch = RemoteViews(app.packageName, WidgetSize.RECENT.layout)
+                            patch.setImageViewBitmap(images[index], icon)
+                            for ((id, type) in targets) if (type == WidgetSize.RECENT) {
+                                currentCoroutineContext().ensureActive()
+                                if (store.profile.value?.uid == uid) manager.partiallyUpdateAppWidget(id, patch)
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            // Keep the readable label if a cover is missing or the widget was removed.
+                        }
+                    }
+                }
+                if (layouts.isNotEmpty() && artwork != null && thumbnail == null) {
                     val image = withTimeoutOrNull(3_500L) {
                         withContext(Dispatchers.IO) {
                             val src = loadWatchCover(store, app.imageLoader, artwork, 160) ?: return@withContext null
@@ -291,7 +340,8 @@ private object Widgets {
     }
 
     private fun render(
-        context: Context, size: WidgetSize, state: WidgetState, liked: Boolean, accent: Int, image: Bitmap?, width: Int
+        context: TuneApp, size: WidgetSize, state: WidgetState, liked: Boolean, accent: Int, image: Bitmap?, width: Int,
+        recent: List<Card>
     ): RemoteViews {
         fun launch(action: String, id: Int) = PendingIntent.getActivity(context, id,
             Intent(context, MainActivity::class.java).setAction(action).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
@@ -302,20 +352,55 @@ private object Widgets {
         val track = state.track
         val playing = track != null && state.playing
         val views = RemoteViews(context.packageName, size.layout)
+        fun select(token: String) = PendingIntent.getActivity(context, 49,
+            Intent(context, MainActivity::class.java).setAction(WIDGET_SHORTCUT)
+                .setData(Uri.parse("asis-widget://selection/" + token)).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_IMMUTABLE)
+        val open = launch(MainActivity.OPEN_PLAYER, 40)
+        val startWave = launch(WAVE, 41)
+        val uid = state.owner
+        if (size == WidgetSize.WAVE) {
+            views.setTextColor(R.id.widget_wave, accent)
+            views.setInt(R.id.widget_play, "setColorFilter", accent)
+            views.setImageViewResource(R.id.widget_play, R.drawable.widget_play)
+            views.setOnClickPendingIntent(R.id.widget_open, startWave)
+            views.setOnClickPendingIntent(R.id.widget_play, startWave)
+            views.setOnClickPendingIntent(R.id.widget_edit, select("edit"))
+            listOf(R.id.widget_first, R.id.widget_second).forEachIndexed { index, id ->
+                val card = uid?.let { WidgetShelf.pin(context.store, it, index) }
+                views.setTextViewText(id, card?.title?.take(120) ?: context.getString(R.string.widget_pin))
+                val token = if (uid != null && card != null) WidgetShelf.token(uid, card) else "pin" + index
+                views.setOnClickPendingIntent(id, select(token))
+            }
+            return views
+        }
+        if (size == WidgetSize.RECENT) {
+            views.setTextColor(R.id.widget_recent, accent)
+            views.setOnClickPendingIntent(R.id.widget_recent, select("history"))
+            slots.forEachIndexed { index, id ->
+                val card = recent.getOrNull(index)
+                views.setViewVisibility(id, if (card == null && index != 0) View.GONE else View.VISIBLE)
+                views.setTextViewText(labels[index], card?.title?.take(120) ?: "Открыть историю")
+                views.setImageViewResource(images[index], R.drawable.asis_mono)
+                val token = if (uid != null && card != null) WidgetShelf.token(uid, card) else "history"
+                views.setOnClickPendingIntent(id, select(token))
+            }
+            return views
+        }
         // Below these widths a thumbnail would leave only two or three letters.
         val showCover = when (size) {
             WidgetSize.COMPACT -> width >= 216
             WidgetSize.CLASSIC -> width >= 248
-            WidgetSize.LARGE -> true
+            else -> true
         }
-        views.setViewVisibility(R.id.widget_cover, if (showCover) View.VISIBLE else View.GONE)
-        val open = launch(MainActivity.OPEN_PLAYER, 40)
-        val startWave = launch(WAVE, 41)
-        views.setTextViewText(R.id.widget_title, track?.title?.take(240) ?: "ASIS")
-        views.setTextViewText(R.id.widget_artist, track?.artistText?.take(240) ?: context.getString(R.string.shortcut_wave))
-        if (image == null) {
-            views.setImageViewResource(R.id.widget_cover, R.drawable.asis_mono)
-        } else views.setImageViewBitmap(R.id.widget_cover, image)
+        if (size.hasCover) {
+            views.setViewVisibility(R.id.widget_cover, if (showCover) View.VISIBLE else View.GONE)
+            views.setTextViewText(R.id.widget_title, track?.title?.take(240) ?: "ASIS")
+            views.setTextViewText(R.id.widget_artist, track?.artistText?.take(240) ?: context.getString(R.string.shortcut_wave))
+            if (image == null) views.setImageViewResource(R.id.widget_cover, R.drawable.asis_mono)
+            else views.setImageViewBitmap(R.id.widget_cover, image)
+            views.setOnClickPendingIntent(R.id.widget_open, open)
+        }
         views.setImageViewResource(R.id.widget_play, if (playing) R.drawable.widget_pause else R.drawable.widget_play)
         views.setInt(R.id.widget_play, "setColorFilter", accent)
         views.setContentDescription(R.id.widget_play, context.getString(when {
@@ -323,10 +408,10 @@ private object Widgets {
             playing -> R.string.widget_pause
             else -> R.string.widget_play
         }))
-        views.setOnClickPendingIntent(R.id.widget_open, open)
         views.setOnClickPendingIntent(R.id.widget_play, if (track == null) startWave else command(TOGGLE, 45))
+        if (size == WidgetSize.COVER) return views
         views.setOnClickPendingIntent(R.id.widget_next, if (track == null) startWave else command(NEXT, 46))
-        if (size != WidgetSize.COMPACT) {
+        if (size == WidgetSize.CLASSIC || size == WidgetSize.LARGE) {
             views.setInt(R.id.widget_brand, "setColorFilter", accent)
             views.setTextColor(R.id.widget_wave, accent)
             views.setOnClickPendingIntent(R.id.widget_brand, open)
@@ -334,10 +419,7 @@ private object Widgets {
             views.setOnClickPendingIntent(R.id.widget_search, launch("music.tune.android.SHORTCUT_SEARCH", 42))
             views.setOnClickPendingIntent(R.id.widget_likes, launch("music.tune.android.SHORTCUT_LIKES", 43))
         }
-        if (size == WidgetSize.LARGE) {
-            val album = track?.album?.title?.take(240)
-            views.setViewVisibility(R.id.widget_album, if (album.isNullOrBlank()) View.GONE else View.VISIBLE)
-            views.setTextViewText(R.id.widget_album, album.orEmpty())
+        if (size == WidgetSize.LARGE || size == WidgetSize.CONSOLE) {
             views.setOnClickPendingIntent(R.id.widget_previous, if (track == null) startWave else command(PREVIOUS, 47))
             if (state.owner != null && track != null && !OpenAudio.temporary(track.id)) {
                 views.setViewVisibility(R.id.widget_like, View.VISIBLE)
@@ -346,6 +428,11 @@ private object Widgets {
                 views.setContentDescription(R.id.widget_like, context.getString(if (liked) R.string.widget_unlike else R.string.widget_like))
                 views.setOnClickPendingIntent(R.id.widget_like, command(LIKE, 48, likeKey(state.owner, track.id)))
             } else views.setViewVisibility(R.id.widget_like, View.GONE)
+        }
+        if (size == WidgetSize.LARGE) {
+            val album = track?.album?.title?.take(240)
+            views.setViewVisibility(R.id.widget_album, if (album.isNullOrBlank()) View.GONE else View.VISIBLE)
+            views.setTextViewText(R.id.widget_album, album.orEmpty())
             val now = SystemClock.elapsedRealtime()
             val position = state.positionAt(now)
             val ticking = playing && state.speed == 1f

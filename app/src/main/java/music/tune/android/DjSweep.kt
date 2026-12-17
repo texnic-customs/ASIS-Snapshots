@@ -21,7 +21,8 @@ internal class DjBus {
 /** Half-beat echo and a fractional-delay slowdown on the outgoing deck only.
  * By the final beat this deck is already very quiet. The delay grows smoothly
  * to avoid discrete pitch changes, and nothing carries over into the new track. */
-internal class DjTail(rate: Int, private val channels: Int, beatMs: Double, spanMs: Long) {
+internal class DjTail(rate: Int, private val channels: Int, beatMs: Double, spanMs: Long,
+                      private val effect: DjEffect = DjEffect.TAPE) {
     private val echoFrames = (rate * beatMs / 2000).roundToInt().coerceIn(2,rate / 2)
     private val ring = FloatArray((echoFrames+2) * channels)
     private val rampFrames = minOf(4 * echoFrames * 2, (rate * spanMs / 6000L).toInt()).coerceAtLeast(1)
@@ -34,15 +35,16 @@ internal class DjTail(rate: Int, private val channels: Int, beatMs: Double, span
 
     fun tune(phase: Float) {
         remaining = (1f - phase) * spanFrames
-        val x = ((phase - .64f) / .30f).coerceIn(0f,1f)
-        echo = .12f * x * x * (3f - 2f * x)
+        val x = if (effect == DjEffect.DROP) ((phase - .4f) / .26f).coerceIn(0f,1f)
+            else ((phase - .58f) / .34f).coerceIn(0f,1f)
+        echo = (if (effect == DjEffect.DROP) .21f else .12f) * x * x * (3f - 2f * x)
     }
 
     fun sample(channel: Int, input: Float): Float {
         if (channel == 0) {
             val x = (1f - remaining / rampFrames).coerceIn(0f,1f)
             // Integral of a 0..4% linear decrease in speed.
-            val back = .02f * x * x * rampFrames
+            val back = if (effect == DjEffect.TAPE) .02f * x * x * rampFrames else 0f
             delay = back.toInt()
             frac = back - delay
             remaining -= 1f
@@ -53,7 +55,15 @@ internal class DjTail(rate: Int, private val channels: Int, beatMs: Double, span
         val lo = if (hi < channels) hi + ring.size - channels else hi - channels
         val dry = ring[hi] + (ring[lo] - ring[hi]) * frac
         val past = (index - echoFrames * channels).let { if (it < 0) it + ring.size else it }
-        val value = dry + (ring[past] - dry) * echo
+        val delayed = if (effect == DjEffect.ROOM) {
+            val a = index - (echoFrames * 13 / 100) * channels
+            val b = index - (echoFrames * 23 / 100) * channels
+            val c = index - (echoFrames * 39 / 100) * channels
+            (ring[if (a < 0) a + ring.size else a] +
+                ring[if (b < 0) b + ring.size else b] +
+                ring[if (c < 0) c + ring.size else c]) / 3f
+        } else ring[past]
+        val value = dry + (delayed - dry) * echo
         if (channel == channels - 1 && ++frame == echoFrames + 2) frame = 0
         return value
     }
@@ -102,6 +112,7 @@ internal class DjTransitionProcessor(
     private var last: FadeWindow? = null
     private var positionUs = -1L
     private var hint = -1L
+    private var seam: DjSeam? = null
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat =
         if (inputAudioFormat.encoding == C.ENCODING_PCM_16BIT &&
@@ -109,11 +120,23 @@ internal class DjTransitionProcessor(
         else AudioFormat.NOT_SET
 
     override fun onFlush() {
+        // A gapless renderer may flush between two compatible input streams.
+        // Keep only a pending spill for the same authored transition.
+        if (last?.join == true && last === bus.window &&
+            seam?.accepts(inputAudioFormat.sampleRate, inputAudioFormat.channelCount) == true) return
         positionUs = -1L
         hint = -1L
         last = null
         filter = null
         tail = null
+        seam = null
+    }
+
+    private fun finish(output: ByteBuffer) {
+        output.flip()
+        if (!BuildConfig.IS_WATCH && bus.foreground) {
+            PlayedSpectrum.sampleDeck(output, inputAudioFormat.sampleRate, inputAudioFormat.channelCount, bus)
+        }
     }
 
     override fun queueInput(inputBuffer: ByteBuffer) {
@@ -124,15 +147,17 @@ internal class DjTransitionProcessor(
         if (window == null) {
             last = null
             tail = null
-            output.put(inputBuffer).flip()
+            seam = null
+            finish(output.put(inputBuffer))
             return
         }
         val rate = inputAudioFormat.sampleRate
         val channels = inputAudioFormat.channelCount
         if (last !== window) {
+            seam = if (window.join) DjSeam(rate, channels, window.end) else null
             filter = DjSweep(rate, channels, incoming)
-            tail = window.mixPlan?.takeIf { !incoming && it.tailEffect }?.let {
-                DjTail(rate,channels,it.sourceBeat,window.end-window.start)
+            tail = window.mixPlan?.takeIf { !incoming && window.effect in TAIL_EFFECTS }?.let {
+                DjTail(rate,channels,it.sourceBeat,window.end-window.start,window.effect)
             }
             last = window
             positionUs = -1
@@ -148,8 +173,13 @@ internal class DjTransitionProcessor(
         val end = 1000L * if (incoming) window.incomingEnd else window.end
         val first = positionUs
         if (first >= 0) positionUs += frames * 1_000_000L / rate
+        seam?.let {
+            it.process(first, inputBuffer, output)
+            finish(output)
+            return
+        }
         if (first < 0 || first >= end || positionUs <= start || end <= start) {
-            output.put(inputBuffer).flip()
+            finish(output.put(inputBuffer))
             return
         }
         val dsp = requireNotNull(filter)
@@ -158,7 +188,11 @@ internal class DjTransitionProcessor(
             val time = first + frame * 1_000_000L / rate
             val count = minOf(32, frames - frame)
             val phase = (time - start).toFloat() / (end - start)
-            dsp.tune(phase)
+            dsp.tune(when (window.effect) {
+                DjEffect.CLEAN -> if (incoming) 1f else 0f
+                DjEffect.DROP -> ((phase - .52f) / .32f).coerceIn(0f,1f)
+                else -> phase
+            })
             val exit = tail
             exit?.tune(phase)
             repeat(count) {
@@ -174,6 +208,6 @@ internal class DjTransitionProcessor(
             }
             frame += count
         }
-        output.put(inputBuffer).flip()
+        finish(output.put(inputBuffer))
     }
 }

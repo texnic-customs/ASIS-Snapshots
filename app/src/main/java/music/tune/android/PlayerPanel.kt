@@ -842,13 +842,20 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         }
     }
 
+    private val lyricLocation = IntArray(2)
+    private fun lyricFocus(): Int {
+        lyricScroll.getLocationInWindow(lyricLocation)
+        val h = lyricScroll.height
+        return (lyricScroll.rootView.height / 2 - lyricLocation[1]).coerceIn(h / 4, h * 3 / 4)
+    }
+
     private fun centerLyrics(anchor: Int, end: Int) {
         if ((anchor != lastAnchor || recenterLyrics) && !lyricScroll.isManuallyScrolling && lyricScroll.height > 0) {
             val row = lyricRows[anchor]
             if (row.height == 0) return
             val maxScroll = (lyricBody.height - lyricScroll.height).coerceAtLeast(0)
             val height = lyricRows[end].bottom - row.top
-            val y = (row.top - (lyricScroll.height - height) / 2).coerceIn(0, maxScroll)
+            val y = (row.top + height / 2 - lyricFocus()).coerceIn(0, maxScroll)
             val jumped = anchor > lastAnchorEnd + 1 || end < lastAnchor - 1
             if (lastAnchor < 0 || jumped || !ValueAnimator.areAnimatorsEnabled()) {
                 scrollAnimator?.cancel()
@@ -1346,7 +1353,8 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         val fade = (lyricScroll.height * .16f).toInt()
         val padding = if (timedLyrics) (lyricScroll.height / 2 - ui.dp(16)).coerceAtLeast(0) else maxOf(ui.dp(24), fade)
         lyricScroll.setFadingEdgeLength(fade)
-        lyricBody.setPadding(0, padding, 0, padding)
+        val target = if (timedLyrics) lyricFocus() else padding
+        lyricBody.setPadding(0, target, 0, if (timedLyrics) lyricScroll.height - target else padding)
     }
 
     private fun automaticLyrics(track: Track, sync: Boolean) = ui.column().apply {
@@ -1401,6 +1409,10 @@ internal class PlayerPanel(private val activity: MainActivity, startWithLyrics: 
         }, ui.full().apply { bottomMargin = ui.dp(8) })
         if (offer) lyricBody.addView(automaticLyrics(track, sync = false), ui.full())
         if (!offline && !personal && !track.uploaded && !track.isPodcastEpisode) {
+            lyricBody.addView(ui.text("Помогите найти текст для всех. Подтвердите отправку на GitHub. Текст песни в заявку не попадёт.", 14, subdued).apply {
+                gravity = Gravity.CENTER
+            }, ui.full())
+            lyricBody.addView(ui.button("Сообщить · Нет текста") { activity.reportTrack(track, true, "Нет текста") }, ui.full())
             if (!offer && !external && lyricsQuery(track) != null) {
                 lyricBody.addView(ui.text("Для поиска в LRCLIB включите его в настройках текста.",14,subdued).apply {
                     gravity = Gravity.CENTER

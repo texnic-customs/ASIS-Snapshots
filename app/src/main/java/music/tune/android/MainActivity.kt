@@ -69,7 +69,7 @@ internal enum class Tab(val label: String, val symbol: Symbol) {
 
 private enum class Screen(val label: String) {
     HOME("ASIS"), SEARCH("Поиск"), LIBRARY("Коллекция"), LIKES("Мне нравится"), DISLIKES("Не нравится"),
-    HISTORY("История"), DOWNLOADS("Скачанные треки"), ALBUMS("Альбомы"), ARTISTS("Исполнители"),
+    PERSONAL("Мои треки"), HISTORY("История"), DOWNLOADS("Скачанные треки"), ALBUMS("Альбомы"), ARTISTS("Исполнители"),
     SETTINGS("Настройки"), DETAILS(""), ARTIST_TRACKS("Все треки"), SHELF(""), CLIPS("Клипы"), CONCERTS("Концерты"),
     WAVE_ROOMS("Моя волна на двоих"), STATIONS("Все волны"), KIDS("Детям"), STATS("Статистика"), DEVICES("Устройства"),
     PODCASTS("Подкасты"), BOOKS("Аудиокниги"), HIDDEN_ARTISTS("Скрытые исполнители"), STORAGE("Занятое место"),
@@ -189,6 +189,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var incomingLyrics: IncomingLyrics? = null
     private var geniusReturn: Pair<String, String>? = null
     private var pendingShortcut: String? = null
+    private var pendingWidgetTarget: String? = null
     private var pendingVoiceSearch: String? = null
     private var openPlayerOnConnect = false
     private var restoreLyrics = false
@@ -212,6 +213,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var home: HomePage? = null
     private var trending = false
     private var waveHead: HomeWaveHead? = null
+    private var libraryTop: View? = null
     private var cachedHomeWaveHead: HomeWaveHead? = null
     private var cachedHomeKey: HomeRowsKey? = null
     private var cachedHomeRows: List<Row>? = null
@@ -753,7 +755,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         refreshCollection()
                         if (route.screen == Screen.SEARCH && searchText.isNotBlank()) loadSearch(refreshFirstPage = true)
                         else if (route.screen in setOf(
-                                Screen.DETAILS, Screen.LIKES, Screen.DISLIKES, Screen.HISTORY, Screen.ALBUMS,
+                                Screen.DETAILS, Screen.PERSONAL, Screen.LIKES, Screen.DISLIKES, Screen.HISTORY, Screen.ALBUMS,
                                 Screen.ARTISTS, Screen.HIDDEN_ARTISTS, Screen.ARTIST_TRACKS, Screen.ARTIST_COLLECTION,
                                 Screen.DOWNLOADS, Screen.PODCASTS, Screen.BOOKS
                             ) && !reordering && !selecting
@@ -850,6 +852,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             receiveLyrics(intent)
         } else if (intent.action in SHORTCUTS) {
             pendingShortcut = intent.action
+            pendingWidgetTarget = intent.data?.lastPathSegment
             applyShortcut()
         } else if (intent.action == android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH) {
             pendingVoiceSearch = intent.getStringExtra(android.app.SearchManager.QUERY).orEmpty()
@@ -950,6 +953,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             home = null
             trending = false
             waveHead = null
+        shakeGesture.listen(false)
             cachedHomeWaveHead = null
             cachedHomeKey = null
             cachedHomeRows = null
@@ -973,6 +977,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         if (account == null) {
             waveHead = null
+        shakeGesture.listen(false)
             cachedHomeWaveHead = null
             cachedHomeKey = null
             cachedHomeRows = null
@@ -1010,6 +1015,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val command = pendingShortcut ?: return
         pendingShortcut = null
         when (command) {
+            WIDGET_SHORTCUT -> {
+                closePlayer()
+                WidgetShelf.handle(this, pendingWidgetTarget, home, { push(Screen.HISTORY) }) { card ->
+                    if (card.kind == Kind.PLAYLIST && card.id == "3" && card.owner == userId) push(Screen.LIKES)
+                    else openCard(card)
+                }
+                pendingWidgetTarget = null
+            }
             "music.tune.android.SHORTCUT_WAVE" -> {
                 if (tab != Tab.HOME) switchTab(Tab.HOME)
                 startWave(listOf(MY_WAVE), "Моя волна")
@@ -1257,6 +1270,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         detailMenu = null
         reorderDone = null
         waveHead = null
+        shakeGesture.listen(false)
         trackList = null
         trackFilter = current.filter
         trackOrder = current.order
@@ -1283,6 +1297,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         searchTopFade = null
         suggestions = null
         toolbarTitle = null
+        libraryTop = null
         detailToolbar = null
         homeHeader = null
         homeReturn = null
@@ -1435,7 +1450,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     isVerticalScrollBarEnabled = false
                 }
                 isNestedScrollingEnabled = true
-                if (current.screen == Screen.HOME || current.screen in HEADER_FADE_SCREENS || current.screen == Screen.SEARCH) {
+                if (current.screen == Screen.HOME || current.screen in HEADER_FADE_SCREENS || current.screen == Screen.SEARCH || current.screen == Screen.LIBRARY) {
                     setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
                         override fun onScrollStateChanged(view: android.widget.AbsListView, state: Int) {
                             if (current.screen == Screen.SEARCH &&
@@ -1445,7 +1460,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
                             }
                         }
                         override fun onScroll(view: android.widget.AbsListView, first: Int, visible: Int, total: Int) {
-                            if (current.screen == Screen.HOME && view === list) syncDock()
+                            if (current.screen == Screen.HOME && view === list) { syncDock(); syncShake() }
+                            if (current.screen == Screen.LIBRARY && view === list)
+                                libraryTop?.visibility = if (view.canScrollVertically(-1)) View.VISIBLE else View.GONE
                             if (current.screen in HEADER_FADE_SCREENS) {
                                 updateHeaderTitle(current, view, first)
                                 if (current.screen in TONE_CHROME_SCREENS) updateDetailChrome()
@@ -1635,6 +1652,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         when (current.screen) {
             Screen.HOME -> Unit
             Screen.LIBRARY -> {
+                addView(ui.glassCircleIcon(Symbol.ARROW_UP, "Наверх", 40, 18) { list?.setSelection(0) }.apply {
+                    visibility = View.GONE
+                    libraryTop = this
+                })
                 addView(ui.glassCircleIcon(Symbol.GEAR, "Настройки", sizeDp = if (carMode) 52 else 40, iconDp = if (carMode) 25 else 19) { push(Screen.SETTINGS) }.apply {
                     val size = ui.dp(if (carMode) 52 else 40)
                     layoutParams = LinearLayout.LayoutParams(size, size).apply { marginEnd = ui.dp(if (carMode) 28 else 10) }
@@ -1692,7 +1713,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     }, LinearLayout.LayoutParams(-2, ui.dp(40)).apply { marginEnd = ui.dp(10) })
                 }
             }
-            Screen.LIKES, Screen.DISLIKES, Screen.DOWNLOADS, Screen.HISTORY, Screen.ARTIST_TRACKS, Screen.ARTIST_COLLECTION, Screen.ARTIST_WAVE -> {
+            Screen.PERSONAL, Screen.LIKES, Screen.DISLIKES, Screen.DOWNLOADS, Screen.HISTORY, Screen.ARTIST_TRACKS, Screen.ARTIST_COLLECTION, Screen.ARTIST_WAVE -> {
                 addView(trackSearchButton())
                 addView(menuButton { anchor -> trackListMenu(anchor = anchor) }.apply {
                     layoutParams = LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)).apply { marginEnd = ui.dp(10) }
@@ -2090,6 +2111,18 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val searchContext = PlayContext("search", searchText, "Поиск")
         val podcastContext = PlayContext("search", searchText, "Подкасты")
         rows(buildList {
+            if (all || searchFilter == 1) {
+                val query = searchText.trim()
+                if (query.isNotEmpty() && PersonalSongs.search(listOf(PersonalSongs.now), query).isNotEmpty() &&
+                    !store.personal.hasBundled(PersonalSongs.NOW) && songs.none { it.title.equals("СЕЙЧАС", true) && it.artistText.contains("NEWLIGHTCHILD",true) }) {
+                    add(shortcut(Symbol.LINK, "NEWLIGHTCHILD · СЕЙЧАС", "IN MY DNA · 1:39 · Открыть на YouTube") {
+                        browser("https://www.youtube.com/watch?v=2J1ZVI2vwi0")
+                    })
+                }
+                if (query.isNotEmpty()) add(shortcut(Symbol.SEARCH, "Искать в SoundCloud", query) {
+                    browser("https://soundcloud.com/search/sounds?q=" + android.net.Uri.encode(query))
+                })
+            }
             if (all) searchResult.best?.let { best ->
                 add(heading("Лучший результат"))
                 val podcast = (best as? SearchBest.Song)?.track?.isPodcastEpisode == true
@@ -2210,7 +2243,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             Screen.LIBRARY -> library()
             Screen.DOWNLOADS -> downloads()
             Screen.SETTINGS -> settings()
-            Screen.LIKES, Screen.DISLIKES, Screen.HISTORY -> loadTracks(current.screen)
+            Screen.PERSONAL, Screen.LIKES, Screen.DISLIKES, Screen.HISTORY -> loadTracks(current.screen)
             Screen.ALBUMS, Screen.ARTISTS, Screen.PODCASTS, Screen.BOOKS -> collection(current.screen)
             Screen.DETAILS -> current.card?.let(::loadDetails)
             Screen.ARTIST_TRACKS -> current.card?.let { card ->
@@ -2236,7 +2269,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
             Screen.CONCERTS -> loadConcerts()
             Screen.WAVE_ROOMS -> loadRooms()
             Screen.STATIONS -> loadRows {
-                val index = GenreSearch(store.online { stations() })
+                val cards = store.waveExtras.wheel.value.mapNotNull { it.card }.distinctBy { it.key }
+                val groups = optional { store.online { stations() } } ?: if (cards.isEmpty()) throw MusicError("Не удалось загрузить подборки") else emptyList()
+                val ordered = groups.sortedBy { if (it.title == "Занятие") 0 else 1 }
+                    .map { if (it.title == "Занятие") Shelf("По занятиям",it.cards) else it }
+                val index = GenreSearch(listOfNotNull(cards.takeIf { it.isNotEmpty() }?.let { Shelf("Для вас",it) }) + ordered, true)
                 genreSearch = index
                 stationRows(index)
             }
@@ -2673,6 +2710,19 @@ class MainActivity : ComponentActivity(), Player.Listener {
             syncFilterChips(settings)
         }
 
+        private val shakeBounds = android.graphics.Rect()
+        fun shakeAvailable() = (side ?: rail).getGlobalVisibleRect(shakeBounds) &&
+            store.preferences.getBoolean("waveWheel", true)
+
+        fun shake() {
+            if (!shakeAvailable()) return
+            val item = store.waveExtras.wheel.value.firstOrNull {
+                it.title.contains("встрях", true) || it.card?.title?.contains("встрях",true) == true
+            }
+            if (item?.card == null || store.offline) toast("Подборка сейчас недоступна")
+            else openMix(item)
+        }
+
         private fun openMix(item: WheelItem) {
             store.waveExtras.wheelEvent(item,"CLICK")
             val card = item.card
@@ -2693,6 +2743,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val player = controller
             val ctx = QueueItems.context(player?.currentMediaItem)
             val showing = store.preferences.getBoolean("waveWheel", true)
+            view.post { syncShake() }
             val items = if (showing) store.waveExtras.wheel.value.ifEmpty {
                 val stations = home?.personal.orEmpty().flatMap { it.cards }.filter { it.kind == Kind.WAVE && it.id != MY_WAVE }
                 listOf(WheelItem("SETTING", "", "Настроить волну", null)) +
@@ -2832,6 +2883,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             availableUpdate?.let { update ->
                 add(libraryEntry(Symbol.DOWNLOAD, "Доступна версия ${update.version}", "Обновить") { showUpdate(update) })
             }
+            add(libraryEntry(Symbol.FILE, "Мои треки", "Личные записи") { push(Screen.PERSONAL) })
             add(gridRow(
                 { gridTile(Symbol.DOWNLOAD_CIRCLE, "Скачанное", downloadsValue) { push(Screen.DOWNLOADS) } },
                 { gridTile(Symbol.LIBRARY, "Альбомы", savedCount(Kind.ALBUM)?.let { plural(it.toInt(), "альбом", "альбома", "альбомов") } ?: "коллекция") { push(Screen.ALBUMS) } },
@@ -2983,6 +3035,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val context = PlayContext(if (screen == Screen.LIKES) "playlist" else "various",
             if (screen == Screen.LIKES) "$uid:3" else null, screen.label)
         val symbol = when (screen) {
+            Screen.PERSONAL -> Symbol.FILE
             Screen.LIKES -> Symbol.HEART_FILLED
             Screen.DISLIKES -> Symbol.THUMB_DOWN
             else -> Symbol.CLOCK
@@ -2998,6 +3051,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }) { showCached ->
             val onCached = showCached?.let { display -> { cached: List<Track> -> display(trackRowsForPage(cached)) } }
             val tracks = when (screen) {
+                Screen.PERSONAL -> kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { store.personal.all().distinctBy { it.id } }
                 Screen.LIKES -> store.likedTracks(onCached)
                 Screen.DISLIKES -> store.dislikedTracksList()
                 else -> store.cachedTracks("history", onCached?.let { cb -> { cb(it) } }) { store.online { history() } }
@@ -4477,14 +4531,20 @@ class MainActivity : ComponentActivity(), Player.Listener {
         ) else emptyList()
         if (shelves.isEmpty()) return shared + listOf(Row.Layout {
             if (trackFilter.isBlank()) ui.pagePlaceholder(Symbol.WAVE, "Пока нет подборок", "Потяните вниз, чтобы обновить список.")
-            else ui.pagePlaceholder(Symbol.SEARCH, "Жанр не найден", "Попробуйте другое название или очистите поиск.")
+            else ui.pagePlaceholder(Symbol.SEARCH, "Подборка не найдена", "Попробуйте другое название или очистите поиск.")
         })
-        return shared + shelves.flatMap { listOf(heading(it.title)) + waveGridRows(it.cards) }
+        val sections = shelves.map { listOf(heading(it.title)) + waveGridRows(it.cards) }
+        val jumps = if (trackFilter.isNotBlank()) emptyList() else listOf(Row.Layout {
+            horizontal(shelves.mapIndexed { i, shelf ->
+                ui.button(shelf.title) { list?.setSelection(1 + shared.size + sections.take(i).sumOf { it.size }) }
+            })
+        })
+        return jumps + shared + sections.flatten()
     }
 
     private fun genreSearchBar(page: Route): View {
         val field = EditText(this).apply {
-            hint = "Поиск по жанрам"
+            hint = "Поиск по всем подборкам"
             typeface = ui.regular
             textSize = 16f
             setTextColor(ui.palette.text)
@@ -5288,6 +5348,24 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         val unavailable = !store.canPlay(track) || track.originalAvailable == false
         if (!track.isPodcastEpisode && unavailable) otherEditions()
+        if (QueueItems.context(controller?.currentMediaItem)?.kind == "radio" && currentTrack()?.id == track.id &&
+            store.wavePrefs().smart && store.wavePrefs().enabled) {
+            store.tasteRoute(userId.orEmpty())?.let { routeKey ->
+                val prefs = store.preferences
+                val name = prefs.getString("$routeKey:name",null) ?: "Bluetooth"
+                val skipKey = "$routeKey:skip"
+                val ids = prefs.getStringSet(skipKey,emptySet()).orEmpty()
+                val reason = when {
+                    track.id in ids -> "Вернуть в подбор · $name"
+                    store.wavePrefs().learn && store.routeHistory(routeKey).score(track) > 0 -> "Похожее слушали здесь · Реже"
+                    else -> "Реже на этом выходе · $name"
+                }
+                item(reason, Symbol.SPEAKER) {
+                    prefs.edit().putStringSet(skipKey, if (track.id in ids) ids - track.id else ids + track.id).apply()
+                    toast("Предпочтения обновлены")
+                }
+            }
+        }
         if (anchor == null) item("Устройства Яндекс Музыки", Symbol.SPEAKER, run = ::openDevices)
         item(if (liked) "Убрать из «Мне нравится»" else "Нравится", if (liked) Symbol.HEART_SLASH else Symbol.HEART) { rate(track) }
         item(if (disliked) "Снять дизлайк" else "Не нравится", Symbol.THUMB_DOWN) { rate(track, true) }
@@ -5308,23 +5386,20 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 action { store.files.enqueue(listOf(track)); toast("Трек добавлен в загрузки") }
             }
         }
-        val ext = if (!store.files.has(track) && (store.files.hasReplacement(track) || store.personal.hasBundled(track.id))) {
-            store.files.extension(track)
-        } else null
+        val ext = store.files.extension(track)?.lowercase(Locale.ROOT)?.takeIf { it in setOf("mp3","flac","m4a","aac","wav","ogg","opus") }
         if (!track.unavailable || ext != null || store.files.has(track)) {
-            val label = if (ext == null) "Скачать файлом" else "Скачать файлом · " + ext.uppercase(Locale.ROOT)
+            val label = if (ext == null) "Скачать файлом" else "Скачать файлом .$ext"
             item(label, Symbol.FILE) { downloadFile(track) }
             if (!track.isPodcastEpisode) item("Сохранить .flac", Symbol.DOWNLOAD_CIRCLE) { downloadFile(track, true) }
         }
         if (store.canPlay(track) && (controller?.mediaItemCount ?: 0) > 0) {
             item("Играть следующим", Symbol.QUEUE_NEXT) { enqueue(track, next = true) }
-            item("В конец очереди", Symbol.QUEUE_LAST) { enqueue(track, next = false) }
         }
         if (track.album != null) item("Перейти к альбому", Symbol.LIBRARY) { openTrackAlbum(track) }
         track.artists.filter { it.id.isNotBlank() }.take(3).forEach { artist ->
             options += MenuAction(artist.title, Symbol.MIC_MUSIC, artist = artist, usage = TrackAction.ARTIST) { openCard(artist) }
         }
-        if (QueueItems.context(controller?.currentMediaItem).kind == "radio") track.artists.firstOrNull { it.id.isNotBlank() }?.let { artist ->
+        if (QueueItems.context(controller?.currentMediaItem)?.kind == "radio") track.artists.firstOrNull { it.id.isNotBlank() }?.let { artist ->
             item("Не рекомендовать исполнителя", Symbol.PERSON_MINUS) {
                 action {
                     store.hideArtist(artist.id, true)
@@ -5679,7 +5754,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val prefs = store.preferences
         val qualities = soundQualityOptions
         val appearanceOptions = listOf("system" to "Как в системе", "dark" to "Тёмная", "light" to "Светлая")
-        val transitionOptions = listOf(0 to "Выключен", -1 to "Авто", 3 to "3 секунды", 5 to "5 секунд", 8 to "8 секунд", 15 to "15 секунд")
         val destructive = if (ui.palette.light) 0xffba2828.toInt() else 0xffff6861.toInt()
         val downloaded = store.files.downloaded()
         val savedScrollY = restorePosition?.offset ?: scroll.scrollY
@@ -5776,17 +5850,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
             })
             add(directory.section("Звук", Symbol.SPEAKER, "Эквалайзер, DJ и качество",
-                "В «Авто» DJ подбирает переход до 40 секунд по ритму и вокалу. Без DJ работают точки перехода Яндекса или 4 секунды для песен без разметки. В Pure Audio эффекты отключены. Максимальное качество зависит от записи. Lossless увеличивает расход трафика.") {
+                "DJ подбирает переход по ритму и вокалу. Отключите DJ, чтобы настроить обычное автосведение. В Pure Audio эффекты отключены. Максимальное качество зависит от записи. Lossless увеличивает расход трафика.") {
                 line("Эквалайзер и эффекты", icon = Symbol.SETTINGS, chevron = true,
                     keywords = "бас частоты эквалайзер реверб 8d скорость темп вибрация тон") {
                     SoundSheet(this@MainActivity, quickControls = false).show {
                         if (route.screen == Screen.SETTINGS) settings(loadAi = false, force = true)
                     }
                 }
-                val stored = prefs.getInt("crossfade", -1)
-                settingsPicker("Плавный переход", stored.takeIf { value -> transitionOptions.any { it.first == value } } ?: -1,
-                    transitionOptions) { prefs.edit().putInt("crossfade", it).apply(); settings(loadAi = false, force = true) }
-                mixOptions(prefs) { settings(loadAi = false, force = true) }
+                mixOptions(prefs, this@MainActivity) { settings(loadAi = false, force = true) }
                 normalization(prefs)
                 settingsPicker("При прослушивании", store.streamQuality, qualities) { store.streamQuality = it; settings(loadAi = false, force = true) }
                 settingsPicker("При скачивании", store.downloadQuality, qualities) { store.downloadQuality = it; settings(loadAi = false, force = true) }
@@ -5824,6 +5895,34 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     }
                     toggle("Умная волна · эксперимент", tuning.smart, keywords = "подбор по звучанию темп жанры") { value ->
                         updateTuning { it.withSmart(value) }
+                    }
+                    if (tuning.smart && android.os.Build.VERSION.SDK_INT >= 30) {
+                        val accountId = userId.orEmpty()
+                        val prefKey = "deviceTaste:"+digest(accountId)
+                        toggle("Учитывать Bluetooth-устройство",prefs.getBoolean(prefKey,false),
+                            "Отдельные предпочтения для активного выхода. История остаётся на устройстве.") {
+                            prefs.edit().putBoolean(prefKey,it).apply()
+                            settings(loadAi = false, force = true)
+                        }
+                        store.tasteRoute(accountId)?.let { routeKey ->
+                            val name = prefs.getString("$routeKey:name",null) ?: "Bluetooth"
+                            toggle("Для компании",prefs.getBoolean("$routeKey:company",false),
+                                "Меньше энергичных записей на этом выходе") {
+                                prefs.edit().putBoolean("$routeKey:company",it).apply()
+                            }
+                            line("Название профиля",name) {
+                                val input = EditText(this@MainActivity).apply { setText(name) }
+                                android.app.AlertDialog.Builder(this@MainActivity).setTitle("Профиль звука").setView(input)
+                                    .setPositiveButton("Сохранить") { _,_ ->
+                                        prefs.edit().putString("$routeKey:name",input.text.toString().trim().take(32).ifBlank { "Bluetooth" }).apply()
+                                        settings(loadAi=false,force=true)
+                                    }.setNegativeButton("Отмена",null).show()
+                            }
+                            line("Сбросить профиль", name) {
+                                prefs.edit().remove(routeKey).remove("$routeKey:skip").remove("$routeKey:company").apply()
+                                settings(loadAi=false,force=true)
+                            }
+                        }
                     }
                     toggle("Больше свежих релизов", tuning.freshReleases, keywords = "новинки") { value ->
                         updateTuning { it.copy(freshReleases = value) }
@@ -6790,6 +6889,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         waveHead?.pauseArt()
         if (::miniPager.isInitialized) miniPager.covered = true
         scene?.covered = true
+        shakeGesture.listen(false)
         playerPanel = PlayerPanel(this, restoreLyrics, measuredGeometry()).also {
             restoreLyrics = false
             content.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -6810,6 +6910,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val panel = playerPanel ?: return
         panel.dismiss()
         playerPanel = null
+        root.post { syncShake() }
         if (::miniPager.isInitialized) miniPager.covered = false
         scene?.covered = false
         content.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
@@ -6870,8 +6971,28 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (!store.offline) lifecycleScope.launch { store.refreshCatalogOnResume() }
     }
 
+    private val shakeGesture by lazy { WaveShake(this) {
+        if (route.screen == Screen.HOME && !trending && playerPanel == null && hasWindowFocus()) waveHead?.shake()
+    } }
+
+    private fun syncShake() {
+        shakeGesture.listen(hasWindowFocus() && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            route.screen == Screen.HOME && !trending && playerPanel == null && waveHead?.shakeAvailable() == true)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (::root.isInitialized) syncShake()
+    }
+
+    override fun onPause() {
+        shakeGesture.listen(false)
+        super.onPause()
+    }
+
     override fun onResume() {
         super.onResume()
+        root.post { syncShake() }
         waveHead?.refreshVolume()
         store.files.resumeForegroundQueue()
         root.post {
@@ -7024,6 +7145,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     }
             ).also { head ->
                 waveHead = head
+                head.view.post { syncShake() }
                 head.bindHero()
                 head.bindWheel()
                 updateWordCard()
@@ -7219,14 +7341,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
         private const val DOWNLOAD_PROGRESS = "download-progress"
         internal const val OPEN_PLAYER = "music.tune.android.OPEN_PLAYER"
         internal const val OPEN_DOWNLOADS = "music.tune.android.OPEN_DOWNLOADS"
-        private val SHORTCUTS = setOf("music.tune.android.SHORTCUT_WAVE", "music.tune.android.SHORTCUT_SEARCH", "music.tune.android.SHORTCUT_LIKES", OPEN_DOWNLOADS)
+        private val SHORTCUTS = setOf("music.tune.android.SHORTCUT_WAVE", "music.tune.android.SHORTCUT_SEARCH", "music.tune.android.SHORTCUT_LIKES", OPEN_DOWNLOADS, WIDGET_SHORTCUT)
         private const val MY_WAVE = HOME_SEED
         private val ID = Regex("[0-9]+")
         private val COLLECTION_REFRESH_PAGES = setOf(Screen.DETAILS, Screen.LIKES, Screen.DISLIKES,
             Screen.HISTORY, Screen.ALBUMS, Screen.ARTISTS, Screen.PODCASTS, Screen.BOOKS)
         private val REFRESHABLE_SCREENS = setOf(
             Screen.HOME, Screen.LIBRARY, Screen.CONCERTS, Screen.HIDDEN_ARTISTS,
-            Screen.LIKES, Screen.DISLIKES, Screen.HISTORY,
+            Screen.PERSONAL, Screen.LIKES, Screen.DISLIKES, Screen.HISTORY,
             Screen.DETAILS, Screen.ARTIST_TRACKS, Screen.ARTIST_COLLECTION, Screen.ARTIST_WAVE,
             Screen.STATIONS, Screen.WAVE_ROOMS, Screen.CLIPS, Screen.KIDS,
             Screen.ALBUMS, Screen.ARTISTS, Screen.PODCASTS, Screen.BOOKS
@@ -7238,7 +7360,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         private val SHARED_LINK = Regex("""https://music\.yandex\.(?:ru|com|kz)/[^\s<>"»]+""")
         private val TUNE_LINK = Regex("""tune://[^\s<>"»]+""")
         private val HEADER_FADE_SCREENS = setOf(
-            Screen.DETAILS, Screen.LIKES, Screen.DISLIKES, Screen.DOWNLOADS, Screen.HISTORY,
+            Screen.DETAILS, Screen.PERSONAL, Screen.LIKES, Screen.DISLIKES, Screen.DOWNLOADS, Screen.HISTORY,
             Screen.ARTIST_TRACKS, Screen.ARTIST_COLLECTION, Screen.ARTIST_WAVE
         )
         private val TONE_CHROME_SCREENS = setOf(

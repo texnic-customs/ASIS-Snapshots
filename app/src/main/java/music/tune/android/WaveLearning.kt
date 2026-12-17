@@ -176,6 +176,9 @@ internal fun MusicStore.recordWaveSignal(uid: String, track: Track, signal: Wave
             val raw = preferences.getString(key, null) ?: "[]"
             val updated = WaveLearning.read(raw, System.currentTimeMillis()).append(track, signal, at)
             val editor = preferences.edit().putString(key, updated.encode())
+            if (wavePrefs().smart) tasteRoute(uid)?.let { route ->
+                editor.putString(route,routeHistory(route).append(track,signal,at).encode())
+            }
             if (djGroup != null && djGroup in 0..3) {
                 val bucket = djKey(uid, djGroup)
                 val next = DjFeedback.read(preferences.getInt(bucket, 0)).update(signal)
@@ -190,6 +193,7 @@ internal fun MusicStore.clearWaveLearning() = synchronized(learningGeneration) {
     val uid = profile.value?.uid ?: return@synchronized
     learningGeneration.incrementAndGet()
     val editor = preferences.edit().remove(learningKey(uid))
+    preferences.all.keys.filter { it.startsWith("routeTaste:"+digest(uid)+":") && it.count { c -> c == ':' } == 2 }.forEach { editor.remove(it) }
     for (group in 0..3) editor.remove(djKey(uid, group))
     editor.apply()
 }

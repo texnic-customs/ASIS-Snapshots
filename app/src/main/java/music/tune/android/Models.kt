@@ -306,7 +306,7 @@ internal data class WaveRoom(val id: String, val name: String, val status: Strin
 internal data class LyricsLine(val position: Long?, val text: String, val words: List<LyricsWord> = emptyList())
 
 internal enum class LyricsSource(val label: String?) {
-    LOCAL("Личный файл"), EMBEDDED("Из аудиофайла"), YANDEX(null), LRCLIB("LRCLIB"), NETEASE("NetEase"), MOGTEXT("MogText")
+    LOCAL("Личный файл"), EMBEDDED("Из аудиофайла"), YANDEX(null), LRCLIB("LRCLIB"), NETEASE("NetEase"), MOGTEXT("MogText"), COMMUNITY("Сообщество ASIS")
 }
 
 internal data class LyricsText(

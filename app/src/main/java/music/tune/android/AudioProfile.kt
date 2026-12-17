@@ -208,6 +208,7 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int, edgeHead: 
     private val chCount = channels.coerceAtLeast(1)
     private val rate = sampleRate.coerceAtLeast(8_000)
     private val envelope = edgeHead?.let { DjEnvelope(rate, it) }
+    private val pitch = edgeHead?.let { DjPitch(rate) }
     private val frameSamples = (rate / FRAMES_PER_SEC).coerceAtLeast(1)
     private val alphaLp = (1.0 - exp(-2.0 * PI * 180.0 / rate)).toFloat()
     private val alphaHp = (1.0 - exp(-2.0 * PI * 2000.0 / rate)).toFloat()
@@ -265,7 +266,8 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int, edgeHead: 
         val vAfterHp = x - vHpLp
         vLp += alphaVLp * (vAfterHp - vLp)
         val vocal = vLp
-        envelope?.push(bass, vocal, high)
+        envelope?.push(bass, vocal, high, x)
+        pitch?.push(x)
 
         if ((prevX < 0f) != (x < 0f)) zcrCount++
         prevX = x
@@ -326,7 +328,15 @@ internal class StreamingAudioAnalyzer(channels: Int, sampleRate: Int, edgeHead: 
     fun edge(head: Boolean, durationMs: Long) =
         measureDjEdge(FloatArray(frames.size) { frames[it].rms }, head, durationMs, finalizeProfile(),
             FloatArray(frames.size) { frames[it].bassRms }, 1000.0 * frameSamples / rate, peak,
-            1000.0 * curCount / rate)?.copy(signature = envelope?.finish())
+            1000.0 * curCount / rate)?.copy(signature = envelope?.finish(),
+                phrases = DjPhrases(
+                    if (head) 0.0 else durationMs - (frames.size * frameSamples + curCount) * 1000.0 / rate,
+                    frameSamples * 1000.0 / rate,
+                    FloatArray(frames.size) { frames[it].rms },
+                    FloatArray(frames.size) { frames[it].bassRms },
+                    FloatArray(frames.size) { frames[it].vocalRms },
+                    pitch?.finish()
+                ))
 
     private fun finalizeTimbre(): FloatArray? {
         if (timbreBlocks < 8) return null
