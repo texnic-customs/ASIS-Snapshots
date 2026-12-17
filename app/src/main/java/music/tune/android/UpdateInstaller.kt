@@ -163,8 +163,8 @@ internal object UpdateInstaller {
     suspend fun download(context: Context, update: AppUpdate, progress: (Int) -> Unit = {}): File =
         verifiedFile(context, update, false, progress)
 
-    suspend fun watchApk(context: Context, progress: (Int) -> Unit): File =
-        verifiedFile(context, AppUpdates.companionApk(), true, progress)
+    suspend fun watchApk(context: Context, release: AppUpdate, progress: (Int) -> Unit): File =
+        verifiedFile(context, release, true, progress)
 
     // Kept separate from both FileProvider and ACTION_VIEW. Never offer the
     // watch package to the installer on the phone, even with a valid signature.

@@ -880,8 +880,11 @@ internal class MusicApi(
         if (isFirst) versions.ensureLoaded(network = false)
         val imported = if (includeAlbums || includeArtists) personal?.localCards(text).orEmpty() else emptyList()
         val localTracks = if (includeTracks) {
-            (SearchAliases.personal(personal?.all().orEmpty(), text) +
-                versions.search(text).filter { metadata("track", it.id).usePlugin }).distinctBy { it.id }.map(::overrideTrack)
+            val mine = personal?.all().orEmpty()
+            val shared = versions.sharedSearch(text, mine)
+            (SearchAliases.personal(mine, text) +
+                (shared + versions.search(text)).filter { metadata("track", it.id).usePlugin })
+                .distinctBy { it.id }.map(::overrideTrack)
         } else emptyList()
         val localAlbums = if (includeAlbums) {
             (imported.filter { it.kind == Kind.ALBUM } +

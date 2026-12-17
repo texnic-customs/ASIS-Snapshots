@@ -417,7 +417,6 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             }).build()
         store.preferences.registerOnSharedPreferenceChangeListener(settingsListener)
         delayMonitor.start()
-        SharedAudio.start(this) { store.offline }
         optional { connectivity.registerDefaultNetworkCallback(networkCallback) }
         speed()
         store.ynison.bind(player, store.profile.value?.uid)

@@ -24,6 +24,23 @@ class WatchReleaseTest {
         .put("draft",false).put("prerelease",false).put("body","<!-- asis:$pkg:121 -->\r\nОбновление")
         .put("assets",JSONArray().apply { files.forEach { put(it) } })
 
+    @Test fun watchLabelAndDownloadUseTheSameReleaseAfterPhoneOnlyUpdates() {
+        fun release(name: String, code: Int, isWatch: Boolean): JSONObject {
+            val filename = if (isWatch) "ASIS-Watch-$name.apk" else "ASIS-$name.apk"
+            return feed(asset(filename).put("browser_download_url", base.replace("v$version/", "v$name/") + filename))
+                .put("tag_name", "v$name").put("body", "<!-- asis:$pkg:$code -->")
+        }
+        val releases = JSONArray().put(release("2.1.1",141,false)).put(release("2.1.0",140,false))
+            .put(release("2.0.0",136,true))
+        val apk = AppUpdates.newest(releases,pkg,0,true)!!
+        assertEquals("ASIS Watch 2.0.0",apk.watchHeading())
+        assertEquals("ASIS-Watch-2.0.0.apk",apk.downloadUrl.substringAfterLast('/'))
+        assertEquals(UpdateInstaller.watchExportName(apk.version),apk.downloadUrl.substringAfterLast('/'))
+        assertTrue(runCatching { AppUpdates.newest(releases,pkg,0,false)!!.watchHeading() }.isFailure)
+        releases.put(release("2.1.2",142,true))
+        assertEquals("ASIS Watch 2.1.2",AppUpdates.newest(releases,pkg,0,true)!!.watchHeading())
+    }
+
     @Test fun splitReleaseTracksOnlyMatchingAssets() {
         val feeds = JSONArray().put(feed(asset(phone))).put(feed(asset(watch)))
         assertTrue(AppUpdates.newest(feeds,pkg,120,true)!!.watch)

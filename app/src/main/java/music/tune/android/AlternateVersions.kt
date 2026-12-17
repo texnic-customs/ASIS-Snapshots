@@ -226,7 +226,11 @@ internal class AlternateVersions(
         return AudioProfile.fromJson(cat.tracks[id]?.optJSONObject("audioProfile"))
     }
 
+    fun sharedSearch(query: String, personal: List<Track>) =
+        if (enabled()) PersonalSongs.sharedSearch(query, personal, ::shared) else emptyList()
+
     fun synthetic(id: String, album: Card? = null): Track? {
+        if (id == PersonalSongs.SHARED_NOW) return PersonalSongs.sharedTrack(id, ::shared)
         val list = active() ?: return null
         val isCatalog = isCatalogTrack(id)
         val isFck = hasFckAudio(id)

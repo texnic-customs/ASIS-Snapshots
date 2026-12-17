@@ -24,7 +24,7 @@ internal class WatchCoverView(context: Context, private val tone: (Int) -> Unit)
     private var loaded = false
     private var loading: Job? = null
 
-    private companion object {
+    companion object {
         private var singleton: ImageLoader? = null
         fun loader(app: Context): ImageLoader {
             return singleton ?: app.imageLoader.newBuilder().networkObserverEnabled(false)

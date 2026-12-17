@@ -59,8 +59,8 @@ internal class WatchBinding(context: Context) {
     fun forget() = prefs.edit().clear().apply()
 }
 
-internal class WatchLink(private val host: ComponentActivity) {
-    private val store get() = (host.application as TuneApp).store
+internal class WatchLink(private val host: Context) {
+    private val store get() = (host.applicationContext as TuneApp).store
     private val binding = WatchBinding(host)
     private val previews = WatchPreviewCache()
     private var pairing = false
@@ -77,7 +77,7 @@ internal class WatchLink(private val host: ComponentActivity) {
         binding.forget()
     }
 
-    private fun foreground() = !host.isFinishing && !host.isDestroyed &&
+    private fun foreground() = host is ComponentActivity && !host.isFinishing && !host.isDestroyed &&
         host.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
 
     private suspend fun nearby(node: String) {
@@ -203,15 +203,20 @@ internal class WatchLink(private val host: ComponentActivity) {
             ?: throw MusicError("Очередь недоступна",404)
     }
 
-    suspend fun command(action: String = "state", positionMs: Long? = null, trackId: String? = null): WatchPhoneState {
+    suspend fun command(action: String = "state", positionMs: Long? = null, trackId: String? = null,
+                        tileState: Boolean? = null): WatchPhoneState {
         if (!WatchWire.action(action)) throw MusicError("Команда не поддерживается")
         val peer = binding.get()?.takeIf { paired() } ?: throw MusicError("Свяжите часы с телефоном")
         try {
             return withTimeout(if (action == "state") 6_000 else 14_000) {
                 nearby(peer.node)
-                if (!foreground() || binding.get() != peer || !paired())
+                val tile = BuildConfig.IS_WATCH && host is android.app.Service &&
+                    (action == "state" || (tileState != null && !trackId.isNullOrBlank() &&
+                        action in setOf("like", "previous", "toggle", "next")))
+                if ((!foreground() && !tile) || binding.get() != peer || !paired())
                     throw MusicError("Пульт отключён")
                 val request = JSONObject().put("id",WatchWire.id()).put("action",action).put("link",peer.link)
+                if (tile && tileState != null) request.put("tileTrack", trackId).put("tileState", tileState)
                 if (action == "seek") {
                     if (positionMs == null || positionMs < 0 || trackId.isNullOrBlank())
                         throw MusicError("Выберите трек на телефоне")

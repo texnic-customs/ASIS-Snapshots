@@ -22,6 +22,8 @@ internal object PersonalSongs {
     fun imported(id: String) = personalId(id) && !bundled(id)
     fun privateAlbum(id: String) = id.toLongOrNull()?.let { it in 8_000_000_000L..8_999_999_999L } == true
     fun privateArtist(id: String) = id.toLongOrNull()?.let { it in 800_000_000L..899_999_999L } == true
+    // Separate from the legacy private import. Never send this ID to Yandex.
+    const val SHARED_NOW = "9999211001"
     const val NOW = "810000000000001"
     const val LONDON = "132069094"
     const val CIRCUS = "118841478"
@@ -37,6 +39,23 @@ internal object PersonalSongs {
         cover = "music-avatars.music.yandex.net/get-music-content/17655650/fe410a6f.a.28026987-4/%%",
         duration = 191_548L, album = Card(Kind.ALBUM, "28026987", "Cristoforo Colombo"),
         explicit = true, originalAvailable = true, alternate = true, year = 2023)
+    private val published by lazy { listOf(now.copy(id = SHARED_NOW, cover = null),
+        london.copy(cover = null), circus) }
+
+    fun sharedTrack(id: String, lookup: (String) -> SharedAudio.Entry?): Track? {
+        val song = published.firstOrNull { it.id == id } ?: return null
+        val entry = lookup(id) ?: return null
+        if (entry.album != song.album?.id) return null
+        return song.copy(duration = entry.duration)
+    }
+    fun sharedSearch(text: String, local: List<Track>, lookup: (String) -> SharedAudio.Entry?): List<Track> =
+        search(published, text).mapNotNull { candidate ->
+            val original = if (candidate.id == SHARED_NOW) NOW else candidate.id
+            if (local.any { it.id == original || it.id == candidate.id ||
+                (key(it.title) == key(candidate.title) && key(it.artistText) == key(candidate.artistText)) }) null
+            else sharedTrack(candidate.id, lookup)
+        }
+
     private val recordings = listOf(now to "now.mp3", london to "london.mp3", circus to "circus.mp3")
         .associateBy { it.first.id }
     val tracks = recordings.values.map { it.first }
@@ -55,7 +74,7 @@ internal object PersonalSongs {
             val artist = key(it.artistText)
             val album = key(it.album?.title.orEmpty())
             val aliases = when (it.id) {
-                NOW -> listOf("newlightchild","неончайлд","ньюлайтчайлд","неолайтчайлд","neonchild","ньюлайтчилд")
+                NOW, SHARED_NOW -> listOf("newlightchild","неончайлд","ньюлайтчайлд","неолайтчайлд","neonchild","ньюлайтчилд")
                 LONDON -> listOf("4утравлондоне","четыреутравлондоне","тфест")
                 CIRCUS -> listOf("нациркус","насиркус","нацирк","френдлитаг","skryptonite","scriptonite")
                 else -> emptyList()

@@ -91,7 +91,8 @@ class WatchActivity : ComponentActivity() {
         skin = WatchSkin.read(store.preferences.getString("watch.skin",null))
         face = WatchFace(this, ::control)
         engine = WatchEngine(this, ::render, ::message)
-        phone = savedInstanceState?.getBoolean("remote") == true && link.paired()
+        phone = (savedInstanceState?.getBoolean("remote") ?: WatchTile.phoneMode(store)) && link.paired()
+        WatchTile.setMode(store, phone)
         onBackPressedDispatcher.addCallback(this) {
             val previous = back
             if (previous == null) finish() else previous()
@@ -237,6 +238,7 @@ class WatchActivity : ComponentActivity() {
         lastPhone = null
         remoteHint = if (value) "Ищу телефон…" else ""
         phone = value
+        WatchTile.setMode(store, value)
         if (value) engine.pause()
     }
 
@@ -271,7 +273,7 @@ class WatchActivity : ComponentActivity() {
                 remoteHint = "Нет связи с телефоном"
                 pollAt = SystemClock.elapsedRealtime() + 12000
                 if (!link.paired()) {
-                    phone = false
+                    setPhone(false)
                     intro("Доступ к пульту отключён")
                 } else if (interactive) message((e as? MusicError)?.message ?: "Проверьте Bluetooth")
             } finally {

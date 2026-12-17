@@ -128,6 +128,7 @@ internal class MusicStore(val context: Context) {
     @Volatile private var token: String? = preferences.getString("activeAccount", null)?.let(vault::read) ?: vault.read()
 
     init {
+        SharedAudio.start(context) { offline }
         reconcileLocalAccess()
         if (token != null) {
             _profile.value = preferences.getString("profile", null)?.let { raw -> optional { decodeProfile(JSONObject(raw)) } }

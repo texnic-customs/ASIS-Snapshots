@@ -27,6 +27,14 @@
             </intent-filter>
         </activity>
         <activity-alias android:name=".MainActivity" android:targetActivity=".WatchActivity" android:exported="false"/>
+        <service android:name=".WatchTile" android:exported="true"
+            android:label="ASIS · Музыка"
+            android:permission="com.google.android.wearable.permission.BIND_TILE_PROVIDER">
+            <intent-filter>
+                <action android:name="androidx.wear.tiles.action.BIND_TILE_PROVIDER" />
+            </intent-filter>
+            <meta-data android:name="androidx.wear.tiles.PREVIEW" android:resource="@drawable/watch_tile_preview" />
+        </service>
         <receiver android:name=".WatchInstallResult" android:exported="false" />
         <receiver android:name="androidx.media3.session.MediaButtonReceiver" android:exported="true">
             <intent-filter><action android:name="android.intent.action.MEDIA_BUTTON"/></intent-filter>

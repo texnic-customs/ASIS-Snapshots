@@ -171,7 +171,7 @@ class WatchLinkPhoneService : WearableListenerService() {
 }
 
 @OptIn(UnstableApi::class)
-private object PhoneRemote {
+internal object PhoneRemote {
     private val lock = Mutex()
     private var connection: ListenableFuture<MediaController>? = null
     private var release: Job? = null
@@ -205,7 +205,7 @@ private object PhoneRemote {
     }
 
     suspend fun control(ctx: Context, store: MusicStore, action: String, id: String, data: JSONObject,
-                        permitted: () -> Boolean): JSONObject = lock.withLock {
+                        permitted: () -> Boolean, localSong: ((Track?) -> Unit)? = null): JSONObject = lock.withLock {
         fun answer(status: String) = WatchWire.reply(id, status)
         if (!permitted()) return@withLock answer("revoked")
         release?.cancel()
@@ -213,6 +213,13 @@ private object PhoneRemote {
             val player = controller(ctx)
             if (!permitted()) return@withLock answer("revoked")
             val current = player.currentMediaItem
+            if (data.has("tileTrack")) {
+                val track = QueueItems.track(current) ?: return@withLock answer("empty")
+                val playing = player.playWhenReady && player.playbackState != Player.STATE_ENDED
+                val expected = data.opt("tileState") as? Boolean
+                if (!tileActionCurrent(action, data.optString("tileTrack"), digest(track.id),
+                        expected, playing, track.id in store.likes.value)) return@withLock answer("changed")
+            }
             when (action) {
                 "moveRead","movePause" -> {
                     val info=QueueHandoff.snapshot(player) ?: return@withLock answer("empty")
@@ -263,7 +270,11 @@ private object PhoneRemote {
                 }
                 "like" -> {
                     if (current == null) return@withLock answer("empty")
-                    val result = player.sendCustomCommand(SessionCommand(QueueItems.LIKE,Bundle.EMPTY), Bundle.EMPTY).result(ctx)
+                    val args = Bundle().apply {
+                        putString("widgetTrack", QueueItems.track(current)?.id)
+                        putString("widgetOwner", store.profile.value?.uid)
+                    }
+                    val result = player.sendCustomCommand(SessionCommand(QueueItems.LIKE,Bundle.EMPTY), args).result(ctx)
                     if (result.resultCode != SessionResult.RESULT_SUCCESS) return@withLock answer("error")
                 }
                 "seek" -> {
@@ -297,7 +308,7 @@ private object PhoneRemote {
                 .put("playing",playing).put("liked",song != null && song.id in store.likes.value)
                 .put("position",player.currentPosition.coerceAtLeast(0))
                 .put("duration",player.duration.takeIf { it > 0 } ?: song?.duration ?: 0L)
-                .also { PhoneWatchArtwork.attach(store, song, data, it) }
+                .also { if (localSong != null) localSong(song) else PhoneWatchArtwork.attach(store, song, data, it) }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -345,11 +356,38 @@ internal fun MainActivity.showWatchLink() {
                 panel.note("Оставьте ASIS открытым на часах. Часы проверят вход через интернет.")
             }
         } else {
-            panel.section("ASIS Watch " + BuildConfig.VERSION_NAME)
+            val heading = ui.text("ASIS Watch",17,ui.palette.accentText,true).apply {
+                setPadding(0,ui.dp(16),0,ui.dp(6))
+            }
+            panel.list.addView(heading,ui.full())
+            var selected: AppUpdate? = null
             val download = ui.button("Установить APK на часы", true) {}
             panel.list.addView(download,ui.full())
             val hint = panel.note("Сохраните APK из GitHub в «Загрузки». Затем выберите его в WearPlay и отправьте на часы. Устанавливайте этот файл только на часы.")
             val original = hint.text
+            // Show the exact release that will be passed to the verifier and exported.
+            suspend fun resolveWatch(): AppUpdate {
+                val release = selected ?: AppUpdates.companionApk()
+                selected = release
+                heading.text = release.watchHeading()
+                return release
+            }
+            if (!store.offline) {
+                download.isEnabled = false
+                download.text = "Проверяю выпуск…"
+                downloadJob = lifecycleScope.launch {
+                    try {
+                        resolveWatch()
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        hint.text = "Не удалось проверить версию часов. Нажмите кнопку, чтобы повторить."
+                    } finally {
+                        download.isEnabled = true
+                        download.text = "Установить APK на часы"
+                    }
+                }
+            }
             download.setOnClickListener {
                 if (!visible() || downloadJob?.isActive == true) return@setOnClickListener
                 downloadJob = lifecycleScope.launch {
@@ -357,7 +395,7 @@ internal fun MainActivity.showWatchLink() {
                     download.text = "Проверяю выпуск…"
                     hint.text = original
                     try {
-                        val apk = UpdateInstaller.watchApk(applicationContext) { progress ->
+                        val apk = UpdateInstaller.watchApk(applicationContext, resolveWatch()) { progress ->
                             download.post {
                                 if (download.isAttachedToWindow && !download.isEnabled)
                                     download.text = if (progress < 100) "Загрузка · $progress%" else "Проверяю подпись…"
@@ -367,6 +405,8 @@ internal fun MainActivity.showWatchLink() {
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (e: MusicError) {
+                        selected = null
+                        heading.text = "ASIS Watch"
                         hint.text = e.message
                     } catch (_: Exception) {
                         hint.text = "Не удалось сохранить ASIS Watch. Попробуйте скачать APK часов со страницы релиза на GitHub."
@@ -403,5 +443,16 @@ internal fun MainActivity.showWatchLink() {
                 else if (visible()) render(entry)
             }
         }
+    }
+}
+
+internal fun tileActionCurrent(action: String, expectedTrack: String, actual: String, state: Boolean?,
+                              playing: Boolean, liked: Boolean): Boolean {
+    if (expectedTrack.isBlank() || expectedTrack != actual || state == null) return false
+    return when (action) {
+        "like" -> liked == state
+        "toggle" -> playing == state
+        "previous", "next" -> true
+        else -> false
     }
 }

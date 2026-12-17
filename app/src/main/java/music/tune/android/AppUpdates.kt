@@ -10,6 +10,11 @@ import java.util.concurrent.TimeUnit
 
 internal data class AppUpdate(val version: String, val downloadUrl: String, val notes: String,
                               val code: Int, val sha256: String, val size: Long, val watch: Boolean = false) {
+    fun watchHeading(): String {
+        require(watch)
+        return "ASIS Watch $version"
+    }
+
     // The release marker always identifies the phone build. Only this phone-only
     // hotfix kept the already signed Watch APK from the previous build.
     val archiveCode: Long

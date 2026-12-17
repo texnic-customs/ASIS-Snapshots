@@ -145,7 +145,7 @@ internal object SearchAliases {
             it.kind == Kind.ARTIST && PersonalSongs.privateArtist(it.id) ||
                 it.kind == Kind.ALBUM && PersonalSongs.privateAlbum(it.id)
         }
-        val tracks = (local.tracks.filter { PersonalSongs.personalId(it.id) || (it.alternate && PersonalSongs.bundled(it.id)) } +
+        val tracks = (local.tracks.filter { PersonalSongs.personalId(it.id) || it.id == PersonalSongs.SHARED_NOW || (it.alternate && PersonalSongs.bundled(it.id)) } +
             saved + local.tracks + cachedTracks).distinctBy(Track::id)
         val cards = (local.cards + cachedCards).distinctBy(Card::key)
         if (!offline && previous == null && tracks.isEmpty() && cards.isEmpty()) return null
@@ -162,7 +162,7 @@ internal object SearchAliases {
         val needle = key(query)
         if (needle.isEmpty()) return result
         val match = result.tracks.firstOrNull {
-            (PersonalSongs.personalId(it.id) || (it.alternate && PersonalSongs.bundled(it.id))) &&
+            (PersonalSongs.personalId(it.id) || it.id == PersonalSongs.SHARED_NOW || (it.alternate && PersonalSongs.bundled(it.id))) &&
                 (it.id == needle || key(it.title) == needle || key(it.artistText + it.title) == needle)
         } ?: return result
         return result.copy(tracks = listOf(match) + result.tracks.filterNot { it.id == match.id }, best = SearchBest.Song(match))

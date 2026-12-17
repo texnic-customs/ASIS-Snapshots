@@ -15,8 +15,8 @@ android {
         targetSdk = 35
         buildConfigField("boolean", "IS_WATCH", "true")
         buildConfigField("String", "ASIS_PAGES_HOST", "\"\"")
-        versionCode = 136
-        versionName = "2.0.0"
+        versionCode = 141
+        versionName = "2.1.1"
         buildConfigField("String", "ASIS_ADMIN_VERIFIER", "\"\"")
         buildConfigField("String", "ASIS_HQ_VERIFIER", "\"\"")
         buildConfigField("String", "UPDATE_FEED_URL", "\"https://api.github.com/repos/texnic-customs/ASIS/releases/latest\"")
@@ -43,6 +43,9 @@ kotlin { jvmToolchain(21); compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gr
 
 dependencies {
     implementation("com.google.android.gms:play-services-wearable:20.0.1")
+    implementation("androidx.wear.tiles:tiles:1.4.1")
+    implementation("androidx.wear.protolayout:protolayout:1.2.1")
+    implementation("androidx.concurrent:concurrent-futures:1.2.0")
     // The transitively requested Fragment 1.0 predates Activity Result callbacks.
     constraints { implementation("androidx.fragment:fragment:1.8.6") }
     implementation("androidx.activity:activity-ktx:1.10.0")
