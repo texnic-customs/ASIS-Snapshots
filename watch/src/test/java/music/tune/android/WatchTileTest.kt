@@ -6,6 +6,12 @@ import org.junit.Test
 class WatchTileTest {
     private val controls = TileButtons("frame","owner/watch","song",true,false)
 
+    @Test fun emptyPlaybackStillOffersModeAndOnlyMode() {
+        val empty = TileButtons("e","owner/phone","",false,false)
+        assertEquals("mode",empty.command("e/mode","owner/phone")!!.action)
+        assertNull(empty.command("e/mode","owner/watch"))
+        assertNull(empty.command("e/next","owner/phone"))
+    }
     @Test fun likesBindToTheVisibleTrackAndState() {
         val cmd = controls.command("frame/like","owner/watch")!!
         assertEquals("like",cmd.action)
@@ -16,7 +22,7 @@ class WatchTileTest {
         assertTrue(tileActionCurrent("like","song","song",true,false,true))
     }
     @Test fun staleButtonsCannotSwitchPlayerOrAccount() {
-        for (op in listOf("like","previous","next","toggle")) {
+        for (op in listOf("like","previous","next","toggle","mode")) {
             assertNull(controls.command("old/$op","owner/watch"))
             assertNull(controls.command("frame/$op","owner/phone"))
             assertNull(controls.command("frame/$op","other/watch"))

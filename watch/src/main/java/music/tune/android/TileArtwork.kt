@@ -9,7 +9,8 @@ import android.text.TextUtils
 internal object TileArtwork {
     const val SIZE = 352
     private val pink = 0xffff287d.toInt()
-    fun draw(song: WatchPhoneState?, cover: Bitmap?, hint: String): Bitmap {
+    fun draw(song: WatchPhoneState?, cover: Bitmap?, hint: String, phone: Boolean, signedIn: Boolean,
+             active: BezelRole? = null, seeking: Boolean = false): Bitmap {
         val surface = Bitmap.createBitmap(SIZE,SIZE,Bitmap.Config.RGB_565)
         val c = Canvas(surface)
         c.scale(SIZE/192f,SIZE/192f)
@@ -49,6 +50,24 @@ internal object TileArtwork {
         brush.shader=RadialGradient(65f,32f,141f,glow,0xff08080d.toInt(),Shader.TileMode.CLAMP)
         c.drawRect(0f,0f,192f,192f,brush)
         brush.shader=null
+        if (signedIn) {
+            brush.color=0xff25222c.toInt()
+            c.drawRoundRect(60f,158f,132f,178f,10f,10f,brush)
+            brush.color=pink
+            brush.style=Paint.Style.STROKE
+            brush.strokeWidth=1.35f
+            c.drawRoundRect(70f,163f,77f,173f,if(phone)1.3f else 3.5f,if(phone)1.3f else 3.5f,brush)
+            brush.style=Paint.Style.FILL
+            if (phone) c.drawCircle(73.5f,171f,.65f,brush)
+            else {
+                c.drawRect(71.5f,161f,75.5f,163f,brush)
+                c.drawRect(71.5f,173f,75.5f,175f,brush)
+            }
+            c.save()
+            c.translate(7f,0f)
+            label(if(phone) "Телефон" else "Часы",171.6f,10.3f,47f,Color.WHITE,600)
+            c.restore()
+        }
         if (song==null) {
             circle(96f,72f,28f,0xff1a161e.toInt())
             wave(96f,72f)
@@ -56,7 +75,16 @@ internal object TileArtwork {
             label(hint,145f,12f,140f,pink,700)
             return surface
         }
-        val dst=RectF(39f,24f,97f,82f)
+        val fraction=if(song.duration>0)(song.position.toDouble()/song.duration).coerceIn(0.0,1.0).toFloat() else 0f
+        brush.style=Paint.Style.STROKE
+        brush.strokeCap=Paint.Cap.ROUND
+        brush.color=0xff37323e.toInt()
+        brush.strokeWidth=3.0f
+        c.drawCircle(96f,96f,92f,brush)
+        brush.color=pink
+        c.drawArc(4f,4f,188f,188f,-90f,360f*fraction,false,brush)
+        brush.style=Paint.Style.FILL
+        val dst=RectF(44f,19f,96f,71f)
         c.save()
         c.clipPath(Path().apply {addRoundRect(dst,12f,12f,Path.Direction.CW)})
         if(cover!=null && !cover.isRecycled) {
@@ -66,10 +94,12 @@ internal object TileArtwork {
         } else {
             brush.color=0xff121016.toInt()
             c.drawRect(dst,brush)
-            wave(68f,53f)
+            wave(70f,45f)
         }
         c.restore()
-        circle(133f,53f,22f,if(song.liked) pink else 0xff2e2933.toInt())
+        c.save()
+        c.translate(-3f,-13f)
+        circle(133f,53f,20f,if(song.liked) pink else 0xff2e2933.toInt())
         brush.style=if(song.liked) Paint.Style.FILL else Paint.Style.STROKE
         brush.strokeWidth=2.25f
         brush.strokeJoin=Paint.Join.ROUND
@@ -82,8 +112,20 @@ internal object TileArtwork {
             cubicTo(144.5f,54f,137f,59f,133f,63f)
             close()
         },brush)
-        label(song.title,99f,14.4f,163f,Color.WHITE,800)
-        label(song.artist,113.5f,10.6f,158f,0xffc7c5cf.toInt(),500)
+        c.restore()
+        val level=song.volumePercent?.coerceIn(0,100)
+        val volumeColor=if(active==BezelRole.VOLUME) pink else 0xffe6dfe7.toInt()
+        c.save()
+        c.translate(34f,0f)
+        label(level?.let{"$it%"} ?: "···",72f,10.5f,46f,volumeColor,700)
+        c.restore()
+        val textColor=if(active==BezelRole.SEEK) pink else Color.WHITE
+        label(song.title,89f,14f,163f,Color.WHITE,800)
+        fun clock(ms:Long) = "%d:%02d".format(java.util.Locale.ROOT,ms/60000,ms/1000%60)
+        if(seeking || active==BezelRole.SEEK) label(clock(song.position)+"  /  "+clock(song.duration),102.5f,11.8f,156f,textColor,700)
+        else label(song.artist,102f,10.6f,158f,0xffc7c5cf.toInt(),500)
+        c.save()
+        c.translate(0f,-17f)
         fun transport(x:Float,right:Boolean){
             circle(x,146f,18f,0xff26262e.toInt())
             c.save()
@@ -102,6 +144,7 @@ internal object TileArtwork {
             c.drawRoundRect(89f,137.5f,94f,154.5f,1.3f,1.3f,brush)
             c.drawRoundRect(98f,137.5f,103f,154.5f,1.3f,1.3f,brush)
         } else c.drawPath(Path().apply {moveTo(90f,136f);lineTo(105f,146f);lineTo(90f,156f);close()},brush)
+        c.restore()
         return surface
     }
 }

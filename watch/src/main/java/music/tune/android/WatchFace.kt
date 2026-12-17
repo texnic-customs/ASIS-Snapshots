@@ -24,7 +24,7 @@ import kotlin.math.roundToInt
 
 /** A single round surface. Local playback and the phone remote share the same controls. */
 internal class WatchFace(context: Context, private val onAction: (Action) -> Unit) : FrameLayout(context) {
-    enum class Action { MENU, MODE, WAVE, PREVIOUS, TOGGLE, NEXT, LIKE, SEARCH, LIKES, VOLUME }
+    enum class Action { MENU, MODE, WAVE, PREVIOUS, TOGGLE, NEXT, LIKE, SEARCH, LIKES, SEEK }
 
     data class State(
         val title: String = "",
@@ -39,6 +39,7 @@ internal class WatchFace(context: Context, private val onAction: (Action) -> Uni
         val hint: String = "",
         val skin: WatchSkin = WatchSkin.RIBBON,
         val scrubbing: Boolean = false,
+        val volumeHint: Int? = null,
     )
 
     private val ui = TuneUi(context)
@@ -53,9 +54,9 @@ internal class WatchFace(context: Context, private val onAction: (Action) -> Uni
         clipToOutline = true
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
     }
-    private val volume = WatchVolumeBadge(context).apply {
-        bindAction { Action.VOLUME }
-        contentDescription = "Громкость. Нажмите и поверните безель"
+    private val seekBadge = WatchSeekBadge(context).apply {
+        bindAction { Action.SEEK }
+        contentDescription = "Перемотка. Нажмите и поверните безель"
     }
     private val brand = ImageView(context).apply {
         setImageResource(R.drawable.asis_wordmark)
@@ -104,7 +105,7 @@ internal class WatchFace(context: Context, private val onAction: (Action) -> Uni
 
     init {
         setBackgroundColor(Color.BLACK)
-        listOf(light, progress, brand, cover, volume, menu, mode, name, artist, before, play, waiting, after,
+        listOf(light, progress, brand, cover, seekBadge, menu, mode, name, artist, before, play, waiting, after,
             elapsed, heart, total).forEach { addView(it) }
         render(state)
     }
@@ -139,14 +140,14 @@ internal class WatchFace(context: Context, private val onAction: (Action) -> Uni
             })
         }
         val home = idle
-        if (switched || refresh || last.hint != state.hint) {
+        if (switched || refresh || last.hint != state.hint || last.volumeHint != state.volumeHint) {
             mode.device(state.phone, accent)
             menu.device(false, accent)
             light.home(home)
             brand.visibility = if (home) VISIBLE else GONE
             val playerVisibility = if (home) GONE else VISIBLE
             cover.visibility = playerVisibility
-            volume.visibility = playerVisibility
+            seekBadge.visibility = playerVisibility
             heart.visibility = playerVisibility
             elapsed.visibility = playerVisibility
             total.visibility = playerVisibility
@@ -172,10 +173,11 @@ internal class WatchFace(context: Context, private val onAction: (Action) -> Uni
                 }
             }
         }
-        if (switched || refresh || last.hint != state.hint || state.scrubbing != last.scrubbing ||
+        if (switched || refresh || last.hint != state.hint || last.volumeHint != state.volumeHint || state.scrubbing != last.scrubbing ||
             (state.scrubbing && state.positionMs != last.positionMs)) {
-            artist.setTextColor(if (state.scrubbing) accent else 0xffc7c3ca.toInt())
+            artist.setTextColor(if (state.scrubbing || state.volumeHint != null) accent else 0xffc7c3ca.toInt())
             artist.label(when {
+                state.volumeHint != null -> "Громкость · ${state.volumeHint}%"
                 home -> state.hint.ifBlank { if (state.phone) "ASIS на телефоне" else "ASIS на часах" }
                 state.scrubbing -> timeLabel(state.positionMs) + " / " + timeLabel(state.durationMs)
                 else -> state.artist.ifBlank { state.hint }
@@ -225,7 +227,7 @@ internal class WatchFace(context: Context, private val onAction: (Action) -> Uni
         light.fit(1f)
         progress.fit(1f)
         cover.fit(.26f)
-        volume.fit(.26f)
+        seekBadge.fit(.26f)
         brand.fit(.25f)
         menu.fit(.218f)
         mode.fit(.218f)
@@ -254,7 +256,7 @@ internal class WatchFace(context: Context, private val onAction: (Action) -> Uni
         light.center(.5f,.5f)
         progress.center(.5f,.5f)
         cover.center(.5f,.188f)
-        volume.center(.5f,.188f)
+        seekBadge.center(.5f,.188f)
         brand.center(.5f,.207f)
         menu.center(.242f,.25f)
         mode.center(.758f,.25f)

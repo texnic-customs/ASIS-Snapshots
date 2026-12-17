@@ -6,12 +6,12 @@ import android.view.View
 import android.widget.FrameLayout
 import kotlin.math.roundToInt
 
-/** Volume changes are possible only while this dedicated panel is visible. */
+/** Dedicated adjustment panel. Here the bezel always follows the displayed action. */
 internal class WatchVolumePage(
-    ui: TuneUi, phone: Boolean, adjust: (Boolean) -> Unit, done: () -> Unit,
+    ui: TuneUi, phone: Boolean, adjust: (Boolean) -> Unit, done: () -> Unit, val seeking:Boolean = false,
 ) : FrameLayout(ui.context) {
     private val ring = WatchFaceProgress(context)
-    private val title = WatchLine(context, ui.display, Palette.accent).apply { label("Громкость") }
+    private val title = WatchLine(context, ui.display, Palette.accent).apply { label(if(seeking) "Перемотка" else "Громкость") }
     private val device = WatchLine(context, ui.strong, Palette.muted).apply {
         label(if (phone) "Телефон" else "Часы")
     }
@@ -31,13 +31,19 @@ internal class WatchVolumePage(
                 action()
             }
         }
-    private val less = button(ui, "−","Тише",false) { adjust(false) }
-    private val more = button(ui, "+","Громче",false) { adjust(true) }
+    private val less = button(ui, if(seeking) "−3" else "−",if(seeking) "Назад на 3 секунды" else "Тише",false) { adjust(false) }
+    private val more = button(ui, if(seeking) "+3" else "+",if(seeking) "Вперёд на 3 секунды" else "Громче",false) { adjust(true) }
     private val exit = button(ui, "Готово","Вернуться к плееру",true,done)
 
     init {
         setBackgroundColor(Color.BLACK)
         listOf(ring,title,device,amount,hint,less,more,exit).forEach { addView(it) }
+    }
+
+    fun updatePosition(ms:Long,total:Long) {
+        amount.label(timeLabel(ms))
+        hint.label(if(total>0) "из " + timeLabel(total) else "Нет длительности")
+        ring.update(ms,total,Palette.accent,WatchSkin.RIBBON)
     }
 
     fun update(level: Int?) {

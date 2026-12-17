@@ -68,6 +68,11 @@ class WatchActivity : ComponentActivity() {
     private var remoteHint = ""
     private var sending = false
     private var lastStep = 0L
+    private var volumeUntil = 0L
+    private val touchRing = WatchTouchRing()
+    private var ringEnabled = false
+    private var activeRing: BezelRole? = null
+    private var ringUntil = 0L
     private var skin = WatchSkin.RIBBON
     private var scrub: WatchScrub? = null
     private var scrubJob: Job? = null
@@ -91,19 +96,20 @@ class WatchActivity : ComponentActivity() {
         skin = WatchSkin.read(store.preferences.getString("watch.skin",null))
         face = WatchFace(this, ::control)
         engine = WatchEngine(this, ::render, ::message)
-        phone = (savedInstanceState?.getBoolean("remote") ?: WatchTile.phoneMode(store)) && link.paired()
+        phone = WatchTile.phoneMode(store) && link.paired() && intent.action != MainActivity.OPEN_PLAYER
+        ringEnabled = store.preferences.getBoolean(WatchTouchRing.KEY,false)
         WatchTile.setMode(store, phone)
         onBackPressedDispatcher.addCallback(this) {
             val previous = back
             if (previous == null) finish() else previous()
         }
-        player()
+        if (intent.getBooleanExtra(WatchTile.FOCUS,false) && engine.state.signedIn) openTile() else player()
         updates.observe()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 launch { store.messages.collect { if (!phone) message(it) } }
                 while (isActive) {
-                    if (page == null || page is WatchVolumePage) {
+                    if (page == null || page is WatchVolumePage || page is WatchTilePlayer) {
                         if (phone && SystemClock.elapsedRealtime() >= pollAt) remote("state")
                         render()
                     }
@@ -115,6 +121,8 @@ class WatchActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        val selected = WatchTile.phoneMode(store) && link.paired()
+        if (selected!=phone) setPhone(selected)
         if (page is WatchVolumePage) player()
         if (pairInterrupted) {
             pairInterrupted = false
@@ -125,6 +133,7 @@ class WatchActivity : ComponentActivity() {
     }
 
     override fun onPause() {
+        clearRing()
         cancelScrub()
         remoteJob?.cancel()
         pollAt = 0L
@@ -144,6 +153,10 @@ class WatchActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (intent.getBooleanExtra(WatchTile.FOCUS,false)) {
+            if (engine.state.signedIn) openTile() else player()
+            return
+        }
         // The ASIS media notification refers to the watch session.
         if (intent.action == MainActivity.OPEN_PLAYER) {
             setPhone(false)
@@ -169,6 +182,7 @@ class WatchActivity : ComponentActivity() {
     }
 
     private fun show(content: View, goBack: (() -> Unit)?) {
+        clearRing()
         cancelScrub()
         pageJob?.cancel()
         pageJob = null
@@ -202,11 +216,11 @@ class WatchActivity : ComponentActivity() {
     }
 
     private fun render() {
-        (page as? WatchVolumePage)?.let {
+        (page as? WatchVolumePage)?.takeUnless { it.seeking }?.let {
             it.update(if (phone) lastPhone?.volumePercent else volumeLevel())
             return
         }
-        if (page != null || !::engine.isInitialized || isDestroyed) return
+        if (!::engine.isInitialized || isDestroyed || page is WatchPage) return
         val s = engine.state
         val item = s.track
         val id = if (phone) lastPhone?.trackId else item?.id
@@ -221,7 +235,14 @@ class WatchActivity : ComponentActivity() {
             s.playing,s.liked,preview ?: s.positionMs,s.durationMs,busy=s.busy || s.buffering,
             skin=skin,scrubbing=preview!=null,
             hint=if (!s.signedIn) "Войти с телефона" else s.source.ifBlank { "ASIS на часах" })
-        face.render(state)
+        val now = SystemClock.elapsedRealtime()
+        fun level() = if (phone) lastPhone?.volumePercent else volumeLevel()
+        when (val panel = page) {
+            is WatchVolumePage -> panel.updatePosition(state.positionMs,state.durationMs)
+            is WatchTilePlayer -> panel.render(state,id,level(),
+                activeRing?.takeIf { now < ringUntil } ?: role(true),s.signedIn)
+            null -> face.render(if(now < volumeUntil) state.copy(volumeHint=level()) else state)
+        }
     }
 
     private fun phonePosition(p: WatchPhoneState?): Long {
@@ -231,6 +252,7 @@ class WatchActivity : ComponentActivity() {
     }
 
     private fun setPhone(value: Boolean) {
+        clearRing()
         cancelScrub()
         remoteJob?.cancel()
         remoteJob = null
@@ -259,7 +281,12 @@ class WatchActivity : ComponentActivity() {
             sending = interactive && !action.startsWith("volume") && seek == null
             render()
             try {
-                val result = link.command(action,seek?.positionMs,seek?.trackId)
+                val seen = lastPhone
+                val check = if (page is WatchTilePlayer && seen!=null &&
+                    action in setOf("like","toggle","next","previous")) link.command("state") else null
+                val result = if (check!=null && seen!=null && !tileActionCurrent(action,
+                    seen.trackId,check.trackId,if (action=="like") seen.liked else seen.playing,
+                    check.playing,check.liked)) check else link.command(action,seek?.positionMs,seek?.trackId)
                 if (!isActive || !phone) return@launch
                 lastPhoneAt = SystemClock.elapsedRealtime()
                 lastPhone = result
@@ -293,7 +320,7 @@ class WatchActivity : ComponentActivity() {
         when (key) {
             WatchFace.Action.MENU -> return menu()
             WatchFace.Action.MODE -> return modes()
-            WatchFace.Action.VOLUME -> return volumePanel()
+            WatchFace.Action.SEEK -> return seekPanel()
             else -> Unit
         }
         if (!engine.state.signedIn) return intro()
@@ -401,6 +428,7 @@ class WatchActivity : ComponentActivity() {
     private fun options() {
         val s = engine.state
         screen("Настройки",::menu) {
+            row("Безель",Symbol.CLOCK,"Плеер и карточка") { bezelSettings() }
             row("Оформление",Symbol.GRID,skin.title+" · "+AppAccents.current.name) { appearance() }
             row("Обновления",Symbol.DOWNLOAD,updates.label,active=updates.available) { updates.open() }
             row("Что нового", Symbol.LIBRARY, BuildConfig.VERSION_NAME) {
@@ -409,6 +437,10 @@ class WatchActivity : ComponentActivity() {
                         if (release.watch.isEmpty()) continue
                         note("ASIS ${release.version}", 15, Palette.accent)
                         release.watch.forEach { note(it, 13, Color.WHITE) }
+                        if (release.version=="2.1.1") {
+                            note("Снизу на карточке переключайте часы и телефон. Нажмите обложку в карточке, чтобы включить управление вращением. В плеере обложка открывает перемотку.",13,Color.WHITE)
+                            note("В настройках безеля можно выбрать действие для каждого экрана и попробовать сенсорное кольцо.",13,Color.WHITE)
+                        }
                     }
                 }
             }
@@ -761,6 +793,55 @@ class WatchActivity : ComponentActivity() {
         }
     }
 
+    private fun role(tile:Boolean) = BezelRole.read(store.preferences.getString(
+        if (tile) BezelRole.TILE else BezelRole.PLAYER,null),tile)
+
+    private fun bezelSettings() {
+        screen("Безель",::options) {
+            fun setting(label:String,tile:Boolean) {
+                val current = role(tile)
+                row(label,if(current==BezelRole.SEEK) Symbol.CLOCK else Symbol.SPEAKER,current.title) {
+                    val next = if(current==BezelRole.SEEK) BezelRole.VOLUME else BezelRole.SEEK
+                    store.preferences.edit().putString(if(tile) BezelRole.TILE else BezelRole.PLAYER,next.name).apply()
+                    bezelSettings()
+                }
+            }
+            setting("Плеер",false)
+            setting("Карточка",true)
+            row("Сенсорное кольцо",if(ringEnabled) Symbol.CHECK_CIRCLE else Symbol.CIRCLE,
+                if(ringEnabled) "Включено" else "Эксперимент",active=ringEnabled) {
+                ringEnabled = !ringEnabled
+                store.preferences.edit().putBoolean(WatchTouchRing.KEY,ringEnabled).apply()
+                bezelSettings()
+            }
+            note("В плеере или открытой карточке ведите пальцем по краю. Начните сверху для громкости, снизу для перемотки. По часовой стрелке громче или вперёд, против тише или назад.")
+            note("В ленте нажмите на обложку или название для управления безелем.")
+        }
+    }
+
+    private fun openTile() {
+        val selected = WatchTile.phoneMode(store) && link.paired()
+        if (selected != phone) setPhone(selected)
+        val card = WatchTilePlayer(this,::player,{
+            if (!phone && !link.paired()) intro()
+            else {
+                setPhone(!phone)
+                render()
+                if (phone) remote("state")
+            }
+        },::control)
+        show(card) { finish() }
+        pollAt = 0L
+        render()
+        if(phone) remote("state")
+    }
+
+    private fun seekPanel() {
+        show(WatchVolumePage(ui,phone,{ up -> turnBezel(if(up) 1f else -1f) },::player,seeking=true),::player)
+        render()
+        if (phone) remote("state")
+    }
+
     private fun volumePanel() {
         show(WatchVolumePage(ui,phone,::adjustVolume,::player),::player)
         render()
@@ -775,7 +856,8 @@ class WatchActivity : ComponentActivity() {
     }
 
     private fun adjustVolume(up: Boolean) {
-        if (page !is WatchVolumePage) return
+        if (sending || scrub!=null) return
+        volumeUntil = SystemClock.elapsedRealtime()+1450L
         if (phone) remote(if (up) "volumeUp" else "volumeDown")
         else {
             val audio = getSystemService(AudioManager::class.java) ?: return
@@ -793,6 +875,7 @@ class WatchActivity : ComponentActivity() {
 
     private fun turnBezel(delta: Float) {
         if (sending || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        volumeUntil = 0L
         val next = if (phone) {
             val p = lastPhone ?: return
             WatchScrub.turn(scrub,true,p.trackId,phonePosition(p),p.duration,delta)
@@ -808,7 +891,7 @@ class WatchActivity : ComponentActivity() {
             delay(if (phone) 240L else 165L)
             if (scrub !== next) return@launch
             val id = if (phone) lastPhone?.trackId else engine.state.track?.id
-            if (page == null && next.matches(phone,id)) {
+            if ((page==null || page is WatchTilePlayer || (page as? WatchVolumePage)?.seeking==true) && next.matches(phone,id)) {
                 if (phone) {
                     remote("seek",next)
                     return@launch
@@ -820,20 +903,70 @@ class WatchActivity : ComponentActivity() {
         }
     }
 
+    private fun clearRing() {
+        touchRing.reset()
+        activeRing = null
+        ringUntil = 0L
+        volumeUntil = 0L
+    }
+
+    private fun rotate(mode:BezelRole,delta:Float) {
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        if (mode==BezelRole.SEEK) return turnBezel(delta)
+        val now = SystemClock.elapsedRealtime()
+        if (now-lastStep >= if (phone) 220 else 80) {
+            lastStep = now
+            adjustVolume(delta>0)
+        }
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (!ringEnabled || !::root.isInitialized || (page!=null && page !is WatchTilePlayer))
+            return super.dispatchTouchEvent(event)
+        val radius = minOf(root.width,root.height)/2.0
+        if (radius<=0) return super.dispatchTouchEvent(event)
+        val x = (event.x-root.width/2.0)/radius
+        val y = (event.y-root.height/2.0)/radius
+        val claimed = touchRing.captured
+        when(event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchRing.begin(x,y,event.eventTime)
+                val down = super.dispatchTouchEvent(event)
+                return down || touchRing.role!=null
+            }
+            MotionEvent.ACTION_MOVE -> if (event.pointerCount==1) {
+                val ticks = touchRing.move(x,y,event.eventTime)
+                if (ticks!=0) {
+                    if (!claimed) {
+                        val cancel = MotionEvent.obtain(event)
+                        cancel.action = MotionEvent.ACTION_CANCEL
+                        super.dispatchTouchEvent(cancel)
+                        cancel.recycle()
+                    }
+                    val mode = touchRing.role ?: return true
+                    activeRing = mode
+                    ringUntil = SystemClock.elapsedRealtime()+1450L
+                    rotate(mode,ticks.toFloat())
+                    return true
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP ->
+                touchRing.reset()
+        }
+        return claimed || super.dispatchTouchEvent(event)
+    }
+
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (event.action == MotionEvent.ACTION_SCROLL && event.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)) {
             val delta = -event.getAxisValue(MotionEvent.AXIS_SCROLL)
             if (!delta.isFinite() || abs(delta) < .001f) return true
+            if (touchRing.role!=null || touchRing.captured) return true
+            activeRing = null
             when (val panel = page) {
                 is WatchPage -> panel.smoothScrollBy(0,(delta.coerceIn(-3f,3f) * ui.dp(40)).roundToInt())
-                is WatchVolumePage -> {
-                    val now = SystemClock.elapsedRealtime()
-                    if (now - lastStep >= if (phone) 220 else 80) {
-                        lastStep = now
-                        adjustVolume(delta > 0)
-                    }
-                }
-                null -> turnBezel(delta)
+                is WatchVolumePage -> rotate(if (panel.seeking) BezelRole.SEEK else BezelRole.VOLUME,delta)
+                is WatchTilePlayer -> rotate(role(true),delta)
+                null -> rotate(role(false),delta)
             }
             return true
         }

@@ -17,19 +17,9 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
-/** Only the badge is drawn, but the entire artwork is the volume control's touch target. */
-internal class WatchVolumeBadge(context: Context) : View(context) {
+/** Only the badge is drawn, but the entire artwork is the seek control's touch target. */
+internal class WatchSeekBadge(context: Context) : View(context) {
     private val pen = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
-    private val speaker = Path().apply {
-        moveTo(-6f,-2.5f)
-        lineTo(-3.6f,-2.5f)
-        lineTo(-.5f,-5.5f)
-        lineTo(-.5f,5.5f)
-        lineTo(-3.6f,2.5f)
-        lineTo(-6f,2.5f)
-        close()
-    }
-
     override fun onDraw(canvas: Canvas) {
         canvas.save()
         val scale = width / 60f
@@ -39,11 +29,11 @@ internal class WatchVolumeBadge(context: Context) : View(context) {
         pen.color = 0xed131217.toInt()
         canvas.drawCircle(0f,0f,10.5f,pen)
         pen.color = Color.WHITE
-        canvas.drawPath(speaker,pen)
         pen.style = Paint.Style.STROKE
         pen.strokeWidth = 1.35f
-        canvas.drawArc(-3f,-3f,3f,3f,-43f,86f,false,pen)
-        canvas.drawArc(-5.9f,-5.9f,5.9f,5.9f,-43f,86f,false,pen)
+        canvas.drawCircle(0f,0f,6f,pen)
+        canvas.drawLine(0f,0f,0f,-3.6f,pen)
+        canvas.drawLine(0f,0f,2.4f,1.3f,pen)
         canvas.restore()
     }
 }

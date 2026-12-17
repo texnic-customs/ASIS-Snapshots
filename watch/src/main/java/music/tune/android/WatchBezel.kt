@@ -32,3 +32,13 @@ internal data class WatchScrub(val phone: Boolean, val trackId: String, val posi
         }
     }
 }
+
+internal enum class BezelRole(val title:String) {
+    SEEK("Перемотка"), VOLUME("Громкость");
+    companion object {
+        const val PLAYER = "watch.bezel.player"
+        const val TILE = "watch.bezel.tile"
+        fun read(saved:String?, tile:Boolean) = entries.firstOrNull { it.name == saved }
+            ?: if(tile) VOLUME else SEEK
+    }
+}
