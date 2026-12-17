@@ -217,7 +217,7 @@ impl State {
         if !pane.lyrics.authors.is_empty() {
             add(&format!("Авторы: {}", pane.lyrics.authors.join(", ")), 14.0, true);
         }
-        if pane.lyrics.source != "Яндекс Музыка" {
+        if !matches!(pane.lyrics.source, "Яндекс Музыка" | "Мой текст" | "ASIS") {
             add(&format!("Текст: {}", pane.lyrics.source), 13.0, true);
         }
         self.scroll.y = self.center(self.active);

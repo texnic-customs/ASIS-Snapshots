@@ -409,7 +409,7 @@ mod tests {
         for enabled in [true,false] {
             for lrclib in [true,false] {
                 for netease in [true,false] {
-                    let source = lyrics::Sources { enabled, lrclib, netease, mogtext:false, netease_first:true, always:true };
+                    let source = lyrics::Sources { enabled, voice:true, lrclib, netease, mogtext:false, netease_first:true, always:true };
                     assert_eq!(lyrics_gate("MogText", source).is_none(), enabled);
                     let blocked = lyrics_gate("Сначала NetEase",source).map(|p|p.0);
                     assert_eq!(blocked, if !enabled {Some("Автопоиск текста")} else if !lrclib {

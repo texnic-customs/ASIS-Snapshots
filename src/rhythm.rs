@@ -216,6 +216,23 @@ impl Guide {
         self.offset = (self.offset + if later { 0.5 } else { -0.5 }).clamp(-limit, limit);
     }
 
+    /// Publish only timings the admin could actually check. An uncalibrated
+    /// rhythm estimate must never masquerade as an aligned recording.
+    pub fn aligned(&self) -> bool { self.voice > 0 || !self.marks.is_empty() }
+
+    pub fn for_publication(&self, lyrics: &Lyrics) -> Option<String> {
+        if self.starts.len() != lyrics.lines.len() || (self.voice == 0 && self.marks.is_empty() && !lyrics.synced()) {
+            return None;
+        }
+        let mut lines = Vec::with_capacity(self.starts.len());
+        for (i, (_, words)) in lyrics.lines.iter().enumerate() {
+            if words.trim().is_empty() { continue; }
+            let ms = (self.seek(i)? * 1000.0).floor() as u64;
+            lines.push(format!("[{:02}:{:02}.{:03}]{}", ms / 60_000, (ms / 1000) % 60, ms % 1000, words));
+        }
+        Some(lines.join("\n"))
+    }
+
     pub fn label(&self) -> String {
         let title = if !self.marks.is_empty() { format!("Меток {}", self.marks.len()) }
             else if self.voice > 0 { format!("По голосу · {}", self.voice) }
@@ -247,6 +264,24 @@ mod tests {
             authors: vec![],
             source: "ASIS",
             view: None,
+        }
+    }
+
+    #[test]
+    fn publish_only_checked_marks_with_the_same_timing_as_preview() {
+        let words = plain(&["Первая строка песни", "Вторая строка песни", "Третья строка песни"]);
+        let mut guide = Guide::new(&words, 32., None).unwrap();
+        assert_eq!(guide.for_publication(&words), None);
+        assert!(guide.use_voice(&[(0, 1.25), (1, 8.0), (2, 20.25)]));
+        guide.shift(true);
+        assert!(guide.aligned());
+        let published = guide.for_publication(&words).unwrap();
+        let replay = crate::manual_lyrics::parse(&published).unwrap();
+        assert!(replay.synced());
+        assert_eq!(replay.lines.len(), words.lines.len());
+        for (i, (time, line)) in replay.lines.iter().enumerate() {
+            assert_eq!(line, &words.lines[i].1);
+            assert_eq!(*time, guide.seek(i));
         }
     }
 

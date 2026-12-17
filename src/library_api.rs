@@ -224,6 +224,59 @@ pub fn run(uid: &str, grant: &str, job: Job) -> Result<Reply, String> {
     }
     execute(&session, job)
 }
+/// Lyrics are posted separately so retrying the text never uploads the MP3 twice.
+pub fn checked_text(raw: &str) -> Result<String, String> {
+    let normalized = crate::manual_lyrics::normalize(raw)?;
+    let words = normalized.trim();
+    if !(3..=48_000).contains(&words.encode_utf16().count())
+        || words.lines().count() > 800 || words.lines().any(|s| s.encode_utf16().count() > 600)
+    {
+        return Err("Для публикации нужно от 3 до 48 000 знаков, до 800 строк по 600 знаков.".into());
+    }
+    crate::manual_lyrics::parse(words)?;
+    Ok(words.to_owned())
+}
+
+fn lyrics_request(edition: &Edition, raw: &str) -> Result<String, String> {
+    let words = checked_text(raw)?;
+    let lang = if words.chars().any(|c| matches!(c, 'А'..='я'|'ё'|'Ё')) { "ru" } else { "en" };
+    let body = serde_json::json!({
+        "track":edition.id, "album":edition.album, "duration":edition.duration,
+        "text":words, "lang":lang, "rights":true
+    }).to_string();
+    if body.len() > 160_000 { return Err("Текст не помещается в одну публикацию".into()); }
+    Ok(body)
+}
+
+pub fn publish_lyrics(
+    uid: &str, grant: &str, edition: &Edition, raw: &str, cancelled: &AtomicBool,
+) -> Result<(), String> {
+    let body = lyrics_request(edition, raw)?;
+    if cancelled.load(Ordering::Acquire) { return Err("Отменено".into()); }
+    let session = Session::open(uid, grant)?;
+    if cancelled.load(Ordering::Acquire) || read_admin(uid,grant).is_none() {
+        return Err(failure(403));
+    }
+    let result = client()
+        .post(format!("{ORIGIN}/api/library-lyrics"))
+        .header(header::ORIGIN, ORIGIN)
+        .header(header::AUTHORIZATION, session.0.clone())
+        .header(header::CONTENT_TYPE, "application/json")
+        .send(body.as_str())
+        .map_err(|_| "Нет связи. Проверьте текст перед повторной отправкой.")?;
+    match result.status().as_u16() {
+        200 => {
+            let reply = json(Ok(result))?;
+            if reply["ok"] != true || reply["version"].as_u64().is_none() {
+                return Err("Сервер не подтвердил сохранение текста".into());
+            }
+            Ok(())
+        },
+        413 | 415 | 400 | 422 => Err("Проверьте строки, длительность и издание песни.".into()),
+        code => Err(failure(code)),
+    }
+}
+
 fn upload_fields(job: &Job) -> Vec<(&'static str, &str)> {
     let e = &job.edition;
     let mut fields = vec![
@@ -363,6 +416,23 @@ fn execute(session: &Session, job: Job) -> Result<Reply, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lyrics_are_bound_to_edition_and_do_not_leak_private_fields() {
+        let single = api::Track { id: "123".into(), duration: Duration::from_secs(60), ..Default::default() };
+        let edition = Edition::new(&single).unwrap();
+        let data: Value = serde_json::from_str(&lyrics_request(&edition,"[00:02.30] Слова\r\nТекст").unwrap()).unwrap();
+        assert_eq!(data["track"], "123");
+        assert_eq!(data["album"], "0");
+        assert_eq!(data["duration"], 60000);
+        assert_eq!(data["text"], "[00:02.30] Слова\nТекст");
+        assert_eq!(data["lang"], "ru");
+        assert_eq!(data["rights"], true);
+        assert_eq!(data.as_object().unwrap().len(), 6);
+        assert!(checked_text(" \n\t ").is_err());
+        assert!(checked_text(&"x".repeat(601)).is_err());
+        assert!(checked_text(&"a\n".repeat(801)).is_err());
+        assert!(checked_text(&"🌕".repeat(301)).is_err());
+    }
     #[test]
     fn edition_is_bound_to_real_ids() {
         let mut t = api::Track {

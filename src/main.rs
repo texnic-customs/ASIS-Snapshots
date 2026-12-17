@@ -9499,6 +9499,7 @@ impl App {
             }
             Message::LyricsSourcesSet(sources) => {
                 self.lyrics_sources = sources;
+                self.speech.reset();
                 self.manual.invalidate();
                 // Текст играющего трека ищется заново уже по новым правилам.
                 self.lyrics = None;
@@ -11159,8 +11160,11 @@ impl App {
         let opacity = if matches!(layout, LyricHeader::FullPlayer) { self.lyric_motion.shown() } else { self.page_lyric_opacity() };
         let close = hint(glow(button(ui::icon(ui::CLOSE, 19.0, ui::c().text.scale_alpha(opacity)))
             .padding(7).style(ui::ghost).on_press(Message::LyricsToggle), 17.0), "Закрыть текст");
+        let found = self.lyrics.as_ref().filter(|(id, _)| *id == track.id);
+        let menu = (found.is_some_and(|(_, lyrics)| lyrics.is_some()) && !self.manual.editing())
+            .then(|| self.manual.menu());
         let header = if matches!(layout, LyricHeader::FullPlayer) {
-            row![Space::new().width(Length::Fill), close]
+            row![Space::new().width(Length::Fill), menu, close]
         } else {
             let label: Element<'a, Message> = if matches!(layout, LyricHeader::WithCover) {
                 text("Текст песни").size(21).font(ui::font_headline()).color(ui::c().strong).into()
@@ -11169,12 +11173,12 @@ impl App {
                     fit(&track.artists).size(14).color(ui::c().muted)].align_x(Alignment::Center).into()
             };
             row![container(ui::icon(ui::LYRICS, 20.0, ui::c().accent)).center(33),
-                container(label).center_x(Length::Fill).clip(true), close].spacing(8).align_y(Alignment::Center)
+                container(label).center_x(Length::Fill).clip(true), menu, close].spacing(8).align_y(Alignment::Center)
         };
-        if let Some(editor) = self.manual.editor() {
+        let admin = self.studio.admin_stamp().is_some() && studio_grant::library_api::Edition::new(track).is_some();
+        if let Some(editor) = self.manual.editor(admin) {
             return column![header, editor].spacing(12).height(Length::Fill).into();
         }
-        let found = self.lyrics.as_ref().filter(|(id, _)| *id == track.id);
         let Some(lyrics) = found.and_then(|(_, lyrics)| lyrics.as_ref()) else {
             let lrclib = self.lyrics_sources.enabled && self.lyrics_sources.lrclib;
             let empty = if found.is_some() { self.manual.missing(lrclib, track, self.position) } else { placeholder("Загружаем текст…", None) };
@@ -11183,15 +11187,11 @@ impl App {
         let guide = self.lyrics_rhythm.as_ref();
         let can_estimate = guide.is_some() || rhythm::available(lyrics, track.duration.as_secs_f32());
         let mut page = column![header].spacing(12);
-        let custom = self.manual.saved.is_some();
-        if custom {
-            page = page.push(self.manual.controls());
-            if let Some(url) = lyrics::community(track,false) {
-                page = page.push(button(text("Предложить для всех ↗").size(14)).style(ui::secondary)
-                    .padding([6,12]).on_press(Message::OpenUrl(url)));
-            }
+        let can_publish = admin && (self.manual.saved.is_some() || lyrics.source == "ASIS");
+        if self.manual.expanded || self.manual.show_review() {
+            page = page.push(self.manual.controls(can_publish, self.speech.busy(), lyrics.synced() || guide.is_some_and(rhythm::Guide::aligned)));
         }
-        if can_estimate {
+        if can_estimate && self.manual.expanded {
             use rhythm::Action;
             let control = |title: &'static str, action: Action, tip: &'static str| {
                 let active = matches!(action, Action::Start);
@@ -11219,7 +11219,7 @@ impl App {
             page = page.push(container(controls.spacing(8).align_y(Alignment::Center).wrap()).center_x(Length::Fill));
         }
         let body = if guide.is_some() || lyrics.synced() {
-            if !matches!(layout, LyricHeader::FullPlayer) {
+            if self.manual.expanded && !matches!(layout, LyricHeader::FullPlayer) {
                 page = page.push(container(hint(
                     text("Правая кнопка по строке ставит метку").size(13).color(ui::c().muted),
                     "Нажмите в начале фразы. Вторая метка уточнит темп. Метки действуют до смены трека.",
@@ -11235,7 +11235,7 @@ impl App {
             let (w,h) = *WINDOW.lock().unwrap();
             if w >= 740.0 && h >= 580.0 {
                 let footer = if h < 670.0 || w < 820.0 { 20.0 } else { 40.0 };
-                let header = 33.0 + if guide.is_some() { 44.0 } else { 0.0 };
+                let header = 33.0 + if self.manual.expanded || self.manual.show_review() { 44.0 } else { 0.0 };
                 page = page.push(Space::new().height(header + caption::HEIGHT + 8.0 + 44.0 - footer));
             }
         }
@@ -11252,7 +11252,7 @@ impl App {
         if !lyrics.authors.is_empty() {
             lines = lines.push(container(text(format!("Авторы: {}", lyrics.authors.join(", "))).size(14).color(ui::c().muted).width(Length::Fill).align_x(Alignment::Center)).padding([0, 24]));
         }
-        if lyrics.source != "Яндекс Музыка" {
+        if !matches!(lyrics.source,"Яндекс Музыка" | "Мой текст" | "ASIS") {
             lines = lines.push(container(text(format!("Текст: {}", lyrics.source)).size(13).color(ui::c().muted.scale_alpha(0.7)).width(Length::Fill).align_x(Alignment::Center)).padding([0, 24]));
         }
         let hidden = scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(0).scroller_width(0));
@@ -11280,11 +11280,13 @@ impl App {
             return Task::none();
         }
         let Some(track) = self.current_track() else { return Task::none() };
-        if self.lyrics.as_ref().is_some_and(|(known, _)| *known == track.id) || self.lyrics_loading.as_ref() == Some(&track.id) {
-            return Task::none();
+        if self.lyrics_loading.as_ref() == Some(&track.id) { return Task::none(); }
+        if self.lyrics.as_ref().is_some_and(|(known, _)| *known == track.id) {
+            return self.check_shared();
         }
-        let token = if self.offline { None } else { self.token() };
         let track = track.clone();
+        self.manual.checked();
+        let token = if self.offline { None } else { self.token() };
         let id = track.id.clone();
         self.lyrics_loading = Some(id.clone());
         self.lyrics_rhythm = None;
@@ -12382,7 +12384,9 @@ impl App {
         let name_size = (line * 0.079).clamp(24.0, if small { 32.0 } else { 46.0 });
         let artist_size = (line * 0.043).clamp(16.0, 23.0);
         // Пара строк под длинные названия, у артистов сохраняется выбор каждого участника.
-        let title = fit(&track.title).size(name_size).font(ui::font_headline()).lines(2);
+        let (explicit, unlocked) = title_badges(track, self.actual_replacement(track));
+        let reserve = (u8::from(explicit) + u8::from(unlocked)) as f32 * EXPLICIT_RESERVE;
+        let title = fit(&track.title).size(name_size).font(ui::font_headline()).lines(2).reserve(reserve);
         let ink = ui::c().strong.scale_alpha(alpha);
         let title: Element<'a, Message> = if track.album.is_some() {
             hover_line(title, ink, ui::c().accent, Message::OpenAlbum(track.clone())).into()
@@ -12396,7 +12400,14 @@ impl App {
             [(name, id)] => hover_line(artist, muted, ui::c().accent, artist_message(name, id)).into(),
             _ => hover_line(artist, muted, ui::c().accent, Message::ArtistPicker(track.clone())).into(),
         };
-        let about = column![title, names].spacing(if small { 5 } else { 8 }).width(Length::Fill);
+        let mut title_line = row![title].spacing(6).align_y(Alignment::Center);
+        if explicit {
+            title_line = title_line.push(container(text("E").size(11).font(ui::font_medium()).color(ink)).center(16).style(ui::explicit));
+        }
+        if unlocked {
+            title_line = title_line.push(hint(container(ui::icon(ui::UNLOCKED, 12.0, ink)).center(16).style(ui::explicit), "Добавленная запись"));
+        }
+        let about = column![title_line, names].spacing(if small { 5 } else { 8 }).width(Length::Fill);
         let mode = |icon, on: bool, message, label| {
             let color = if on { ui::c().accent } else { ui::c().text.scale_alpha(0.8) };
             hint(glow(button(ui::icon(icon, if small { 21.0 } else { 24.0 }, color)).padding(6).style(ui::ghost).on_press(message), 20.0), label)
@@ -12533,9 +12544,6 @@ impl App {
                 None=>format!("Лимит {cap} кбит/с"),
             };
             context=context.push(text(meter).size(12).color(ui::c().accent).wrapping(Wrapping::None));
-        }
-        if track.explicit {
-            context = context.push(container(text("E").size(11).font(ui::font_medium()).color(ui::c().strong)).center(16).style(ui::explicit));
         }
         if uncensor::is_catalog_track(&track.id) {
             context = context.push(hint(ui::icon(ui::NOTES, 16.0, ui::c().accent), "Дополнительный каталог"));
@@ -12785,6 +12793,7 @@ impl App {
                 };
                 let mut lyrics = column![
                     title("Текст песен"),
+                    toggle("Синхронизация по голосу", "Для текста без меток ASIS загрузит модель языка до 58 МБ и сопоставит слова со звуком на этом компьютере.", Some(sources.voice), set(|s| s.voice = !s.voice)),
                     toggle("Автопоиск текста", "Выбранные сервисы получают название трека и имена исполнителей.", Some(sources.enabled), set(|s| s.enabled = !s.enabled)),
                 ]
                 .spacing(8);
@@ -14722,7 +14731,7 @@ impl App {
             let stay = 1.0 - shown;
             let room = (zone - BAR_COVER - 12.0 - 2.0 * (LIKE + 12.0)).max(0.0);
             let width = if shown > 0.0 { Length::Fixed(room * stay) } else { Length::Fill };
-            about = about.push(column![track_title(track, false, 16.0, ui::font_medium(), ui::c().strong.scale_alpha(stay), true), names(14.0, stay)].spacing(3).width(width).clip(true));
+            about = about.push(column![track_title(track, self.actual_replacement(track), 16.0, ui::font_medium(), ui::c().strong.scale_alpha(stay), true), names(14.0, stay)].spacing(3).width(width).clip(true));
         }
         about = about.push(self.like_button(track, 22.0)).push(self.more_button(track, 20.0));
         let about = mouse_area(container(about).width(zone).clip(true)).on_right_press(Message::MenuOpen(track.clone()));
@@ -14768,7 +14777,7 @@ impl App {
         // Строка сверху выезжает плавно и обрезается по краю окна: название слева, громкость справа.
         let top: Element<'_, Message> = if self.bar_top > 0.0 {
             let about = row![
-                track_title(track, false, BAR_TOP_SIZE, ui::font_medium(), ui::c().strong.scale_alpha(shown), true),
+                track_title(track, self.actual_replacement(track), BAR_TOP_SIZE, ui::font_medium(), ui::c().strong.scale_alpha(shown), true),
                 text("·").size(BAR_TOP_SIZE).color(ui::c().muted.scale_alpha(shown)),
                 names(BAR_TOP_SIZE, shown),
             ]
@@ -14933,14 +14942,37 @@ fn queue_key(tracks: &[Track], title: &str, ranks: Option<&[usize]>) -> u64 {
     hasher.finish()
 }
 
+// Title badges describe the edition in ASIS. Never send these display flags
+// back as catalogue metadata, or use them to change a recommendation filter.
+fn title_badges(track: &Track, active_replacement: bool) -> (bool, bool) {
+    let custom = track.ugc || personal_song::is_local(&track.id) || uncensor::attached_audio(&track.id)
+        || library::matches_edition(&track.id, track.album.as_deref());
+    edition_badges(track.explicit, custom, active_replacement)
+}
+
+fn edition_badges(explicit: bool, custom: bool, active_replacement: bool) -> (bool, bool) {
+    let unlocked = custom || active_replacement;
+    (explicit || unlocked, unlocked)
+}
+
+#[test]
+fn title_edition_flags_do_not_change_catalogue_metadata() {
+    assert_eq!(edition_badges(false, false, false), (false, false));
+    assert_eq!(edition_badges(true, false, false), (true, false));
+    assert_eq!(edition_badges(false, true, false), (true, true));
+    assert_eq!(edition_badges(false, false, true), (true, true));
+    assert_eq!(edition_badges(true, true, true), (true, true));
+}
+
 /// Название трека. Есть альбом — ведёт к нему.
 /// Название трека: не влезет — многоточие и полный текст в подсказке, а у играющего
 /// (`marquee`) бегущая строка при наведении.
 fn track_title<'a>(track: &'a Track, open:bool, size: f32, font: iced::Font, color: iced::Color, marquee: bool) -> Element<'a, Message> {
+    let (explicit, open) = title_badges(track, open);
     let plus = if track.plus_only && !ui::HAS_PLUS.load(Ordering::Relaxed) { PLUS_RESERVE } else { 0.0 };
 
     let tune_cat = uncensor::is_catalog_track(&track.id);
-    let label = fit(&track.title).size(size).font(font).reserve(if track.explicit { EXPLICIT_RESERVE } else { 0.0 } + if open { EXPLICIT_RESERVE } else { 0.0 } + if tune_cat { EXPLICIT_RESERVE } else { 0.0 } + plus);
+    let label = fit(&track.title).size(size).font(font).reserve(if explicit { EXPLICIT_RESERVE } else { 0.0 } + if open { EXPLICIT_RESERVE } else { 0.0 } + if tune_cat { EXPLICIT_RESERVE } else { 0.0 } + plus);
     let label = if marquee { label.marquee() } else { label };
     let title: Element<'a, Message> = if track.album.is_some() {
         hover_line(label, color, if color == ui::c().accent { ui::c().strong } else { ui::c().accent }, Message::OpenAlbum(track.clone())).into()
@@ -14948,15 +14980,15 @@ fn track_title<'a>(track: &'a Track, open:bool, size: f32, font: iced::Font, col
         label.color(color).into()
     };
     let plus = track.plus_only && !ui::HAS_PLUS.load(Ordering::Relaxed);
-    if !track.explicit && !plus && !open && !tune_cat {
+    if !explicit && !plus && !open && !tune_cat {
         return title;
     }
     let mut line = row![title].spacing(6).align_y(Alignment::Center);
-    if track.explicit {
+    if explicit {
         line = line.push(container(text("E").size(11).font(ui::font_medium()).color(ui::c().strong)).center(16).style(ui::explicit));
     }
     if open {
-        line = line.push(hint(container(ui::icon(ui::UNLOCKED, 12.0, ui::c().strong)).center(16).style(ui::explicit), "Сейчас играет замена"));
+        line = line.push(hint(container(ui::icon(ui::UNLOCKED, 12.0, ui::c().strong)).center(16).style(ui::explicit), "Добавленная запись"));
     }
     if tune_cat {
         line = line.push(hint(container(text("T").size(11).font(ui::font_medium()).color(ui::c().strong)).center(16).style(ui::explicit), "Каталог Tune"));

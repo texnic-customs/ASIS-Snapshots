@@ -3,7 +3,7 @@
 use super::*;
 use crate::library_mp3::{self, Checked};
 use crate::studio_grant::library_api::{self, Command, Edition, Job, Reply};
-use iced::widget::column;
+use iced::widget::{column, text_editor};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 #[derive(Clone)]
@@ -16,6 +16,10 @@ pub(super) enum Action {
     File,
     Picture,
     ClearPicture,
+    AddWords,
+    ImportWords,
+    EditWords(text_editor::Action),
+    OnlyWords,
     Time(String),
     Preview,
     Rights,
@@ -30,7 +34,9 @@ pub(super) enum Outcome {
     Found(Vec<Track>),
     File(Option<Arc<Checked>>),
     Audio(rodio::buffer::SamplesBuffer),
-    Remote(Reply, Option<api::Card>),
+    Remote(Reply, Option<api::Card>, Option<Result<manual_lyrics::Publication, String>>),
+    WordsFile(Option<String>),
+    WordsPublished(manual_lyrics::Publication),
     Picture(Option<Picture>),
 }
 impl std::fmt::Debug for Action {
@@ -49,6 +55,8 @@ pub(super) fn open(t: Option<Track>) -> Message {
 enum Busy {
     Search,
     File,
+    WordsFile,
+    PublishingWords,
     Picture,
     Preview,
     History,
@@ -87,6 +95,7 @@ pub struct Editor {
     album_art: Option<String>,
     use_album: bool,
     stamp: String,
+    words: Option<text_editor::Content>,
     rights: bool,
     confirm: Option<bool>,
     revision: u64,
@@ -155,13 +164,14 @@ fn find(q: &str, token: &str) -> Result<Vec<Track>, String> {
 }
 impl Editor {
     pub fn posting(&self) -> bool {
-        matches!(self.busy, Some(Busy::Publish | Busy::Revoke))
+        matches!(self.busy, Some(Busy::Publish | Busy::Revoke | Busy::PublishingWords))
     }
     fn select(&mut self, track: Track, at: Duration) {
         self.album_art = Edition::new(&track).and_then(|e| e.cover);
         self.use_album = false;
         self.picture = None;
         self.selected = Some(track);
+        self.words = None;
         self.file = None;
         self.rights = false;
         self.confirm = None;
@@ -196,12 +206,32 @@ impl Editor {
         }
         self.album_art.clone().or(existing)
     }
+    fn text_for_edition(&self) -> Result<Option<String>, String> {
+        let Some(input) = &self.words else { return Ok(None); };
+        let raw = input.text();
+        if raw.trim().is_empty() { return Ok(None); }
+        library_api::checked_text(&raw).map(Some)
+    }
+
+    fn send_words(&mut self) -> Task<Message> {
+        let Some(edition) = self.selected.as_ref().and_then(Edition::new) else { return Task::none() };
+        let Ok(Some(words)) = self.text_for_edition() else { return Task::none() };
+        if !self.rights { return Task::none(); }
+        let (uid, grant, cancel) = (self.owner.clone(), self.grant.clone(), self.cancelled.clone());
+        let local = manual_lyrics::Publication::snapshot(&uid, &edition.id);
+        self.work(Busy::PublishingWords, move || {
+            library_api::publish_lyrics(&uid, &grant, &edition, &words, &cancel)?;
+            Ok(Outcome::WordsPublished(local.confirmed()))
+        })
+    }
+
     fn can_publish(&self) -> bool {
         let Some(ed) = self.selected.as_ref().and_then(Edition::new) else {
             return false;
         };
         let art = self.current_art();
         self.rights
+            && self.text_for_edition().is_ok()
             && (ed.album != "0"
                 || self.picture.is_some()
                 || art.as_deref().and_then(library::picture_hash).is_some())
@@ -252,6 +282,13 @@ impl Editor {
         edition.cover = self
             .current_art()
             .and_then(|url| library::album_cover(&album, &url));
+        let words = if action == Busy::Publish {
+            match self.text_for_edition() {
+                Ok(words) => words.map(|w| (edition.clone(), w, self.cancelled.clone(),
+                    manual_lyrics::Publication::snapshot(&self.owner, &edition.id))),
+                Err(err) => { self.note = err; return Task::none(); }
+            }
+        } else { None };
         let job = Job {
             picture: self.picture.as_ref().map(|p| p.bytes.clone()),
             edition,
@@ -271,12 +308,17 @@ impl Editor {
                     .map(|p| p.0)
                     .find(|card| card.id == album)
             });
-            Ok(Outcome::Remote(reply, card))
+            // Audio first. A text error must not discard the successful upload.
+            let words = words.map(|(edition, text, cancelled, local)|
+                library_api::publish_lyrics(&uid, &grant, &edition, &text, &cancelled).map(|_| local.confirmed()));
+            Ok(Outcome::Remote(reply, card, words))
         })
     }
     fn status(&self) -> String {
         match self.busy {
             None => self.note.clone(),
+            Some(Busy::WordsFile) => "Выберите файл TXT или LRC".into(),
+            Some(Busy::PublishingWords) => "Сохраняем текст для всех…".into(),
             Some(Busy::Search) => "Ищем в Яндекс Музыке…".into(),
             Some(Busy::History) => "Проверяем библиотеку…".into(),
             Some(Busy::File) => "Выберите MP3. ASIS проверит звук и длительность.".into(),
@@ -404,6 +446,7 @@ impl App {
             }
             Action::Change => {
                 e.selected = None;
+                e.words = None;
                 e.picture = None;
                 e.album_art = None;
                 e.use_album = false;
@@ -443,6 +486,34 @@ impl App {
                         .map(|f| Outcome::File(f.map(Arc::new)))
                 });
             }
+            Action::AddWords if e.selected.is_some() => {
+                e.words.get_or_insert_with(text_editor::Content::new);
+                return operation::focus(Id::new("library-words"));
+            }
+            Action::EditWords(action) => {
+                if let Some(words) = &mut e.words {
+                    if action.is_edit() {
+                        e.rights = false;
+                        e.note.clear();
+                    }
+                    if let text_editor::Action::Edit(text_editor::Edit::Paste(raw)) = &action {
+                        if let Err(note) = manual_lyrics::normalize(raw) {
+                            e.note = note.into();
+                            return Task::none();
+                        }
+                    }
+                    words.perform(action);
+                }
+            }
+            Action::ImportWords if e.selected.is_some() => {
+                let hwnd = self.hwnd;
+                return e.work(Busy::WordsFile, move || {
+                    let file = pick::song_text(hwnd);
+                    let raw = file.as_deref().map(manual_lyrics::import).transpose()?;
+                    Ok(Outcome::WordsFile(raw))
+                });
+            }
+            Action::OnlyWords => return e.send_words(),
             Action::Time(s) => {
                 e.stamp = s.chars().take(14).collect();
                 e.rights = false;
@@ -464,7 +535,7 @@ impl App {
                     library_mp3::preview(&file, stamp).map(Outcome::Audio)
                 });
             }
-            Action::Rights if e.file.is_some() => e.rights = !e.rights,
+            Action::Rights if e.file.is_some() || e.words.is_some() => e.rights = !e.rights,
             Action::History => return e.remote(Busy::History, token),
             Action::Ask(add) if if add { e.can_publish() } else { e.can_revoke() } => {
                 e.note.clear();
@@ -498,6 +569,19 @@ impl App {
                             .collect();
                         return self.fetch_cover_jobs(jobs, "200x200");
                     }
+                    Ok(Outcome::WordsFile(raw)) => {
+                        if let Some(raw) = raw {
+                            e.words = Some(text_editor::Content::with_text(&raw));
+                            e.rights = false;
+                            e.note = "Проверьте текст перед публикацией".into();
+                        }
+                    }
+                    Ok(Outcome::WordsPublished(local)) => {
+                        e.rights = false;
+                        e.words = None;
+                        e.note = "Текст сохранён для всех. Аудио и обложка не изменились.".into();
+                        e.note.push_str(local.apply(&mut self.manual));
+                    }
                     Ok(Outcome::Picture(p)) => {
                         if let Some(p) = p {
                             e.picture = Some(p);
@@ -527,7 +611,7 @@ impl App {
                             p.play_excerpt(audio, if self.muted { 0. } else { self.volume });
                         }
                     }
-                    Ok(Outcome::Remote(reply, card)) => {
+                    Ok(Outcome::Remote(reply, card, words)) => {
                         if let (Some(t), Some(card)) = (&mut e.selected, card) {
                             if t.album.as_ref() == Some(&card.id) {
                                 if !card.title.is_empty() {
@@ -566,6 +650,20 @@ impl App {
                                 } else {
                                     "Сервер принял отзыв. Обновите историю.".into()
                                 };
+                            }
+                        }
+                        if let Some(result) = words {
+                            e.file = None;
+                            e.picture = None;
+                            match result {
+                                Ok(local) => {
+                                    e.note.push_str(" Текст сохранён для всех.");
+                                    e.words = None;
+                                    e.note.push_str(local.apply(&mut self.manual));
+                                }
+                                Err(error) => {
+                                    e.note = format!("MP3 принят. Текст не опубликован. {error} Повторите «Сохранить у всех» для текста без MP3.");
+                                }
                             }
                         }
                         if let Some(t) = &e.selected {
@@ -750,7 +848,10 @@ impl App {
                             .color(colors.accent),
                         );
                     }
-                    body=body.push(text("MP3 с тегами и выбранная обложка будут доступны всем на GitHub. Отзыв меняет каталог, но не удаляет ранее скачанные копии.").size(14).color(colors.muted));
+                    if let Ok(Some(words)) = e.text_for_edition() {
+                        body = body.push(text(format!("Текст песни · {} строк", words.lines().count())).size(15).color(colors.accent));
+                    }
+                    body=body.push(text("MP3 с тегами и выбранная обложка станут общедоступны на GitHub. Если добавлен текст, он будет опубликован в ASIS вместе с записью.").size(14).color(colors.muted));
                 } else {
                     body = body.push(
                         text("В каталог вернётся предыдущая версия или исходная запись сервиса.")
@@ -854,7 +955,7 @@ impl App {
                         .on_input_maybe(idle.then_some(|s| msg(Action::Time(s))));
                     body = body.push(
                         row![
-                            text("Момент").size(14).color(colors.muted),
+                            text("Слушать с").size(14).color(colors.muted),
                             input,
                             pill(
                                 if playing {
@@ -872,6 +973,7 @@ impl App {
                         .wrap()
                         .vertical_spacing(6),
                     );
+                    body = body.push(text("Только для предпрослушивания. Трек загружается целиком.").size(13).color(colors.muted));
                     if !position {
                         body = body.push(
                             text("Укажите время в пределах записи, например 1:12.")
@@ -882,35 +984,60 @@ impl App {
                     if f.tagged {
                         body=body.push(text("В файле есть теги. Перед отправкой проверьте, нет ли в них личных данных.").size(13).color(colors.muted))
                     }
-                    let check = row![
-                        text(if e.rights { "✓" } else { "○" })
-                            .size(21)
-                            .color(colors.accent),
-                        text("Могу опубликовать запись и обложку для всех")
-                            .size(14)
-                            .color(colors.text)
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center);
-                    body = body
-                        .push(
-                            button(check)
-                                .padding([6, 4])
-                                .style(ui::row)
-                                .on_press_maybe(idle.then(|| msg(Action::Rights))),
-                        )
-                        .push(pill(
-                            "Опубликовать для всех",
-                            Action::Ask(true),
-                            idle && position && e.can_publish(),
-                            true,
-                        ));
                 } else {
                     body = body.push(
-                        text("Выберите MP3 до 48 МБ. ASIS сверит длительность с этим изданием.")
+                        text("Можно опубликовать только текст или добавить MP3 до 48 МБ.")
                             .size(14)
                             .color(colors.muted),
                     );
+                }
+                let mut options = row![text("Текст песни").size(16).font(ui::font_medium()).color(colors.text)]
+                    .spacing(8).align_y(Alignment::Center);
+                if e.words.is_none() {
+                    options = options.push(pill("Ввести или вставить", Action::AddWords, idle, false));
+                }
+                options = options.push(pill("TXT / LRC", Action::ImportWords, idle, false));
+                body = body.push(options.wrap().vertical_spacing(6));
+                if let Some(words) = &e.words {
+                    let editor = text_editor(words)
+                        .id(Id::new("library-words"))
+                        .placeholder("Введите слова или вставьте текст с метками LRC")
+                        .size(15).font(ui::font_lyrics()).padding(12).height(150);
+                    let editor = if idle {
+                        editor.on_action(|a| msg(Action::EditWords(a)))
+                    } else { editor };
+                    body = body.push(editor);
+                }
+                let words = e.text_for_edition();
+                if let Err(error) = &words {
+                    body = body.push(text(error.clone()).size(13).color(colors.accent));
+                }
+                let has_text = matches!(words, Ok(Some(_)));
+                if has_text {
+                    body = body.push(text("После публикации общая версия заменит ваш личный текст этого трека.").size(13).color(colors.muted));
+                }
+                if e.file.is_some() || has_text {
+                    let consent = match (e.file.is_some(), has_text) {
+                        (true, true) => "Могу опубликовать запись, обложку и текст для всех",
+                        (true, false) => "Могу опубликовать запись и обложку для всех",
+                        _ => "Могу опубликовать этот текст для всех",
+                    };
+                    let check = row![
+                        text(if e.rights { "✓" } else { "○" }).size(21).color(colors.accent),
+                        text(consent).size(14).color(colors.text)
+                    ].spacing(10).align_y(Alignment::Center);
+                    body = body.push(button(check).padding([6, 4]).style(ui::row)
+                        .on_press_maybe(idle.then(|| msg(Action::Rights))));
+                    let mut publish = row![].spacing(8);
+                    if e.file.is_some() {
+                        publish = publish.push(pill(if has_text { "Опубликовать MP3 и текст" } else { "Опубликовать для всех" },
+                            Action::Ask(true), idle && e.can_publish(), true));
+                    }
+                    if has_text {
+                        publish = publish.push(pill(if e.file.is_some() { "Только текст для всех" } else { "Сохранить у всех" },
+                            Action::OnlyWords, idle && e.rights, e.file.is_none()));
+                    }
+                    body = body.push(publish.wrap().vertical_spacing(6));
                 }
                 let version = if e.revision > 0 {
                     format!("Каталог №{}", e.revision)
@@ -932,7 +1059,7 @@ impl App {
         } else {
             body = body
                 .push(
-                    text("Выберите запись, к которой нужно привязать MP3")
+                    text("Выберите песню для публикации записи или текста")
                         .color(colors.muted)
                         .size(15),
                 )
@@ -1075,6 +1202,8 @@ mod tests {
     fn edition_change_forgets_consent_and_bytes() {
         let mut e = Editor::default();
         e.select(sample(), Duration::from_secs(19));
+        e.words = Some(text_editor::Content::with_text("Тестовая строка"));
+        assert_eq!(e.text_for_edition().unwrap().as_deref(), Some("Тестовая строка"));
         let file = |ms| {
             Arc::new(Checked {
                 name: "private".into(),
@@ -1102,7 +1231,7 @@ mod tests {
             },
             Duration::ZERO,
         );
-        assert!(!e.can_publish() && !e.rights && e.file.is_none() && e.revision == 0);
+        assert!(!e.can_publish() && !e.rights && e.words.is_none() && e.file.is_none() && e.revision == 0);
         assert!(!format!("{:?}", msg(Action::Query("private".into()))).contains("private"));
     }
 }

@@ -270,6 +270,13 @@ pub(crate) fn library_changed(){ VERSION.fetch_add(1,Ordering::Relaxed); }
 fn library_track(id:&str)->Option<crate::library::Item>{
     if ENABLED.load(Ordering::Relaxed) {crate::library::item(id)} else {None}
 }
+/// Only audio counts. A custom title, artist or picture is not a recording.
+pub fn attached_audio(id: &str) -> bool {
+    OWN.read().unwrap().as_ref()
+        .and_then(|own| own[Kind::Track.key()][id]["audio"]["file"].as_str())
+        .is_some_and(|path| !path.is_empty())
+}
+
 pub fn file(id: &str) -> Option<(String, String)> {
     let mine = own(Kind::Track, id);
     if let Some(path) = mine.get("audio").and_then(|audio| audio["file"].as_str()) {

@@ -1,10 +1,14 @@
 //! Per-account, per-recording lyric overrides. No clipboard access before a user gesture.
 use crate::{api, ui, App, Message};
-use iced::widget::{button, column, container, operation, row, text, text_editor, Id, Space};
+use iced::widget::{button, column, container, operation, row, text, text_editor, Id};
 use iced::{Alignment, Border, Element, Length, Task};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use crate::studio_grant::library_api::{self, Edition};
+use crate::background;
 
 const SOURCE: &str = "Мой текст";
 const EDITOR: &str = "local-lyrics-editor";
@@ -52,7 +56,73 @@ pub(crate) fn read(path: &Path) -> Option<String> {
     normalize(&raw).ok()
 }
 
+pub(crate) fn import(path: &Path) -> Result<String, String> {
+    let raw = read(path).ok_or("Выберите TXT или LRC в UTF-8 до 96 КБ.")?;
+    parse(&raw)?;
+    Ok(raw)
+}
+
+fn editable(words: &api::Lyrics) -> String {
+    words.lines.iter().map(|(time, line)| {
+        if let Some(at) = time {
+            let ms = (at*1000.).round() as u64;
+            format!("[{:02}:{:02}.{:03}]{}", ms/60000, ms/1000%60, ms%1000, line)
+        } else { line.clone() }
+    }).collect::<Vec<_>>().join("\n")
+}
+
+// Serialize the compare-and-archive step with saves from both local editors.
+static LOCAL_EDIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Clone)]
+pub(crate) struct Publication {
+    uid: String,
+    track: String,
+    before: Option<String>,
+    kept: bool,
+}
+
+impl Publication {
+    pub(crate) fn snapshot(uid: &str, track: &str) -> Self {
+        Self { uid: uid.to_owned(), track: track.to_owned(), before: read(&path(uid, track)), kept: false }
+    }
+
+    /// Called only on a server-confirmed success, including idempotent retries.
+    pub(crate) fn confirmed(mut self) -> Self {
+        self.kept = !archive_unchanged(&path(&self.uid, &self.track), self.before.as_deref());
+        self
+    }
+
+    pub(crate) fn apply(&self, state: &mut State) -> &'static str {
+        let active = state.active(Some(&self.uid), Some(&self.track));
+        if self.kept || (active && state.saved.is_some() && self.before != state.saved) {
+            return " Личная правка сохранена и по-прежнему видна только вам.";
+        }
+        if active {
+            state.saved = None;
+            state.refresh_soon();
+        }
+        if self.before.is_some() { " Личная версия заменена общей. Предыдущий текст сохранён в резервной копии." }
+        else { "" }
+    }
+}
+
+fn backup_path(file: &Path, contents: &str) -> PathBuf {
+    let suffix: String = Sha256::digest(contents.as_bytes()).iter().take(12)
+        .map(|b| format!("{b:02x}")).collect();
+    file.with_extension(format!("{suffix}.bak"))
+}
+
+fn archive_unchanged(file: &Path, before: Option<&str>) -> bool {
+    let _guard = LOCAL_EDIT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(current) = read(file) else { return matches!(file.try_exists(), Ok(false)); };
+    if before != Some(current.as_str()) { return false; }
+    let backup = backup_path(file, &current);
+    std::fs::rename(file, backup).is_ok()
+}
+
 pub(crate) fn write(path: &Path, raw: &str) -> io::Result<()> {
+    let _guard = LOCAL_EDIT.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::create_dir_all(path.parent().unwrap())?;
     let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
@@ -64,6 +134,7 @@ pub(crate) fn write(path: &Path, raw: &str) -> io::Result<()> {
 }
 
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
+    let _guard = LOCAL_EDIT.lock().unwrap_or_else(|e| e.into_inner());
     match std::fs::remove_file(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
@@ -143,6 +214,10 @@ pub struct State {
     pub failed: bool,
     draft: Option<Draft>,
     removing: bool,
+    pub expanded: bool,
+    review: bool,
+    posting: Option<Arc<AtomicBool>>,
+    next_check: Option<Instant>,
 }
 
 impl State {
@@ -160,12 +235,19 @@ impl State {
         self.cancel();
         self.saved = None;
         self.failed = false;
+        self.next_check = None;
     }
+
+    pub fn refresh_soon(&mut self) { self.next_check = Some(Instant::now()); }
+    pub fn checked(&mut self) { self.next_check = Some(Instant::now() + Duration::from_secs(45)); }
 
     pub fn revision(&self) -> u64 { self.revision }
 
     pub fn cancel(&mut self) -> bool {
-        let had = self.draft.is_some() || self.removing;
+        let had = self.draft.is_some() || self.removing || self.expanded || self.review;
+        self.expanded = false;
+        self.review = false;
+        if let Some(flag) = self.posting.take() { flag.store(true, Ordering::Release); }
         self.draft = None;
         self.removing = false;
         self.revision = self.revision.wrapping_add(1);
@@ -186,6 +268,12 @@ impl State {
 #[derive(Clone)]
 pub enum Action {
     Retry,
+    Menu,
+    Import,
+    Imported(Result<Option<String>, String>),
+    Publish,
+    Published(Result<(String, Publication), String>),
+    Shared(Result<Option<api::Lyrics>, ()>),
     Open,
     Clipboard(Option<String>),
     Edit(text_editor::Action),
@@ -226,7 +314,29 @@ impl App {
     }
 
     pub fn cancel_lyric_edit(&mut self) -> bool {
-        (self.manual.draft.is_some() || self.manual.removing) && self.manual.cancel()
+        if self.manual.draft.is_some() || self.manual.posting.is_some() {
+            self.manual.cancel();
+            return true;
+        }
+        // Closing a small control bar must not invalidate an ongoing speech pass.
+        let was_open = self.manual.expanded || self.manual.removing || self.manual.review;
+        self.manual.expanded = false;
+        self.manual.review = false;
+        self.manual.removing = false;
+        was_open
+    }
+
+    pub fn check_shared(&mut self) -> Task<Message> {
+        if self.offline || !self.lyrics_sources.enabled || !self.lyrics_visible() || self.lyrics_closing.is_some()
+            || self.manual.editing() || self.manual.saved.is_some() || self.manual.posting.is_some()
+            || self.manual.next_check.is_none_or(|t| t > Instant::now()) {
+            return Task::none();
+        }
+        let Some(track) = self.current_track().filter(|t| crate::lyrics::community(t).is_some()).cloned()
+            else { return Task::none() };
+        self.manual.checked();
+        let rev = self.manual.revision();
+        Task::perform(background(move || crate::lyrics::shared(&track)), move |result| Message::ManualLyrics(rev, Action::Shared(result)))
     }
 
     pub fn manual_action(&mut self, rev: u64, action: Action) -> Task<Message> {
@@ -238,18 +348,102 @@ impl App {
         let Some((id, words)) = self.lyrics.as_ref().filter(|(known, _)| Some(known.as_str()) == id) else {
             return Task::none();
         };
+        if self.manual.posting.is_some() && !matches!(&action, Action::Published(_)) {
+            return Task::none();
+        }
         match action {
+            Action::Menu if !self.manual.editing() => {
+                let expanded = !self.manual.expanded;
+                self.manual.expanded = expanded;
+                self.manual.review = false;
+                self.manual.removing = false;
+            }
+            Action::Import if self.manual.editing() => {
+                let owner = self.hwnd;
+                if let Some(d) = &mut self.manual.draft { d.waiting = false; }
+                return Task::perform(background(move || {
+                    crate::pick::song_text(owner).as_deref().map(import).transpose()
+                }), move |v| Message::ManualLyrics(rev, Action::Imported(v)));
+            }
+            Action::Imported(result) if self.manual.editing() => match result {
+                Ok(Some(raw)) => self.manual.draft = Some(Draft::new(Some(&raw))),
+                Err(msg) => return self.notify_quick(msg),
+                _ => {}
+            },
+            Action::Shared(Ok(incoming)) if !self.manual.editing() && self.manual.saved.is_none() && self.lyrics_sources.enabled && !self.offline => {
+                if incoming == *words { return Task::none(); }
+                if incoming.is_none() {
+                    if words.as_ref().is_some_and(|w| w.source == "ASIS") {
+                        self.manual.invalidate();
+                        self.clear_lyric_cache();
+                        return self.lyrics_sync();
+                    }
+                } else {
+                    let id = id.clone();
+                    self.lyrics_loading = Some(id.clone());
+                    return self.handle(Message::LyricsLoaded(id, self.lyrics_sources, rev,
+                        Ok(Found { lyrics: incoming, raw: None })));
+                }
+            }
+            Action::Publish => {
+                let (Some(grant), Some(uid), Some(edition)) = (
+                    self.studio.admin_stamp(), self.uid.as_ref(), self.current_track().and_then(Edition::new)
+                ) else { return Task::none() };
+                if self.offline { return self.notify_quick("Для публикации подключитесь к сети".into()); }
+                let raw = if let Some(draft) = &self.manual.draft {
+                    draft.content.text()
+                } else if let Some(lyrics) = words.as_ref().filter(|w| self.manual.saved.is_some() || w.source == "ASIS") {
+                    self.lyrics_rhythm.as_ref().and_then(|g| g.for_publication(lyrics))
+                        .unwrap_or_else(|| match &self.manual.saved {
+                            Some(saved) if lyrics.source == SOURCE => saved.clone(),
+                            _ => editable(lyrics),
+                        })
+                } else { return Task::none() };
+                let raw = match library_api::checked_text(&raw) {
+                    Ok(text) => text,
+                    Err(note) => return self.notify_quick(note),
+                };
+                let (uid, grant) = (uid.clone(), grant.to_owned());
+                let cancel = Arc::new(AtomicBool::new(false));
+                let local = Publication::snapshot(&uid, &edition.id);
+                self.manual.posting = Some(cancel.clone());
+                return Task::perform(background(move || {
+                    library_api::publish_lyrics(&uid, &grant, &edition, &raw, &cancel).map(|_| (raw, local.confirmed()))
+                }), move |r| Message::ManualLyrics(rev, Action::Published(r)));
+            }
+            Action::Published(result) if self.manual.posting.take().is_some() => {
+                let (raw, local) = match result {
+                    Ok(data) => data,
+                    Err(note) => return self.notify(note),
+                };
+                let note = format!("Текст сохранён для всех.{}", local.apply(&mut self.manual));
+                if local.kept || self.manual.saved.is_some() {
+                    self.manual.cancel();
+                    self.clear_lyric_cache();
+                    return Task::batch([self.lyrics_sync(), self.notify(note)]);
+                }
+                let Ok(mut lyrics) = parse(&raw) else { return Task::none() };
+                let id = id.clone();
+                lyrics.source = "ASIS";
+                self.manual.cancel();
+                self.manual.checked();
+                self.clear_lyric_cache();
+                self.lyrics = Some((id, Some(lyrics)));
+                return if local.before.is_some() { self.notify(note) } else { self.notify_quick(note) };
+            }
             Action::Retry if words.is_none() && self.manual.draft.is_none() => {
                 self.manual.invalidate();
                 self.clear_lyric_cache();
                 return self.lyrics_sync();
             }
-            Action::Open if self.manual.draft.is_none() && (words.is_none() || self.manual.saved.is_some()) => {
+            Action::Open if self.manual.draft.is_none() => {
+                let source = words.as_ref().filter(|w| w.source == "ASIS" && self.studio.admin())
+                    .map(editable).or_else(|| self.manual.saved.clone());
                 self.manual.cancel();
                 let rev = self.manual.revision;
-                self.manual.draft = Some(Draft::new(self.manual.saved.as_deref()));
+                self.manual.draft = Some(Draft::new(source.as_deref()));
                 let focus = operation::focus(Id::new(EDITOR));
-                if self.manual.saved.is_none() {
+                if source.is_none() {
                     let paste = iced::clipboard::read().map(move |d| Message::ManualLyrics(rev, Action::Clipboard(d)));
                     return Task::batch([focus, paste]);
                 }
@@ -279,13 +473,13 @@ impl App {
                 let id = id.clone();
                 self.manual.cancel();
                 self.manual.saved = Some(raw);
+                self.manual.review = self.studio.admin_stamp().is_some() && self.current_track().and_then(Edition::new).is_some();
                 self.clear_lyric_cache();
                 self.lyrics = Some((id, Some(parsed)));
                 return self.notify_quick("Текст сохранён на этом компьютере".into());
             }
             Action::Cancel => { self.cancel_lyric_edit(); }
             Action::AskRemove if self.manual.saved.is_some() && self.manual.draft.is_none() => {
-                self.manual.cancel();
                 self.manual.removing = true;
             }
             Action::Remove if self.manual.removing && self.manual.saved.is_some() => {
@@ -348,7 +542,7 @@ impl State {
 
     pub fn editing(&self) -> bool { self.draft.is_some() }
 
-    pub fn editor(&self) -> Option<Element<'_, Message>> {
+    pub fn editor(&self, admin: bool) -> Option<Element<'_, Message>> {
         let draft = self.draft.as_ref()?;
         let revision = self.revision;
         let editor = text_editor(&draft.content).id(EDITOR)
@@ -364,35 +558,66 @@ impl State {
                 value: ui::c().text, placeholder: ui::c().muted, selection: ui::c().accent.scale_alpha(0.35),
             });
         let mut body = column![
-            text("Мой текст").font(ui::font_headline()).size(21).color(ui::c().text),
-            text("Проверьте строки перед сохранением. Текст останется на этом компьютере в вашем профиле ASIS.")
+            text("Текст песни").font(ui::font_headline()).size(21).color(ui::c().text),
+            text(if admin {
+                "Сохраните у себя для проверки. Общая версия заменит вашу личную. Публикуйте только текст, который вы вправе распространять."
+            } else { "Текст останется на этом компьютере в вашем профиле ASIS." })
                 .size(14).color(ui::c().muted),
             editor,
         ].height(Length::Fill).spacing(11);
         if !draft.note.is_empty() {
             body = body.push(text(draft.note).size(14).color(ui::c().accent));
         }
-        body = body.push(row![
-            Space::new().width(Length::Fill),
-            self.button("Отмена", Action::Cancel, false),
-            self.button("Сохранить", Action::Save, true),
-        ].spacing(10));
+        if self.posting.is_some() {
+            body = body.push(text("Сохраняем текст для всех…").size(14).color(ui::c().accent));
+        } else {
+            let mut buttons = row![
+                self.button("TXT / LRC", Action::Import, false),
+                self.button("Отмена", Action::Cancel, false),
+                self.button("Сохранить у себя", Action::Save, !admin),
+            ].spacing(8);
+            if admin { buttons = buttons.push(self.button("Сохранить у всех", Action::Publish, true)); }
+            body = body.push(buttons.wrap().vertical_spacing(6));
+        }
         Some(container(container(body).max_width(780)).height(Length::Fill).center_x(Length::Fill).into())
     }
 
-    pub fn controls(&self) -> Element<'_, Message> {
+    pub fn show_review(&self) -> bool { self.review || self.posting.is_some() }
+
+    pub fn menu(&self) -> Element<'static, Message> {
+        crate::hint(button(ui::icon(ui::MORE, 19.0, ui::c().text)).padding(7).style(ui::ghost)
+            .on_press(self.message(Action::Menu)), "Текст и синхронизация").into()
+    }
+
+    pub fn controls(&self, admin: bool, busy: bool, aligned: bool) -> Element<'_, Message> {
+        if self.posting.is_some() {
+            return text("Сохраняем текст для всех…").size(14).color(ui::c().accent).into();
+        }
         let buttons = if self.removing {
             row![
-                text("Вернуться к автоматическому поиску?").size(14).color(ui::c().text),
+                text("Убрать личный текст с компьютера?").size(14).color(ui::c().text),
                 self.button("Отмена", Action::Cancel, false),
                 self.button("Убрать текст", Action::Remove, true),
             ]
         } else {
-            row![
-                text("Мой текст").size(14).color(ui::c().muted),
-                self.button("Изменить", Action::Open, false),
-                self.button("Убрать", Action::AskRemove, false),
-            ]
+            let mut bar = row![].spacing(8);
+            if self.expanded {
+                bar = bar.push(self.button(if self.saved.is_some() || admin { "Изменить" } else { "Вставить текст" }, Action::Open, false));
+                if self.saved.is_some() { bar = bar.push(self.button("Убрать", Action::AskRemove, false)); }
+            }
+            if admin {
+                let note = if busy && !aligned { "Сверяем слова с голосом…" }
+                    else if aligned { "Проверьте строки и время" } else { "Текст без меток" };
+                bar = bar.push(text(note).size(13).color(ui::c().muted));
+                if self.saved.is_some() {
+                    bar = bar.push(text("Общая версия заменит личную").size(13).color(ui::c().muted));
+                }
+                if !busy || aligned {
+                    bar = bar.push(crate::hint(self.button("Сохранить у всех", Action::Publish, true),
+                        "Подтверждаю право на публикацию текста для всех слушателей ASIS"));
+                }
+            }
+            bar.push(self.button("Готово", Action::Cancel, false))
         };
         container(buttons.spacing(9).align_y(Alignment::Center).wrap().vertical_spacing(6)).center_x(Length::Fill).into()
     }
@@ -401,6 +626,51 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn publication_archives_only_the_unchanged_private_copy() {
+        let root = std::env::temp_dir().join(format!("asis-publication-{}", std::process::id()));
+        let path = storage(&root, "admin", "123");
+        write(&path, "Личный текст").unwrap();
+        let before = read(&path);
+        write(&path, "Новая правка").unwrap();
+        assert!(!archive_unchanged(&path, before.as_deref()));
+        assert!(!archive_unchanged(&path, None));
+        assert_eq!(read(&path).as_deref(), Some("Новая правка"));
+        let mut state = State::default();
+        state.bind(Some("admin".into()), Some("123".into()));
+        state.saved = read(&path);
+        let mut published = Publication { uid: "admin".into(), track: "123".into(), before, kept: true };
+        published.apply(&mut state);
+        assert_eq!(state.saved.as_deref(), Some("Новая правка"));
+        published.before = state.saved.clone();
+        assert!(archive_unchanged(&path, published.before.as_deref()));
+        published.kept = false;
+        published.apply(&mut state);
+        assert!(state.saved.is_none());
+        assert!(state.next_check.is_some());
+        let reload = find_at(Some(&path), || Ok(Some(parse("[00:02.30]Подтверждённая строка").unwrap()))).unwrap();
+        assert!(reload.raw.is_none() && reload.lyrics.unwrap().synced());
+        let backup = backup_path(&path, "Новая правка");
+        assert_eq!(read(&backup).as_deref(), Some("Новая правка"));
+        remove(&backup).unwrap();
+    }
+
+    #[test]
+    fn switching_track_rejects_late_publication_and_closes_review() {
+        let mut state = State::default();
+        state.bind(Some("user".into()), Some("song".into()));
+        let rev = state.revision();
+        let cancel = Arc::new(AtomicBool::new(false));
+        state.review = true;
+        state.posting = Some(cancel.clone());
+        assert!(state.show_review());
+        state.bind(Some("user".into()), Some("other".into()));
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(!state.show_review());
+        assert!(!state.accept(rev, Some("user"), Some("song")));
+        assert!(!state.accept(rev, Some("user"), Some("other")));
+    }
+
     #[test]
     fn raw_manual_breaks_are_not_modified_but_auto_words_are_grouped() {
         let raw = "Утро\nДождь\nВесна";

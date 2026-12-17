@@ -201,6 +201,10 @@ fn contents(data: &Value) -> Option<Library> {
 static LIB: LazyLock<RwLock<Library>> = LazyLock::new(|| {
     RwLock::new(parse(include_str!("../assets/asis-library.json")).unwrap_or_default())
 });
+pub fn matches_edition(id: &str, album: Option<&str>) -> bool {
+    LIB.read().is_ok_and(|lib| lib.tracks.get(id)
+        .is_some_and(|item| album.is_none_or(|value| value == item.album)))
+}
 pub fn item(id: &str) -> Option<Item> {
     LIB.read().ok()?.tracks.get(id).cloned()
 }

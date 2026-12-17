@@ -562,6 +562,7 @@ fn parse(v: &Value) -> Settings {
             let legacy = json!({"enabled":false,"always":false,"lrclib":true,"netease":true,"neteaseFirst":false});
             if *l == legacy { base } else { crate::lyrics::Sources {
                 enabled: l["enabled"].as_bool().unwrap_or(base.enabled),
+                voice: l["voice"].as_bool().unwrap_or(true),
                 always: l["always"].as_bool().unwrap_or(base.always),
                 lrclib: l["lrclib"].as_bool().unwrap_or(base.lrclib),
                 netease: l["netease"].as_bool().unwrap_or(base.netease),
@@ -681,7 +682,7 @@ fn as_json(settings: Settings) -> Value {
     let eq = settings.eq;
     let equalizer = json!({ "enabled": eq.enabled, "preset": eq.preset, "preamp": eq.preamp, "gains": eq.gains });
     let l = settings.lyrics;
-    let lyrics = json!({ "defaultsVersion": 2, "enabled": l.enabled, "always": l.always, "lrclib": l.lrclib, "netease": l.netease, "neteaseFirst": l.netease_first, "mogtext": l.mogtext });
+    let lyrics = json!({ "defaultsVersion": 2, "voice": l.voice, "enabled": l.enabled, "always": l.always, "lrclib": l.lrclib, "netease": l.netease, "neteaseFirst": l.netease_first, "mogtext": l.mogtext });
     let w = settings.window;
     let window = json!({ "autostart": w.autostart, "startMinimized": w.start_minimized, "closeToTray": w.close_to_tray, "trackInTitle": w.track_title, "trackInTaskbar": w.track_taskbar, "yandexLinks": w.yandex_links, "render": w.render.code() });
     let s8 = settings.eight_d;
@@ -741,6 +742,8 @@ mod tests {
         assert!(!parse(&json!({"lyrics":{"enabled":true,"mogtext":"true"}})).lyrics.mogtext);
         config["lyrics"]["lrclib"] = json!(false);
         assert!(!parse(&config).lyrics.enabled);
+        assert!(settings.lyrics.voice);
+        settings.lyrics.voice = false;
         settings.lyrics.enabled = false;
         settings.lyrics.netease = true;
         settings.lyrics.mogtext = true;

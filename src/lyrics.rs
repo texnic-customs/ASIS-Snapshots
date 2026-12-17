@@ -18,6 +18,7 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
 pub struct Sources {
     /// Искать в LRCLIB и NetEase, когда у Яндекса нет синхронного текста.
     pub enabled: bool,
+    pub voice: bool,
     /// Искать и там, где у Яндекса есть свой синхронный текст.
     pub always: bool,
     pub lrclib: bool,
@@ -31,7 +32,7 @@ pub struct Sources {
 impl Default for Sources {
     fn default() -> Self {
         // Only query LRCLIB for missing timecodes. NetEase remains optional.
-        Self { enabled: true, always: false, lrclib: true, netease: false, mogtext: false, netease_first: false }
+        Self { enabled: true, voice: true, always: false, lrclib: true, netease: false, mogtext: false, netease_first: false }
     }
 }
 
@@ -767,12 +768,29 @@ fn lookup(sources: Sources, mut fetch: impl FnMut(Provider) -> Result<Option<Lyr
     Ok(fallback)
 }
 
-pub fn community(track: &Track, approved: bool) -> Option<String> {
-    if track.ugc || track.remember || track.smart_preview || track.duration.is_zero() { return None; }
-    let id = catalogue_id(&track.id)?;
-    let album = track.album.as_deref().filter(|s| !s.is_empty() && s.bytes().all(|n| n.is_ascii_digit()))?;
-    let path = if approved { "api/lyrics" } else { "community/" };
-    Some(format!("https://asis-music.pages.dev/{path}?track={id}&album={album}&duration={}",track.duration.as_millis()))
+pub fn community(track: &Track) -> Option<String> {
+    let edition = crate::studio_grant::library_api::Edition::new(track)?;
+    Some(format!("https://asis-music.pages.dev/api/lyrics?track={}&album={}&duration={}",
+        edition.id, edition.album, edition.duration))
+}
+
+/// A failed or slow community request must not suppress the other providers.
+/// Only return Ok(None) on an explicit 404, so interrupted refreshes never
+/// clear a good copy which is already being displayed.
+pub fn shared(track: &Track) -> Result<Option<Lyrics>, ()> {
+    let url = community(track).ok_or(())?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(3))).https_only(true).max_redirects(0)
+        .max_redirects_will_error(false).http_status_as_error(false).build().into();
+    let mut response = agent.get(url).header("Cache-Control", "no-cache").call().map_err(|_| ())?;
+    if response.status().as_u16() == 404 { return Ok(None); }
+    if !response.status().is_success() { return Err(()); }
+    let bytes = response.body_mut().with_config().limit(256*1024).read_to_vec().map_err(|_| ())?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
+    let raw = value["text"].as_str().ok_or(())?;
+    let mut text = crate::manual_lyrics::parse(raw).map_err(|_| ())?;
+    text.source = "ASIS";
+    Ok(Some(text))
 }
 
 pub fn soundcloud(query: &str) -> Option<String> {
@@ -784,7 +802,10 @@ pub fn soundcloud(query: &str) -> Option<String> {
 pub fn find(track: &Track, mut sources: Sources, token: &str) -> Result<Option<Lyrics>, String> {
     if crate::personal_song::is_local(&track.id) { return Ok(None); }
     if track.ugc { sources.enabled = false; }
-    let first = lookup(sources, |service| match service {
+    if sources.enabled {
+        if let Ok(Some(words)) = shared(track) { return Ok(Some(words)); }
+    }
+    lookup(sources, |service| match service {
         Provider::Yandex => match catalogue_id(&track.id) {
             Some(id) => api::lyrics(id, token),
             None => Ok(None),
@@ -792,20 +813,7 @@ pub fn find(track: &Track, mut sources: Sources, token: &str) -> Result<Option<L
         Provider::Lrc => lrclib(track),
         Provider::Net => netease(track),
         Provider::Mog => mogtext(track),
-    });
-    if sources.enabled && first.as_ref().is_ok_and(|v| v.as_ref().is_none_or(|t| !t.synced())) {
-        if let Some(url) = community(track,true) {
-            if let Ok(Some(value)) = get(&url,&[]) {
-                if let Some(text) = value["text"].as_str().filter(|t| !t.trim().is_empty() && t.len()<=128_000) {
-                    let approved = external(text,"ASIS");
-                    if !approved.lines.is_empty() && (approved.synced() || matches!(first,Ok(None))) {
-                        return Ok(Some(approved));
-                    }
-                }
-            }
-        }
-    }
-    first
+    })
 }
 
 #[cfg(test)]
@@ -822,12 +830,16 @@ mod tests {
     #[test]
     fn community_uses_only_numeric_edition_and_no_private_uploads() {
         let mut t = Track {id:"42".into(),album:Some("7".into()),duration:Duration::from_secs(60),..Default::default()};
-        assert_eq!(community(&t,true).unwrap(),"https://asis-music.pages.dev/api/lyrics?track=42&album=7&duration=60000");
+        assert_eq!(community(&t).unwrap(),"https://asis-music.pages.dev/api/lyrics?track=42&album=7&duration=60000");
+        t.album=None;
+        assert!(community(&t).unwrap().contains("&album=0&"));
+        t.id=crate::library::NOW.into();
+        assert!(community(&t).is_some());
         t.ugc=true;
-        assert!(community(&t,true).is_none());
+        assert!(community(&t).is_none());
         t.ugc=false;
         t.album=Some("7&arg=1".into());
-        assert!(community(&t,false).is_none());
+        assert!(community(&t).is_none());
         assert!(soundcloud("https://x/").is_none());
         assert!(soundcloud("A&B").unwrap().ends_with("A%26B"));
     }

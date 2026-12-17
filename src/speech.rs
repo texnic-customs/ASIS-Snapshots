@@ -240,6 +240,7 @@ pub enum Action {
 pub struct State {
     installed: [bool; 2],
     installing: bool,
+    retry_after: [Option<std::time::Instant>; 2],
     lang: Option<Language>,
     pending: bool,
     progress: Option<Arc<Progress>>,
@@ -252,7 +253,7 @@ impl State {
     pub fn load() -> Self {
         Self {
             installed: [native::installed(Language::Ru), native::installed(Language::En)],
-            installing: false, lang: None, pending: false, progress: None, serial: 0, current: (0,0), finished: false,
+            installing: false, retry_after: [None, None], lang: None, pending: false, progress: None, serial: 0, current: (0,0), finished: false,
         }
     }
     pub fn reset(&mut self) {
@@ -265,6 +266,13 @@ impl State {
         self.pending = false;
         self.finished = false;
     }
+    fn needs_download(&self, lang: Language, online: bool, limited: bool, now: std::time::Instant) -> bool {
+        online && !limited && !self.installing && !self.installed[lang as usize] &&
+            self.retry_after[lang as usize].is_none_or(|at| now >= at)
+    }
+
+    pub fn busy(&self) -> bool { self.progress.is_some() || (self.installing && self.lang.is_some()) }
+
     pub fn control(&self) -> Option<Element<'static, Message>> {
         let lang = self.lang?;
         if self.finished { return None; }
@@ -287,16 +295,23 @@ impl State {
 impl App {
     pub fn speech_action(&mut self, action: Action) -> Task<Message> {
         match action {
-            Action::Install(lang) if !self.speech.installing && self.speech.lang == Some(lang) => {
+            Action::Install(lang) if !self.offline && !self.speech.installing && self.speech.lang == Some(lang) => {
                 self.speech.installing = true;
                 return Task::perform(background(move || native::install(lang)), move |result| Message::Speech(Action::Installed(lang, result)));
             }
             Action::Installed(lang, result) => {
                 self.speech.installing = false;
-                if let Err(e) = result { return self.notify_quick(e.into()); }
+                if let Err(e) = result {
+                    self.speech.retry_after[lang as usize] = Some(std::time::Instant::now() + std::time::Duration::from_secs(180));
+                    if self.lyrics_visible() && self.speech.lang == Some(lang) {
+                        return self.notify_quick(e.into());
+                    }
+                    return Task::none();
+                }
+                self.speech.retry_after[lang as usize] = None;
                 self.speech.installed[lang as usize] = true;
                 if self.speech.lang == Some(lang) { self.speech.pending = true; }
-                return self.notify_quick("Vosk готов. Голос обрабатывается на этом компьютере".into());
+                return self.speech_task();
             }
             Action::Run if self.speech.progress.is_none() => self.speech.pending = true,
             Action::Done(serial, play, revision, result) if serial == self.speech.serial => {
@@ -317,6 +332,7 @@ impl App {
                     Err(message) => {
                         if let Some(lang) = self.speech.lang.filter(|_| message == native::INVALID) {
                             self.speech.installed[lang as usize] = false;
+                            self.speech.retry_after[lang as usize] = Some(std::time::Instant::now() + std::time::Duration::from_secs(20));
                         }
                         message
                     }
@@ -334,7 +350,7 @@ impl App {
             self.speech.reset();
             self.speech.current = current;
         }
-        if self.manual.editing() || !self.lyrics_visible() { return Task::none(); }
+        if self.manual.editing() || !self.lyrics_visible() || !self.lyrics_sources.voice { return Task::none(); }
         let Some((id, Some(lyrics))) = &self.lyrics else { return Task::none() };
         let Some(track) = self.current_track().filter(|t| t.id == *id) else { return Task::none() };
         let duration = track.duration.as_secs_f32();
@@ -348,6 +364,11 @@ impl App {
             self.speech.pending = self.speech.installed[lang as usize];
         }
         let Some(lang) = self.speech.lang else { return Task::none() };
+        if !lyrics.synced() && self.speech.needs_download(
+            lang, !self.offline, self.traffic.cap().is_some(), std::time::Instant::now()
+        ) {
+            return self.speech_action(Action::Install(lang));
+        }
         if !self.speech.pending || self.speech.progress.is_some() || !self.speech.installed[lang as usize]
             || !self.active || self.starting || lyrics.synced() { return Task::none(); }
         let Some(source) = self.player.as_ref().and_then(|p| p.recording()) else { return Task::none() };
@@ -366,6 +387,26 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_model_respects_network_cooldown_and_single_download() {
+        let now=std::time::Instant::now();
+        let mut state=super::State::load();
+        let ru=super::Language::Ru;
+        state.installed=[false,false];
+        assert!(!state.needs_download(ru,false,false,now));
+        assert!(!state.needs_download(ru,true,true,now));
+        assert!(state.needs_download(ru,true,false,now));
+        state.installing=true;
+        state.reset();
+        assert!(!state.needs_download(ru,true,false,now));
+        state.installing=false;
+        state.retry_after[0]=Some(now+std::time::Duration::from_secs(180));
+        assert!(!state.needs_download(ru,true,false,now));
+        assert!(state.needs_download(super::Language::En,true,false,now));
+        assert!(state.needs_download(ru,true,false,now+std::time::Duration::from_secs(181)));
+        state.installed[0]=true;
+        assert!(!state.needs_download(ru,true,false,now+std::time::Duration::from_secs(181)));
+    }
     use super::*;
     fn words(text: &str) -> Vec<Word> {
         text.split_whitespace().enumerate().map(|(i, s)| Word {
