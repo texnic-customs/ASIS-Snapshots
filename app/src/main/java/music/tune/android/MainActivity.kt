@@ -5819,7 +5819,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         body.removeAllViews()
         buildList {
             availableUpdate?.let { update ->
-                add(settingsGroupView("Доступна версия ${update.version}", update.notes) {
+                add(settingsGroupView("Доступна версия ${update.version}") {
                     line("Обновить приложение", color = ui.palette.accentText) { showUpdate(update) }
                 })
             }

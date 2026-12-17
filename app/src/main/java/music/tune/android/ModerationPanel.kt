@@ -45,6 +45,7 @@ private class ReviewPanel(
     private var selected: ModerationItem? = null
     private var offset = 0
     private var busy = false
+    private var freshConnection = false
     @Volatile private var closed = false
 
     fun show() {
@@ -99,9 +100,10 @@ private class ReviewPanel(
         }
     }
 
-    private fun retry(message: String) {
+    private fun retry(message: String, keepSession: Boolean = false) {
         busy = false
-        retire()
+        if (!keepSession || session?.expired != false) retire()
+        else items = emptyList()
         clear()
         panel.section("Закрытые заявки ASIS")
         panel.note(message)
@@ -116,7 +118,7 @@ private class ReviewPanel(
         var created: ModerationSession? = null
         try {
             val current = withContext(Dispatchers.IO) {
-                ModerationApi.open(store, uid, grant) { !closed }.also { created = it }
+                ModerationApi.open(store, uid, grant, freshConnection) { !closed }.also { created = it }
             }
             if (!allowed()) throw CancellationException()
             session = current
@@ -171,12 +173,14 @@ private class ReviewPanel(
                 throw cancel
             } catch (error: Exception) {
                 if (!allowed()) return@launch
-                val reason = (error as? ModerationFailure)?.message ?: "Не удалось загрузить данные."
+                val failure = error as? ModerationFailure
+                val reason = failure?.message ?: "Не удалось загрузить данные."
+                if (failure?.retryable == true && failure.status == 0) freshConnection = true
                 retry(when {
                     saved -> "Решение сохранено. " + reason
                     saving && "Обновите очередь" !in reason -> reason + " Обновите очередь и проверьте статус заявки."
                     else -> reason
-                })
+                }, keepSession = failure?.retryable == true)
             }
         }
     }

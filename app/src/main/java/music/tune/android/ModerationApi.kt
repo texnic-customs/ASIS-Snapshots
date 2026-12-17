@@ -5,18 +5,22 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import okhttp3.Authenticator
+import okhttp3.ConnectionPool
 import okhttp3.CookieJar
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
+import okio.BufferedSink
 import okhttp3.Response
 import org.json.JSONObject
 
 internal class ModerationFailure(
     override val message: String,
     val status: Int = 0,
-    val retryable: Boolean = false
+    val retryable: Boolean = false,
+    val interruptedRead: Boolean = false
 ) : Exception(message)
 
 private val lyricActions = listOf("approved", "revise", "rejected", "withdrawn")
@@ -45,7 +49,16 @@ private fun JSONObject.integer(key: String): Long = when (val raw = opt(key)) {
 }
 private fun JSONObject.field(key: String): String = opt(key) as? String ?: invalid()
 
-/** Synchronous calls for Dispatchers.IO. No cookies, account headers, redirects, or retries. */
+/** OkHttp can change routes before sending. Never replay a submitted credential or decision. */
+private class ModerationBody(body: JSONObject) : RequestBody() {
+    private val bytes = body.toString().toByteArray()
+    override fun contentType() = "application/json".toMediaType()
+    override fun contentLength() = bytes.size.toLong()
+    override fun isOneShot() = true
+    override fun writeTo(sink: BufferedSink) { sink.write(bytes) }
+}
+
+/** Synchronous calls for Dispatchers.IO. No cookies, account headers or redirects. */
 internal object ModerationApi {
     private const val ORIGIN = "https://asis-music.pages.dev"
     private val token = Regex("[a-f0-9]{64}")
@@ -53,22 +66,32 @@ internal object ModerationApi {
         OkHttpClient.Builder()
             .followRedirects(false).followSslRedirects(false)
             .authenticator(Authenticator.NONE).proxyAuthenticator(Authenticator.NONE)
-            .cookieJar(CookieJar.NO_COOKIES).retryOnConnectionFailure(false)
+            .cookieJar(CookieJar.NO_COOKIES).retryOnConnectionFailure(true)
             .connectTimeout(6, TimeUnit.SECONDS).readTimeout(10, TimeUnit.SECONDS)
             .callTimeout(15, TimeUnit.SECONDS).build()
     }
 
-    fun open(store: MusicStore, uid: String, envelope: String, active: () -> Boolean): ModerationSession =
+    // Discard stale connections after a network change. This path still uses the
+    // same HTTPS host, system DNS, proxy settings and certificate verification.
+    private val freshClient by lazy {
+        client.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
+            .protocols(listOf(Protocol.HTTP_1_1)).build()
+    }
+
+    fun open(store: MusicStore, uid: String, envelope: String, fresh: Boolean = false,
+             active: () -> Boolean): ModerationSession =
         begin({ ModerationAccess.unlock(uid, envelope) },
-            { active() && ModerationAccess.current(store, uid, envelope) },
-            { client.newCall(it).execute() })
+            { active() && ModerationAccess.current(store, uid, envelope) }) { request ->
+            val route = if (fresh || request.header("Connection") == "close") freshClient else client
+            route.newCall(request).execute()
+        }
 
     internal fun request(path: String, body: JSONObject, bearer: String? = null): Request {
         require(path in setOf("session", "redeem", "queue", "decide", "end"))
         require(if (path == "redeem") bearer == null else bearer != null && token.matches(bearer))
         // The server requires the exact application/json header, with no charset suffix.
         return Request.Builder().url("$ORIGIN/api/$path")
-            .post(body.toString().toByteArray().toRequestBody("application/json".toMediaType()))
+            .post(ModerationBody(body))
             .header("Origin", ORIGIN).header("Cache-Control", "no-store")
             .apply { if (bearer != null) header("Authorization", "Bearer $bearer") }
             .build()
@@ -141,13 +164,26 @@ internal object ModerationApi {
             throw error
         } catch (failure: IOException) {
             if (path == "decide") throw ModerationFailure("Сервер не подтвердил получение решения.")
+            val stage = when (path) {
+                "session" -> "Вход"
+                "redeem" -> "Получение сеанса"
+                "queue" -> "Загрузка очереди"
+                else -> "Модерация"
+            }
             val reason = when (failure) {
                 is java.net.UnknownHostException -> "Не удалось найти адрес сервиса модерации. Проверьте подключение и DNS."
                 is javax.net.ssl.SSLException -> "Не удалось установить защищённое соединение. Проверьте дату и время телефона."
                 is java.io.InterruptedIOException -> "Сервис модерации не успел ответить. Повторите попытку."
-                else -> "Нет связи с сервисом модерации. Проверьте сеть и повторите."
+                is java.net.NoRouteToHostException -> "Нет маршрута к серверу. Попробуйте другую сеть."
+                is java.net.ConnectException -> "Сеть не установила соединение с сервером ASIS."
+                is java.io.EOFException, is java.net.SocketException -> "Соединение прервалось до получения ответа."
+                is java.net.ProtocolException -> "Сервис прислал неполный ответ."
+                else -> "Не удалось получить ответ от сервиса ASIS."
             }
-            throw ModerationFailure(reason, retryable = true)
+            val interrupted = path == "queue" && failure !is java.net.UnknownHostException &&
+                failure !is javax.net.ssl.SSLException && failure !is javax.net.ssl.SSLPeerUnverifiedException &&
+                failure !is java.net.ProtocolException && failure !is java.io.InterruptedIOException
+            throw ModerationFailure("$stage · $reason", retryable = true, interruptedRead = interrupted)
         } catch (_: Exception) {
             invalid()
         }
@@ -171,9 +207,18 @@ internal class ModerationSession internal constructor(
 
     private fun <T> call(path: String, body: JSONObject, parse: (JSONObject) -> T): T {
         val secret = checkedKey()
+        fun execute(fresh: Boolean): T {
+            val request = ModerationApi.request(path, body, secret)
+            val call = if (fresh) request.newBuilder().header("Connection", "close").build() else request
+            return ModerationApi.exchange(call, send) { text, _ -> parse(JSONObject(text)) }
+        }
         val result = try {
-            ModerationApi.exchange(ModerationApi.request(path, body, secret), send) { text, _ ->
-                parse(JSONObject(text))
+            try {
+                execute(false)
+            } catch (failure: ModerationFailure) {
+                if (path != "queue" || !failure.interruptedRead) throw failure
+                checkedKey()
+                execute(true)
             }
         } catch (failure: ModerationFailure) {
             if (failure.status == 401 || failure.status == 403) key.compareAndSet(secret, null)

@@ -104,14 +104,27 @@ internal object AppUpdates {
         }
         val digest = apk.optString("digest")
         if (!digest.startsWith("sha256:")) throw invalidFeed()
-        val notes = marker.replace(body, "").lineSequence()
-            .map { it.trim().trimStart('#','*',' ').replace("**","") }
-            .filter { it.isNotBlank() && !it.startsWith("ASIS ") && !it.contains("://") }
-            .take(6).joinToString("\n").take(640)
+        val notes = releaseNotes(body)
         return AppUpdate(version, apk.optString("browser_download_url"), notes, code, digest.drop(7), size, watch)
             .also { if (!UpdateInstaller.allowed(it)) throw invalidFeed() }
             .takeIf { !watchSelf || it.archiveCode > installedVersionCode }
     }
+
+    // GitHub also carries links to builds and sources. Keep the actual change list,
+    // including lines with inline links, and let the dialog scroll the complete text.
+    private val inlineLink = Regex("""\[([^\[\]\n]+)]\(https?://[^\s)]+\)""")
+    private val title = Regex("""ASIS\s+v?\d+\.\d+\.\d+""", RegexOption.IGNORE_CASE)
+    private val bullet = Regex("""^[-*+]\s+""")
+
+    private fun releaseNotes(body: String): String = marker.replace(body, "").lineSequence()
+        .mapNotNull { raw ->
+            val line = raw.trim().trimStart('#', ' ').replace("**", "")
+            if (line.isBlank() || title.matches(line) || line.startsWith("<!--") ||
+                line.startsWith("Исходный код ·") || line.startsWith("Android · сборка ") ||
+                line.startsWith("https://") || line.startsWith("http://")) return@mapNotNull null
+            val plain = inlineLink.replace(line) { it.groupValues[1] }
+            bullet.replaceFirst(plain, "• ")
+        }.joinToString("\n")
 
     private fun invalidFeed() = MusicError("Не удалось подтвердить данные выпуска ASIS на GitHub.")
 }

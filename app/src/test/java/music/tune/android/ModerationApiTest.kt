@@ -189,6 +189,77 @@ class ModerationApiTest {
         assertEquals(3, reasons.distinct().size)
     }
 
+    @Test fun onlyInterruptedReadsGetOneNewConnectionAndKeepTheCursor() {
+        var count = 0
+        val opened = connected { request ->
+            assertEquals(42, body(request).getInt("before"))
+            assertTrue(request.body!!.isOneShot())
+            if (++count == 1) {
+                assertNull(request.header("Connection"))
+                throw java.net.SocketException("reset")
+            }
+            assertEquals("close", request.header("Connection"))
+            assertEquals("Bearer $sessionKey", request.header("Authorization"))
+            reply(request, page(row))
+        }
+        assertEquals(17L, opened.page(42).single().id)
+        assertEquals(2, count)
+        var attempts = 0
+        val offline = connected { attempts++; throw java.io.EOFException(ticket) }
+        val error = assertThrows(ModerationFailure::class.java) { offline.page() }
+        assertEquals(2, attempts)
+        assertTrue(error.message.startsWith("Загрузка очереди"))
+        assertFalse(error.message.contains(ticket))
+        assertFalse(offline.expired)
+    }
+
+    @Test fun neverReplayDecisionsOrOneUseCredentials() {
+        for (stage in listOf("session", "redeem")) {
+            var attempts = 0
+            val error = assertThrows(ModerationFailure::class.java) {
+                ModerationApi.begin({ grant }, { true }) { req ->
+                    assertTrue(req.body!!.isOneShot())
+                    if (req.url.pathSegments.last() == stage) {
+                        attempts++
+                        throw java.net.ConnectException(ownerKey)
+                    }
+                    reply(req, JSONObject().put("ticket", ticket))
+                }
+            }
+            assertEquals(1, attempts)
+            assertFalse(error.message.contains(ownerKey))
+            assertTrue(error.message.startsWith(if (stage == "session") "Вход" else "Получение сеанса"))
+        }
+        var decisions = 0
+        val opened = connected { req ->
+            if (req.url.encodedPath == "/api/queue") reply(req, page(row))
+            else {
+                assertTrue(req.body!!.isOneShot())
+                decisions++
+                throw java.net.SocketException("reset")
+            }
+        }
+        val item = opened.page().single()
+        assertThrows(ModerationFailure::class.java) { opened.decide(item, "approved", true) }
+        assertEquals(1, decisions)
+    }
+
+    @Test fun noRetryAfterRevocationOrCertificateFailure() {
+        var active = true
+        var calls = 0
+        val revoked = connected({ active }) {
+            calls++
+            active = false
+            throw IOException("offline")
+        }
+        assertThrows(ModerationFailure::class.java) { revoked.page() }
+        assertEquals(1, calls)
+        calls = 0
+        val tls = connected { calls++; throw javax.net.ssl.SSLPeerUnverifiedException("certificate") }
+        assertThrows(ModerationFailure::class.java) { tls.page() }
+        assertEquals(1, calls)
+    }
+
     @Test fun reportActionsAndConflictMustNotRetryDecision() {
         for (kind in listOf("mute", "missing", "timing")) {
             var decisions = 0

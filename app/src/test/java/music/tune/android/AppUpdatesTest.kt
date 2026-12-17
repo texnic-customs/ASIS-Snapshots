@@ -24,6 +24,30 @@ class AppUpdatesTest {
         assertNull(AppUpdates.parse(feed().put("draft",true),pkg,113))
         assertEquals(AppUpdate("1.1.4",url,"Быстрый запуск",114,"a".repeat(64),14390866),AppUpdates.parse(feed(),pkg,113))
     }
+    private fun notes(text: String): String {
+        val update = feed().put("body", "<!-- asis:ru.texnic.music:114 -->\r\n" + text)
+        return AppUpdates.parse(update, pkg, 113)!!.notes
+    }
+
+    @Test fun keepsAllChangeItemsAndCompletesLongLines() {
+        val items = (1..15).map { "Пункт $it. " + "Подробное описание. ".repeat(6) + "Готово 🎧" }
+        val text = "### На телефоне\r\n" + items.joinToString("\r\n") { "* $it" }
+        assertEquals("На телефоне\n" + items.joinToString("\n") { "• $it" }, notes(text))
+        val oneLine = "я".repeat(639) + "🎧 Последняя фраза."
+        assertEquals(oneLine, notes(oneLine))
+    }
+
+    @Test fun keepsUsefulTextWhenAChangeContainsALink() {
+        val text = """
+            ## ASIS 1.1.4
+            - ASIS покажет [список](https://github.com/texnic-customs/ASIS/issues) и **сохранит** позицию.
+            ASIS снова открывает очередь.
+            Исходный код · [Android](https://github.com/texnic-customs/ASIS-Snapshots)
+        """.trimIndent()
+        assertEquals("• ASIS покажет список и сохранит позицию.\nASIS снова открывает очередь.", notes(text))
+        assertEquals("", notes("## ASIS 1.1.4\n\n"))
+    }
+
     @Test fun sameTagHotfixSelectsOnlyTheCurrentApkAndStopsAfterInstall() {
         val hotfix = feed().put("body", "Мини-обновление\n<!-- asis:ru.texnic.music:115 -->")
             .put("assets", JSONArray().put(asset.put("name", "ASIS-1.1.4-original.apk")).put(asset))

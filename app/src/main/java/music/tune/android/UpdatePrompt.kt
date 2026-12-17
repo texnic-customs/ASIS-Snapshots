@@ -6,9 +6,14 @@ import android.content.res.ColorStateList
 import android.graphics.Color
 import android.net.Uri
 import android.provider.Settings
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.LeadingMarginSpan
 import android.view.Gravity
 import android.view.View
 import android.view.Window
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -37,6 +42,7 @@ internal class UpdatePrompt(
     private var leftScreen = false
     private var requestedPermission = false
     private val scroll = ScrollView(activity)
+    private var scrollingHint = false
     private val hint = ui.text("ASIS скачает APK с GitHub и проверит подпись. Установку подтвердите в Android.",
         13, colors.muted).apply {
         setLineSpacing(ui.dp(2).toFloat(), 1f)
@@ -70,8 +76,11 @@ internal class UpdatePrompt(
         val width = minOf(ui.dp(426), (activity.window.decorView.width.takeIf { it > 0 }
             ?: ui.dp(config.screenWidthDp)) - ui.dp(32)).coerceAtLeast(ui.dp(120))
         val inset = ui.dp(if (width < ui.dp(330)) 17 else 22)
-        val body = ui.column().apply {
-            setPadding(inset, ui.dp(20), inset, ui.dp(20))
+        // On very short windows the header and status can scroll too. The actions
+        // stay outside the scroll view even with stacked buttons and enlarged fonts.
+        scrollingHint = config.screenHeightDp < 490 * maxOf(1f, config.fontScale)
+        val padding = ui.dp(if (scrollingHint) 12 else 20)
+        val header = ui.column().apply {
             addView(ui.row().apply {
                 addView(ImageView(activity).apply {
                     setImageResource(R.drawable.asis_mark)
@@ -98,18 +107,55 @@ internal class UpdatePrompt(
                 }, LinearLayout.LayoutParams(ui.dp(28), ui.dp(22)))
                 addView(ui.text(update.version, 17, colors.accentText, true))
             }, ui.full())
-            if (update.notes.isNotBlank()) {
-                addView(ui.space(16))
-                addView(ui.text(update.notes.trim(), 15).apply {
-                    setLineSpacing(ui.dp(3).toFloat(), 1f)
-                }, ui.full())
+        }
+        val details = ui.column().apply {
+            // Reserve room for the thumb even when the file size scrolls with the notes.
+            setPaddingRelative(0, 0, ui.dp(10), 0)
+        }
+        val body = ui.column().apply {
+            setPadding(inset, padding, inset, padding)
+            background = ui.shape(Color.BLACK, 24).apply {
+                setStroke(ui.dp(1), this@UpdatePrompt.colors.line)
             }
-            addView(ui.space(17))
-            addView(ui.divider())
-            addView(ui.space(13))
-            addView(hint, ui.full())
+            clipToOutline = true
+        }
+        val top = if (scrollingHint) details else body
+        top.addView(header, ui.full())
+        if (update.notes.isNotBlank()) {
+            top.addView(ui.space(14))
+            details.addView(ui.text(update.notes, 15).apply {
+                setLineSpacing(ui.dp(3).toFloat(), 1f)
+                setPadding(0, ui.dp(2), 0, ui.dp(4))
+                val indent = kotlin.math.ceil(paint.measureText("• ")).toInt()
+                val styled = SpannableString(update.notes)
+                val flags = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                // Limit decorative spans, never the number of readable changes.
+                Regex("(?m)^• ").findAll(update.notes).take(256).forEach { match ->
+                    val start = match.range.first
+                    val end = update.notes.indexOf('\n', start).takeIf { it >= 0 } ?: styled.length
+                    styled.setSpan(ForegroundColorSpan(colors.accentText), start, start + 1, flags)
+                    styled.setSpan(LeadingMarginSpan.Standard(0, indent), start, end, flags)
+                }
+                text = styled
+            }, ui.full())
+        }
+        scroll.apply {
+            isVerticalScrollBarEnabled = true
+            isScrollbarFadingEnabled = false
+            isVerticalFadingEdgeEnabled = true
+            setFadingEdgeLength(ui.dp(10))
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(details, FrameLayout.LayoutParams(-1, -2))
+        }
+        body.addView(scroll, LinearLayout.LayoutParams(-1, -2, 1f))
+        val footer = if (scrollingHint) details else body
+        footer.addView(ui.space(12))
+        footer.addView(ui.divider())
+        footer.addView(ui.space(10))
+        footer.addView(hint, ui.full())
+        body.apply {
             addView(progress, ui.full(15).apply { topMargin = ui.dp(6) })
-            addView(ui.space(16))
+            addView(ui.space(12))
             if (width < ui.dp(298) || config.fontScale > 1.24f) {
                 addView(accept, ui.full())
                 addView(ui.space(8))
@@ -121,13 +167,12 @@ internal class UpdatePrompt(
                 }, ui.full())
             }
         }
-        scroll.background = ui.shape(Color.BLACK, 24).apply {
-            setStroke(ui.dp(1), this@UpdatePrompt.colors.line)
-        }
-        scroll.clipToOutline = true
-        scroll.isVerticalScrollBarEnabled = false
-        scroll.addView(body, android.widget.FrameLayout.LayoutParams(-1, -2))
-        dialog.setContentView(scroll)
+        // A wrap-content dialog should hug short notes and retain a margin on long ones.
+        dialog.setContentView(FrameLayout(activity).apply {
+            val margin = ui.dp(if (scrollingHint) 8 else 20)
+            setPadding(0, margin, 0, margin)
+            addView(body, FrameLayout.LayoutParams(-1, -2))
+        })
         dialog.setOnDismissListener {
             download?.cancel()
             activity.lifecycle.removeObserver(this)
@@ -151,7 +196,7 @@ internal class UpdatePrompt(
     }
 
     private fun keepActionsVisible() {
-        scroll.post { if (showing) scroll.fullScroll(View.FOCUS_DOWN) }
+        if (scrollingHint) scroll.post { if (showing) scroll.fullScroll(View.FOCUS_DOWN) }
     }
 
     private fun status(message: String, positive: String, error: Boolean = false) {
