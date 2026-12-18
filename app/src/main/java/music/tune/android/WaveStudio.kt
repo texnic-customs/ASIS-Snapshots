@@ -58,15 +58,15 @@ internal fun MainActivity.showWaveFilters(done: (Boolean) -> Unit) {
     val languages = listOf("Русский" to "settingLanguage:russian", "Иностранный" to "settingLanguage:not-russian", "Без слов" to "settingLanguage:without-words")
     var genres = emptyList<Pair<String,String>>()
     var expanded = false
+    var blend = WaveMoodPrefs.get(store.preferences)
     val selected = store.preferences.getStringSet("waveSettings",emptySet()).orEmpty().toMutableSet()
     val body = ui.column().apply { setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(8)) }
     val footer = ui.row().apply { setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(12)) }
     val sheet = waveSheet("Моя волна", body, footer)
-    val initial = selected.toSet()
     fun applyFilters(start: Boolean) {
         sheet.dismiss()
         if (store.profile.value?.uid != uid) return
-        store.preferences.edit().putStringSet("waveSettings", selected.toSet()).apply()
+        WaveMoodPrefs.save(store.preferences,selected,blend)
         done(start)
     }
     footer.addView(ui.button("Сохранить") { applyFilters(false) }.apply {
@@ -77,15 +77,29 @@ internal fun MainActivity.showWaveFilters(done: (Boolean) -> Unit) {
         LinearLayout.LayoutParams(0, ui.dp(48), 1f).apply { marginStart = ui.dp(6) })
     fun fill() {
         body.removeAllViews()
-        val index = WaveMood.keys.indexOfFirst { it in selected }.coerceAtLeast(0)
-        val caption = ui.text(WaveMood.labels[index],14,ui.palette.muted).apply { gravity=Gravity.CENTER }
-        body.addView(WaveMoodPad(ui,index) { mood ->
-            selected.removeAll { it.startsWith("settingMoodEnergy:") }
-            if (mood!=0) selected.add(WaveMood.keys[mood])
-            caption.text=WaveMood.labels[mood]
-        },LinearLayout.LayoutParams(-1, ui.dp(214)))
+        val initialPoint = blend ?: WaveBlend.legacy(selected)
+        val caption = ui.text(if (initialPoint == null) "Поставьте точку ближе к нужному настроению"
+            else "Чем ближе точка к углу, тем больше его доля",13,ui.palette.muted).apply { gravity=Gravity.CENTER }
+        fun setMood(point: WaveBlend?) {
+            selected.removeAll { it.startsWith(WaveBlend.PREFIX) }
+            blend = point
+            caption.text = "Чем ближе точка к углу, тем больше его доля"
+        }
+        body.addView(WaveMoodPad(ui,initialPoint,::setMood),LinearLayout.LayoutParams(-1, ui.dp(214)))
         body.addView(caption,ui.full().apply { topMargin=ui.dp(5) })
-        val shown = if(expanded) genres else genres.take(6)
+        body.addView(ui.row().apply {
+            addView(ui.button("Поровну") { setMood(WaveBlend.center); fill() }.apply {
+                background = ui.touch()
+                textSize = 13f
+                setPadding(0,0,0,0)
+            }, LinearLayout.LayoutParams(0,ui.dp(44),1f))
+            addView(ui.button("Без фильтра настроения") { setMood(null); fill() }.apply {
+                background = ui.touch()
+                textSize = 13f
+                setPadding(0,0,0,0)
+            }, LinearLayout.LayoutParams(0,ui.dp(44),1.8f))
+        },ui.full())
+        val shown = waveFilterGenres(genres,selected,expanded)
         listOf("Предпочтения" to pref, "Жанры" to shown, "Язык" to languages).forEach { (title,group) ->
             body.addView(ui.text(title,17,bold=true).apply { setPadding(0,ui.dp(14),0,ui.dp(4)) })
             val columns = if (resources.configuration.screenWidthDp >= 530) 3 else if (group.size==4 ||
@@ -111,10 +125,11 @@ internal fun MainActivity.showWaveFilters(done: (Boolean) -> Unit) {
             }
             if (title=="Жанры") {
                 if (genres.isEmpty()) body.addView(ui.text("Жанры появятся после загрузки станций",13,ui.palette.muted))
-                if (genres.size>6) body.addView(ui.button(if (expanded) "Свернуть" else "Ещё") { expanded=!expanded; fill() }.apply { background=ui.touch() },ui.full())
+                if (genres.size>WAVE_GENRE_PREVIEW) body.addView(ui.button(if (expanded) "Свернуть" else "Ещё") { expanded=!expanded; fill() }.apply { background=ui.touch() },ui.full())
             }
         }
         body.addView(ui.button("Сбросить фильтры") {
+            blend = null
             selected.removeAll { it.startsWith("genre:") || it.startsWith("settingMoodEnergy:") || it.startsWith("settingLanguage:") || it.startsWith("settingDiversity:") }
             fill()
         }.apply {
@@ -123,12 +138,9 @@ internal fun MainActivity.showWaveFilters(done: (Boolean) -> Unit) {
         }, ui.full())
     }
     fun stationsForSheet(rows: List<Shelf>) {
-        val order = listOf("поп","рок","хип-хоп","метал","электроника","рэп","фонк")
         genres=rows.flatMap { it.cards }.mapNotNull { card ->
             card.stationSeeds().firstOrNull { it.startsWith("genre:") }?.let { card.title to it }
-        }.distinctBy { it.second }.sortedBy { (name,key) ->
-            if (key in initial) -1 else order.indexOf(name.lowercase()).takeIf { it>=0 } ?: 99
-        }
+        }.distinctBy { it.second }
     }
     stationsForSheet(discovery)
     if (!store.offline && genres.isEmpty()) {

@@ -116,6 +116,7 @@ internal class MusicStore(val context: Context) {
     val files = MusicFiles(this)
     val audioProfiles = AudioProfileStore(context) { id -> versions.catalogAudioProfile(id) }
     val waveTaste = WaveTaste(context)
+    val wavePageMood = WavePageMood()
     val waveExtras = WaveExtras(this)
     val listening = ListeningHistory(context)
     val ynison = Ynison(this)

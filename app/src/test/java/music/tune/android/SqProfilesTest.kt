@@ -40,6 +40,36 @@ class SqProfilesTest {
         assertNull(driver.calibrate(3))
         assertNull(driver.calibrate(0))
     }
+    @Test fun rangesFollowSavedNeighboursAndProtectTheCentre() {
+        val p = SqProfile.initial(0).copy(anchors = listOf(801, 406, 0, -297, -955))
+        assertEquals(407..1000, p.anchorRange(0))
+        assertEquals(1..800, p.anchorRange(1))
+        assertNull(p.anchorRange(2))
+        assertEquals(-954..-1, p.anchorRange(3))
+        assertEquals(-1000..-298, p.anchorRange(4))
+        for (i in p.anchors.indices) {
+            for (delay in -1000..1000) {
+                val d = p.copy(mix = SqMix(delay = delay))
+                val saved = d.calibrate(i)
+                assertEquals(p.anchorRange(i)?.contains(delay) == true, saved != null)
+                if (saved != null) {
+                    assertEquals(delay, saved.anchors[i])
+                    assertEquals(p.anchors.filterIndexed { j, _ -> j != i }, saved.anchors.filterIndexed { j, _ -> j != i })
+                }
+            }
+        }
+    }
+    @Test fun saveButtonChangesOnlySelectedPresetInThisProfile() {
+        val bank = SqBank(active = 1)
+        val d = bank.selected.copy(mix = bank.selected.mix.stageAt(501))
+        val saved = SqBank.parse(bank.save(d.calibrate(1)!!).encode())!!
+        assertEquals(499, saved.selected.mix.delay)
+        assertEquals(listOf(1000, 499, 0, -500, -1000), saved.selected.anchors)
+        assertEquals(bank.slots[0], saved.slots[0])
+        assertEquals(bank.slots[2], saved.slots[2])
+        val ordinary = saved.save(saved.selected.copy(mix = SqMix(delay = 65)))
+        assertEquals(saved.selected.anchors, SqBank.parse(ordinary.encode())!!.selected.anchors)
+    }
     @Test fun positionOnlyDelaysOneChannelAndNeverSums() {
         for(rate in listOf(44100,48000)) {
             val result=SqMix().stageAt(999)

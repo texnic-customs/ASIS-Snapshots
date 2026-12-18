@@ -283,6 +283,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var homeError: String? = null
     private var homeLoaded = false
     private var loadingHome = false
+    private var firstHomeLoad = true
     private var homeHeader: LinearLayout? = null
     private var hasMiniTrack = false
     private var libraryPlaylistFilter = 0
@@ -767,6 +768,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
             if (r-l != oldR-ol || b-t != ob-ot) root.post { adaptOpenPlayer() }
         }
         setContentView(root)
+        if (savedInstanceState == null) root.postDelayed({
+            if (!isFinishing && !isDestroyed && root.childCount == 0) {
+                root.addView(ui.startupMark(), FrameLayout.LayoutParams(-1,-2,Gravity.CENTER))
+            }
+        },650L)
         store.preferences.registerOnSharedPreferenceChangeListener(widgetStyleObserver)
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -1635,7 +1641,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             addView(android.widget.ImageView(context).apply {
                 setImageResource(R.drawable.asis_wordmark)
                 contentDescription = "ASIS"
-                setOnLongClickListener { toast("made by TEXNIC CUSTOMS"); true }
+                setOnLongClickListener { toast("ASIS made by texnic customs"); true }
                 scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
                 setPadding(ui.dp(4), 0, ui.dp(4), 0)
             }, LinearLayout.LayoutParams(ui.dp(cell), ui.dp(34)).apply {
@@ -2361,6 +2367,16 @@ class MainActivity : ComponentActivity(), Player.Listener {
             showHome(keepScroll = true)
         }) {
             loadingHome = true
+            val initial = firstHomeLoad && !force && !store.offline
+            firstHomeLoad = false
+            var marked: HomeWaveHead? = null
+            val onSlowStart = Runnable {
+                if (!isDestroyed && loadingHome && route.screen == Screen.HOME && !trending && home?.hasContent != true) {
+                    marked = waveHead
+                    marked?.startupCredit(true)
+                }
+            }
+            if (initial) root.postDelayed(onSlowStart,650L)
             try {
                 if (home == null) {
                     home = store.cachedHome()
@@ -2373,6 +2389,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 homeLoaded = true
                 homeError = null
             } finally {
+                if (initial) root.removeCallbacks(onSlowStart)
+                marked?.startupCredit(false)
                 loadingHome = false
                 refreshLayout?.setRefreshing(false)
             }
@@ -2503,6 +2521,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             } else addAll(shelfRows(visible))
             if (loadingHome && shelves.isEmpty() && !store.offline) add(Row.Layout(make = ::homeSkeleton))
             if (homeError != null && !store.offline) add(shortcut(Symbol.REPEAT, "Обновить главную") { homePage(force = true) })
+            if (!trending) add(Row.Layout(cache = true,make = ::waveCredits))
         }
         cachedHomeKey = key
         cachedHomeRows = built
@@ -2703,6 +2722,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             view.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> syncDock() }
         }
 
+        fun startupCredit(visible: Boolean) = deck.startupCredit(visible)
         fun resumeGlow() { signal.covered = false; signal.invalidate() }
         fun pauseArt() { signal.covered = true }
         fun refreshVolume() = signal.invalidate()
@@ -2739,9 +2759,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     setOnClickListener {
                         val updated = store.preferences.getStringSet("waveSettings", emptySet()).orEmpty()
                             .filterNot { it == seed }.toSet()
-                        store.preferences.edit().putStringSet("waveSettings", updated).apply()
+                        if (seed == WaveMoodPrefs.CHIP) WaveMoodPrefs.save(store.preferences,updated,null)
+                        else store.preferences.edit().putStringSet("waveSettings", updated).apply()
+                        waveReturn.clear()
                         bindHero()
-                        if (currentActive) startWave(listOf(MY_WAVE), "Моя волна")
+                        if (currentActive && seed != WaveMoodPrefs.CHIP) startWave(listOf(MY_WAVE), "Моя волна")
                     }
                 }
                 filterRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply {
@@ -2759,7 +2781,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val playingWave = active && player?.isPlaying == true
             val settings = if (station.canReturn) emptyList() else WAVE_SETTING_ORDER.filter {
                 it in store.preferences.getStringSet("waveSettings", emptySet()).orEmpty()
-            }
+            } + if (WaveMoodPrefs.get(store.preferences) != null) listOf(WaveMoodPrefs.CHIP) else emptyList()
             currentActive = active && !station.canReturn
 
             signal.covered = playerPanel != null || videoPanel != null
@@ -2858,6 +2880,25 @@ class MainActivity : ComponentActivity(), Player.Listener {
         hideKeyboard()
         stack.addLast(Route(Screen.SHELF, shelf = shelf))
         render()
+    }
+
+    private fun waveCredits() = ui.column().apply {
+        gravity = Gravity.CENTER_HORIZONTAL
+        setPadding(ui.dp(16),ui.dp(24),ui.dp(16),ui.dp(16))
+        addView(ui.text("ASIS made by texnic customs",12,ui.palette.muted).apply {
+            gravity = Gravity.CENTER
+        },ui.full())
+        addView(ui.row().apply {
+            background = ui.glassTouch(22)
+            setPadding(ui.dp(16),0,ui.dp(16),0)
+            isFocusable = true
+            contentDescription = "Открыть проект ASIS на GitHub"
+            pressFeedback(.96f)
+            addView(IconView(context,Symbol.LINK,ui.palette.accentText).apply { iconSize = 15 },
+                LinearLayout.LayoutParams(ui.dp(18),ui.dp(18)).apply { marginEnd = ui.dp(7) })
+            addView(ui.line("GitHub ↗",13,ui.palette.accentText,true))
+            setOnClickListener { browser("https://github.com/texnic-customs/ASIS") }
+        },LinearLayout.LayoutParams(-2,ui.dp(44)).apply { topMargin = ui.dp(9) })
     }
 
     private fun homeSkeleton() = ui.row().apply {
@@ -6188,7 +6229,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             })
             add(directory.section("Приложение", Symbol.GEAR, "ASIS ${BuildConfig.VERSION_NAME} · Обновления",
                 "Проверка версии не передаёт аккаунт Яндекса и историю прослушивания. Установку подтверждаете вы.",
-                notice = "Обновления проверяются через GitHub.", keywords = "обновления версия о программе") {
+                notice = "Обновления проверяются через GitHub.", keywords = "обновления версия правовая информация лицензии") {
                 toggle("Проверять при запуске", prefs.getBoolean("updatesAtStart", true)) { enabled ->
                     prefs.edit().putBoolean("updatesAtStart", enabled).apply()
                     if (enabled) checkForUpdates() else if (!manualUpdatePending) updateCheck?.cancel()
@@ -6199,7 +6240,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         applyCarLayout()
                     }
                 }
-                line("О приложении", "TEXNIC CUSTOMS", chevron = true) { showAsisLegal() }
                 line("Правовая информация", chevron = true) { showAsisLegal() }
                 line("Что нового", chevron = true) { push(Screen.CHANGES) }
                 if (AppUpdates.configured) line("Проверить обновления") { checkForUpdates(manual = true) }
@@ -6719,8 +6759,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     internal fun waveSettings() {
         showWaveFilters { launch ->
+            waveReturn.clear()
             waveHead?.bindHero()
-            if (launch) startWave(listOf(MY_WAVE), "Моя волна")
+            if (launch) {
+                val current = QueueItems.context(controller?.currentMediaItem)
+                if (current.kind == "radio" && current.item == MY_WAVE)
+                    toast("Настроение учтём в следующих рекомендациях. Все фильтры применятся при новом запуске волны")
+                else startWave(listOf(MY_WAVE), "Моя волна")
+            }
         }
     }
 
@@ -6798,9 +6844,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     return@action
                 }
             }
-            val settings = homeKey?.seeds.orEmpty()
             val wave = if (store.offline) null else try {
-                store.online { startWave(seeds + settings) }
+                store.startWaveWithPreferences(account,seeds,homeKey)
             } catch (error: MusicError) {
                 if (error.cause !is java.io.IOException) throw error
                 null
@@ -7505,6 +7550,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             "settingLanguage:russian", "settingLanguage:not-russian", "settingLanguage:without-words",
         )
         private val WAVE_SETTING_LABELS = mapOf(
+            WaveMoodPrefs.CHIP to "Микс настроений",
             "settingDiversity:favorite" to "Любимое",
             "settingDiversity:discover" to "Незнакомое",
             "settingDiversity:popular" to "Популярное",

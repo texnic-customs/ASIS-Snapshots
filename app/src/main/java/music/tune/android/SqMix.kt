@@ -35,7 +35,9 @@ internal data class SqMix(
     private val fine: Int? = null,
     val leftLevel: Int = 0,
     val rightLevel: Int = 0,
-    val eq: SqEqualizer? = null
+    val eq: SqEqualizer? = null,
+    val lcShift: Int = 0,
+    val rcShift: Int = 0
 ) {
     // 0, 500, 1000, 1500, 2000 coincide exactly with the five measured points.
     val position = point?.let { it.ordinal * 500 } ?: fine
@@ -43,7 +45,8 @@ internal data class SqMix(
     fun stageAt(position: Int) = at(null).copy(delay = 1000 - position.coerceIn(0,2000), invertRight = false)
     val hasLevels get() = leftLevel != 0 || rightLevel != 0
     val calibration get() = position != null || delay != 0 || invertRight
-    val active get() = calibration || hasLevels || eq?.active == true
+    val hasImages get() = lcShift != 0 || rcShift != 0
+    val active get() = calibration || hasImages || hasLevels || eq?.active == true
     val gainL: Float
     val gainR: Float
     val directL: Float
@@ -51,6 +54,7 @@ internal data class SqMix(
     val sumL: Float
     val sumR: Float
     init {
+        require(lcShift in -100..100 && rcShift in -100..100)
         require(leftLevel in SQ_MIN_LEVEL..0 && rightLevel in SQ_MIN_LEVEL..0)
         val pos = position ?: 1000
         val a = SqPoint.entries[pos / 500]
@@ -125,6 +129,7 @@ internal object SqScene {
 }
 
 internal class SqMixer(private val rate: Int, initial: SqMix = SqMix()) {
+    private val images = SqImages(rate)
     private val length = rate / 100 + 3
     private val l = FloatArray(length)
     private val r = FloatArray(length)
@@ -176,6 +181,8 @@ internal class SqMixer(private val rate: Int, initial: SqMix = SqMix()) {
     }
 
     fun process(frame: FloatArray) {
+        if (current.position == null) images.process(frame, current.lcShift, current.rcShift)
+        else images.process(frame, 0, 0)
         l[cursor] = frame[0]
         r[cursor] = frame[1]
         val m = current
@@ -203,7 +210,13 @@ internal class SqMixer(private val rate: Int, initial: SqMix = SqMix()) {
 }
 
 internal enum class SqSignal(val label: String) {
-    TONE("Тон"), PINK("Розовый"), WHITE("Белый"), SWEEP("20 Гц → 20 кГц")
+    TONE("Тон"), PINK("Розовый"), WHITE("Белый"), SWEEP("20 Гц → 20 кГц"), IMAGES("Проверка LC и RC");
+
+    val seconds get() = when (this) {
+        SWEEP -> 12
+        IMAGES -> SqPoint.entries.size * 2
+        else -> 6
+    }
 }
 
 internal class SqGenerator(val type: SqSignal, hz: Int, private val random: Random = Random.Default) {
@@ -211,9 +224,23 @@ internal class SqGenerator(val type: SqSignal, hz: Int, private val random: Rand
         const val RATE = 48000
         private const val STEP = 2.0 * PI / RATE
         private const val RAMP = RATE / 12
+        private const val POSITION = 2 * RATE
+        private const val SOUND = POSITION - RATE * 35 / 100
+        private const val FADE = RATE * 15 / 100
+        // One 480 Hz period. Same quiet, gently harmonized tone for all five positions.
+        private val reference = FloatArray(100) {
+            val a = it * (2.0 * PI / 100)
+            (.44 * sin(a) + .21 * sin(2*a) + .10 * sin(3*a) + .05 * sin(5*a)).toFloat()
+        }
+
+        /** Null during the 350 ms silence after each position and outside this test. */
+        fun imagePoint(playedFrames: Int): SqPoint? {
+            if (playedFrames < 0 || playedFrames % POSITION >= SOUND) return null
+            return SqPoint.entries.getOrNull(playedFrames / POSITION)
+        }
     }
 
-    val frames = RATE * if (type == SqSignal.SWEEP) 12 else 6
+    val frames = RATE * type.seconds
     private val sweep = 1000.0.pow(1.0 / (frames - 1))
     private var frequency = if (type == SqSignal.SWEEP) 20.0 else hz.coerceIn(20, 20000).toDouble()
     private var phase = 0.0
@@ -222,9 +249,30 @@ internal class SqGenerator(val type: SqSignal, hz: Int, private val random: Rand
     private var b = 0f
     private var c = 0f
 
+    /** The stereo reference is panned *before* the same live corrections used for music. */
+    fun nextStereo(output: FloatArray) {
+        if (type == SqSignal.IMAGES) {
+            val position = imagePoint(frame)
+            val sample = next()
+            output[0] = sample * (position?.left ?: 0f)
+            output[1] = sample * (position?.right ?: 0f)
+        } else {
+            val sample = next()
+            output[0] = sample
+            output[1] = sample
+        }
+    }
+
     // Fixed low peak, no loudness compensation. Never changes system volume.
     fun next(): Float {
         if (frame >= frames) return 0f
+        if (type == SqSignal.IMAGES) {
+            val local = frame++ % POSITION
+            if (local >= SOUND) return 0f
+            val t = minOf(local,SOUND - 1 - local,FADE).toFloat() / FADE
+            val envelope = t*t*(3f - 2f*t)
+            return reference[local % reference.size] * .05f * envelope
+        }
         val level = minOf(frame, frames - frame - 1, RAMP).toFloat() / RAMP
         frame++
         val sample = when (type) {

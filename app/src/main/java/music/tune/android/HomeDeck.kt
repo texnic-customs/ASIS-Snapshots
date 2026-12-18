@@ -70,6 +70,34 @@ internal class HomeDeck(
         place(name,textStart,space,artistHeight)
         place(title,textStart+artistHeight+2,space,titleHeight)
     }
+    private val idleCaption = ui.text("Моя волна", if (compact) 20 else 24, ui.palette.text, true).apply {
+        typeface = ui.display
+        gravity = Gravity.CENTER
+        letterSpacing = -.018f
+        setPadding(0, ui.dp(if (compact) 9 else 13), 0, 0)
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        setOnClickListener { launch() }
+    }
+    private val captionSlot = ui.column().apply {
+        gravity = Gravity.CENTER
+        addView(idleCaption)
+    }
+
+    /** Replace just the idle caption. Never cover playback controls or block the first frame. */
+    fun startupCredit(visible: Boolean) {
+        if (visible && captionSlot.childCount == 1) {
+            val credit = ui.startupMark(compact = true).apply {
+                setOnClickListener { idleCaption.performClick() }
+                contentDescription = "ASIS made by texnic customs. Включить Мою волну"
+            }
+            captionSlot.addView(credit,ui.full())
+            idleCaption.visibility = GONE
+        } else if (!visible && captionSlot.childCount > 1) {
+            captionSlot.removeViewAt(1)
+            idleCaption.visibility = VISIBLE
+        }
+    }
+
     private val idle = FrameLayout(context).apply {
         val button = ((spec.stage-head)*.43f).toInt().coerceIn(74,112)
         val stack = ui.column().apply {
@@ -79,14 +107,7 @@ internal class HomeDeck(
                 background = ui.touch(ui.palette.accent,button)
                 decorateForWinter(activity.store.preferences)
             },android.widget.LinearLayout.LayoutParams(ui.dp(button),ui.dp(button)))
-            addView(ui.text("Моя волна", if (compact) 20 else 24, ui.palette.text, true).apply {
-                typeface = ui.display
-                gravity = Gravity.CENTER
-                letterSpacing = -.018f
-                setPadding(0, ui.dp(if (compact) 9 else 13), 0, 0)
-                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
-                setOnClickListener { launch() }
-            })
+            addView(captionSlot,android.widget.LinearLayout.LayoutParams(-1,-2))
         }
         addView(stack, LayoutParams(-1, -2, Gravity.CENTER))
     }
@@ -192,4 +213,14 @@ internal class HomeDeck(
         }
         return true
     }
+}
+
+internal fun TuneUi.startupMark(compact: Boolean = false) = column().apply {
+    val size = dp(if (compact) 32 else 88)
+    gravity = Gravity.CENTER
+    addView(android.widget.ImageView(context).apply {
+        setImageResource(R.drawable.asis_mark)
+        contentDescription = "ASIS"
+    },android.widget.LinearLayout.LayoutParams(size,size))
+    addView(text("made by texnic customs", 11, palette.muted).apply { gravity = Gravity.CENTER },full())
 }

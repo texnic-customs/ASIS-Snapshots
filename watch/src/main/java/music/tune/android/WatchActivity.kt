@@ -437,7 +437,7 @@ class WatchActivity : ComponentActivity() {
             row("Безель",Symbol.CLOCK,"Плеер и карточка") { bezelSettings() }
             row("Оформление",Symbol.GRID,skin.title+" · "+AppAccents.current.name) { appearance() }
             row("Обновления",Symbol.DOWNLOAD,updates.label,active=updates.available) { updates.open() }
-            row("О приложении", Symbol.LIBRARY, "Правовая информация") { showAsisLegal() }
+            row("Правовая информация", Symbol.LIBRARY) { showAsisLegal() }
             row("Что нового", Symbol.LIBRARY, BuildConfig.VERSION_NAME) {
                 screen("Что нового", ::options) {
                     for (release in releaseHistory) {
@@ -581,7 +581,7 @@ class WatchActivity : ComponentActivity() {
         screen("Подключение") {
             note(reason.ifBlank { "На телефоне откройте ASIS → Настройки → Устройства → Часы Galaxy Watch." },13,Color.WHITE)
             row("Связать",Symbol.LINK,active=true) { pair() }
-            row("О приложении",Symbol.LIBRARY,"Правовая информация") { showAsisLegal() }
+            row("Правовая информация",Symbol.LIBRARY) { showAsisLegal() }
             if (engine.state.signedIn) row("К плееру",Symbol.PLAY) { player() }
             if (reason.isNotBlank()) note("На телефоне откройте ASIS → Настройки → Устройства → Часы Galaxy Watch.")
             note("Сверьте код. После входа часы смогут играть по Wi-Fi или LTE без телефона.")

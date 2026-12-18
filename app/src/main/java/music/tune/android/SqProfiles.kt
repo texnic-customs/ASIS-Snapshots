@@ -24,12 +24,20 @@ internal data class SqProfile(
         require(anchors.zipWithNext().all { (a, b) -> a > b })
         require(mix.position == null && !mix.invertRight)
     }
+    fun anchorRange(i: Int): IntRange? {
+        if (i !in anchors.indices || i == 2) return null
+        val lower = if (i == anchors.lastIndex) -1000 else anchors[i + 1] + 1
+        val upper = if (i == 0) 1000 else anchors[i - 1] - 1
+        return lower..upper
+    }
     fun calibrate(i: Int): SqProfile? {
-        if (i !in 0..4 || i == 2) return null
-        return runCatching { copy(anchors = anchors.mapIndexed { j, d -> if (i == j) mix.delay else d }) }.getOrNull()
+        val range = anchorRange(i) ?: return null
+        if (mix.delay !in range) return null
+        return copy(anchors = anchors.mapIndexed { j, d -> if (i == j) mix.delay else d })
     }
     fun encode(): JSONObject {
         val out = JSONObject().put("name", name).put("delay", mix.delay).put("left", mix.leftLevel)
+            .put("lcShift", mix.lcShift).put("rcShift", mix.rcShift)
             .put("right", mix.rightLevel).put("enabled", enabled).put("anchors", JSONArray(anchors))
         mix.eq?.let { eq ->
             out.put("eq", JSONObject().put("enabled", eq.gains.isNotEmpty())
@@ -42,8 +50,10 @@ internal data class SqProfile(
         fun parse(v: JSONObject): SqProfile {
             val eq = v.optJSONObject("eq")?.let { e -> if (!e.getBoolean("enabled")) SqEqualizer()
                 else SqEqualizer(List(10) { e.getJSONArray("gains").getDouble(it).toFloat() }, e.getDouble("preamp").toFloat()) }
+            val steering = v.has("lcShift") || v.has("rcShift")
+            fun shift(key: String): Int = if (!steering) 0 else (v.get(key) as Int).also { require(it in -100..100) }
             return SqProfile(v.getString("name"), SqMix(delay = v.getInt("delay"), leftLevel = v.getInt("left"),
-                rightLevel = v.getInt("right"), eq = eq), v.getBoolean("enabled"), List(5) { v.getJSONArray("anchors").getInt(it) })
+                rightLevel = v.getInt("right"), eq = eq, lcShift = shift("lcShift"), rcShift = shift("rcShift")), v.getBoolean("enabled"), List(5) { v.getJSONArray("anchors").getInt(it) })
         }
     }
 }

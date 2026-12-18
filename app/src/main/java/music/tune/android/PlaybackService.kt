@@ -794,8 +794,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         val uid = activeUser ?: throw MusicError("Войдите через Яндекс")
         val seeds = listOf("user:onyourwave")
         val wave = if (store.offline) null else try {
-            val chosen = store.preferences.getStringSet("waveSettings", emptySet()).orEmpty()
-            store.online { startWave(seeds + chosen) }
+            store.startWaveWithPreferences(uid,seeds)
         } catch (error: MusicError) {
             if (error.cause !is java.io.IOException) throw error
             null
@@ -1122,9 +1121,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         if (source.kind != "radio" || source.wave != null || !player.playWhenReady) return
         val tokens = source.item.orEmpty().split(',').filter(String::isNotBlank)
         val uid = activeUser ?: return
-        val settings = if (tokens == listOf("user:onyourwave")) store.preferences.getStringSet("waveSettings", emptySet()).orEmpty() else emptySet()
         resumeWave = scope.launch {
-            val live = optional { store.online { startWave(tokens + settings) } } ?: return@launch
+            val live = optional { store.startWaveWithPreferences(uid,tokens) } ?: return@launch
             if (activeUser != uid || store.offline || QueueItems.continuation(player) != source || !player.playWhenReady) return@launch
             val onlineSource = source.copy(wave = live.session)
             val tracks = store.withPersonalWave(onlineSource, live.tracks.filterNot { it.id == player.currentMediaItem?.mediaId })

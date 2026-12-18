@@ -17,6 +17,8 @@ internal data class SqDevice(val key:String,val name:String,val delay:Int?,val e
     fun label() = when {
         !enabled -> if (scene?.hasLevels == true) "SQ выкл." else "Δ выкл."
         pure -> if (scene?.hasLevels == true) "SQ пауза" else "Δ пауза"
+        scene?.hasImages == true -> "SQ " + listOfNotNull("LC".takeIf { scene.lcShift != 0 },
+            "RC".takeIf { scene.rcShift != 0 }).joinToString("/") + if ((delay ?: 0) == 0) "" else " · " + offsetText(delay ?: 0)
         scene?.hasLevels == true -> if ((delay ?: 0) == 0) "SQ L/R" else "L/R · " + offsetText(delay ?: 0)
         scene?.active==true && delay==0 -> "SQ · EQ"
         else -> offsetText(delay ?: 0)
@@ -140,6 +142,9 @@ internal fun MainActivity.editDelay(){
     lateinit var sheet:android.app.Dialog
     root.addView(ui.text(d.name,20,bold=true))
     d.scene?.let { root.addView(ui.text("Сцена · " + it.describe() + if(it.invertRight) " · Инверсия R" else "",14,Palette.muted)) }
+    d.scene?.takeIf { it.hasImages }?.let {
+        root.addView(ui.text("Образы · LC " + it.lcShift + "% · RC " + it.rcShift + "%",15,Palette.accent,true))
+    }
     d.scene?.takeIf { it.hasLevels }?.let { root.addView(ui.text(it.levelsText(), 15, Palette.accent, true)) }
     if(d.pure) root.addView(ui.text("Pure Audio временно отключает обработку",14,Palette.muted))
     val label=ui.text(offsetText(value),22,Palette.accent,true).apply{gravity=Gravity.CENTER}

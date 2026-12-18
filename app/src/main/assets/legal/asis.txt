@@ -1,5 +1,5 @@
-# Об ASIS
-made by TEXNIC CUSTOMS
+# Правовая информация
+ASIS made by texnic customs
 Редакция от 18 декабря 2026 г.
 ASIS развивает открытые клиенты Tune для Android и Tune Native. TEXNIC CUSTOMS отвечает за доработки ASIS. Это независимый проект. Яндекс Музыка и другие сервисы работают по своим условиям.
 # Доступ к музыке

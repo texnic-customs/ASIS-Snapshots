@@ -18,7 +18,8 @@ import androidx.core.graphics.PathParser
 import kotlin.math.roundToInt
 
 /** Dashboard viewBox 360 x 228. The end targets sit on the side mirrors. */
-internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, select: (Int) -> Unit) : FrameLayout(ui.context) {
+internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false,
+    onPreset: (SqPoint) -> Unit = {}, select: (Int) -> Unit) : FrameLayout(ui.context) {
     private lateinit var dashboard: SqDashboard
     var anchors = listOf(1000, 500, 0, -500, -1000)
     private val labels = SqPoint.entries.map { point ->
@@ -28,7 +29,7 @@ internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, sele
             setAutoSizeTextTypeUniformWithConfiguration(11, 18, 1, TypedValue.COMPLEX_UNIT_DIP)
             isFocusable = true
             pressFeedback()
-            setOnClickListener { select(1000 - anchors[point.ordinal]) }
+            setOnClickListener { onPreset(point); select(1000 - anchors[point.ordinal]) }
             this@SqCarView.addView(this)
         }
     }
@@ -46,6 +47,7 @@ internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, sele
     private val fade = LinearGradient(0f, 183f, 0f, 228f, 0x0013151b, 0xff121318.toInt(), Shader.TileMode.CLAMP)
     private val glow = RadialGradient(0f,0f,45f, AppAccents.tint(0x8a), AppAccents.tint(0), Shader.TileMode.CLAMP)
     private var active = -1
+    private var selectedPreset = -1
     private var indicator = 2f
     private var motion: ValueAnimator? = null
 
@@ -140,18 +142,23 @@ internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, sele
         clipToOutline = true
     }
 
-    fun setPosition(position: Int?, label: String) {
+    fun setPosition(position: Int?, label: String, editing: SqPoint? = null) {
         speaker.progress = position ?: 1000
         speaker.contentDescription = "Положение сцены · " + label
         val index = position ?: -1
+        val selected = editing?.ordinal ?: anchors.indexOf(1000 - index)
+        if (selectedPreset != selected) {
+            selectedPreset = selected
+            labels.forEachIndexed { i, v ->
+                v.isSelected = i == selected
+                v.setTextColor(if (v.isSelected) Color.BLACK else Color.WHITE)
+            }
+            invalidate()
+        }
         if (index == active) return
         motion?.cancel()
         val previous = active
         active = index
-        labels.forEachIndexed { i, v ->
-            v.isSelected = 1000 - anchors[i] == active
-            v.setTextColor(if (1000 - anchors[i] == active) Color.BLACK else Color.WHITE)
-        }
         if (index < 0) indicator = 2f
         else {
             if (previous < 0 || index % 500 != 0 || kotlin.math.abs(index-previous)<100 || !ValueAnimator.areAnimatorsEnabled()) {
@@ -277,15 +284,15 @@ internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, sele
         paint.shader = null
         c.restore()
         val radius = dashboard.touch * .42f
-        labels.forEachIndexed { i, label ->
+        labels.forEach { label ->
             val x = (label.left + label.right) / 2f
             val y = (label.top + label.bottom) / 2f
             paint.style = Paint.Style.FILL
-            paint.color = if (active == i * 500) accent else 0xff16181e.toInt()
+            paint.color = if (label.isSelected) accent else 0xff16181e.toInt()
             c.drawCircle(x,y,radius,paint)
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = resources.displayMetrics.density * 1.5f
-            paint.color = if (active == i * 500) accent else 0xff717987.toInt()
+            paint.color = if (label.isSelected) accent else 0xff717987.toInt()
             c.drawCircle(x,y,radius,paint)
         }
     }

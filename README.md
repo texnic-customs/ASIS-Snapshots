@@ -2,11 +2,18 @@
   <a href="docs/asis.svg"><img src="docs/asis.png" width="116" alt="Знак ASIS"></a>
   <h1>ASIS</h1>
   <p><strong>Своя версия музыки. Одна очередь для любимых треков и личных записей.</strong></p>
-  <p>2.2.0 &nbsp;·&nbsp; Телефон 145 · Часы 145 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Galaxy Watch &nbsp;·&nbsp; Media3</p>
+  <p>2.2.1 &nbsp;·&nbsp; Телефон 146 · Часы 146 &nbsp;·&nbsp; Android 8+ &nbsp;·&nbsp; Galaxy Watch &nbsp;·&nbsp; Media3</p>
   <p><a href="https://github.com/texnic-customs/ASIS">Канал обновлений</a> &nbsp;·&nbsp; <a href="https://github.com/texnic-customs/ASIS/blob/main/docs/guide.pdf">Руководство</a> &nbsp;·&nbsp; <a href="PRIVACY.md">Приватность</a> &nbsp;·&nbsp; <a href="LICENSE">GPLv3</a></p>
 </div>
 
-На телефон установите [ASIS-2.2.0.apk](https://github.com/texnic-customs/ASIS/releases/download/v2.2.0/ASIS-2.2.0.apk). Для часов актуален [ASIS-Watch-2.2.0.apk](https://github.com/texnic-customs/ASIS/releases/download/v2.2.0/ASIS-Watch-2.2.0.apk). Часы проверяют обновления самостоятельно. Если старая версия не находит обновление, передайте APK с телефона через WearPlay. [Установка, вход и проверка Galaxy Watch](watch/README.md).
+На телефон установите [ASIS-2.2.1.apk](https://github.com/texnic-customs/ASIS/releases/download/v2.2.1/ASIS-2.2.1.apk). Для часов актуален [ASIS-Watch-2.2.1.apk](https://github.com/texnic-customs/ASIS/releases/download/v2.2.1/ASIS-Watch-2.2.1.apk). Часы проверяют обновления самостоятельно. Если старая версия не находит обновление, передайте APK с телефона через WearPlay. [Установка, вход и проверка Galaxy Watch](watch/README.md).
+
+### Что нового в 2.2.1
+
+- **«Моя волна».** Перетащите точку ближе к нужному настроению. В центре все четыре доли равны 25%. «Поровну» возвращает точку в центр, «Без фильтра настроения» убирает настройку. Проценты задают предпочтение при подборе, поэтому состав конкретной очереди может отличаться. Во время воспроизведения текущий трек продолжит играть.
+- **Образы LC и RC в студии SQ · эксперимент.** В плеере откройте ⋯ → «Настроить автозвук» → «Образы LC и RC». Стрелки сдвигают выбранный образ на 1%, ползунок позволяет сдвинуть его дальше. Если LC сливается с левым краем, сдвиньте LC вправо. Для RC доступна отдельная регулировка. Оба сдвига работают одновременно. Для каждого есть кнопка «В ноль».
+- **Как проверить и сохранить.** Убавьте громкость и нажмите «Проверка LC и RC». За 10 секунд сигнал пройдёт пять позиций от L до R. В обычной стереозаписи разделение образов приблизительное. «Задержка всей сцены» влияет на все позиции. При необходимости уберите её отдельно и нажмите «Сохранить оба» в выбранном профиле.
+- Ссылка на GitHub находится внизу «Моей волны». На телефоне и часах лицензии доступны в разделе «Правовая информация».
 
 ### Что нового в 2.2.0
 
@@ -134,9 +141,9 @@
 
 ASIS объединяет «Мою волну» Яндекс Музыки, личные аудиофайлы и альтернативные версии треков. Это неофициальный Android-клиент на основе Tune. Он работает самостоятельно, без изменения официального приложения, отдельного патчера или домашнего сервера.
 
-[Исходники Android 145](https://github.com/texnic-customs/ASIS-Snapshots/tree/v2.2.0) · [Исходники Galaxy Watch 145](https://github.com/texnic-customs/ASIS-Snapshots/tree/v2.2.0)
+[Исходники Android 146](https://github.com/texnic-customs/ASIS-Snapshots/tree/v2.2.1) · [Исходники Galaxy Watch 146](https://github.com/texnic-customs/ASIS-Snapshots/tree/v2.2.1)
 
-Снимки соответствуют [выпуску для Android](https://github.com/texnic-customs/ASIS/releases/tag/v2.2.0) и [выпуску для часов](https://github.com/texnic-customs/ASIS/releases/tag/v2.2.0). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
+Снимки соответствуют [выпуску для Android](https://github.com/texnic-customs/ASIS/releases/tag/v2.2.1) и [выпуску для часов](https://github.com/texnic-customs/ASIS/releases/tag/v2.2.1). Каждый публичный снимок содержит код конкретной версии без рабочей истории, личных аудиофайлов и ключа подписи.
 
 <p align="center">
   <a href="https://github.com/texnic-customs/ASIS/blob/main/docs/home.jpg"><img src="https://raw.githubusercontent.com/texnic-customs/ASIS/main/docs/home.jpg" width="32%" alt="Моя волна на Samsung Galaxy S23 Ultra"></a>

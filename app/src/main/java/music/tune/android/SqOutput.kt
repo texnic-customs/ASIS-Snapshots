@@ -56,6 +56,10 @@ internal class SqOutput(context: Context, private val onEnd: (Boolean) -> Unit) 
     private var focus: AudioFocusRequest? = null
     @Volatile private var generation = 0
     val active get() = focus != null
+    var playing: SqSignal? = null
+        private set
+    @Volatile var playedFrames = 0
+        private set
 
     fun play(signal: SqSignal, hz: Int) {
         if (active) return
@@ -70,6 +74,8 @@ internal class SqOutput(context: Context, private val onEnd: (Boolean) -> Unit) 
                 return
             }
             focus = request
+            playedFrames = 0
+            playing = signal
             ContextCompat.registerReceiver(app, receiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
                 ContextCompat.RECEIVER_NOT_EXPORTED)
             registered = true
@@ -87,6 +93,7 @@ internal class SqOutput(context: Context, private val onEnd: (Boolean) -> Unit) 
         val request = focus ?: return
         generation++
         focus = null
+        playing = null
         if (registered) {
             app.unregisterReceiver(receiver)
             registered = false
@@ -115,8 +122,7 @@ internal class SqOutput(context: Context, private val onEnd: (Boolean) -> Unit) 
                 mixer.configure(SqScene.mix)
                 val count = minOf(left, packet.size / 2)
                 repeat(count) { index ->
-                    frame[0] = source.next()
-                    frame[1] = frame[0]
+                    source.nextStereo(frame)
                     mixer.process(frame)
                     packet[index * 2] = (frame[0] * 32767f).roundToInt().toShort()
                     packet[index * 2 + 1] = (frame[1] * 32767f).roundToInt().toShort()
@@ -128,6 +134,9 @@ internal class SqOutput(context: Context, private val onEnd: (Boolean) -> Unit) 
                     sent += written
                 }
                 left -= count
+                // Follow the output clock, not the queued frames or a wall timer.
+                if (source.type == SqSignal.IMAGES && generation == id)
+                    playedFrames = output.playbackHeadPosition.coerceIn(0,source.frames)
             }
             if (generation != id) {
                 output.pause()

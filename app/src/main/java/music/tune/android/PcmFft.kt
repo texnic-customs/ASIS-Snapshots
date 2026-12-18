@@ -33,13 +33,17 @@ internal object PcmFft {
     }
 
     /** In-place radix-2 transform. Input is Hann-windowed in bit-reversed order. */
-    fun transform(fftRe: FloatArray, fftIm: FloatArray) {
+    fun transform(fftRe: FloatArray, fftIm: FloatArray) = transform(fftRe, fftIm, SIZE)
+
+    // A 512-point SQ transform shares the twiddle table (twice the stride).
+    fun transform(fftRe: FloatArray, fftIm: FloatArray, length: Int) {
+        require((length == SIZE || length == SIZE / 2) && fftRe.size >= length && fftIm.size >= length)
         var size = 2
-        while (size <= SIZE) {
+        while (size <= length) {
             val half = size ushr 1
             val step = SIZE / size
             var start = 0
-            while (start < SIZE) {
+            while (start < length) {
                 for (k in 0 until half) {
                     val twIdx = k * step
                     val wr = cosTable[twIdx]

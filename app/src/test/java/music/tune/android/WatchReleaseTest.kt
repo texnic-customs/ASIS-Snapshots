@@ -24,6 +24,26 @@ class WatchReleaseTest {
         .put("draft",false).put("prerelease",false).put("body","<!-- asis:$pkg:121 -->\r\nОбновление")
         .put("assets",JSONArray().apply { files.forEach { put(it) } })
 
+    @Test fun common221ReleaseUpgrades220OnBothPlatformsAndIsNotReoffered() {
+        val root = "https://github.com/texnic-customs/ASIS/releases/download/v2.2.1/"
+        fun apk(file: String) = asset(file).put("browser_download_url",root+file)
+        val release = feed(apk("ASIS-Watch-2.2.1.apk"),apk("ASIS-2.2.1.apk"))
+            .put("tag_name","v2.2.1").put("body","## ASIS 2.2.1\n<!-- asis:ru.texnic.music:146 -->\n- Настройки")
+        val list = JSONArray().put(release)
+        for (wear in listOf(false,true)) {
+            val update = requireNotNull(AppUpdates.newest(list,pkg,145,wear))
+            assertEquals(146L,update.archiveCode)
+            assertEquals("2.2.1",update.version)
+            assertEquals("• Настройки",update.notes)
+            assertEquals(root + (if (wear) "ASIS-Watch-2.2.1.apk" else "ASIS-2.2.1.apk"),update.downloadUrl)
+            assertTrue(UpdateInstaller.acceptTarget(update,wear,145,"2.2.0",onWatch=wear))
+            assertFalse(UpdateInstaller.acceptTarget(update,!wear,145,"2.2.0",onWatch=!wear))
+            assertNull(AppUpdates.newest(list,pkg,146,wear))
+        }
+        val export = requireNotNull(AppUpdates.newest(list,pkg,0,true))
+        assertTrue(UpdateInstaller.acceptTarget(export,true,145,"2.2.0"))
+    }
+
     @Test fun watchLabelAndDownloadUseTheSameReleaseAfterPhoneOnlyUpdates() {
         fun release(name: String, code: Int, isWatch: Boolean): JSONObject {
             val filename = if (isWatch) "ASIS-Watch-$name.apk" else "ASIS-$name.apk"

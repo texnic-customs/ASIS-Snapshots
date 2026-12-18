@@ -35,6 +35,11 @@ internal fun loginLanding(
                 typeface = ui.display
                 letterSpacing = .025f
             }, ui.full())
+            if (connecting) addView(ui.text("made by texnic customs",11,ui.palette.muted).apply {
+                gravity = Gravity.CENTER
+                visibility = View.GONE
+                postDelayed({ if (isAttachedToWindow) visibility = View.VISIBLE },650L)
+            },ui.full())
             addView(ui.space(20))
             addView(ui.text("Моя волна, поиск и свои версии треков", 16, ui.palette.muted).apply {
                 gravity = Gravity.CENTER
@@ -55,7 +60,7 @@ internal fun loginLanding(
                 gravity = Gravity.CENTER
             }, ui.full())
             addView(ui.space(16))
-            addView(ui.text("О приложении · Правовая информация",14,ui.palette.accentText).apply {
+            addView(ui.text("Правовая информация",14,ui.palette.accentText).apply {
                 minHeight=ui.dp(44)
                 gravity=Gravity.CENTER
                 isFocusable=true

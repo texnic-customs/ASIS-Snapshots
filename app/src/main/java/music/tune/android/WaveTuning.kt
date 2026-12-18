@@ -47,12 +47,14 @@ internal fun MusicStore.saveWavePrefs(settings: WavePreferences) {
     preferences.edit().putString("tuning:${digest(uid)}",settings.encode()).apply()
 }
 
-internal suspend fun MusicStore.tuneWave(batch: List<Track>, recent: List<Track>, learning: WaveLearning): List<Track> {
+internal suspend fun MusicStore.tuneWave(batch: List<Track>, recent: List<Track>, learning: WaveLearning, session: String): List<Track> {
     val uid = profile.value?.uid ?: return batch
     val settings = wavePrefs()
     val diversity = preferences.getStringSet("waveSettings",emptySet()).orEmpty()
     val tuned = withContext(Dispatchers.IO) {
-        if (!settings.enabled) return@withContext WaveTuning.rank(batch, recent, settings, dislikes = dislikes.value)
+        val mood = wavePageMood.forSession(session, WaveMoodPrefs.get(preferences),audioProfiles::get)
+        if (!settings.enabled) return@withContext WaveTuning.rank(batch,recent,settings,likes.value,dislikes.value,
+            discover = "settingDiversity:discover" in diversity, familiar = "settingDiversity:favorite" in diversity, mood = mood)
         val played = if (settings.spacing) {
             val twoDays = System.currentTimeMillis()/1000L - 48*3600
             optional { listening.recentTrackTimestamps(uid,120).filterValues { it >= twoDays }.keys }.orEmpty()
@@ -72,7 +74,7 @@ internal suspend fun MusicStore.tuneWave(batch: List<Track>, recent: List<Track>
         }
         WaveTuning.rank(batch,recent,settings,likes.value,dislikes.value,played,favorites,avoid,avoidGenres,
             diversity.contains("settingDiversity:discover"),diversity.contains("settingDiversity:favorite"),learning.skipped,learning::score,
-            acoustic = { (adaptive?.score(it) ?: 0.0) + deviceScore(it) }, transition = mix)
+            acoustic = { (adaptive?.score(it) ?: 0.0) + deviceScore(it) }, transition = mix, mood = mood)
     }
     if (uid != profile.value?.uid) throw MusicError("Аккаунт сменился")
     return tuned
@@ -105,13 +107,23 @@ internal object WaveTuning {
         skipped: Set<String> = emptySet(), affinity: (Track) -> Double = { 0.0 },
         transition: ((Track, Track) -> Double?)? = null,
         year: Int = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR),
+        mood: WaveMoodRank? = null,
         acoustic: (Track) -> Double = { 0.0 },
     ): List<Track> {
         val eligible = batch.filterNot {
             it.unavailable || it.id in dislikes || (it.markedAi && prefs.skipAi) ||
                 (prefs.enabled && prefs.learn && it.id in skipped)
         }
-        if (!prefs.enabled || eligible.size <= 1) return eligible
+        if (eligible.size <= 1) {
+            if (eligible.size == 1 && mood != null && mood.bias(eligible.first()) != null) mood.next()
+            return eligible
+        }
+        if (!prefs.enabled) {
+            if (mood == null) return eligible
+            // The explicit mood control also works when personalization is turned off.
+            return rank(eligible,recent,WavePreferences(spacing=false,learn=false,skipAi=prefs.skipAi),
+                likes=likes,discover=discover,familiar=familiar,mood=mood)
+        }
         val choices = eligible.distinctBy { it.id }
         val focus = prefs.examples.flatMap(::artistKeys).toSet()
         val related = prefs.examples.flatMap { it.similarArtists }.toSet()
@@ -121,7 +133,9 @@ internal object WaveTuning {
         // Keep the station alive if all candidates are repeats. Limit greedy passes to the first 48.
         val pool = if (fresh.size >= 2) fresh else choices
         val headSize = minOf(48, pool.size)
-        class Pick(val track: Track, val artists: Set<String>, val base: Double, var lastMatch: Int = -4)
+        class Pick(val track: Track, val artists: Set<String>, var base: Double, var lastMatch: Int = -4) {
+            val moodBias = mood?.bias(track)
+        }
         val remaining = pool.subList(0, headSize).mapIndexedTo(ArrayList(headSize)) { index,t ->
             val artists = artistKeys(t)
             var score = -index * .42
@@ -145,8 +159,16 @@ internal object WaveTuning {
             if (t.genres.any { it in avoidGenres }) score -= 2.5
             Pick(t, artists, score)
         }
+        val cadence = mood?.takeIf { remaining.any { it.moodBias != null } }
+        // With explicit moods, the original rank breaks ties but must not
+        // overwhelm moderate tempo/energy evidence. Same spacing as desktop.
+        if (cadence != null) remaining.forEachIndexed { i, candidate ->
+            candidate.base += i * (.42 - .15)
+        }
+        // Mood alone should never outweigh the existing like bonus.
+        val moodLimit = if (cadence != null && remaining.any { it.track.id in likes }) .49 else 1.5
         return buildList(pool.size) {
-            if (!prefs.spacing && transition == null) {
+            if (!prefs.spacing && transition == null && cadence == null) {
                 remaining.sortByDescending { it.base }
                 remaining.mapTo(this) { it.track }
             } else {
@@ -166,11 +188,13 @@ internal object WaveTuning {
                 val values = DoubleArray(3)
                 while (remaining.isNotEmpty()) {
                     values.fill(Double.NEGATIVE_INFINITY)
+                    val target = cadence?.peek() ?: 0
                     val previous = lastOrNull() ?: recent.lastOrNull()
                     val limit = if (transition != null && previous != null) minOf(3, remaining.size) else 1
                     for (i in remaining.indices) {
                         val pick = remaining[i]
-                        val value = pick.base - when (size - pick.lastMatch) {
+                        val bonus = pick.moodBias?.get(target)?.coerceIn(-moodLimit,moodLimit) ?: 0.0
+                        val value = pick.base + bonus - when (size - pick.lastMatch) {
                             1 -> 12.0; 2 -> 6.0; 3 -> 3.0; else -> 0.0
                         }
                         var j = limit - 1
@@ -195,6 +219,7 @@ internal object WaveTuning {
                         }
                     }
                     val chosen = remaining.removeAt(best)
+                    if (chosen.moodBias != null) cadence?.next()
                     mark(chosen.artists, size)
                     add(chosen.track)
                 }

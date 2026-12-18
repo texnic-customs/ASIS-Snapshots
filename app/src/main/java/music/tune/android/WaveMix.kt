@@ -134,7 +134,7 @@ internal suspend fun MusicStore.withPersonalWave(
     val uid = profile.value?.uid ?: return incoming
     val learning = withContext(Dispatchers.IO) { waveLearning(uid) }
     if (uid != profile.value?.uid) throw MusicError("Аккаунт сменился")
-    val ranked = tuneWave(incoming, recent, learning)
+    val ranked = tuneWave(incoming, recent, learning, source.wave.orEmpty())
     if (!preferences.getBoolean("personalWave", true)) return ranked
     return withContext(Dispatchers.IO) {
         val tracks = optional { personal.waveTracks() }.orEmpty()

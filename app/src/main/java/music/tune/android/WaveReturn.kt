@@ -7,7 +7,7 @@ internal class WaveReturn {
                    val route: String?, val group: Boolean, val hidden: Set<String>,
                    val personal: Boolean, val restored: Boolean, val uploads: Boolean,
                    val catalog: String, val format: String = "any",
-                   val pure: Boolean = false, val dj: Boolean = false)
+                   val pure: Boolean = false, val dj: Boolean = false, val blend: WaveBlend? = null)
     private data class Tail(val key: Key, val at: Long, val wave: Wave)
     private var tail: Tail? = null
     private var active: Pair<String, Key>? = null
@@ -69,5 +69,5 @@ internal fun MusicStore.waveReturnKey(uid: String): WaveReturn.Key {
         if (route != null) option(route + ":skip") else emptySet(),
         preferences.getBoolean("personalWave", true), preferences.getBoolean("restoredInWave", true),
         preferences.getBoolean("uploadsInWave", false), versions.catalogSignature(),
-        waveFormatMode, preferences.getBoolean("pureAudio", false), djEnabled(preferences))
+        waveFormatMode, preferences.getBoolean("pureAudio", false), djEnabled(preferences), WaveMoodPrefs.get(preferences))
 }

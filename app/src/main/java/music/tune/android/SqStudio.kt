@@ -63,12 +63,126 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private var profile = bank.active
     private var drafts = bank.slots.toMutableList()
     private var comparing = false
+    private var editing: SqPoint? = null
+    private val anchorInfo = ui.text("", 14)
+    private val stageHint = ui.text("Здесь сдвигается вся сцена. Выберите точку на схеме и подстройте задержку стрелками. Кнопка C убирает общую задержку.", 13, Palette.muted)
+    private val saveAnchor = button("") { editing?.let { saveProfile(it) } }
+    private val tools = ScrollView(host)
+    private val columns = ui.column()
+    private val images = ui.column().apply { setPadding(ui.dp(10),0,ui.dp(10),0) }
+    private val delayControls = ui.column()
+    private val advanced = ui.column().apply { visibility = View.GONE }
+    private lateinit var stage: LinearLayout
+    private var imageMode = true
+    private val imageTab = button("Образы LC и RC") { switchMode(true) }
+    private val delayTab = button("Задержка всей сцены") { switchMode(false) }
+    private val imageState = ui.text("",13,Palette.muted)
+    private val delayWarning = ui.text("",14,Palette.accent)
+    private val clearDelay = button("Убрать только общую задержку") {
+        setMix(drafts[profile].mix.copy(delay = 0))
+    }
+    private val imagePure = button("Выключить Pure Audio",::togglePure)
+    private val saveImages = button("Сохранить оба") { saveProfile() }
+    private val leftImage = ImageControl(true)
+    private val rightImage = ImageControl(false)
+
+    private fun switchMode(imagesFirst: Boolean) {
+        if (imageMode == imagesFirst) return
+        automatic = false
+        editing = null
+        imageMode = imagesFirst
+        refresh()
+        tools.scrollTo(0,0)
+    }
+
+    private inner class ImageControl(private val left: Boolean) {
+        private val name = if (left) "LC · Лево-центр" else "RC · Право-центр"
+        private val value get() = if (left) drafts[profile].mix.lcShift else drafts[profile].mix.rcShift
+        private val label = ui.text("",15,bold=true).apply {
+            maxLines = 1
+            setAutoSizeTextTypeUniformWithConfiguration(10,15,1,TypedValue.COMPLEX_UNIT_DIP)
+        }
+        private val bar = slider(200,100) { adjust(it-100) }.apply {
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            keyProgressIncrement = 1
+        }
+        private val minus = button("←") { adjust(value-1) }.apply { contentDescription = "$name. Левее на 1%" }
+        private val plus = button("→") { adjust(value+1) }.apply { contentDescription = "$name. Правее на 1%" }
+        private val zero = button("В ноль") { adjust(0) }.apply { contentDescription = "$name. Убрать сдвиг" }
+
+        private fun adjust(next: Int) {
+            if (pure) return
+            val shift = next.coerceIn(-100,100)
+            val draft = drafts[profile].mix
+            setMix(if (left) draft.copy(lcShift = shift) else draft.copy(rcShift = shift))
+        }
+
+        fun attach() {
+            images.addView(ui.row().apply {
+                addView(label,ui.weight().apply { marginEnd = ui.dp(4) })
+                addView(zero,LinearLayout.LayoutParams(ui.dp(72),ui.dp(46)))
+            },ui.full().apply { topMargin = ui.dp(8) })
+            images.addView(ui.row().apply {
+                layoutDirection = View.LAYOUT_DIRECTION_LTR
+                addView(minus,LinearLayout.LayoutParams(ui.dp(48),ui.dp(48)))
+                addView(bar,LinearLayout.LayoutParams(0,ui.dp(48),1f))
+                addView(plus,LinearLayout.LayoutParams(ui.dp(48),ui.dp(48)))
+            },ui.full(48))
+        }
+
+        fun refresh() {
+            val shift = value
+            label.text = name + "   " + (if (shift > 0) "+" else "") + shift + "%"
+            label.setTextColor(if (shift == 0) Palette.text else Palette.accent)
+            bar.contentDescription = label.text
+            bar.progress = shift + 100
+            bar.isEnabled = !pure
+            minus.isEnabled = !pure && shift > -100
+            plus.isEnabled = !pure && shift < 100
+            zero.isEnabled = !pure && shift != 0
+            minus.alpha = if (minus.isEnabled) 1f else .4f
+            plus.alpha = if (plus.isEnabled) 1f else .4f
+            zero.alpha = if (zero.isEnabled) 1f else .4f
+        }
+    }
+
+    private fun refreshMode(p: SqProfile) {
+        mark(imageTab,imageMode)
+        mark(delayTab,!imageMode)
+        stage.visibility = if (imageMode) View.GONE else View.VISIBLE
+        delayControls.visibility = stage.visibility
+        images.visibility = if (imageMode) View.VISIBLE else View.GONE
+        imagePure.visibility = if (pure) View.VISIBLE else View.GONE
+        leftImage.refresh()
+        rightImage.refresh()
+        imageState.text = when {
+            pure -> "Pure Audio отключает коррекцию SQ."
+            comparing -> "Сейчас для сравнения играет исходное стерео."
+            !p.enabled -> "SQ выключен. Перемещение любого образа включит обработку."
+            device == null -> "Без постоянного аудиовыхода изменения действуют до закрытия студии."
+            p != bank.selected -> "Изменения слышны сразу. Сохраните оба образа в профиле «" + p.name + "»."
+            else -> "Профиль «" + p.name + "» · " + device?.name.orEmpty()
+        }
+        val hasDelay = p.mix.delay != 0
+        delayWarning.visibility = if (hasDelay) View.VISIBLE else View.GONE
+        clearDelay.visibility = delayWarning.visibility
+        if (hasDelay) delayWarning.text = "Общая задержка " + offsetText(p.mix.delay) +
+            " сдвигает и L, C, R. Можно убрать её, сохранив подстройку LC и RC."
+        clearDelay.isEnabled = !pure
+        saveImages.isEnabled = !pure
+        mark(saveImages,!pure)
+        saveImages.alpha = if (pure) .45f else 1f
+    }
+
     private val compare = button("Сравнить со стерео") {
         if (pure) itIsPure() else {
-            comparing = !comparing
-            if (comparing) preview.apply(SqMix(eq = SqEqualizer()))
-            else preview.apply(drafts[profile].mix)
-            refresh()
+            if (comparing) applyDraft() else {
+                editing = null
+                automatic = false
+                comparing = true
+                preview.apply(SqMix(eq = SqEqualizer()))
+                refresh()
+            }
         }
     }
     private val enabled = button("SQ включён") {
@@ -80,6 +194,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
     }
     private val eqLabel = ui.text("", 13, Palette.muted)
     private fun applyDraft() {
+        editing = null
         comparing = false
         automatic = false
         val slot = drafts[profile]
@@ -97,9 +212,48 @@ private class SqStudio(private val host: MainActivity, private val references: B
         profile = data.active
         return true
     }
+    private fun saveProfile(point: SqPoint? = null) {
+        val p = drafts[profile]
+        val next = if (point == null) p else {
+            if (editing != point) return
+            p.calibrate(point.ordinal) ?: return
+        }
+        if (persist(bank.save(next))) {
+            drafts[profile] = next
+            applyDraft()
+            val message = if (point == null) (if (imageMode) "LC и RC сохранены" else "Профиль сохранён") else
+                "Сохранено " + point.name + " · " + offsetText(next.mix.delay)
+            alert(message + " · " + next.name + " · " + device?.name)
+        }
+    }
+
+    private fun showAnchor(p: SqProfile) {
+        val point = editing
+        val range = point?.let { p.anchorRange(it.ordinal) }
+        val visible = if (range == null) View.GONE else View.VISIBLE
+        stageHint.visibility = if (range == null) View.VISIBLE else View.GONE
+        stereo.visibility = stageHint.visibility
+        anchorInfo.visibility = visible
+        saveAnchor.visibility = visible
+        if (point == null || range == null) return
+        val valid = p.mix.delay in range
+        val min = minOf(abs(range.first), abs(range.last))
+        val max = maxOf(abs(range.first), abs(range.last))
+        val side = if (range.first > 0) "справа" else "слева"
+        val limits = String.format(Locale.forLanguageTag("ru"), "от %.2f до %.2f мс %s", min / 100f, max / 100f, side)
+        anchorInfo.text = point.name + " · " + p.name +
+            "\nБыло " + offsetText(p.anchors[point.ordinal]) + " · Сейчас " + offsetText(p.mix.delay) +
+            "\n" + (if (valid) "Допустимо " else "Верните задержку в диапазон ") + limits + "."
+        anchorInfo.setTextColor(if (valid) Palette.text else Palette.accent)
+        saveAnchor.text = "Запомнить задержку " + point.name
+        saveAnchor.isEnabled = valid
+        mark(saveAnchor, valid)
+        saveAnchor.alpha = if (valid) 1f else .45f
+    }
+
     private fun resetProfiles(all: Boolean) {
         android.app.AlertDialog.Builder(host)
-            .setMessage(if (all) "Сбросить все профили SQ и черновики для всех выходов этого аккаунта на устройстве?" else "Удалить настройки только выбранного профиля?")
+            .setMessage(if (all) "Сбросить все профили SQ и черновики для всех выходов этого аккаунта на устройстве?" else "Сбросить LC и RC, общую задержку, позиции, уровни, эквалайзер и название профиля «" + drafts[profile].name + "» на этом выходе?")
             .setNegativeButton("Отмена", null).setPositiveButton("Сбросить") { _, _ ->
                 val data = if (all) SqBank() else bank.save(SqProfile.initial(profile))
                 if (persist(data, all)) {
@@ -122,13 +276,21 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private var endAt = 0L
     private val title = ui.line("", 17, bold = true)
     private val caption = ui.line("", 13, Palette.muted)
-    private val car = SqCarView(ui) { if (!pure) setMix(mix.stageAt(it)) }
+    private val car = SqCarView(ui, onPreset = { point ->
+        editing = point.takeIf { device != null && !pure && it != SqPoint.C }
+        tools.scrollTo(0, 0)
+    }) { if (!pure) setMix(drafts[profile].mix.stageAt(it)) }
     private val stageLabel = ui.line("", 15, Palette.accent, true).apply { gravity = Gravity.CENTER }
     private val pureNotice = button("Выключить Pure Audio для настройки сцены", ::togglePure).apply {
         maxLines = 2
         background = ui.touch(AppAccents.tint(0x26), 16)
     }
     private val play = ui.glassCircleIcon(Symbol.PLAY, "Воспроизведение", 52, 23) {
+        if (signal.playing == SqSignal.IMAGES) {
+            signal.stop()
+            updatePlayer()
+            return@glassCircleIcon
+        }
         signal.stop()
         val p = player
         if (p?.currentMediaItem == null) alert("Сначала выберите трек или эталонную запись")
@@ -139,14 +301,20 @@ private class SqStudio(private val host: MainActivity, private val references: B
         }
         updatePlayer()
     }
-    private val stereo = button("Стерео") { setMix(mix.stageAt(1000)) }
+    private fun centre() {
+        editing = null
+        setMix(drafts[profile].mix.stageAt(1000))
+    }
+    private val stereo = button("Без задержки") { centre() }
     private val auto = button("Авто") {
+        editing = null
+        if (signal.playing == SqSignal.IMAGES) signal.stop()
         if (automatic) setMix(mix)
-        else setMix(mix.stageAt(1000-drafts[profile].anchors[0]), cycle = true)
+        else setMix(drafts[profile].mix.stageAt(1000 - drafts[profile].anchors[0]), cycle = true)
     }
     private val delayLabel = ui.text("", 14, bold = true)
     private val delay = slider(2000, 1000) { value ->
-        if (pure) itIsPure() else setMix(mix.copy(delay = value - 1000), automatic)
+        setMix(drafts[profile].mix.stageAt(value))
     }
     private inner class ChannelLevel(private val left: Boolean) {
         private val name = if (left) "Левый канал · L" else "Правый канал · R"
@@ -165,7 +333,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
         private fun adjust(next: Int) {
             if (pure) return
             val level = next.coerceIn(SQ_MIN_LEVEL, 0)
-            setMix(if (left) mix.copy(leftLevel = level) else mix.copy(rightLevel = level), automatic)
+            setMix(if (left) drafts[profile].mix.copy(leftLevel = level) else drafts[profile].mix.copy(rightLevel = level), automatic)
         }
 
         fun attach() {
@@ -198,11 +366,10 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private fun togglePure() {
         if (!pure) {
             signal.stop()
-            setMix(SqMix())
             clearLoop()
         }
         prefs.edit().putBoolean("pureAudio", !pure).apply()
-        if (!pure) setMix(host.store.sqDevice()?.effective() ?: SqMix()) else refresh()
+        applyDraft()
     }
     private val start = button("Точка A") {
         val p = player
@@ -235,7 +402,11 @@ private class SqStudio(private val host: MainActivity, private val references: B
         hz = (20 * 1000.0.pow(it / 1000.0)).roundToInt()
         frequency.text = "$hz Гц"
     }
-    private val signals = SqSignal.entries.map { signalType ->
+    private val imageTest = button(SqSignal.IMAGES.label) {
+        if (signal.active && signal.playing != SqSignal.IMAGES) signal.stop()
+        toggleSignal(SqSignal.IMAGES)
+    }
+    private val signals = SqSignal.entries.filterNot { it == SqSignal.IMAGES }.map { signalType ->
         button(signalType.label) {
             signal.stop()
             source = signalType
@@ -255,7 +426,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private fun itIsPure() = alert("Для проверки сцены выключите Pure Audio")
 
     private fun setMix(value: SqMix, cycle: Boolean = false) {
-        if (pure && value.active) {
+        if (pure) {
             itIsPure()
             delay.progress = 1000
             return
@@ -272,23 +443,25 @@ private class SqStudio(private val host: MainActivity, private val references: B
         car.visibility = if (pure) View.GONE else View.VISIBLE
         pureNotice.visibility = if (pure) View.VISIBLE else View.GONE
         val p = drafts[profile]
+        refreshMode(p)
         car.anchors = p.anchors
-        car.setPosition(mix.speaker, offsetText(mix.delay))
+        car.setPosition(mix.speaker, offsetText(mix.delay), editing)
+        showAnchor(p)
         stageLabel.text = when {
             pure -> "Pure Audio блокирует обработку"
             comparing -> "Сравнение · без коррекции"
             !p.enabled -> "SQ выключен"
-            else -> p.name + (if (p != bank.slots[profile]) " *" else "") + " · " + if (mix.delay == 0) "Стерео" else offsetText(mix.delay)
+            else -> p.name + (if (p != bank.slots[profile]) " *" else "") + " · " + if (mix.delay == 0) "Без задержки" else offsetText(mix.delay)
         }
-        compare.text = if (comparing) "Вернуть SQ" else "Сравнить со стерео"
+        compare.text = if (comparing) "Вернуть SQ" else "Послушать без SQ"
         enabled.text = if (p.enabled) "SQ включён" else "SQ выключен"
         eqLabel.text = when {
-            p.mix.eq == null -> "Работают общие настройки эквалайзера ASIS."
-            !p.mix.eq.active -> "Эквалайзер ASIS в профиле выключен."
-            else -> "Работают полосы профиля SQ вместо общего эквалайзера."
+            p.mix.eq == null -> "Профиль следует общим настройкам ASIS."
+            p.mix.eq.gains.isEmpty() -> "В профиле сохранена копия выключенного эквалайзера."
+            else -> "В профиле своя копия настроек эквалайзера."
         }
         mark(auto, automatic)
-        auto.text = if (automatic) "Стоп" else "Авто"
+        auto.text = if (automatic) "Стоп" else "Авто · по кругу"
         mark(stereo, mix.delay == 0)
         mark(pureButton, pure)
         pureButton.text = if (pure) "Выключить Pure Audio" else "Включить Pure Audio"
@@ -296,11 +469,10 @@ private class SqStudio(private val host: MainActivity, private val references: B
         rightControl.refresh()
         resetLevels.isEnabled = !pure && mix.hasLevels
         resetLevels.alpha = if (resetLevels.isEnabled) 1f else .4f
-        delay.progress = mix.delay + 1000
+        delay.progress = mix.speaker
         delay.isEnabled = !pure
-        val side = if (mix.delay < 0) "L" else "R"
-        delayLabel.text = if (mix.delay == 0) "Задержка · 0,00 мс" else
-            String.format(Locale.getDefault(), "Задержка %s · %.2f мс", side, abs(mix.delay) / 100f)
+        delayLabel.text = if (mix.delay == 0) "Центр · без задержки" else
+            "Задержка " + (if (mix.delay < 0) "слева · " else "справа · ") + offsetText(mix.delay)
         slots.forEachIndexed { index, v ->
             v.text = drafts[index].name + if (drafts[index] != bank.slots[index]) " *" else ""
             mark(v, index == profile)
@@ -308,28 +480,34 @@ private class SqStudio(private val host: MainActivity, private val references: B
         updateSignal()
     }
 
-    private fun toggleSignal() {
+    private fun toggleSignal(test: SqSignal = source) {
         if (pure) { itIsPure(); return }
         if (signal.active) {
             signal.stop()
             return
         }
+        if (test == SqSignal.IMAGES && automatic) setMix(mix)
         player?.pause()
-        endAt = SystemClock.elapsedRealtime() + if (source == SqSignal.SWEEP) 12000 else 6000
-        signal.play(source, hz)
+        endAt = SystemClock.elapsedRealtime() + test.seconds * 1000L
+        signal.play(test, hz)
         updateSignal()
     }
 
     private fun updateSignal() {
         val active = signal.active
-        signals.forEachIndexed { index, v -> mark(v, index == source.ordinal) }
+        val checking = signal.playing == SqSignal.IMAGES
+        mark(imageTest,checking)
+        imageTest.text = if (checking) "Остановить проверку" else SqSignal.IMAGES.label
+        imageTest.isEnabled = !pure
+        imageTest.alpha = if (pure) .45f else 1f
+        signals.forEachIndexed { index, v -> mark(v, !checking && index == source.ordinal) }
         val tone = source == SqSignal.TONE
         frequency.visibility = if (tone) View.VISIBLE else View.GONE
         frequencyBar.visibility = frequency.visibility
         frequencyBar.isEnabled = !active
         mark(generate, active)
         generate.text = if (active) "Остановить сигнал" else
-            "Включить на " + (if (source == SqSignal.SWEEP) "12 с" else "6 с")
+            "Включить на " + source.seconds + " с"
     }
 
     private fun currentId(p: Player) = p.currentMediaItem?.let { "${p.currentMediaItemIndex}/${it.mediaId}" }
@@ -342,11 +520,24 @@ private class SqStudio(private val host: MainActivity, private val references: B
         val p = player
         val isPlaying = p?.playWhenReady == true && p.playbackState != Player.STATE_ENDED
         if (isPlaying && signal.active) signal.stop()
-        val icon = if (isPlaying) Symbol.PAUSE else Symbol.PLAY
-        if (play.symbol != icon) {
+        val checking = signal.playing == SqSignal.IMAGES
+        val icon = if (isPlaying || checking) Symbol.PAUSE else Symbol.PLAY
+        val playLabel = when {
+            checking -> "Остановить проверку"
+            isPlaying -> "Пауза"
+            else -> "Воспроизвести"
+        }
+        if (play.symbol != icon || play.contentDescription != playLabel) {
             play.symbol = icon
-            play.contentDescription = if (isPlaying) "Пауза" else "Воспроизвести"
+            play.contentDescription = playLabel
             play.invalidate()
+        }
+        if (signal.playing == SqSignal.IMAGES) {
+            val position = SqGenerator.imagePoint(signal.playedFrames)
+            val heading = position?.let { it.name + " · " + it.title } ?: "Пауза"
+            if (title.text != heading) title.text = heading
+            if (caption.text != "L → LC → C → RC → R") caption.text = "L → LC → C → RC → R"
+            return
         }
         val name = p?.currentMediaItem?.mediaMetadata?.title?.toString()?.takeIf { it.isNotBlank() }
             ?: if (references) "Эталонная запись" else "Музыка"
@@ -389,7 +580,11 @@ private class SqStudio(private val host: MainActivity, private val references: B
                 if (generate.text != label) generate.text = label
             }
             updatePlayer()
-            panel.postDelayed(this, if (b > a) 50L else 350L)
+            panel.postDelayed(this, when {
+                b > a -> 50L
+                signal.playing == SqSignal.IMAGES -> 80L
+                else -> 350L
+            })
         }
     }
 
@@ -408,7 +603,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
     }
 
     private fun button(label: String, action: () -> Unit) = ui.button(label, click = action).apply {
-        maxLines = 1
+        maxLines = 2
         setAutoSizeTextTypeUniformWithConfiguration(11, 15, 1, TypedValue.COMPLEX_UNIT_DIP)
         setPadding(ui.dp(3),ui.dp(6),ui.dp(3),ui.dp(6))
         background = ui.touch(Palette.lifted, 14)
@@ -434,18 +629,18 @@ private class SqStudio(private val host: MainActivity, private val references: B
             override fun onStopTrackingTouch(bar: SeekBar?) = Unit
         })
     }
-    private fun group(vararg controls: View) {
-        content.addView(ui.row().apply {
+    private fun LinearLayout.group(vararg controls: View) {
+        addView(ui.row().apply {
             controls.forEachIndexed { index, view ->
                 addView(view,ui.weight().apply { if (index > 0) marginStart = ui.dp(6) })
             }
         },ui.full().apply { topMargin = ui.dp(7) })
     }
-    private fun heading(text: String) {
-        content.addView(ui.text(text, 18, bold = true), ui.full().apply { topMargin = ui.dp(16) })
+    private fun LinearLayout.heading(text: String) {
+        addView(ui.text(text, 18, bold = true), ui.full().apply { topMargin = ui.dp(16) })
     }
-    private fun note(text: String) {
-        content.addView(ui.text(text, 13, Palette.muted).apply { setLineSpacing(ui.dp(2).toFloat(),1f) },
+    private fun LinearLayout.note(text: String) {
+        addView(ui.text(text, 13, Palette.muted).apply { setLineSpacing(ui.dp(2).toFloat(),1f) },
             ui.full().apply { topMargin = ui.dp(6); bottomMargin = ui.dp(5) })
     }
 
@@ -467,7 +662,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
     }
 
     private fun workspace(): View {
-        val stage = ui.column().apply {
+        stage = ui.column().apply {
             addView(FrameLayout(host).apply {
                 addView(car, FrameLayout.LayoutParams(-1, -1))
                 addView(pureNotice, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
@@ -475,13 +670,25 @@ private class SqStudio(private val host: MainActivity, private val references: B
             addView(stageLabel, ui.full(32))
             addView(ui.row().apply {
                 addView(stereo, ui.weight())
+                addView(saveAnchor, ui.weight())
                 addView(auto, ui.weight().apply { marginStart = ui.dp(8) })
             }, ui.full())
         }
-        val tools = ScrollView(host).apply {
+        tools.apply {
             background = ui.shape(0xff18191f.toInt(), 18)
             clipToOutline = true
-            addView(content)
+            addView(ui.column().apply {
+                if (device != null) addView(ui.row().apply {
+                    slots.forEachIndexed { index, v -> addView(v,ui.weight().apply { if (index>0) marginStart = ui.dp(5) }) }
+                },ui.full(48).apply {
+                    topMargin = ui.dp(8)
+                    marginStart = ui.dp(10)
+                    marginEnd = ui.dp(10)
+                })
+                columns.addView(images,ui.full())
+                columns.addView(content,ui.full())
+                addView(columns,ui.full())
+            },FrameLayout.LayoutParams(-1,-2))
         }
         return object : FrameLayout(host) {
             init {
@@ -492,7 +699,15 @@ private class SqStudio(private val host: MainActivity, private val references: B
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                 val w = MeasureSpec.getSize(widthMeasureSpec)
                 val h = MeasureSpec.getSize(heightMeasureSpec)
-                with(SqLayout(w, h, resources.displayMetrics.density, quick = false)) {
+                val split = imageMode && w >= ui.dp(640)
+                val orientation = if (split) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+                if (columns.orientation != orientation) {
+                    columns.orientation = orientation
+                    images.layoutParams = if (split) ui.weight() else ui.full()
+                    content.layoutParams = if (split) ui.weight() else ui.full()
+                }
+                if (imageMode) tools.sqBounds(0,0,w,h)
+                else with(SqLayout(w, h, resources.displayMetrics.density, quick = false)) {
                     stage.sqBounds(0, 0, stageWidth, stageHeight)
                     tools.sqBounds(w - controlsWidth, h - controlsHeight, controlsWidth, controlsHeight)
                 }
@@ -509,80 +724,111 @@ private class SqStudio(private val host: MainActivity, private val references: B
             insets
         }
         panel.addView(header(), ui.full())
-        if (device != null) panel.addView(ui.row().apply {
-            slots.forEachIndexed { index, v -> addView(v,ui.weight().apply { if (index>0) marginStart = ui.dp(5) }) }
-        },ui.full(46).apply { bottomMargin = ui.dp(6) })
+        panel.addView(ui.row().apply {
+            addView(imageTab,ui.weight())
+            addView(delayTab,ui.weight().apply { marginStart = ui.dp(6) })
+        },ui.full().apply { bottomMargin = ui.dp(6) })
         panel.addView(workspace(), LinearLayout.LayoutParams(-1, 0, 1f))
-        heading("Настройка сцены")
-        note("Сдвиг меняет задержку без смешивания каналов. Перетащите динамик или выберите точку. Повторное нажатие на профиль меняет название. Звёздочка означает несохранённые изменения.")
-        if (device?.legacyTest == true) {
-            note("Задержка и уровни перенесены. Калибровочное моно и инверсия отключены.")
-            prefs.edit().remove("$originalOutput.notice").apply()
+        images.apply {
+            note("Оба сдвига работают одновременно. Стрелки двигают образ на 1%, ползунок позволяет сдвинуть его дальше.")
+            addView(imagePure,ui.full())
+            leftImage.attach()
+            rightImage.attach()
+            addView(delayWarning,ui.full().apply { topMargin = ui.dp(12); bottomMargin = ui.dp(6) })
+            addView(clearDelay,ui.full())
+            addView(imageState,ui.full().apply { topMargin = ui.dp(10) })
+            if (device != null) group(saveImages)
+            note("В стереозаписи разделение образов приблизительное. Если LC сливается с левым краем, сдвиньте его вправо. Значение RC при этом не изменится.")
+            note("Перед проверкой убавьте громкость. За 10 секунд сигнал пройдёт от L до R. Текущая позиция появится вверху. Музыка останется на паузе.")
+            group(imageTest)
         }
-        content.addView(delayLabel, ui.full().apply { topMargin = ui.dp(14) })
-        delay.contentDescription = "Задержка левого или правого канала"
-        content.addView(delay, ui.full(50))
-        group(button("L +0,01") { setMix(mix.copy(delay = (mix.delay-1).coerceAtLeast(-1000))) },
-            button("Сброс") { setMix(mix.copy(delay = 0)) },
-            button("R +0,01") { setMix(mix.copy(delay = (mix.delay+1).coerceAtMost(1000))) })
-        heading("Уровни каналов")
-        note("От −12 до 0 дБ, шаг кнопок 0,1 дБ. В режиме «Стерео» можно приглушить одну сторону, сохранив разделение каналов.")
-        leftControl.attach()
-        rightControl.attach()
-        group(resetLevels)
-        if (device != null) {
-            note(device?.name.orEmpty())
-            group(enabled,compare)
-            group(button("Сохранить") {
-                if (persist(bank.save(drafts[profile]))) {
+        delayControls.apply {
+            addView(stageHint, ui.full().apply { topMargin = ui.dp(10) })
+            addView(anchorInfo, ui.full().apply { topMargin = ui.dp(10) })
+            group(button("← 0,01 мс") { setMix(drafts[profile].mix.stageAt(mix.speaker - 1)) },
+                button("Центр") { centre() },
+                button("0,01 мс →") { setMix(drafts[profile].mix.stageAt(mix.speaker + 1)) })
+            addView(delayLabel, ui.full().apply { topMargin = ui.dp(14) })
+            delay.contentDescription = "Задержка левого или правого канала"
+            addView(delay, ui.full(50))
+            if (device != null) {
+                group(button("Сохранить профиль") { saveProfile() })
+                note("«Сохранить профиль» оставит текущую задержку и настройки обоих образов. Чтобы переназначить кнопку на схеме, нажмите «Запомнить задержку» под ней.")
+            }
+        }
+        content.apply {
+            addView(delayControls,ui.full())
+            if (device?.legacyTest == true) {
+                note("Задержка и уровни перенесены. Калибровочное моно и инверсия отключены.")
+                prefs.edit().remove("$originalOutput.notice").apply()
+            }
+            if (device != null) {
+                group(enabled,compare)
+                group(button("Отменить правки профиля") {
+                    drafts[profile] = bank.selected
                     applyDraft()
-                    alert("Профиль сохранён · " + device?.name)
-                }
-            },button("Отменить изменения") {
-                drafts[profile] = bank.selected
-                applyDraft()
-            })
-            heading("Калибровка точек")
-            note("Подберите задержку и назначьте точку между соседними позициями. Центр всегда равен нулю.")
-            group(*listOf(0,1,3,4).map { i ->
-                button(SqPoint.entries[i].name) {
-                    val updated = drafts[profile].calibrate(i)
-                    if (updated == null) alert("Точка должна оставаться между соседними позициями")
-                    else { drafts[profile] = updated; refresh() }
-                }
-            }.toTypedArray())
-            heading("Эквалайзер SQ")
-            content.addView(eqLabel,ui.full())
-            group(button("Скопировать текущий EQ") {
-                val eq = SoundSettings.tuning(prefs)
-                setMix(mix.copy(eq = SqEqualizer(eq.gains, eq.preamp)))
-            }, button("Вернуть общий EQ") { setMix(mix.copy(eq = null)) })
-            group(button("Сбросить профиль") { resetProfiles(false) },button("Сбросить всё SQ") { resetProfiles(true) })
-        } else note("Сохранение доступно, когда Android сообщает постоянный идентификатор одного аудиовыхода.")
-        heading("Повтор отрезка")
-        group(start, finish, button("Сброс A-B") { clearLoop() })
-        if (!references) {
-            group(button("Эталонные записи SQ") {
+                })
+                note("Выход · " + device?.name.orEmpty() + ". Звёздочка означает несохранённые изменения. Нажмите активный профиль для переименования.")
+            } else note("Сохранить профиль можно, когда Android сообщает постоянный идентификатор аудиовыхода.")
+            heading("Повтор отрезка")
+            group(start, finish, button("Сброс A-B") { clearLoop() })
+            if (!references) group(button("Эталонные записи SQ") {
                 signal.stop()
                 studio.dismiss()
                 host.showSqReferences()
             })
-            heading("Чистое воспроизведение")
-            note("Только FLAC в основном плеере. Без эффектов, нормализации и переходов. Скорость 1×. Обработка в плеере идёт в PCM 16 бит. Формат выхода зависит от Android и подключения.")
-            group(pureButton)
-            val levels = SettingsGroup(ui, "", "").apply { normalization(prefs) }.view
-            levels.setPadding(0,ui.dp(10),0,0)
-            content.addView(levels,ui.full())
+            heading("Тестовые сигналы")
+            note("Перед запуском уменьшите громкость. Тест поставит трек на паузу. Уровень сигнала ограничен до −26 дБ относительно цифрового максимума.")
+            group(signals[0],signals[1])
+            group(signals[2],signals[3])
+            addView(frequency,ui.full().apply { topMargin = ui.dp(12) })
+            frequencyBar.contentDescription = "Частота тона"
+            addView(frequencyBar,ui.full(50))
+            group(generate)
+            note("У тона и шумов оба канала одинаковы. Для проверки пяти позиций откройте «Образы LC и RC» и нажмите «Проверка LC и RC».")
+            heading("Уровни каналов")
+            note("От −12 до 0 дБ, шаг кнопок 0,1 дБ. Каналы остаются раздельными.")
+            leftControl.attach()
+            rightControl.attach()
+            group(resetLevels)
+            if (device != null || !references) {
+                val more = button("Дополнительно  ▾") {}
+                more.setOnClickListener {
+                    val expand = advanced.visibility == View.GONE
+                    advanced.visibility = if (expand) View.VISIBLE else View.GONE
+                    more.text = if (expand) "Свернуть  ▴" else "Дополнительно  ▾"
+                    if (expand) tools.post {
+                        val rect = android.graphics.Rect(0,0,more.width,more.height + ui.dp(110))
+                        more.requestRectangleOnScreen(rect,false)
+                    }
+                }
+                group(more)
+                addView(advanced,ui.full())
+            }
         }
-        heading("Тестовые сигналы")
-        note("Перед запуском уменьшите громкость. Тест поставит трек на паузу. Уровень сигнала ограничен до −26 дБ относительно цифрового максимума.")
-        group(signals[0],signals[1])
-        group(signals[2],signals[3])
-        content.addView(frequency,ui.full().apply { topMargin = ui.dp(12) })
-        frequencyBar.contentDescription = "Частота тона"
-        content.addView(frequencyBar,ui.full(50))
-        group(generate)
-        note("Сигнал остановится сам или при закрытии студии.")
+        advanced.apply {
+            if (device != null) {
+                heading("Эквалайзер профиля")
+                addView(eqLabel,ui.full())
+                note("Копия сохранит текущие значения, даже если позже изменить общий эквалайзер. Сохраните изменения в выбранном профиле.")
+                group(button("Скопировать эквалайзер ASIS в профиль") {
+                    val eq = SoundSettings.tuning(prefs)
+                    setMix(drafts[profile].mix.copy(eq = SqEqualizer(eq.gains, eq.preamp)))
+                })
+                group(button("Использовать общий эквалайзер ASIS") { setMix(drafts[profile].mix.copy(eq = null)) })
+                heading("Сброс настроек SQ")
+                group(button("Сбросить этот профиль") { resetProfiles(false) })
+                group(button("Сбросить SQ на всех выходах") { resetProfiles(true) })
+            }
+            if (!references) {
+                heading("Чистое воспроизведение")
+                note("Только FLAC в основном плеере. Без эффектов, нормализации и переходов. Скорость 1×. Обработка в плеере идёт в PCM 16 бит. Формат выхода зависит от Android и подключения.")
+                group(pureButton)
+                val levels = SettingsGroup(ui, "", "").apply { normalization(prefs) }.view
+                levels.setPadding(0,ui.dp(10),0,0)
+                addView(levels,ui.full())
+            }
+        }
         host.lifecycle.addObserver(life)
         studio.setOnDismissListener {
             panel.removeCallbacks(ticker)
