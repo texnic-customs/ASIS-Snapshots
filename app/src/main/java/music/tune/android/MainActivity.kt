@@ -173,12 +173,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
     internal fun hqController(): androidx.media3.common.Player? = referencePlayer ?: controller
     private val versionTaps = VersionTaps()
     internal var onLibraryFile: ((android.net.Uri)->Unit)? = null
-    internal val libraryFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    internal val libraryFile = pickDocument { uri ->
         val handler=onLibraryFile
         onLibraryFile=null
         if(uri!=null)handler?.invoke(uri)
     }
-    internal val sqZip = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    internal val sqZip = pickDocument { uri ->
         if (uri != null && store.localRole() != null) importSqZip(uri)
     }
     private var controllerFuture: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
@@ -224,6 +224,59 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var trending = false
     private var waveHead: HomeWaveHead? = null
     private var libraryTop: View? = null
+    private var topAnimation: android.animation.ValueAnimator? = null
+
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) topAnimation?.cancel()
+        return super.dispatchTouchEvent(ev)
+    }
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.action == android.view.KeyEvent.ACTION_DOWN) topAnimation?.cancel()
+        return super.dispatchKeyEvent(event)
+    }
+    override fun dispatchGenericMotionEvent(ev: android.view.MotionEvent): Boolean {
+        if (ev.actionMasked == android.view.MotionEvent.ACTION_SCROLL) topAnimation?.cancel()
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    private fun returnToTop() {
+        topAnimation?.cancel()
+        val scroll = settingsScroll
+        val rows = list
+        if (!android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            scroll?.scrollTo(0,0)
+            rows?.setSelectionFromTop(0,0)
+            return
+        }
+        val origin = scroll?.scrollY ?: 0
+        val firstIndex = rows?.firstVisiblePosition ?: 0
+        val rowHeight = rows?.getChildAt(0)?.height?.coerceAtLeast(1) ?: 1
+        val clipped = (rows?.paddingTop ?: 0) - (rows?.getChildAt(0)?.top ?: 0)
+        val units = firstIndex + clipped.coerceAtLeast(0).toFloat() / rowHeight
+        val height = (scroll ?: rows)?.height?.coerceAtLeast(1) ?: return
+        val screens = (origin + units * rowHeight) / height
+        topAnimation = android.animation.ValueAnimator.ofFloat(1f, 0f).apply {
+            duration = (330L + (screens * 40).toLong()).coerceAtMost(900L)
+            interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+            addUpdateListener { anim ->
+                if (scroll !== settingsScroll || rows !== list) { anim.cancel(); return@addUpdateListener }
+                val left = anim.animatedValue as Float
+                scroll?.scrollTo(0,(left * origin).toInt())
+                if (rows != null && rows.count > 0) {
+                    val position = units * left
+                    val index = position.toInt().coerceIn(0, rows.count - 1)
+                    val h = rows.getChildAt(index - rows.firstVisiblePosition)?.height ?: rowHeight
+                    rows.setSelectionFromTop(index, -((position-index)*h).toInt())
+                }
+            }
+            start()
+        }
+    }
+
+    private fun updateTopButton(view: View) {
+        if (view !== list && view !== settingsScroll) return
+        libraryTop?.visibility = if (view.canScrollVertically(-1) && !selecting) View.VISIBLE else View.GONE
+    }
     private var cachedHomeWaveHead: HomeWaveHead? = null
     private var cachedHomeKey: HomeRowsKey? = null
     private var cachedHomeRows: List<Row>? = null
@@ -278,7 +331,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var searchFiltersKey: Pair<Boolean, Int>? = null
     private var searchTopFade: View? = null
     private var suggestions: LinearLayout? = null
-    private var discovery: List<Shelf> = emptyList()
+    internal var discovery: List<Shelf> = emptyList()
     private var suggestionJob: Job? = null
     private var searchFilter = 0
     private var searchText = ""
@@ -374,16 +427,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
         }
     }
-    private val importPersonal = registerForActivityResult(object: ActivityResultContracts.OpenMultipleDocuments() {
-        override fun createIntent(context:Context,input:Array<String>) =
-            super.createIntent(context,input).putExtra(Intent.EXTRA_LOCAL_ONLY,true)
-    }) { uris ->
-        val owner = batch.pickerOwner ?: return@registerForActivityResult
+    private val importPersonal = FilePicker(this, true) result@{ uris ->
+        val owner = batch.pickerOwner ?: return@result
         batch.pickerOwner = null
-        if (owner != userId || store.profile.value?.uid != owner) return@registerForActivityResult
+        if (owner != userId || store.profile.value?.uid != owner) return@result
         if (uris.size > 1) {
             batch.run(store,uris)
-            return@registerForActivityResult
+            return@result
         }
         val uri = uris.singleOrNull()
         if (uri != null) action {
@@ -532,7 +582,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         importLyrics.launch(arrayOf("*/*"))
     }
 
-    private val importLyrics = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    private val importLyrics = pickDocument { uri ->
         val track = documentTrack
         documentTrack = null
         if (uri != null && track != null) action {
@@ -549,7 +599,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         importAudio.launch(arrayOf("audio/*"))
     }
 
-    private val importAudio = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+    private val importAudio = pickDocument { uri ->
         val track = documentTrack
         documentTrack = null
         val owner = audioOwner
@@ -1103,6 +1153,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
         list?.let { it.setPadding(it.paddingLeft, it.paddingTop, it.paddingRight, scrollBottom) }
         settingsScroll?.let { it.setPadding(it.paddingLeft, it.paddingTop, it.paddingRight, scrollBottom) }
         settingsDirectory?.bottomPadding(scrollBottom)
+        libraryTop?.let { top ->
+            val params=top.layoutParams as FrameLayout.LayoutParams
+            if (params.bottomMargin != scrollBottom) {
+                params.bottomMargin=scrollBottom
+                top.layoutParams=params
+            }
+        }
         bottomFade?.let { blur ->
             blur.visibility = if (dockH > 0) View.VISIBLE else View.GONE
             val h = bottom + dockH + ui.dp(if (miniVisible) 5 else 26)
@@ -1305,6 +1362,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         searchTopFade = null
         suggestions = null
         toolbarTitle = null
+        topAnimation?.cancel()
+        topAnimation = null
         libraryTop = null
         detailToolbar = null
         homeHeader = null
@@ -1424,6 +1483,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             list = null
             adapter = null
             settingsScroll = scroll
+            scroll.setOnScrollChangeListener { view, _, _, _, _ -> updateTopButton(view) }
             settingsBody = body
             content.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
             settingsDirectory = SettingsDirectory(ui, openSettingsGroups, scroll, content,
@@ -1457,7 +1517,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     isVerticalScrollBarEnabled = false
                 }
                 isNestedScrollingEnabled = true
-                if (current.screen == Screen.HOME || current.screen in HEADER_FADE_SCREENS || current.screen == Screen.SEARCH || current.screen == Screen.LIBRARY) {
+                run {
                     setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
                         override fun onScrollStateChanged(view: android.widget.AbsListView, state: Int) {
                             if (current.screen == Screen.SEARCH &&
@@ -1468,8 +1528,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         }
                         override fun onScroll(view: android.widget.AbsListView, first: Int, visible: Int, total: Int) {
                             if (current.screen == Screen.HOME && view === list) { syncDock(); syncShake() }
-                            if (current.screen == Screen.LIBRARY && view === list)
-                                libraryTop?.visibility = if (view.canScrollVertically(-1)) View.VISIBLE else View.GONE
+                            updateTopButton(view)
                             if (current.screen in HEADER_FADE_SCREENS) {
                                 updateHeaderTitle(current, view, first)
                                 if (current.screen in TONE_CHROME_SCREENS) updateDetailChrome()
@@ -1534,6 +1593,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
         bottomFade?.let { blur ->
             stage!!.addView(blur, FrameLayout.LayoutParams(-1, ui.dp(150), Gravity.BOTTOM))
         }
+        libraryTop = ui.glassCircleIcon(Symbol.ARROW_UP, "Наверх", 46, 21, click = ::returnToTop).apply {
+            visibility = View.GONE
+            stage!!.addView(this, FrameLayout.LayoutParams(ui.dp(46),ui.dp(46),Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+            post { (list ?: settingsScroll)?.let(::updateTopButton) }
+        }
         dockTabs?.let { nav ->
             if (nav.selectedIndex != tab.ordinal) nav.setSelectedQuietly(tab.ordinal)
         }
@@ -1571,6 +1635,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             addView(android.widget.ImageView(context).apply {
                 setImageResource(R.drawable.asis_wordmark)
                 contentDescription = "ASIS"
+                setOnLongClickListener { toast("made by TEXNIC CUSTOMS"); true }
                 scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
                 setPadding(ui.dp(4), 0, ui.dp(4), 0)
             }, LinearLayout.LayoutParams(ui.dp(cell), ui.dp(34)).apply {
@@ -1660,10 +1725,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
         when (current.screen) {
             Screen.HOME -> Unit
             Screen.LIBRARY -> {
-                addView(ui.glassCircleIcon(Symbol.ARROW_UP, "Наверх", 40, 18) { list?.setSelection(0) }.apply {
-                    visibility = View.GONE
-                    libraryTop = this
-                })
                 addView(ui.glassCircleIcon(Symbol.GEAR, "Настройки", sizeDp = if (carMode) 52 else 40, iconDp = if (carMode) 25 else 19) { push(Screen.SETTINGS) }.apply {
                     val size = ui.dp(if (carMode) 52 else 40)
                     layoutParams = LinearLayout.LayoutParams(size, size).apply { marginEnd = ui.dp(if (carMode) 28 else 10) }
@@ -3291,7 +3352,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         repeat(count) { number ->
                             val index = start + number
                             val track = page.tracks[index]
-                            add(Row.Music(track, { playTracks(page.tracks, index, context) }, { trackMenu(track, anchor = it) }, number + 1))
+                            add(Row.Music(track, {
+                                if (currentTrack()?.id == track.id && currentTrack()?.album?.id == track.album?.id) toggle()
+                                else playTracks(page.tracks, index, context)
+                            }, { trackMenu(track, anchor = it) }, number + 1))
                         }
                         start += count
                     }
@@ -5271,6 +5335,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         if (card.kind == Kind.ARTIST) item("Добавить свою песню", Symbol.ADD) { openPersonalEditor(card) }
         if (card.kind != Kind.ARTIST) item("Сортировка и фильтры", Symbol.SORT) { trackListMenu(page, anchor) }
+        if (card.kind == Kind.ALBUM && !card.isPodcast && store.localRole()==LocalRole.ADMIN)
+            item("Добавить трек",Symbol.NOTE) { createSharedRecord(page) }
         if (card.kind == Kind.ALBUM && !card.isPodcast) item("Волна по альбому", Symbol.WAVE) {
             startWave(listOf("album:${card.id}"), "Волна по альбому «${card.title}»")
         }
@@ -5534,7 +5600,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
         }
         item("Поделиться", Symbol.SHARE) { shareTrack(track) }
-        item(if (store.hasOwnLyrics(track)) "Изменить свой текст" else "Вставить текст", Symbol.LYRICS) { editLyrics(track) }
+        item(if (store.hasOwnLyrics(track)) "Изменить свой текст" else if (canPublishLyrics(track)) "Текст и синхронизация" else "Вставить текст", Symbol.LYRICS) {
+            editLyrics(track, fromPlayer = currentTrack()?.id == track.id)
+        }
         if (playerPanel?.hasSyncControls(track) == true) {
             item("Настроить синхронизацию", Symbol.LYRICS) { playerPanel?.showSyncControls(track) }
         }
@@ -5895,7 +5963,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 line("Добавить песню",icon = Symbol.ADD,chevron = true) { openPersonalEditor() }
                 line("Добавить из папки",icon = Symbol.FILE,chevron = true) {
                     batch.pickerOwner=userId
-                    personalFolder.launch(null)
+                    try {
+                        personalFolder.launch(null)
+                    } catch (_: RuntimeException) {
+                        toast("Выбор папки недоступен. Выберите аудиофайлы.")
+                        importPersonal.launch(arrayOf("audio/*"))
+                    }
                 }
                 line("Дубли песен",icon = Symbol.NOTE,chevron = true) { manageCopies() }
                 line("Добавить несколько файлов",icon = Symbol.FILE,chevron = true) {
@@ -6126,6 +6199,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         applyCarLayout()
                     }
                 }
+                line("О приложении", "TEXNIC CUSTOMS", chevron = true) { showAsisLegal() }
+                line("Правовая информация", chevron = true) { showAsisLegal() }
                 line("Что нового", chevron = true) { push(Screen.CHANGES) }
                 if (AppUpdates.configured) line("Проверить обновления") { checkForUpdates(manual = true) }
                 line("Журнал ошибок", chevron = true) { push(Screen.ERROR_LOG) }
@@ -7329,6 +7404,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
             overlay.visibility = if (playing && !selecting) View.VISIBLE else View.GONE
             overlay.background = if (row.number == null) ui.shape(0x99000000.toInt(), 8) else null
             playback.running = playing && controller?.isPlaying == true
+            // The numbered album row owns a transport button, independent of the title.
+            val albumControl = row.number != null && route.card?.kind == Kind.ALBUM && !selecting && playing &&
+                currentTrack()?.album?.id == track.album?.id
+            leading.setOnClickListener(null)
+            leading.isClickable = albumControl
+            leading.contentDescription = if (albumControl) "Пауза или продолжить" else null
+            if (albumControl) leading.setOnClickListener {
+                if (currentTrack()?.id == track.id && currentTrack()?.album?.id == track.album?.id) toggle()
+            }
             leading.layoutParams = LinearLayout.LayoutParams(ui.dp(if (row.number == null || selecting) 50 else 30), ui.dp(50))
             val saved = store.files.has(track)
             val unavailable = !store.canPlay(track)

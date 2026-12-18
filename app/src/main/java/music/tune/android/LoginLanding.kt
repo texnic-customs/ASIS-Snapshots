@@ -55,6 +55,12 @@ internal fun loginLanding(
                 gravity = Gravity.CENTER
             }, ui.full())
             addView(ui.space(16))
+            addView(ui.text("О приложении · Правовая информация",14,ui.palette.accentText).apply {
+                minHeight=ui.dp(44)
+                gravity=Gravity.CENTER
+                isFocusable=true
+                setOnClickListener { context.showAsisLegal() }
+            },ui.full())
             addView(ui.button(if (connecting) "Проверяем вход…" else "Войти через Яндекс", primary = true, click = openYandex).apply {
                 isEnabled = !connecting
                 textSize = 17f

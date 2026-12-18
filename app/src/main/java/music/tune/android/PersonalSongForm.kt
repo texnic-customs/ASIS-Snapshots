@@ -78,7 +78,7 @@ internal class PersonalSongForm(private val host: MainActivity) {
     private fun valid(draft: SongDraft) = state.draft === draft && store.profile.value?.uid == draft.uid
 
     private fun pick(block: suspend (SongDraft, Uri) -> Unit) =
-        host.registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        host.pickDocument { uri ->
             val draft = state.draft
             if (uri != null && draft != null && uri.scheme == "content" && valid(draft)) {
                 work(draft) { block(draft, uri) }

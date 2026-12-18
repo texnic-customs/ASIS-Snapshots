@@ -1193,6 +1193,7 @@ internal class MusicStore(val context: Context) {
         }
     }
 
+    val playingLyrics = PlayingLyrics(this)
     private val publishedLyrics = java.util.concurrent.atomic.AtomicLong()
 
     private fun sharedEnabled(inPlayer: Boolean) = !offline && externalLyrics.enabled &&
@@ -1228,6 +1229,7 @@ internal class MusicStore(val context: Context) {
         synchronized(lyricsFiles) {
             check(profile.value?.uid == uid)
             publishedLyrics.incrementAndGet()
+            playingLyrics.invalidate()
             // The caller can only remove the draft once the new cache has been read back.
             rememberShared(track, uid, recording, track.duration, result, externalLyrics.cacheKey, verify = true)
         }
@@ -1254,6 +1256,7 @@ internal class MusicStore(val context: Context) {
                 if (fresh == previous || fresh.displayLyrics() == previous) return@synchronized null
                 rememberShared(track, uid, recording, candidate.duration, fresh, externalLyrics.cacheKey)
             }
+            playingLyrics.invalidate()
             fresh
         }
     }

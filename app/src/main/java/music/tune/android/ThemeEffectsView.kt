@@ -94,6 +94,11 @@ internal class ThemeEffectsView(context: Context, themeId: String, private val m
         }
     }
 
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus) invalidate() else stopFrames()
+    }
+
     private fun stopFrames() {
         if (pending) removeCallbacks(frame)
         pending = false
@@ -114,7 +119,7 @@ internal class ThemeEffectsView(context: Context, themeId: String, private val m
 
     override fun onDraw(canvas: Canvas) {
         if (covered || particles.isEmpty()) return
-        val animate = motion && visible && isAttachedToWindow && isShown && ValueAnimator.areAnimatorsEnabled()
+        val animate = motion && hasWindowFocus() && visible && isAttachedToWindow && isShown && ValueAnimator.areAnimatorsEnabled()
         if (animate) {
             val now = SystemClock.uptimeMillis()
             if (lastTime != 0L) elapsed += (now - lastTime).coerceIn(0L, 100L) / 1000f

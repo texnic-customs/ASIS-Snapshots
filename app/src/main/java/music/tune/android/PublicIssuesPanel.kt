@@ -1,8 +1,5 @@
 package music.tune.android
 
-import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -23,8 +20,13 @@ internal object PublicIssues {
     }
     private val controls = Regex("""[\x00-\x09\x0B-\x1F\x7F\u202A-\u202E\u2066-\u2069]""")
 
-    data class Issue(val number: Int, val title: String, val body: String) {
+    data class Issue(val number: Int, val title: String, val body: String, val author:String="", val created:String="") {
         init { require(number > 0) }
+        private val marker=Regex("""\[T([1-9]\d{0,9})A(\d{1,9})\]""").find(title)?.groupValues
+        val track=marker?.get(1) ?: Regex("""(?m)^\s*ID трека: *([1-9]\d{0,9})\s*$""").find(body)?.groupValues?.get(1)
+        val album=marker?.get(2) ?: Regex("""(?m)^\s*ID альбома: *(\d{1,9})\s*$""").find(body)?.groupValues?.get(1)
+        val moment=Regex("""(?m)^\s*Момент: *(\d{1,4}:[0-5]\d)\s*$""").find(body)?.groupValues?.get(1)?.let(::timestampMs) ?: 0L
+        val reason=Regex("""(?m)^\s*Проблема: *(.{1,80})$""").find(body)?.groupValues?.get(1) ?: "Обращение"
         val url get() = TrackReport.ISSUES + "/$number"
     }
     data class Page(val issues: List<Issue>, val more: Boolean)
@@ -53,11 +55,28 @@ internal object PublicIssues {
             }
             if (number < 1 || issues.any { it.number == number }) continue
             val title = plain(item.opt("title"), 180).replace('\n', ' ').ifBlank { "Без заголовка" }
-            issues += Issue(number, title, plain(item.opt("body"), 4096))
+            issues += Issue(number, title, plain(item.opt("body"), 4096),
+                plain(item.optJSONObject("user")?.opt("login"), 50),plain(item.opt("created_at"),10).take(10))
         }
         // A whole page may consist of pull requests. Never follow URLs from headers or issue content.
         val more = link.orEmpty().split(',').any { it.substringAfter(">;", "").trim() == "rel=\"next\"" }
         return Page(issues, more)
+    }
+
+    suspend fun comments(number:Int,page:Int):Pair<List<String>,Boolean>? = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        require(number>0 && page>0)
+        val call=request(page).newBuilder().url("$REPO/issues/$number/comments?per_page=10&page=$page").build()
+        optional {
+            client.newCall(call).execute().use { response ->
+                if(response.code!=200)return@use null
+                val stream=response.body?.source() ?: return@use null
+                if(stream.request(2L*1024*1024+1))return@use null
+                val items=JSONArray(stream.readUtf8()).objects().take(10).map {
+                    plain(it.optJSONObject("user")?.opt("login"),50)+" · "+it.optString("created_at").take(10)+"\n"+plain(it.opt("body"),4096)
+                }.toList()
+                items to response.header("Link").orEmpty().contains("rel=\"next\"")
+            }
+        }
     }
 
     suspend fun load(page: Int): Page? = suspendCancellableCoroutine { continuation ->
@@ -78,68 +97,4 @@ internal object PublicIssues {
             }
         })
     }
-}
-
-internal fun MainActivity.showPublicIssues(account: String) {
-    if (account.isBlank() || store.profile.value?.uid != account || store.localRole() != LocalRole.ADMIN) return
-    val grant = LocalGrants(store.preferences).envelope(account) ?: return
-    fun github(url:String){
-        val intent=android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse(url)).setPackage("com.github.android")
-        runCatching { startActivity(intent) }.onFailure { browser(url) }
-    }
-    var loading: Job? = null
-    var observer: Job? = null
-    val panel = ToolPanel(this, "Обращения GitHub") { loading?.cancel(); observer?.cancel() }
-    fun allowed() = panel.sheet.isShowing && !isDestroyed && !isFinishing &&
-        ModerationAccess.current(store, account, grant)
-
-    fun showPage(page: Int) {
-        if (!allowed() || loading?.isActive == true) return
-        panel.list.removeAllViews()
-        panel.scroll.scrollTo(0, 0)
-        panel.note("Загружаем открытые обращения…")
-        loading = lifecycleScope.launch {
-            val result = PublicIssues.load(page)
-            if (!allowed()) {
-                panel.sheet.dismiss()
-                return@launch
-            }
-            panel.list.removeAllViews()
-            if (result == null) {
-                panel.note("Не удалось загрузить обращения. Повторите позже или откройте список на GitHub.")
-                panel.row("Повторить") { showPage(page) }
-            } else {
-                panel.note("Открытые обращения · страница $page")
-                if (result.issues.isEmpty()) panel.note(
-                    if (result.more || page > 1) "На этой странице обращений нет." else "Открытых обращений нет."
-                )
-                for (issue in result.issues) {
-                    panel.section("#${issue.number} · ${issue.title}")
-                    if (issue.body.isNotEmpty()) panel.note(issue.body)
-                    val tags=Regex("""\[T(\d+)A(\d+)\]""").find(issue.title)?.groupValues
-                    val trackId=tags?.get(1) ?: Regex("""ID трека: *(\d+)""").find(issue.body)?.groupValues?.get(1)
-                    val albumId=tags?.get(2) ?: Regex("""ID альбома: *(\d+)""").find(issue.body)?.groupValues?.get(1)
-                    val time=Regex("""Момент: *(\d+:\d+(?::\d+)?)""").find(issue.body)?.groupValues?.get(1)
-                        ?.split(":")?.fold(0L){n,s->n*60+s.toLongOrNull().let{it?:0L}} ?: 0L
-                    if(trackId!=null)panel.row("Заменить запись в ASIS",icon=Symbol.EDIT){
-                        if(allowed())showLibraryEditor(null,trackId,albumId,time*1000)
-                    }
-                    panel.row("Ответить или закрыть на GitHub", icon = Symbol.LINK) {
-                        if (allowed()) github(issue.url)
-                    }
-                }
-                if (result.more && page < Int.MAX_VALUE) panel.row("Следующая страница") { showPage(page + 1) }
-                panel.row("Обновить страницу", icon = Symbol.REPEAT) { showPage(page) }
-            }
-            if (page > 1) panel.row("Предыдущая страница", icon = Symbol.BACK) { showPage(page - 1) }
-            panel.row("Все обращения на GitHub", icon = Symbol.LINK) {
-                if (allowed()) github(TrackReport.ISSUES)
-            }
-        }
-    }
-    panel.show()
-    observer = lifecycleScope.launch {
-        store.profile.collect { if (!allowed()) panel.sheet.dismiss() }
-    }
-    showPage(1)
 }

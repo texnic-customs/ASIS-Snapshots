@@ -20,6 +20,14 @@ class ReleaseDownloadsTest {
         return requireNotNull(ReleaseDownloads.forRole(LocalRole.ADMIN)).value
     }
 
+    @Test fun linuxArchivesAndPackagesShareOneCounter() {
+        val text=requireNotNull(summary(release("2.2.0",phone("2.2.0",3),
+            file("ASIS-2.2.0-Linux-x64.deb",2),file("ASIS-2.2.0-Linux-x64.deb",2),
+            file("ASIS-2.2.0-Linux-arm64.tar.gz",5),file("ASIS-2.2.0-Linux.json",999))))
+        assertTrue(text.startsWith("Всего · 10"))
+        assertTrue(text.endsWith("Linux · 7  /  2.2.0 · 7"))
+    }
+
     @Test fun cachedCountersAreRestrictedToAdmin() {
         val data = release("2.0.2", phone("2.0.2", 0))
         val text = requireNotNull(summary(data))

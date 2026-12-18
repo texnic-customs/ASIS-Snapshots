@@ -1218,7 +1218,7 @@ internal class MusicFiles(private val store: MusicStore) {
         for (address in source.urls) {
             try {
                 val pin = pins[address] ?: SharedAudio.pin(address)
-                if (pin == null && address.startsWith(SharedAudio.BASE)) throw IOException("Запись отозвана")
+                if (pin == null && address.startsWith(SharedAudio.PREFIX)) throw IOException("Запись отозвана")
                 val connection = if (pin == null) secureConnection(address, wifi) else pin.open(address, wifi)
                 try {
                     connection.readTimeout = 40_000

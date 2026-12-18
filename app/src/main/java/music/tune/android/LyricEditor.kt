@@ -66,10 +66,13 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, inc
     fun stillHere() = !isFinishing && !isDestroyed && store.profile.value?.uid == uid &&
         (!fromPlayer || currentTrack()?.id == track.id)
     if (!stillHere()) return
-    val editing = store.hasOwnLyrics(track)
-    val paste = if (incoming == null && !editing) clipboardLyrics() else null
     action {
         val original = store.lyricDraft(track, uid)
+        val admin = canPublishLyrics(track)
+        val target = if (admin) SharedLyricDraft.publicTrack(track) else null
+        val pending = if (admin) withContext(Dispatchers.IO) { LyricJournal.draft(store,uid,track) } else null
+        val pendingText = pending?.optString("text")
+        var base: Long? = pending?.optLong("baseVersion")?.takeIf { pending.has("baseVersion") }
         val recording = withContext(Dispatchers.IO) { store.files.lyricsRecording(uid, track.id, fromPlayer) }
         if (!stillHere()) return@action
         val content = ui.column().apply { setPadding(ui.dp(18),ui.dp(16),ui.dp(18),ui.dp(16)) }
@@ -96,17 +99,14 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, inc
             }
             hint = "Введите слова или вставьте текст с метками LRC"
             contentDescription = "Текст песни"
-            setText(incoming ?: original ?: paste.orEmpty())
+            setText(incoming ?: pendingText ?: original.orEmpty())
             setSelection(0)
         }
         val height = (resources.displayMetrics.heightPixels / resources.displayMetrics.density * .34f).toInt().coerceIn(112,300)
         content.addView(input,ui.full(height))
-        val admin = canPublishLyrics(track)
         val review = admin && fromPlayer
-        val hint = if (review) "Сохраните у себя и проверьте подсветку в плеере. Поделиться текстом можно отдельно."
-            else if (admin) "Только «Сохранить у всех» публикует слова в ASIS."
-            else if (incoming != null && original != null) "Сохранение заменит ваш текст этой песни. Отмена оставит прежний вариант."
-            else "Проверьте текст. Он сохранится только на этом устройстве."
+        val hint = if (admin) "Для себя · Останется на этом устройстве. Сохраняя у всех, вы подтверждаете право на публикацию."
+            else "Для себя · Только на этом устройстве."
         val info = ui.text(hint,13,ui.palette.muted)
         content.addView(info,ui.full().apply { topMargin=ui.dp(8); bottomMargin=ui.dp(8) })
         val save = ui.button(if (review) "Сохранить и проверить" else "Сохранить у себя", true) {}
@@ -130,40 +130,138 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, inc
             libraryFile.launch(arrayOf("text/*", "application/octet-stream", "application/x-subrip"))
         }
         content.addView(importFile, ui.full().apply { topMargin = ui.dp(8) })
+        val metadata = ui.text(if (pending != null) "Проверяем сохранение…" else "Сверяем общую версию…", 13, ui.palette.muted)
+        if (fromPlayer) {
+            var undo: Pair<String,Int>? = null
+            val actions = ui.row()
+            fun lineAction(label: String, delta: Long?, play: Boolean = false) {
+                actions.addView(ui.button(label) {
+                    if (!stillHere()) return@button
+                    val value = input.text.toString()
+                    val at = input.selectionStart.coerceIn(0, value.length)
+                    val from = value.lastIndexOf('\n',at-1)+1
+                    val until = value.indexOf('\n',at).let { if (it < 0) value.length else it }
+                    val row = value.substring(from,until)
+                    val lines = parseLyrics(row)
+                    val time = lines.singleOrNull()?.position
+                    if (play) {
+                        if (time == null) toast("Поставьте метку в начале строки")
+                        else controller?.apply { seekTo(time); play() }
+                    } else {
+                        val targetTime = if (delta == null) controller?.currentPosition else time?.plus(delta)
+                        if (targetTime == null || targetTime !in 0L until track.duration || lines.size != 1 ||
+                            lines.single().text.isBlank() || lines.single().words.isNotEmpty()) {
+                            toast("Выберите одну строку без словесных меток")
+                            return@button
+                        }
+                        undo = value to at
+                        val stamp = java.lang.String.format(java.util.Locale.ROOT, "[%02d:%02d.%03d]",
+                            targetTime / 60000, targetTime / 1000 % 60, targetTime % 1000)
+                        input.text.replace(from,until,stamp + lines.single().text)
+                        input.setSelection(from)
+                    }
+                },ui.weight())
+            }
+            lineAction("▶",null,true)
+            lineAction("Метка",null)
+            lineAction("-50", -50L)
+            lineAction("+50", 50L)
+            actions.addView(ui.button("↶") {
+                undo?.let { input.setText(it.first); input.setSelection(it.second) }
+                undo = null
+            },ui.weight())
+            content.addView(ui.text("Выберите строку · Сдвиг в мс",13,ui.palette.muted))
+            content.addView(actions,ui.full())
+        }
+        var sending = false
         val publish = if (admin) ui.button("Сохранить у всех") {}.also {
             content.addView(it, ui.full().apply { topMargin = ui.dp(8) })
         } else null
+        if (target != null) {
+            content.addView(metadata,ui.full())
+            val history = ui.button("Сравнить · История") {
+                if (!stillHere() || !canPublishLyrics(track)) return@button
+                val grant = LocalGrants(store.preferences).envelope(uid) ?: return@button
+                action {
+                    val items = withContext(Dispatchers.IO) {
+                        val session = ModerationApi.open(store,uid,grant) { !store.offline }
+                        try { session.lyricHistory(target) } finally { runCatching { session.end() } }
+                    }
+                    if (!stillHere() || !dialog.isShowing || items.isEmpty()) {
+                        if (items.isEmpty()) toast("История пока пуста")
+                        return@action
+                    }
+                    val latest = items.maxBy { it.version }
+                    android.app.AlertDialog.Builder(this@openLyricEditor).setTitle("История текста")
+                        .setItems(items.map { "Редакция №" + it.version }.toTypedArray()) { _, i ->
+                            val old = items[i]
+                            android.app.AlertDialog.Builder(this@openLyricEditor).setTitle("Редакция №" + old.version)
+                                .setMessage("Выбранная версия\n" + old.raw + "\n\nВаш вариант\n" + input.text)
+                                .setPositiveButton("В редактор") { _, _ ->
+                                    if (stillHere() && !sending && dialog.isShowing) {
+                                        base = latest.version
+                                        input.setText(old.raw)
+                                    }
+                                }.setNegativeButton("Назад",null).show()
+                        }.show()
+                }
+            }
+            content.addView(history,ui.full())
+        }
         content.addView(ui.row().apply {
             addView(cancel,ui.weight().apply { marginEnd=ui.dp(8) })
             addView(save,ui.weight())
         },ui.full().apply { topMargin=ui.dp(8) })
         fun enable(enabled: Boolean) {
-            input.isEnabled = enabled
+            input.isEnabled = enabled || sending || sending
             pasteAgain.isEnabled = enabled
             importFile.isEnabled = enabled
             publish?.apply {
                 isEnabled = enabled && input.text.isNotBlank()
                 alpha = if (isEnabled) 1f else .45f
             }
-            cancel.isEnabled = enabled
-            dialog.setCancelable(enabled)
+            cancel.isEnabled = enabled || sending
+            dialog.setCancelable(enabled || sending)
             save.isEnabled = enabled && input.text.isNotBlank() && input.length() <= 80_000 && (input.text.toString() != original || review)
             save.alpha = if (save.isEnabled) 1f else .45f
         }
         input.doAfterTextChanged {
+            if (sending) return@doAfterTextChanged
             info.text = if (input.length() > 80_000) "Сократите текст до 80 000 символов" else hint
             enable(true)
         }
         enable(true)
+        if (store.offline) metadata.text = "Нет сети · личный текст доступен"
+        if (target != null && !store.offline) action refresh@ {
+            val fetched = withContext(Dispatchers.IO) { Community.revision(target) }
+            if (!stillHere() || sending || !dialog.isShowing) return@refresh
+            if (base == null) base = fetched?.version
+            val ready = fetched != null && fetched.version > 0
+            val status = when {
+                fetched == null -> "Не удалось проверить"
+                ready && fetched.raw == pendingText -> "Сохранено для всех · №" + fetched.version
+                pending != null -> "Не опубликовано · черновик"
+                ready -> "ASIS · №" + fetched.version
+                else -> "Общий текст не найден"
+            }
+            val time = android.text.format.DateFormat.getTimeFormat(this@openLyricEditor).format(java.util.Date())
+            metadata.text = "$status · $time\n#${target.id} · альбом ${target.album?.id ?: "0"} · ${target.duration} мс"
+            if (ready && original == null && incoming == null && pending == null && input.text.isEmpty()) {
+                input.setText(fetched!!.raw)
+                publish?.text = "Готово · Для всех"
+                info.text = "Для всех · «Готово» опубликует правку. Сохраните у себя для личной копии."
+            }
+        }
         publish?.setOnClickListener {
             if (!stillHere() || !canPublishLyrics(track)) {
                 toast("Проверьте выбранный трек и доступ администратора")
                 return@setOnClickListener
             }
-            confirmSharedLyrics(track, input.text.toString(), original,
+            val submitted = input.text.toString()
+            confirmSharedLyrics(track, submitted, original,
                 active = { stillHere() && dialog.isShowing },
-                busy = { enable(!it) }) {
-                dialog.dismiss()
+                busy = { sending = it; enable(!it) }, base = base, status = { info.text = it }) {
+                if (submitted == input.text.toString()) dialog.dismiss()
                 applied()
             }
         }

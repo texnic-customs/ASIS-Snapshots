@@ -10,14 +10,15 @@ internal fun offsetText(n: Int) = when(n) {
     0 -> "0,00 мс"
     else -> (if(n < 0) "L " else "R ") + String.format(Locale.forLanguageTag("ru"), "%.2f мс",abs(n)/100f)
 }
-internal data class SqDevice(val key:String,val name:String,val delay:Int?,val enabled:Boolean,val pure:Boolean,val scene:SqMix?=null) {
+internal data class SqDevice(val key:String,val name:String,val delay:Int?,val enabled:Boolean,val pure:Boolean,val scene:SqMix?=null,
+    val bank:SqBank=SqBank(),val legacyTest:Boolean=false) {
     fun effective():SqMix = if(!enabled || pure) SqMix() else
         (scene ?: SqMix()).copy(delay=delay ?: 0)
     fun label() = when {
         !enabled -> if (scene?.hasLevels == true) "SQ выкл." else "Δ выкл."
         pure -> if (scene?.hasLevels == true) "SQ пауза" else "Δ пауза"
         scene?.hasLevels == true -> if ((delay ?: 0) == 0) "SQ L/R" else "L/R · " + offsetText(delay ?: 0)
-        scene?.active==true && delay==0 -> "SQ"
+        scene?.active==true && delay==0 -> "SQ · EQ"
         else -> offsetText(delay ?: 0)
     }
 }
@@ -54,28 +55,55 @@ internal fun MusicStore.sqDevice(): SqDevice? {
             }
         }
     }.getOrNull() ?: return null
-    val key="delay2."+digest("$uid:$id")
-    return SqDevice(key,name,preferences.getInt(key,2000).takeIf { it in -1000..1000 },
-        preferences.getBoolean("$key.on",true),preferences.getBoolean("pureAudio",false),
-        SqMix.decode(preferences.getString("$key.scene", null)))
+    val old="delay2."+digest("$uid:$id")
+    val prefix="sq3."+digest(uid)+"."
+    val key=prefix+digest(id)
+    val prefs=preferences
+    val raw=prefs.getString(key,null)
+    var legacyTest=false
+    val bank=if(raw!=null) SqBank.parse(raw) ?: return null else {
+        val delay=prefs.getInt(old,2000).takeIf { it in -1000..1000 }
+        val scene=SqMix.decode(prefs.getString("$old.scene",null))
+        if (prefs.getBoolean(prefix+"reset",false) || (delay==null && scene==null)) SqBank()
+        else {
+            legacyTest=scene?.position!=null || scene?.invertRight==true
+            // Keep the old scene as a rollback copy. Reset masks even disconnected routes.
+            SqBank.migrate(scene,delay,prefs.getBoolean("$old.on",true)).also {
+                prefs.edit().putString(key,it.encode()).putString("$key.old",old)
+                    .putBoolean("$key.notice",legacyTest).apply()
+            }
+        }
+    }
+    val slot=bank.selected
+    return SqDevice(key,name,slot.mix.delay,slot.enabled,prefs.getBoolean("pureAudio",false),slot.mix,bank,
+        legacyTest || prefs.getBoolean("$key.notice",false))
 }
-internal fun MusicStore.saveScene(device:SqDevice, value:SqMix):Boolean {
+internal fun MusicStore.saveSqBank(device:SqDevice, bank:SqBank, all:Boolean=false):Boolean {
     val current=sqDevice() ?: return false
-    if (current.key!=device.key || current.pure) return false
-    val k=current.key
-    preferences.edit().putString("$k.scene",value.encode()).putInt(k,value.delay).putBoolean("$k.on",true).apply()
-    SqScene.restore(value,true)
-    SqRouteDisplay.value=current.copy(scene=value, delay=value.delay, enabled=true)
+    if (current.key!=device.key || current.pure || current.bank!=device.bank) return false
+    val edit=preferences.edit()
+    if (all) {
+        val prefix=current.key.substringBeforeLast('.')+"."
+        preferences.all.forEach { (key,value) ->
+            if (key.startsWith(prefix)) {
+                if (key.endsWith(".old") && value is String && value.startsWith("delay2."))
+                    edit.remove(value).remove("$value.scene").remove("$value.on")
+                edit.remove(key)
+            }
+        }
+        edit.putBoolean(prefix+"reset",true)
+    } else edit.putString(current.key,bank.encode())
+    edit.apply()
+    val next=current.copy(bank=bank,scene=bank.selected.mix,delay=bank.selected.mix.delay,enabled=bank.selected.enabled)
+    SqScene.restore(next.effective(),true)
+    SqRouteDisplay.value=next.takeIf{it.effective().active}
     return true
 }
 internal fun MusicStore.saveDelay(device:SqDevice, value:Int?, on:Boolean):Boolean {
-    if(sqDevice()?.key!=device.key) return false
-    val k=device.key
-    preferences.edit().apply {
-        if(value==null) remove(k).remove("$k.on").remove("$k.scene")
-        else putInt(k,value.coerceIn(-1000,1000)).putBoolean("$k.on",on)
-    }.apply()
-    return true
+    val profile=device.bank.selected
+    val next=if(value==null) SqProfile.initial(device.bank.active)
+        else profile.copy(mix=profile.mix.copy(delay=value.coerceIn(-1000,1000)),enabled=on)
+    return saveSqBank(device,device.bank.save(next))
 }
 internal class DelayMonitor(private val store:MusicStore):AudioDeviceCallback(),Runnable {
     private val handler=Handler(Looper.getMainLooper())
@@ -98,9 +126,10 @@ internal class DelayMonitor(private val store:MusicStore):AudioDeviceCallback(),
         if(!running)return
         val next=store.sqDevice()
         if(next==device && !force)return
+        val old=device
         device=next
-        SqRouteDisplay.value=next?.takeIf{it.delay!=null}
-        SqScene.restore(next?.effective() ?: SqMix(),true)
+        SqRouteDisplay.value=next?.takeIf{it.effective().active}
+        SqScene.restore(next?.effective() ?: SqMix(),force || next?.key!=old?.key)
     }
 }
 internal fun MainActivity.editDelay(){

@@ -140,6 +140,23 @@ internal enum class Kind(val label: String) {
     ALBUM("Альбом"), ARTIST("Исполнитель"), PLAYLIST("Плейлист"), WAVE("Волна"), CLIP("Клип"), CONCERT("Концерт")
 }
 
+/** Keep the release calendar date of this edition even across a UTC day boundary. */
+internal fun editionDate(value: JSONObject): String? {
+    val raw=value.text("releaseDate").orEmpty().trim().substringBefore('T').substringBefore(' ')
+    val ru=java.util.Locale.forLanguageTag("ru")
+    val date=runCatching {
+        when (raw.length) {
+            10 -> java.time.LocalDate.parse(raw).takeIf { it.year > 0 }
+                ?.format(java.time.format.DateTimeFormatter.ofPattern("d MMMM uuuu",ru))
+            7 -> java.time.YearMonth.parse(raw).takeIf { it.year > 0 }
+                ?.format(java.time.format.DateTimeFormatter.ofPattern("LLLL uuuu",ru))
+            4 -> raw.toIntOrNull()?.takeIf { it in 1..9999 }?.toString()
+            else -> null
+        }
+    }.getOrNull()
+    return date ?: value.optInt("year",0).takeIf { it in 1..9999 }?.toString()
+}
+
 internal data class Card(
     val kind: Kind,
     val id: String,
@@ -188,9 +205,12 @@ internal data class Card(
         fun album(value: JSONObject, requireTitle: Boolean = true): Card? {
             val id = value.text("id") ?: return null
             val title = value.text("title") ?: if (requireTitle) return null else "Альбом"
-            val subtitle = value.text("subtitle") ?: (
-                value.arr("artists").objects().mapNotNull { it.text("name") } + listOfNotNull(value.text("year"))
-            ).joinToString(" · ")
+            val date = editionDate(value)
+            val credits = value.text("subtitle")?.split(" · ") ?: value.arr("artists").objects().mapNotNull { it.text("name") }
+            val subtitle = if (date == null) credits.joinToString(" · ") else {
+                val parts = credits.filterNot { it == date || it == value.text("year") || it == date.takeLast(4) }
+                (parts + date).joinToString(" · ")
+            }
             return Card(Kind.ALBUM, id, title, subtitle, value.text("coverUri") ?: value.obj("cover").text("uri"),
                 releaseType = ArtistDiscography.releaseType(value,title),
                 trackCount = value.optInt("trackCount",value.optInt("tracksCount",0)).takeIf { it > 0 }
@@ -314,7 +334,8 @@ internal enum class LyricsSource(val label: String?) {
 internal data class LyricsText(
     val lines: List<LyricsLine> = emptyList(),
     val authors: List<String> = emptyList(),
-    val source: LyricsSource? = null
+    val source: LyricsSource? = null,
+    val version: Long = 0L
 ) {
     val timing: LyricsTiming get() = when {
         lines.any { it.words.isNotEmpty() } -> LyricsTiming.WORDS
@@ -334,7 +355,7 @@ internal data class LyricsText(
         })
         return JSONObject().put("lines", rows).put("settings", settings).put("recording", recording)
             .put("durationMs", durationMs)
-            .put("authors", JSONArray(authors)).put("source", source?.name).toString()
+            .put("authors", JSONArray(authors)).put("source", source?.name).put("version", version).toString()
     }
 
     companion object {
@@ -357,7 +378,7 @@ internal data class LyricsText(
             }.sortedBy { it.position ?: Long.MAX_VALUE }
             val authors = metadata?.arr("authors")?.items()?.filterIsInstance<String>().orEmpty()
             val source = LyricsSource.entries.firstOrNull { it.name == metadata?.text("source") }
-            val result = LyricsText(lines, authors, source)
+            val result = LyricsText(lines, authors, source, metadata?.optLong("version") ?: 0L)
             // Offline mode can relax source preferences, never the identity of the recording.
             if (recording != null && recording != metadata?.text("recording")) return result.withoutTiming()
             val savedDuration = metadata?.optLong("durationMs") ?: 0L

@@ -162,6 +162,7 @@ private class PhraseIndex(lines: List<LyricsLine>) {
     private val tokens = Regex("""[\p{L}\p{Nd}]+""")
     private val text = ArrayList<String>()
     private val starts = HashMap<String, MutableList<Pair<Int,Int>>>()
+    private val second = HashMap<String, MutableList<Pair<Int,Int>>>()
 
     init {
         lines.forEachIndexed { index, line ->
@@ -169,6 +170,7 @@ private class PhraseIndex(lines: List<LyricsLine>) {
             if (raw.startsWith('[') && raw.endsWith(']')) return@forEachIndexed
             val begin = text.size
             for (token in tokens.findAll(normalize(raw))) text.add(token.value)
+            if (text.size >= begin + 4) second.getOrPut(text[begin+1]) { mutableListOf() }.add(index to begin + 1)
             if (text.size > begin) starts.getOrPut(text[begin]) { mutableListOf() }.add(index to begin)
         }
     }
@@ -225,7 +227,18 @@ private class PhraseIndex(lines: List<LyricsLine>) {
         }
         // Prefer the latest defensible onset, even if an earlier line has more words.
         for (i in (heard.size - 3) downTo 0) {
-            val candidates = starts[heard[i]] ?: continue
+            // One swallowed opening syllable after a breath or a change of voice.
+            // Accept only three exact, consecutive words in a single unique row.
+            if (heard[i] !in starts) {
+                val match = second[heard[i]]?.singleOrNull() ?: continue
+                val (line, start) = match
+                if (expected >= 0 && abs(line - expected) > 6) continue
+                if ((0..2).any { text[start + it] != heard[i + it] } || score(heard, i, start) < 12) continue
+                val step = (times[i + 2] - times[i]) / 2
+                if (step !in 80L..550L || times[i] <= step) continue
+                return line to times[i] - step
+            }
+            val candidates = starts.getValue(heard[i])
             var best = -1
             var bestScore = 0
             var distance = Int.MAX_VALUE

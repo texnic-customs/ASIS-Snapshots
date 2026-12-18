@@ -156,6 +156,12 @@
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/cover_asis_widget" />
         </receiver>
+        <receiver android:name=".GridAsisWidget" android:exported="false" android:label="@string/widget_grid_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/grid_asis_widget" />
+        </receiver>
         <receiver android:name=".ConsoleAsisWidget" android:exported="false" android:label="@string/widget_console_label">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />

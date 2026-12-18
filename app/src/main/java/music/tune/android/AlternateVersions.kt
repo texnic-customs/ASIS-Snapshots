@@ -202,13 +202,15 @@ internal class AlternateVersions(
     }
 
     fun artistInsertions(id: String): Pair<List<String>, List<String>> {
-        val list = active() ?: return emptyList<String>() to emptyList()
+        val byArtist=librarySongs().filter { t -> id.isNotBlank() && t.artists.any { it.id==id } }
+        val published=byArtist.map { it.id } to byArtist.mapNotNull { it.album?.id }.distinct()
+        val list = active() ?: return published
         val extra = list.artistInsertions[id] ?: (emptyList<String>() to emptyList())
         val catalog = list.byArtist[id] ?: (emptyList<String>() to emptyList())
         val resolvedTracks = restored?.takeIf { restoredSignature == fckCatalog?.signature && enabled() }?.values
             ?.filter { it.originalAvailable == false && it.artists.any { artist -> artist.id == id } }
             ?.map { it.id }.orEmpty()
-        return (extra.first + catalog.first + resolvedTracks).distinct() to (extra.second + catalog.second).distinct()
+        return (extra.first + catalog.first + resolvedTracks + published.first).distinct() to (extra.second + catalog.second + published.second).distinct()
     }
 
     fun searchAlbums(query: String): List<JSONObject> = active()?.let { searchCatalogAlbums(it, query) }.orEmpty()
@@ -234,7 +236,7 @@ internal class AlternateVersions(
     fun sharedSearch(query: String, personal: List<Track>):List<Track> {
         if(!enabled())return emptyList()
         val known=PersonalSongs.sharedSearch(query,personal,::shared)
-        val more=PersonalSongs.search(librarySongs(),query).filter { song ->
+        val more=SearchAliases.personal(librarySongs(),query).filter { song ->
             song.id != PersonalSongs.SHARED_NOW && !PersonalSongs.bundled(song.id) &&
                 personal.none { it.id==song.id || (it.artistText.equals(song.artistText,true) &&
                     it.title.equals(song.title,true)) }

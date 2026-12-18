@@ -12,7 +12,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,edition:String?=null,moment:Long=0,
-                                           pickAudio: Boolean = false){
+                                           pickAudio: Boolean = false, newFile:android.net.Uri?=null, position:Int?=null){
     if (pickAudio && (initial == null || !RecordingFinder.sharedTarget(initial, store.localRole()))) return
     val uid=store.profile.value?.uid ?: return
     val grant=LocalGrants(store.preferences).envelope(uid) ?: return
@@ -40,6 +40,10 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
         if (it.id==PersonalSongs.NOW) it.copy(id=PersonalSongs.SHARED_NOW) else it
     }
     if(target==null || initial==null && query==null){
+        panel.row("Добавить запись","Новый трек с альбомом или без него",Symbol.NOTE) {
+            if(allowed()){panel.sheet.dismiss();createSharedRecord()}
+        }
+        panel.section("Изменить существующую запись")
         val term=field("Название, артист или ID",query.orEmpty())
         fun search(){
             val q=term.text.toString().trim()
@@ -68,6 +72,7 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
         if(query!=null)search()
         return
     }
+    val creating=newFile!=null
     val album=target.album?.id?.takeIf { it.isNotBlank() } ?: "0"
     if((album!="0" && !album.matches(Regex("[1-9][0-9]{0,8}"))) ||
         !target.id.matches(Regex("[1-9][0-9]{0,9}")) || target.duration<=0){
@@ -139,7 +144,7 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
     panel.row(if(album=="0") "Сбросить выбранное фото" else "Вернуть обложку альбома") {
         if(allowed()&&!busy) { picture=null;agree.isChecked=false;previewArt() }
     }
-    fun chooseAudio(ready: () -> Unit) {
+    fun chooseAudio(ready: () -> Unit, pending:android.net.Uri?=null) {
         if(!allowed()||busy)return
         onLibraryFile={uri->
             if(allowed()&&!busy){
@@ -180,11 +185,12 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
                 }
             }
         }
-        libraryFile.launch(arrayOf("audio/*","application/octet-stream"))
+        if(pending==null) libraryFile.launch(arrayOf("audio/*","application/octet-stream"))
+        else { val pick=onLibraryFile; onLibraryFile=null; pick?.invoke(pending) }
     }
     lateinit var checkRevision: () -> Unit
     panel.row("Выбрать файл",icon=Symbol.FILE) { chooseAudio(checkRevision) }
-    if (store.canPlay(target)) panel.row("Слушать текущую запись","С выбранной отметки в плеере ASIS"){
+    if (!creating && store.canPlay(target)) panel.row("Слушать текущую запись","С выбранной отметки в плеере ASIS"){
         stop()
         if(currentTrack()?.id==target.id)hqController()?.apply { seekTo(pos());play() }
         else {playTracks(listOf(target),0,PlayContext());say("После загрузки нажмите ещё раз для перехода к отметке.")}
@@ -262,6 +268,9 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
             "ms" to duration.toString(),"stamp" to pos().toString(),"version" to revision.toString(),"rights" to "1")
         val audio=if(action=="upload")file else null
         val extra=if(audio==null) emptyMap() else buildMap {
+            if(creating)put("create","1")
+            position?.let { put("position",it.toString()) }
+            target.artists.firstOrNull()?.id?.takeIf{it.matches(Regex("[1-9][0-9]{0,9}"))}?.let { put("artistId",it) }
             put("artist",target.artistText.take(160))
             put("song",target.title.take(160))
             put("release",release.take(180))
@@ -312,7 +321,16 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
                 if(action=="history"){
                     val list=result.getJSONArray("history")
                     revision=list.getJSONObject(0).getLong("version")
-                    history.text=(0 until list.length()).map{list.getJSONObject(it)}.filter{it.getString("track")==target.id}.joinToString("\n"){
+                    val stats=result.optJSONObject("stats")
+                    val summary=if(stats==null) "" else buildString {
+                        appendLine("Записей "+stats.optInt("tracks")+" · текстов "+stats.optInt("texts")+" · с метками "+stats.optInt("timed"))
+                        val parts=stats.optJSONArray("parts")
+                        for(i in 0 until (parts?.length()?:0)) {
+                            val part=parts!!.getJSONObject(i)
+                            appendLine("audio-"+part.optInt("part")+" · "+part.optInt("count")+" из 1000 · свободно "+part.optInt("free")+" · "+part.optLong("bytes")/1048576+" МБ")
+                        }
+                    }
+                    history.text=summary+(0 until list.length()).map{list.getJSONObject(it)}.filter{it.getString("track")==target.id}.joinToString("\n"){
                         "#"+it.getLong("version")+" · "+it.getString("actor")+" · "+java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it.getLong("at")*1000))+
                             if(it.getString("action")=="publish")" · публикация" else " · отзыв"
                     }.ifEmpty{"Нет замен среди последних 50 изменений"}
@@ -377,11 +395,88 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
             }.show()
     }
     panel.row("Опубликовать для всех") { confirm(true) }
-    panel.row("Сохранить только текст у всех", "Аудио и обложка останутся прежними") { confirm(true, textOnly = true) }
-    panel.row("Отозвать замену"){confirm(false)}
+    if(!creating)panel.row("Сохранить только текст у всех", "Аудио и обложка останутся прежними") { confirm(true, textOnly = true) }
+    if(!creating)panel.row("Отозвать замену"){confirm(false)}
     panel.row("Обновить историю замен"){request("history")}
     panel.list.addView(history,ui.full())
     checkRevision = { request("history") }
     panel.show()
-    if (pickAudio) chooseAudio(checkRevision) else checkRevision()
+    if (pickAudio || creating) chooseAudio(checkRevision,newFile) else checkRevision()
+}
+
+internal fun MainActivity.createSharedRecord(page:MusicPage?=null) {
+    val uid=store.profile.value?.uid ?: return
+    val grant=LocalGrants(store.preferences).envelope(uid) ?: return
+    if(!ModerationAccess.current(store,uid,grant))return
+    val panel=ToolPanel(this,"Добавить запись"){}
+    var album=page?.card
+    var artist=page?.tracks?.firstOrNull()?.artists?.firstOrNull()
+    val note=panel.note("Новая запись в общей библиотеке. Публикацию вы подтвердите после прослушивания.")
+    fun allowed()=panel.sheet.isShowing && ModerationAccess.current(store,uid,grant)
+    fun field(hintText:String,v:String="")=EditText(this).apply{
+        hint=hintText;setText(v);setTextColor(ui.palette.text);setHintTextColor(ui.palette.muted);setSingleLine()
+        panel.list.addView(this,ui.full())
+    }
+    val title=field("Название песни")
+    val name=field("Исполнитель",artist?.title.orEmpty())
+    val albumText=field("Альбом, ссылка или ID",album?.title.orEmpty())
+    val position=field("Номер в альбоме (по желанию)")
+    val linked=panel.note("")
+    fun update(){ linked.text=album?.let { it.title+" · #"+it.id+" · обложка альбома" } ?: "Без альбома · выберите свою обложку на следующем шаге" }
+    update()
+    fun find(kind:Kind) {
+        val q=(if(kind==Kind.ARTIST)name.text else albumText.text).toString().trim()
+        if(q.isEmpty()){note.text="Введите запрос";return}
+        val id=Regex("""(?:^|/album/)([1-9][0-9]{0,8})(?:[/?#]|$)""").find(q)?.groupValues?.get(1)
+        note.text="Ищем…"
+        lifecycleScope.launch {
+            val result=runCatching { store.online {
+                if(kind==Kind.ALBUM&&id!=null)listOfNotNull(libraryAlbum(id))
+                else search(q,if(kind==Kind.ARTIST)"artist" else "album",0).cards.filter{it.kind==kind && !it.isPodcast}
+            } }.getOrNull().orEmpty()
+            if(!allowed())return@launch
+            if(result.isEmpty()){note.text="Ничего не найдено. Проверьте запрос и подключение.";return@launch}
+            note.text="Выберите издание или исполнителя"
+            AlertDialog.Builder(this@createSharedRecord).setItems(result.map{it.title+" · "+it.subtitle+" · #"+it.id}.toTypedArray()){_,n->
+                if(allowed()){
+                    val card=result[n]
+                    if(kind==Kind.ARTIST){artist=card;name.setText(card.title)}
+                    else {album=card;albumText.setText(card.title);update()}
+                }
+            }.show()
+        }
+    }
+    panel.row("Найти исполнителя"){find(Kind.ARTIST)}
+    panel.row("Выбрать альбом"){find(Kind.ALBUM)}
+    panel.row("Без альбома"){album=null;albumText.setText("");position.setText("");update()}
+    panel.row("Выбрать MP3 или FLAC","Проверить запись и открыть редактор",Symbol.FILE){
+        val song=title.text.toString().trim()
+        val by=name.text.toString().trim()
+        val order=position.text.toString().trim()
+        when{
+            !allowed()->return@row
+            song.isBlank()||by.isBlank()||song.length>160||by.length>160->{note.text="Укажите название и исполнителя, до 160 символов";return@row}
+            albumText.text.toString().trim()!=album?.title.orEmpty().trim()->{note.text="Выберите найденный альбом или нажмите «Без альбома»";return@row}
+            order.isNotBlank()&&(album==null || order.toIntOrNull() !in 1..999)->{note.text="Проверьте номер песни в альбоме";return@row}
+        }
+        val selected=album
+        val performer=artist?.takeIf { it.title==by } ?: Card(Kind.ARTIST,"",by)
+        onLibraryFile={uri->
+            lifecycleScope.launch {
+                val duration=withContext(Dispatchers.IO) { runCatching {
+                    val r=MediaMetadataRetriever()
+                    try { r.setDataSource(this@createSharedRecord,uri);r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() }
+                    finally {r.release()}
+                }.getOrNull() }
+                if(!allowed())return@launch
+                if(duration==null||duration !in 1000..43199999L){note.text="Не удалось прочитать длительность. Выберите другой файл.";return@launch}
+                val id=(9700000000L+java.security.SecureRandom().nextInt(100000000)).toString()
+                val track=Track(id,song,listOf(performer),selected?.cover,duration,selected,originalAvailable=false,alternate=true)
+                panel.sheet.dismiss()
+                showLibraryEditor(track,newFile=uri,position=order.toIntOrNull())
+            }
+        }
+        libraryFile.launch(arrayOf("audio/*","application/octet-stream"))
+    }
+    panel.show()
 }

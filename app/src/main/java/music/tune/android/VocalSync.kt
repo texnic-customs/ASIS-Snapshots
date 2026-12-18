@@ -17,6 +17,7 @@ import kotlinx.coroutines.withContext
 /** Bind timing estimates to the actual recording and the exact text, never just the catalog ID. */
 internal fun vocalKey(uid: String, id: String, edition: String, plan: RhythmLyrics) = digest(buildString {
     fun field(value: String) { append(value.length).append(':').append(value) }
+    field("phrases-220")
     field(uid)
     field(id)
     field(edition)

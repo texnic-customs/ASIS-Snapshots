@@ -85,10 +85,10 @@ internal object ModerationApi {
             { active() && ModerationAccess.current(store, uid, envelope) }) { request ->
             val route = if (fresh || request.header("Connection") == "close") freshClient else client
             route.newCall(request).execute()
-        }
+        }.also { it.owner = store to uid }
 
     internal fun request(path: String, body: JSONObject, bearer: String? = null): Request {
-        require(path in setOf("session", "redeem", "queue", "decide", "library-lyrics", "end"))
+        require(path in setOf("session", "redeem", "queue", "decide", "library-lyrics", "library-lyrics-history", "issue-status", "end"))
         require(if (path == "redeem") bearer == null else bearer != null && token.matches(bearer))
         // The server requires the exact application/json header, with no charset suffix.
         return Request.Builder().url("$ORIGIN/api/$path")
@@ -135,7 +135,8 @@ internal object ModerationApi {
             401, 403 -> if (path == "session") "Сервер не подтвердил доступ администратора."
                 else "Сервис отклонил сеанс. Откройте модерацию заново."
             404 -> if (path == "decide") "Заявка не найдена. Обновите очередь." else "Сервис модерации недоступен."
-            409 -> "Заявка уже изменилась. Обновите очередь перед новым решением."
+            409 -> if (path == "library-lyrics") "Текст изменился на другом устройстве. Сохраните свою копию и сравните версии."
+                else "Заявка уже изменилась. Обновите очередь перед новым решением."
             429 -> "Слишком много запросов. Попробуйте позже."
             in 500..599 -> "Сбой сервиса модерации. Попробуйте позже."
             else -> "Сервис модерации отклонил запрос."
@@ -147,7 +148,7 @@ internal object ModerationApi {
                               parse: (String, Response) -> T): T {
         val path = request.url.pathSegments.last()
         // A page contains up to 25 reports, each submitted in at most 160,000 bytes.
-        val limit = if (path == "queue") 4L * 1024 * 1024 else 2048L
+        val limit = if (path in setOf("queue","library-lyrics-history","issue-status")) 4L * 1024 * 1024 else 2048L
         try {
             return send(request).use { response ->
                 if (response.code != 200) throw httpFailure(response.code, path)
@@ -264,13 +265,49 @@ internal class ModerationSession internal constructor(
         call<Unit>("decide", body) { if (it.opt("ok") != true) invalid() }
     }
 
-    fun publishLyrics(track: Track, words: String, rights: Boolean): Long {
+    fun issues(action: String, numbers: List<Int>): Map<Int, IssueMark> {
+        val payload = JSONObject().put("action", action)
+        require(numbers.all { it > 0 })
+        when(action) {
+            "done", "undo" -> payload.put("number",numbers.single())
+            "clear" -> payload.put("numbers",org.json.JSONArray(numbers))
+            else -> require(action=="list" && numbers.isEmpty())
+        }
+        return call("issue-status",payload) { result ->
+            result.getJSONArray("items").objects().associate { row ->
+                val number = row.integer("number").takeIf { it in 1..Int.MAX_VALUE.toLong() } ?: invalid()
+                val doneAt = row.integer("doneAt").takeIf { it in 1L..253402300799L } ?: invalid()
+                number.toInt() to IssueMark(doneAt, row.optBoolean("dueNow"))
+            }
+        }
+    }
+
+    internal var owner: Pair<MusicStore, String>? = null
+    fun lyricHistory(track: Track): List<Community.Edition> {
+        val target = SharedLyricDraft.publicTrack(track)
+        val query = JSONObject().put("track",target.id).put("duration",target.duration)
+            .put("album",target.album?.id?.ifBlank { "0" } ?: "0")
+        return call("library-lyrics-history", query) { data ->
+            data.getJSONArray("items").objects().take(10).map {
+                Community.Edition(it.integer("version"), SharedLyricDraft.normalize(it.field("text")))
+            }.toList()
+        }
+    }
+
+    fun publishLyrics(track: Track, words: String, rights: Boolean, base: Long? = null,
+                      checking: () -> Unit = {}): Long {
         val body = SharedLyricDraft.payload(track, words, rights)
-        return call("library-lyrics", body) { result ->
+        val (store, uid) = owner ?: return sendLyrics(body)
+        val target = SharedLyricDraft.publicTrack(track)
+        checkedKey()
+        return LyricJournal.publish(store, uid, target, body, base, checking, ::sendLyrics)
+    }
+
+    private fun sendLyrics(body: JSONObject): Long =
+        call("library-lyrics", body) { result ->
             if (result.opt("ok") != true) invalid()
             result.integer("version").takeIf { it in 1..MAX_ID } ?: invalid()
         }
-    }
 
     fun library(action:String,params:Map<String,String> = emptyMap(),audio:java.io.File?=null,picture:ByteArray?=null,progress:(Int)->Unit={}):JSONObject {
         require(action in listOf("history","upload","revoke"))

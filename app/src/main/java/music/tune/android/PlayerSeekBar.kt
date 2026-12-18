@@ -184,7 +184,7 @@ private class PositionWave(private val host: View, preview: TrackScale? = null) 
         // Never queue multiple ticks when the player also sends progress events.
         if (!posted) {
             posted = true
-            host.postOnAnimationDelayed(tick, delayMs)
+            host.postOnAnimationDelayed(tick, if (host.hasWindowFocus()) delayMs else maxOf(delayMs, 250L))
         }
     }
 

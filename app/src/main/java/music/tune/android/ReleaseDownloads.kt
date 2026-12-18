@@ -23,7 +23,7 @@ internal object ReleaseDownloads {
     }
 
     private enum class Platform(val label: String) {
-        ANDROID("Android"), WINDOWS("Windows"), WATCH("Galaxy Watch")
+        ANDROID("Android"), WINDOWS("Windows"), WATCH("Galaxy Watch"), LINUX("Linux")
     }
 
     private class Release(val version: String) {
@@ -48,17 +48,28 @@ internal object ReleaseDownloads {
                 "ASIS-$version-Windows-x64.exe" to Platform.WINDOWS,
                 "ASIS-Watch-$version.apk" to Platform.WATCH
             )
+            val linux = listOf("x64","arm64").flatMap { arch ->
+                listOf("deb","rpm","AppImage","tar.gz").map { suffix -> "ASIS-$version-Linux-$arch.$suffix" }
+            }
+            val files=mutableMapOf<String,Long?>()
             for (j in 0 until assets.length()) {
                 val file = assets.optJSONObject(j) ?: continue
                 if (file.opt("state") != "uploaded") continue
-                val platform = names[file.opt("name") as? String ?: continue] ?: continue
-                if (counts[platform] != null) continue
-                counts[platform] = when (val value = file.opt("download_count")) {
+                val name=file.opt("name") as? String ?: continue
+                if(name !in linux && name !in names) continue
+                if(files[name]!=null)continue
+                files[name] = when (val value = file.opt("download_count")) {
                     is Int -> value.toLong()
                     is Long -> value
                     else -> null
                 }?.takeIf { it >= 0 }
             }
+            for ((name,count) in files) {
+                val platform=names[name]
+                if(platform!=null&&counts[platform]==null)counts[platform]=count
+            }
+            val linuxFiles=files.filterKeys { it in linux }.values
+            if(linuxFiles.isNotEmpty()) counts[Platform.LINUX]=linuxFiles.filterNotNull().takeIf { it.isNotEmpty() }?.fold(0L){total,n->Math.addExact(total,n)}
         }
         val releases = versions.values.take(20)
         val format = NumberFormat.getIntegerInstance(Locale.forLanguageTag("ru"))
@@ -74,6 +85,7 @@ internal object ReleaseDownloads {
             append("Всего · ").append(total(all))
             for (platform in Platform.entries) {
                 val rows = releases.filter { platform in it.counts }
+                if(platform==Platform.LINUX && rows.isEmpty()) continue
                 append("\n").append(platform.label).append(" · ")
                 append(total(rows.map { it.counts[platform] }))
                 val latest = rows.firstOrNull() ?: continue

@@ -474,7 +474,7 @@ internal class WatchEngine(
     suspend fun lyrics(retry: Boolean): LyricsText = request {
         val current = state
         val song = current.track ?: return@request LyricsText()
-        val text = store.lyrics(song, inPlayer = true, playerMs = current.durationMs, retry = retry)
+        val text = store.playingLyrics.load(song, current.durationMs, retry)
         if (state.track?.id != song.id) return@request LyricsText()
         text.displayLyrics()
     }

@@ -43,6 +43,7 @@ import org.json.JSONObject
 class CompactPlayingWidget : NowPlayingWidget()
 class LargePlayingWidget : NowPlayingWidget()
 class CoverAsisWidget : NowPlayingWidget()
+class GridAsisWidget : NowPlayingWidget()
 class ConsoleAsisWidget : NowPlayingWidget()
 class WaveAsisWidget : NowPlayingWidget()
 class RecentAsisWidget : NowPlayingWidget()
@@ -153,6 +154,7 @@ internal enum class WidgetSize(val provider: Class<out NowPlayingWidget>, val wi
     CLASSIC(NowPlayingWidget::class.java, 250, 110, R.layout.now_playing_widget),
     LARGE(LargePlayingWidget::class.java, 250, 180, R.layout.large_playing_widget),
     COVER(CoverAsisWidget::class.java, 150, 126, R.layout.cover_asis_widget),
+    GRID(GridAsisWidget::class.java, 110, 110, R.layout.grid_asis_widget),
     CONSOLE(ConsoleAsisWidget::class.java, 224, 64, R.layout.console_asis_widget),
     WAVE(WaveAsisWidget::class.java, 232, 108, R.layout.wave_asis_widget),
     RECENT(RecentAsisWidget::class.java, 246, 134, R.layout.recent_asis_widget);
@@ -162,7 +164,7 @@ internal enum class WidgetSize(val provider: Class<out NowPlayingWidget>, val wi
         else -> this
     }
 
-    val hasCover get() = this == COMPACT || this == CLASSIC || this == LARGE || this == COVER
+    val hasCover get() = this == COMPACT || this == CLASSIC || this == LARGE || this == COVER || this == GRID
 
     companion object {
         fun fit(width: Int, height: Int) = when {
@@ -393,7 +395,12 @@ private object Widgets {
             WidgetSize.CLASSIC -> width >= 248
             else -> true
         }
-        if (size.hasCover) {
+        if (size == WidgetSize.GRID) {
+            if (image == null) views.setImageViewResource(R.id.widget_cover, R.drawable.asis_mono)
+            else views.setImageViewBitmap(R.id.widget_cover, image)
+            views.setContentDescription(R.id.widget_cover, track?.let { it.title + " · " + it.artistText } ?: "ASIS")
+            views.setOnClickPendingIntent(R.id.widget_cover, open)
+        } else if (size.hasCover) {
             views.setViewVisibility(R.id.widget_cover, if (showCover) View.VISIBLE else View.GONE)
             views.setTextViewText(R.id.widget_title, track?.title?.take(240) ?: "ASIS")
             views.setTextViewText(R.id.widget_artist, track?.artistText?.take(240) ?: context.getString(R.string.shortcut_wave))
@@ -419,15 +426,15 @@ private object Widgets {
             views.setOnClickPendingIntent(R.id.widget_search, launch("music.tune.android.SHORTCUT_SEARCH", 42))
             views.setOnClickPendingIntent(R.id.widget_likes, launch("music.tune.android.SHORTCUT_LIKES", 43))
         }
-        if (size == WidgetSize.LARGE || size == WidgetSize.CONSOLE) {
-            views.setOnClickPendingIntent(R.id.widget_previous, if (track == null) startWave else command(PREVIOUS, 47))
+        if (size == WidgetSize.LARGE || size == WidgetSize.CONSOLE || size == WidgetSize.GRID) {
+            if (size != WidgetSize.GRID) views.setOnClickPendingIntent(R.id.widget_previous, if (track == null) startWave else command(PREVIOUS, 47))
             if (state.owner != null && track != null && !OpenAudio.temporary(track.id)) {
                 views.setViewVisibility(R.id.widget_like, View.VISIBLE)
                 views.setImageViewResource(R.id.widget_like, if (liked) R.drawable.widget_liked else R.drawable.widget_like)
                 views.setInt(R.id.widget_like, "setColorFilter", if (liked) accent else Color.WHITE)
                 views.setContentDescription(R.id.widget_like, context.getString(if (liked) R.string.widget_unlike else R.string.widget_like))
                 views.setOnClickPendingIntent(R.id.widget_like, command(LIKE, 48, likeKey(state.owner, track.id)))
-            } else views.setViewVisibility(R.id.widget_like, View.GONE)
+            } else views.setViewVisibility(R.id.widget_like, if (size == WidgetSize.GRID) View.INVISIBLE else View.GONE)
         }
         if (size == WidgetSize.LARGE) {
             val album = track?.album?.title?.take(240)

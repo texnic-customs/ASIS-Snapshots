@@ -36,16 +36,18 @@ internal class SqQuickView(
     private val current get() = if (SqScene.mix === preview.mix) preview.mix else SqScene.saved
     private fun move(position: Int) {
         if (allowed() && !pure) {
-            preview.apply(current.at(position))
+            preview.apply(current.stageAt(position))
             refresh()
         } else checkAccess()
     }
-    private val car = SqCarView(ui, embedded = true, select = ::move)
-    private val leftStep = action("‹  Левее") { move((current.position ?: 1000) - 1) }.apply {
-        contentDescription = "Левее на 0,1 процента"
+    private val car = SqCarView(ui, embedded = true, select = ::move).apply {
+        host.store.sqDevice()?.bank?.selected?.let { anchors = it.anchors }
     }
-    private val rightStep = action("Правее  ›") { move((current.position ?: 1000) + 1) }.apply {
-        contentDescription = "Правее на 0,1 процента"
+    private val leftStep = action("‹  Левее") { move(current.speaker - 1) }.apply {
+        contentDescription = "Левее на 0,01 мс"
+    }
+    private val rightStep = action("Правее  ›") { move(current.speaker + 1) }.apply {
+        contentDescription = "Правее на 0,01 мс"
     }
     private val caption = ui.text("", 15, Palette.accent, bold = true).apply {
         gravity = Gravity.CENTER
@@ -59,7 +61,7 @@ internal class SqQuickView(
         setPadding(ui.dp(8), 0, ui.dp(8), 0)
         setAutoSizeTextTypeUniformWithConfiguration(11, 16, 1, TypedValue.COMPLEX_UNIT_DIP)
     }
-    private val stereo = action("Стерео") { if (allowed() && !pure) preview.apply(current.at(null)); refresh() }
+    private val stereo = action("Стерео") { if (allowed() && !pure) preview.apply(current.stageAt(1000)); refresh() }
     private val studio = action("Студия SQ") {
         val point = current
         dismiss()
@@ -108,17 +110,17 @@ internal class SqQuickView(
         car.visibility = if (bypass) GONE else VISIBLE
         leftStep.visibility = car.visibility
         rightStep.visibility = car.visibility
-        leftStep.isEnabled = current.position != 0
-        rightStep.isEnabled = current.position != 2000
+        leftStep.isEnabled = current.speaker != 0
+        rightStep.isEnabled = current.speaker != 2000
         leftStep.alpha = if (leftStep.isEnabled) 1f else .4f
         rightStep.alpha = if (rightStep.isEnabled) 1f else .4f
         caption.text = when {
             bypass -> "Pure Audio"
-            current.position == null -> "Выберите точку"
-            else -> current.describe()
+            current.delay == 0 -> "Стерео"
+            else -> offsetText(current.delay)
         }
-        car.setPosition(current.position, current.describe())
-        stereo.isSelected = current.position == null
+        car.setPosition(current.speaker, caption.text.toString())
+        stereo.isSelected = current.delay == 0
         stereo.setTextColor(if (stereo.isSelected) Color.BLACK else Color.WHITE)
         stereo.background = ui.glassTouch(16, stereo.isSelected)
     }

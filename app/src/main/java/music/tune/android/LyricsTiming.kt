@@ -27,6 +27,23 @@ internal fun List<LyricsLine>.lineAt(positionMs: Long): Int {
     return low - 1
 }
 
+// Visual lead only. Neither seeking nor published timestamps inherit this value.
+internal fun List<LyricsLine>.visualLine(positionMs: Long, actual: Int, speed: Float = 1f): Int {
+    val current = getOrNull(actual) ?: return actual
+    val next = getOrNull(actual + 1) ?: return actual
+    val at = next.position ?: return actual
+    if (at - positionMs !in 1..200L || current.text.isBlank() || next.text.isBlank()) return actual
+    val start = current.position ?: return actual
+    val end = current.words.lastOrNull()?.until
+    // A dense line without end tags may be sung right up to the next beat.
+    val room = if (end != null) at - end else {
+        val syllables = current.text.count { it.lowercaseChar() in "аеёиоуыэюяaeiouy" }
+        (at - start - maxOf(760L, syllables * 160L)) / 3
+    }
+    val lead = minOf(room, (150L * speed).toLong().coerceIn(100, 200))
+    return if (at - positionMs <= lead) actual + 1 else actual
+}
+
 internal fun LyricsLine.wordAt(positionMs: Long): Int = words.indexOfLast {
     it.position <= positionMs && (it.until == null || positionMs < it.until)
 }
@@ -95,4 +112,25 @@ internal fun parseLyrics(text: String): List<LyricsLine> {
         for (stamp in stamps) lines.add(stampedLine(body, stamps.first(), offset + stamp - stamps.first()))
     }
     return lines.sortedBy { it.position ?: Long.MAX_VALUE }
+}
+
+// Imported lyric files can repeat a line with several timestamps. Never let a malformed
+// bracket silently turn into a lyric, or let a descending cue move a verse to the end.
+internal fun validateLyricTimes(text:String) {
+    var previous = -1L
+    val token = Regex("""^\[\d+:""")
+    text.removePrefix("\ufeff").lineSequence().forEachIndexed { index, row ->
+        var rest = row.trimStart()
+        var last = -1L
+        while (token.containsMatchIn(rest)) {
+            val marker = lineStamp.matchAt(rest,0)
+                ?: throw MusicError("Строка " + (index + 1) + " · проверьте время в квадратных скобках")
+            val at = marker.timeMs()
+            if (at <= last || (last == -1L && at <= previous))
+                throw MusicError("Строка " + (index + 1) + " · метки должны идти по порядку")
+            if (last == -1L) previous = at
+            last = at
+            rest = rest.substring(marker.range.last + 1).trimStart()
+        }
+    }
 }

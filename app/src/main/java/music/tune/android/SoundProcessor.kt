@@ -169,7 +169,9 @@ internal class SoundProcessor(
         mixer?.configure(target)
         val stageActive = mixer?.active == true
         // Keep the existing EQ and effects in stereo when only the L/R levels change.
-        val options = if (mixer?.calibrating == true) neutral else tuning()
+        // Scene delay is a stereo edit, not a mono calibration. Use exactly one EQ.
+        val base = if (target.position != null || target.invertRight) neutral else tuning()
+        val options = target.eq?.let { base.copy(gains = it.gains, preamp = it.preamp) } ?: base
         val dsp = renderer
         dsp?.update(options)
         if ((!mono && !options.active && !stageActive) || dsp == null) {

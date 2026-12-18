@@ -20,12 +20,6 @@ internal object Community {
             if (stream.request(256*1024L+1)) null else JSONObject(stream.readUtf8())
         }
     }
-    private fun query(track:Track):String? {
-        val link = track.publicLink() ?: return null
-        if (!link.contains("/album/") || track.duration !in 1000..43199999L) return null
-        return "track="+track.id+"&album="+track.album?.id+"&duration="+track.duration
-    }
-    fun form(track:Track):String? = query(track)?.let { "$HOST/community/?$it" }
     /** Only public catalogue identifiers and a duration may leave the device.
      * A migrated copy of СЕЙЧАС has a different private ID on older installations. */
     fun lyricsQuery(track: Track): String? {
@@ -42,20 +36,30 @@ internal object Community {
 
     /** Empty lyrics mean the server confirmed there is no approved entry.
      * A timeout, server error or malformed payload must not erase a good copy. */
-    fun lyrics(track: Track): LyricsText? {
+    class Edition(val version: Long, val raw: String)
+    fun revision(track: Track): Edition? {
         val params = lyricsQuery(track) ?: return null
         return optional {
             val request = Request.Builder().url("$HOST/api/lyrics?$params")
                 .header("Cache-Control", "no-cache").build()
             http.newCall(request).execute().use { response ->
-                if (response.code == 404) return@use LyricsText()
+                if (response.code == 404) return@use Edition(0L, "")
                 if (!response.isSuccessful) return@use null
                 val stream = response.body?.source() ?: return@use null
                 if (stream.request(256 * 1024L + 1)) return@use null
                 val json = JSONObject(stream.readUtf8())
                 if (json.optLong("version") <= 0L) return@use null
-                sharedText(json.getString("text"), track.duration)
+                val raw = json.getString("text")
+                if (raw.isBlank()) return@use null
+                Edition(json.getLong("version"), raw)
             }
+        }
+    }
+
+    fun lyrics(track: Track): LyricsText? = optional {
+        revision(track)?.let { remote ->
+            if (remote.version == 0L) LyricsText()
+            else sharedText(remote.raw, track.duration).copy(version = remote.version)
         }
     }
 

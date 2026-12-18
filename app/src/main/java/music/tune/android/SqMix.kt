@@ -34,13 +34,16 @@ internal data class SqMix(
     val invertRight: Boolean = false,
     private val fine: Int? = null,
     val leftLevel: Int = 0,
-    val rightLevel: Int = 0
+    val rightLevel: Int = 0,
+    val eq: SqEqualizer? = null
 ) {
     // 0, 500, 1000, 1500, 2000 coincide exactly with the five measured points.
     val position = point?.let { it.ordinal * 500 } ?: fine
+    val speaker get() = 1000 - delay
+    fun stageAt(position: Int) = at(null).copy(delay = 1000 - position.coerceIn(0,2000), invertRight = false)
     val hasLevels get() = leftLevel != 0 || rightLevel != 0
     val calibration get() = position != null || delay != 0 || invertRight
-    val active get() = calibration || hasLevels
+    val active get() = calibration || hasLevels || eq?.active == true
     val gainL: Float
     val gainR: Float
     val directL: Float

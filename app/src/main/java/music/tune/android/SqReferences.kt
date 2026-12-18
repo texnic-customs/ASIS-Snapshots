@@ -32,6 +32,7 @@ internal object SqArchive {
     suspend fun read(input:InputStream, folder:File) {
         val buffer=ByteArray(65536)
         var total=0L
+        val names=hashSetOf<String>()
         var count=0
         var entries=0
         ZipInputStream(input.buffered()).use { zip ->
@@ -48,6 +49,7 @@ internal object SqArchive {
                 require(leaf.isNotEmpty() && leaf.toByteArray().size<=235 && leaf.none { it.isISOControl() })
                 val kind=leaf.substringAfterLast('.').lowercase()
                 require(kind in setOf("wav","flac") && ++count<=180)
+                require(names.add(leaf.lowercase()))
                 val out=File(folder,leaf)
                 require(out.createNewFile())
                 out.outputStream().buffered().use { stream ->
@@ -105,7 +107,6 @@ internal fun MainActivity.showSqReferences() {
     val owner=store.profile.value?.uid ?: return
     action {
         val (files,builtIn)=withContext(Dispatchers.IO) {
-            SqCloudPanel.cleanCache(cacheDir)
             SqArchive.sorted(currentReferences()).map { it to inspectAudio(it) } to (assets.list("")?.contains(BUILTIN)==true)
         }
         if(isFinishing || isDestroyed || owner!=store.profile.value?.uid || store.localRole()==null || referencePlayer!=null) return@action
@@ -117,10 +118,8 @@ internal fun MainActivity.showSqReferences() {
         }
         referencePlayer=exo
         var ticker:Job?=null
-        var cloud:SqCloudPanel?=null
         val panel=ToolPanel(this@showSqReferences,"Эталоны SQ") {
             ticker?.cancel()
-            cloud?.close()
             if(referencePlayer===exo) {
                 referencePlayer=null
                 exo.release()
@@ -164,7 +163,6 @@ internal fun MainActivity.showSqReferences() {
         }
         fun start(index:Int) {
             if(!authorised()) return
-            cloud?.leaveTrack()
             val file=files[index].first
             playFile(file,SqArchive.title(file))
         }
@@ -205,14 +203,6 @@ internal fun MainActivity.showSqReferences() {
                 override fun onStopTrackingTouch(b:SeekBar) {}
             })
         },ui.full(40))
-        cloud=SqCloudPanel(panel,header,::authorised,{
-            if(referencePlayer===exo) {
-                exo.stop()
-                exo.clearMediaItems()
-                current.text="Выберите запись"
-                time.text=""
-            }
-        },::playFile).also { it.attach() }
         if(files.isEmpty()) {
             panel.row("Выбрать ZIP","WAV и FLAC с устройства",Symbol.FILE,pick)
         } else panel.section("На устройстве · "+files.size)
@@ -222,7 +212,7 @@ internal fun MainActivity.showSqReferences() {
             if(lastType!=group) { panel.section(group);lastType=group }
             panel.row(SqArchive.title(file),format?.label ?: "Формат не определён",Symbol.PLAY) { start(i) }
         }
-        if(files.isNotEmpty()) panel.row("Заменить набор", "Импорт другого ZIP",Symbol.FILE) {
+        if(files.isNotEmpty()) panel.row("Выбрать ZIP", "Импорт другого ZIP",Symbol.FILE) {
             tuneConfirm("Заменить записи?","Выбрать ZIP","Текущий набор в ASIS будет заменён после проверки нового архива. Исходные файлы останутся на устройстве.",action=pick)
         }
         if(builtIn) panel.row("Вернуть исходный набор",icon=Symbol.HISTORY) {
@@ -240,7 +230,6 @@ internal fun MainActivity.showSqReferences() {
         ticker=lifecycleScope.launch {
             while (isActive && referencePlayer===exo) {
                 if(!authorised()) {
-                    cloud?.close()
                     panel.sheet.dismiss()
                     break
                 }

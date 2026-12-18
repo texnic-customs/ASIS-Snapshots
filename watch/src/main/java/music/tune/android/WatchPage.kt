@@ -14,6 +14,7 @@ import kotlin.math.roundToInt
 
 /** Keep controls close to the middle of the dial and leave a scroll runway for the last item. */
 internal class WatchPage(val ui: TuneUi, title: String) : ScrollView(ui.context) {
+    var lyricControls = false
     val column = ui.column().apply { gravity = Gravity.CENTER_HORIZONTAL }
     private val diameter = minOf(resources.configuration.screenWidthDp, resources.configuration.screenHeightDp)
     val span = ui.dp((diameter * .805f).roundToInt())

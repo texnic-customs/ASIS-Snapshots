@@ -50,7 +50,7 @@ internal object PersonalSongs {
             val album = entry.album.takeUnless { it=="0" }?.let {
                 Card(Kind.ALBUM,it,entry.release.ifBlank { entry.title },cover=entry.cover)
             }
-            return Track(id,entry.title,listOf(Card(Kind.ARTIST,"",entry.artist)),entry.cover,
+            return Track(id,entry.title,listOf(Card(Kind.ARTIST,entry.artistId,entry.artist)),entry.cover,
                 entry.duration,album,originalAvailable=false,alternate=true)
         }
         if (entry.album != song.album?.id) return null

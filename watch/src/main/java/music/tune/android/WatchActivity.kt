@@ -437,6 +437,7 @@ class WatchActivity : ComponentActivity() {
             row("Безель",Symbol.CLOCK,"Плеер и карточка") { bezelSettings() }
             row("Оформление",Symbol.GRID,skin.title+" · "+AppAccents.current.name) { appearance() }
             row("Обновления",Symbol.DOWNLOAD,updates.label,active=updates.available) { updates.open() }
+            row("О приложении", Symbol.LIBRARY, "Правовая информация") { showAsisLegal() }
             row("Что нового", Symbol.LIBRARY, BuildConfig.VERSION_NAME) {
                 screen("Что нового", ::options) {
                     for (release in releaseHistory) {
@@ -580,6 +581,7 @@ class WatchActivity : ComponentActivity() {
         screen("Подключение") {
             note(reason.ifBlank { "На телефоне откройте ASIS → Настройки → Устройства → Часы Galaxy Watch." },13,Color.WHITE)
             row("Связать",Symbol.LINK,active=true) { pair() }
+            row("О приложении",Symbol.LIBRARY,"Правовая информация") { showAsisLegal() }
             if (engine.state.signedIn) row("К плееру",Symbol.PLAY) { player() }
             if (reason.isNotBlank()) note("На телефоне откройте ASIS → Настройки → Устройства → Часы Galaxy Watch.")
             note("Сверьте код. После входа часы смогут играть по Wi-Fi или LTE без телефона.")
@@ -785,6 +787,7 @@ class WatchActivity : ComponentActivity() {
         var lines = plan?.timeline(includeWords = false) ?: rows
         val labels = mutableListOf<TextView>()
         val list = screen("Текст", ::menu) {
+            lyricControls = true
             if (rows.isEmpty()) {
                 note("Для этой песни нет текста")
                 if (!store.offline) row("Повторить", Symbol.HISTORY) { lyrics(retry = true) }
@@ -834,7 +837,7 @@ class WatchActivity : ComponentActivity() {
                 }
                 if (data.source != LyricsSource.LOCAL) launch {
                     while (isActive && page === list && current()) {
-                        delay(60_000)
+                        delay(12_000)
                         if (!isActive || page !== list || !current()) break
                         val fresh = if (phoneId == null) store.refreshSharedLyrics(track, data)?.displayLyrics()
                             else remoteLyrics(track)
@@ -849,12 +852,15 @@ class WatchActivity : ComponentActivity() {
                 var centered = -1
                 delay(100)
                 while (isActive && page === list) {
+                    if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) { delay(1000L); continue }
                     if (!current()) { player(); break }
                     val state = if (phoneId == null) engine.state else null
                     val position = state?.positionMs ?: phonePosition(lastPhone)
                     val index = lines.lineAt(position)
                     expected.set(index)
-                    val next = plan?.liveLine(lines, index, position, state?.playing ?: (lastPhone?.playing == true)) ?: index
+                    val playing = state?.playing ?: (lastPhone?.playing == true)
+                    val next = plan?.liveLine(lines, index, position, playing)
+                        ?: if (playing) lines.visualLine(position, index) else index
                     if (next != active) {
                         labels.getOrNull(active)?.setTextColor(Color.WHITE)
                         labels.getOrNull(next)?.setTextColor(Palette.accent)
@@ -865,7 +871,7 @@ class WatchActivity : ComponentActivity() {
                         labels.getOrNull(active)?.let { list.smoothScrollTo(0, (it.top + it.bottom - list.height) / 2) }
                         centered = active
                     }
-                    delay(if (labels.isEmpty()) 1_000L else 220L)
+                    delay(if (labels.isEmpty() || !(state?.playing ?: (lastPhone?.playing == true)) || active < 0 && plan == null) 1_000L else 90L)
                 }
             }
         }
@@ -969,7 +975,7 @@ class WatchActivity : ComponentActivity() {
             delay(if (phone) 240L else 165L)
             if (scrub !== next) return@launch
             val id = if (phone) lastPhone?.trackId else engine.state.track?.id
-            if ((page==null || page is WatchTilePlayer || (page as? WatchVolumePage)?.seeking==true) && next.matches(phone,id)) {
+            if ((ringPage() || (page as? WatchVolumePage)?.seeking==true) && next.matches(phone,id)) {
                 if (phone) {
                     remote("seek",next)
                     return@launch
@@ -980,6 +986,9 @@ class WatchActivity : ComponentActivity() {
             render()
         }
     }
+
+    private fun ringPage() = page == null || page is WatchTilePlayer || (page as? WatchPage)?.lyricControls == true
+    private var ignoreRotaryUntil = 0L
 
     private fun clearRing() {
         touchRing.reset()
@@ -999,28 +1008,39 @@ class WatchActivity : ComponentActivity() {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (!ringEnabled || !::root.isInitialized || (page!=null && page !is WatchTilePlayer))
+        if (!ringEnabled || !::root.isInitialized || !ringPage())
             return super.dispatchTouchEvent(event)
         val radius = minOf(root.width,root.height)/2.0
         if (radius<=0) return super.dispatchTouchEvent(event)
-        val x = (event.x-root.width/2.0)/radius
-        val y = (event.y-root.height/2.0)/radius
+        val origin = IntArray(2)
+        root.getLocationOnScreen(origin)
+        val x = (event.rawX-origin[0]-root.width/2.0)/radius
+        val y = (event.rawY-origin[1]-root.height/2.0)/radius
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) touchRing.begin(x,y,event.eventTime)
+        if (!touchRing.contentGesture) return super.dispatchTouchEvent(event)
+        // Wear's window starts swipe-to-dismiss before the first ring tick.
+        // On the ring only, route taps directly to our content from DOWN.
+        // The centre and left edge still go through normal window dispatch.
+        fun content(action:Int = event.action) {
+            val local = MotionEvent.obtain(event)
+            try {
+                local.setLocation(event.rawX - origin[0], event.rawY - origin[1])
+                local.action = action
+                root.dispatchTouchEvent(local)
+            } finally { local.recycle() }
+        }
         val claimed = touchRing.captured
         when(event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                touchRing.begin(x,y,event.eventTime)
-                val down = super.dispatchTouchEvent(event)
-                return down || touchRing.role!=null
+                onUserInteraction()
+                content()
+                return true
             }
             MotionEvent.ACTION_MOVE -> if (event.pointerCount==1) {
                 val ticks = touchRing.move(x,y,event.eventTime)
+                if (touchRing.captured) ignoreRotaryUntil = SystemClock.elapsedRealtime() + 120L
                 if (ticks!=0) {
-                    if (!claimed) {
-                        val cancel = MotionEvent.obtain(event)
-                        cancel.action = MotionEvent.ACTION_CANCEL
-                        super.dispatchTouchEvent(cancel)
-                        cancel.recycle()
-                    }
+                    if (!claimed) content(MotionEvent.ACTION_CANCEL)
                     val mode = touchRing.role ?: return true
                     activeRing = mode
                     ringUntil = SystemClock.elapsedRealtime()+1450L
@@ -1028,17 +1048,25 @@ class WatchActivity : ComponentActivity() {
                     return true
                 }
             }
-            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP ->
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (!claimed) content(MotionEvent.ACTION_CANCEL)
+                touchRing.cancelSelection()
+                return true
+            }
+            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> {
+                if (claimed) ignoreRotaryUntil = SystemClock.elapsedRealtime() + 120L
                 touchRing.reset()
+            }
         }
-        return claimed || super.dispatchTouchEvent(event)
+        if (!claimed) content()
+        return true
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (event.action == MotionEvent.ACTION_SCROLL && event.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)) {
             val delta = -event.getAxisValue(MotionEvent.AXIS_SCROLL)
             if (!delta.isFinite() || abs(delta) < .001f) return true
-            if (touchRing.role!=null || touchRing.captured) return true
+            if (ringEnabled && ringPage() && (touchRing.role!=null || touchRing.captured || SystemClock.elapsedRealtime() < ignoreRotaryUntil)) return true
             activeRing = null
             when (val panel = page) {
                 is WatchPage -> panel.smoothScrollBy(0,(delta.coerceIn(-3f,3f) * ui.dp(40)).roundToInt())

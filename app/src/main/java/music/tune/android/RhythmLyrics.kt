@@ -53,7 +53,7 @@ internal class RhythmLyrics private constructor(
         // manual mark, cross a section break early, or advance while paused.
         val next = index + 1
         val nextAt = lines.getOrNull(next)?.position
-        val fading = if (playing && nextAt != null && nextAt - now in 1..140L &&
+        val fading = if (playing && nextAt != null && lines.visualLine(now, index) == next &&
             next !in anchors && canAnchor(next) && canAnchor(index)) next else index
         val (row, block) = hint ?: return fading
         if (row <= index || now - block > 4_000L || block - now > 2_500L) {
@@ -199,8 +199,9 @@ internal class RhythmLyrics private constructor(
                 (prev.key..last).all(::canAnchor) && anchors.subMap(prev.key, last).isEmpty()) {
                 val pace = elapsed / (base[last] - base[prev.key])
                 val remaining = (duration - targetStart) / (duration - sourceStart)
-                // Only shorten slow estimates. Ignore isolated impossibly fast matches.
-                if (pace < remaining) {
+                // Both slower and faster new verses get a local estimate. Reject
+                // instrumental gaps and avoid moving an entire later chorus.
+                if (pace <= remaining * 1.8) {
                     for (i in first..minOf(first + 1, rows.lastIndex)) {
                         if (!canAnchor(i)) break
                         val projected = ((base[i] - sourceStart) * pace).roundToLong()

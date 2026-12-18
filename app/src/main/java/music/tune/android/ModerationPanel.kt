@@ -1,286 +1,172 @@
 package music.tune.android
 
-import android.view.KeyEvent
-import android.view.WindowManager
-import androidx.lifecycle.DefaultLifecycleObserver
-import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-internal fun MainActivity.showModerationQueue(account: String) {
-    val grant = LocalGrants(store.preferences).envelope(account) ?: return
-    if (ModerationAccess.current(store, account, grant)) ReviewPanel(this, account, grant).show()
+internal data class IssueMark(val at: Long, val dueNow: Boolean) {
+    fun pending(now: Long) = dueNow || now >= at + 86400
 }
 
-private val issueNames = mapOf(
-    "lyrics" to "Предложенный текст", "missing" to "Нет текста",
-    "timing" to "Синхронизация текста", "mute" to "Запись с изменениями"
-)
-private val decisionNames = mapOf(
-    "approved" to "Опубликовать", "revise" to "На исправление", "rejected" to "Отклонить",
-    "withdrawn" to "Снять с публикации", "confirmed" to "Подтвердить",
-    "absent" to "Ошибка не найдена", "edition" to "Другое издание", "duplicate" to "Дубликат"
-)
-private val stateNames = decisionNames + mapOf(
-    "pending" to "На проверке", "approved" to "Опубликовано", "rejected" to "Отклонено",
-    "withdrawn" to "Снято с публикации", "confirmed" to "Подтверждено"
-)
-
-private class ReviewPanel(
-    private val host: MainActivity, private val uid: String, private val grant: String
-) : DefaultLifecycleObserver {
-    private val panel = ToolPanel(host, "Модерация") { close() }
-    private val store = host.store
-    private val scope = host.lifecycleScope
-    private var work: Job? = null
-    private var timeout: Job? = null
-    private var session: ModerationSession? = null
-    private var items = emptyList<ModerationItem>()
-    private val cursors = mutableListOf<Long?>(null)
-    private var selected: ModerationItem? = null
-    private var offset = 0
-    private var busy = false
-    private var freshConnection = false
-    @Volatile private var closed = false
-
-    fun show() {
-        panel.sheet.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        panel.sheet.setOnKeyListener { _, key, event ->
-            if (key != KeyEvent.KEYCODE_BACK || selected == null || busy) false
-            else {
-                if (event.action == KeyEvent.ACTION_UP) showList()
-                true
-            }
-        }
-        panel.show()
-        host.lifecycle.addObserver(this)
-        load()
+internal fun MainActivity.showPublicIssues(account: String) {
+    val grant = LocalGrants(store.preferences).envelope(account) ?: return
+    if (!ModerationAccess.current(store,account,grant)) return
+    var loading: Job? = null
+    var observer: Job? = null
+    var selected: ToolPanel? = null
+    val panel = ToolPanel(this,"Обращения на GitHub") {
+        loading?.cancel()
+        observer?.cancel()
+        selected?.sheet?.dismiss()
     }
-
-    override fun onStop(owner: LifecycleOwner) = panel.sheet.dismiss()
-    override fun onDestroy(owner: LifecycleOwner) = close()
-
-    private fun close() {
-        if (closed) return
-        closed = true
-        host.lifecycle.removeObserver(this)
-        work?.cancel()
-        retire()
-        panel.list.removeAllViews()
+    fun allowed() = panel.sheet.isShowing && !isDestroyed && !isFinishing &&
+        ModerationAccess.current(store,account,grant)
+    fun github(url:String) {
+        if (!allowed()) return
+        val intent=android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse(url)).setPackage("com.github.android")
+        runCatching { startActivity(intent) }.onFailure { browser(url) }
     }
-
-    private fun retire() {
-        timeout?.cancel()
-        session?.let { current -> store.scope.launch(Dispatchers.IO) { current.end() } }
-        session = null
-        selected = null
-        items = emptyList()
-    }
-
-    private fun allowed(): Boolean {
-        if (closed || !panel.sheet.isShowing) return false
-        if (ModerationAccess.current(store, uid, grant)) return true
-        panel.sheet.dismiss()
-        return false
-    }
-
-    private fun clear() {
-        panel.list.removeAllViews()
-        panel.scroll.scrollTo(0, 0)
-    }
-
-    private fun github() {
-        panel.row("Обращения на GitHub", "Публичные заявки · отдельный список", Symbol.BALLOON) {
-            if (allowed()) host.showPublicIssues(uid)
-        }
-    }
-
-    private fun retry(message: String, keepSession: Boolean = false) {
-        busy = false
-        if (!keepSession || session?.expired != false) retire()
-        else items = emptyList()
-        clear()
-        panel.section("Закрытые заявки ASIS")
-        panel.note(message)
-        panel.row("Обновить очередь", icon = Symbol.REPEAT) { load() }
-        github()
-    }
-
-    // Keep the server handle owned by this screen even when dismissal races with sign-in.
-    private suspend fun connect(): ModerationSession {
-        session?.takeUnless { it.expired }?.let { return it }
-        retire()
-        var created: ModerationSession? = null
-        try {
-            val current = withContext(Dispatchers.IO) {
-                ModerationApi.open(store, uid, grant, freshConnection) { !closed }.also { created = it }
-            }
-            if (!allowed()) throw CancellationException()
-            session = current
-            timeout = scope.launch {
-                delay((current.expiresAtMs - System.currentTimeMillis()).coerceIn(0L, 600_000L))
-                if (session === current && allowed()) {
-                    work?.cancel()
-                    retry("Сеанс завершён. Обновите очередь, чтобы продолжить проверку.")
-                }
-            }
-            return current
-        } finally {
-            created?.takeUnless { it === session }?.let { orphan ->
-                store.scope.launch(Dispatchers.IO) { orphan.end() }
-            }
-        }
-    }
-
-    private fun load(item: ModerationItem? = null, decision: String? = null) {
-        if (!allowed() || busy) return
-        val saving = item != null && decision != null
-        if (saving && (selected !== item || session?.expired != false)) {
-            retry("Сеанс завершён. Откройте заявку заново и проверьте её статус.")
-            return
-        }
-        busy = true
-        selected = null
-        work?.cancel()
-        clear()
-        panel.note(if (saving) "Сохраняем решение…" else "Открываем очередь…")
-        github()
-        work = scope.launch {
-            var saved = false
+    var marks: Map<Int, IssueMark>? = null
+    val changing=mutableSetOf<Int>()
+    val lock=Mutex()
+    var lastSuccess=""
+    var error=""
+    var statusError=""
+    val issues=linkedMapOf<Int,PublicIssues.Issue>()
+    var page=1
+    var more=true
+    lateinit var draw: ()->Unit
+    fun update(action:String, numbers:List<Int> = emptyList()) {
+        if (!allowed() || numbers.any { it in changing }) return
+        changing.addAll(numbers)
+        draw()
+        lifecycleScope.launch {
             try {
-                // Never re-authenticate or repeat a decision behind the user's back.
-                val current = if (item != null && decision != null) {
-                    val existing = session ?: return@launch
-                    withContext(Dispatchers.IO) {
-                        existing.decide(item, decision, verified = decision == "approved")
+                lock.withLock {
+                    if (!allowed()) return@withLock
+                    val result=withContext(Dispatchers.IO) {
+                        val session=ModerationApi.open(store,account,grant,true){ !store.offline }
+                        try { session.issues(action,numbers) }
+                        finally { store.scope.launch(Dispatchers.IO) { runCatching { session.end() } } }
                     }
-                    saved = true
-                    existing
-                } else connect()
-                val before = cursors.last()
-                val rows = withContext(Dispatchers.IO) { current.page(before) }
-                if (!allowed() || session !== current) return@launch
-                items = rows
-                busy = false
-                showList()
-                if (saved) host.toast("Решение сохранено")
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (error: Exception) {
-                if (!allowed()) return@launch
-                val failure = error as? ModerationFailure
-                val reason = failure?.message ?: "Не удалось загрузить данные."
-                if (failure?.retryable == true && failure.status == 0) freshConnection = true
-                retry(when {
-                    saved -> "Решение сохранено. " + reason
-                    saving && "Обновите очередь" !in reason -> reason + " Обновите очередь и проверьте статус заявки."
-                    else -> reason
-                }, keepSession = failure?.retryable == true)
+                    if (allowed()) {
+                        marks=result
+                        statusError=""
+                    }
+                }
+            } catch (e:CancellationException) {throw e}
+            catch (_:Exception) {
+                statusError="Не удалось проверить отметки. Обновите список перед повтором."
+                marks=null
+            } finally {
+                changing.removeAll(numbers.toSet())
+                if (allowed()) draw()
             }
         }
     }
-
-    private fun showList() {
-        if (!allowed() || busy) return
-        selected = null
-        work?.cancel()
-        clear()
-        github()
-        panel.section("Закрытые заявки ASIS")
-        panel.row("Обновить очередь", "Страница " + cursors.size, Symbol.REPEAT) { load() }
-        if (cursors.size > 1) {
-            panel.row("Предыдущая страница", icon = Symbol.BACK) {
-                if (!busy && allowed()) {
-                    cursors.removeAt(cursors.lastIndex)
-                    offset = 0
-                    load()
-                }
+    fun showDetails(issue: PublicIssues.Issue) {
+        if (!allowed()) return
+        var reading:Job?=null
+        val detail=ToolPanel(this,"Заявка #"+issue.number) { reading?.cancel() }
+        selected=detail
+        detail.section(issue.title)
+        detail.note(issue.author+" · "+issue.created)
+        detail.note(issue.body.ifBlank { "Без описания" })
+        val id=issue.track
+        if(id!=null) {
+            detail.row("Проверить · "+reportTimestamp(issue.moment),"Открыть издание в библиотеке ASIS", Symbol.EDIT) {
+                if(allowed()) showLibraryEditor(null,id,issue.album,issue.moment)
             }
-        }
-        if (items.isEmpty()) panel.note(if (cursors.size == 1)
-            "Закрытых заявок пока нет. Обращения из GitHub доступны в отдельном списке."
-            else "Больше заявок нет.")
-        for (item in items) {
-            val name = issueNames[item.kind] ?: "Заявка"
-            val state = stateNames[item.state] ?: "На проверке"
-            panel.row("#${item.id} · $name", "Трек ${item.track} · ${timeLabel(item.stamp)} · $state") {
-                if (allowed() && !busy) {
-                    offset = panel.scroll.scrollY
-                    details(item)
-                }
-            }
-        }
-        if (items.size == 25) {
-            panel.row("Следующая страница", icon = Symbol.ARROW_DOWN) {
-                if (!busy && allowed()) {
-                    cursors.add(items.last().id)
-                    offset = 0
-                    load()
-                }
-            }
-        }
-        panel.scroll.post { if (selected == null && !busy && !closed) panel.scroll.scrollTo(0, offset) }
-    }
-
-    private fun details(item: ModerationItem) {
-        if (session?.expired != false) return retry("Сеанс завершён. Обновите очередь.")
-        selected = item
-        clear()
-        panel.row("К заявкам", icon = Symbol.BACK) { showList() }
-        panel.section("#${item.id} · " + issueNames[item.kind].orEmpty())
-        panel.note(listOfNotNull(
-            stateNames[item.state], "Трек ${item.track} · Альбом ${item.album}",
-            timeLabel(item.stamp) + " / " + timeLabel(item.duration),
-            item.lang.takeIf { it.isNotBlank() }, item.source.takeIf { it.isNotBlank() }
-        ).joinToString("\n"))
-        val status = panel.note("Можно прослушать это издание в ASIS.")
-        panel.row("Слушать трек", "Заменит текущую очередь", Symbol.PLAY) {
-            if (allowed() && selected === item && work?.isActive != true) {
-                status.text = "Ищем запись…"
-                work = scope.launch {
-                    val track = try {
-                        store.online {
-                            val exact = tracks(listOf(item.track)).firstOrNull {
-                                it.id == item.track && it.album?.id == item.album
-                            }
-                            exact ?: album(Card(Kind.ALBUM, item.album, "Альбом")).let { page ->
-                                page.tracks.firstOrNull { it.id == item.track }?.copy(album = page.card)
-                            }
-                        }
-                    } catch (cancel: CancellationException) { throw cancel }
-                    catch (_: Exception) { null }
-                    if (!allowed() || selected !== item) return@launch
-                    if (track == null) status.text = "Не удалось открыть это издание."
-                    else {
-                        status.text = track.shareCaption()
-                        host.playTracks(listOf(track), 0, PlayContext(name = track.title))
+        } else detail.row("Найти запись вручную",icon=Symbol.SEARCH) { if(allowed())showLibraryEditor(null) }
+        detail.row("Открыть на GitHub",icon=Symbol.LINK) { github(issue.url) }
+        detail.section("Комментарии")
+        fun comments(p:Int) {
+            if(reading?.isActive==true)return
+            val note=detail.note("Загружаем…")
+            reading=lifecycleScope.launch {
+                val replies=PublicIssues.comments(issue.number,p)
+                if(!allowed() || !detail.sheet.isShowing)return@launch
+                detail.list.removeView(note)
+                if(replies==null) {
+                    detail.note("GitHub временно недоступен. Проверьте сеть или лимит запросов.")
+                    detail.row("Повторить") { comments(p) }
+                } else {
+                    if(replies.first.isEmpty() && p==1)detail.note("Комментариев пока нет")
+                    replies.first.forEach { detail.note(it) }
+                    if(replies.second) {
+                        lateinit var next: android.view.View
+                        next=detail.row("Ещё комментарии") { detail.list.removeView(next);comments(p+1) }
                     }
                 }
             }
         }
-        if (item.content.isNotBlank()) {
-            panel.section(if (item.kind == "lyrics") "Текст" else "Комментарий")
-            panel.note(item.content)
+        detail.show()
+        comments(1)
+    }
+    fun load(reset:Boolean) {
+        if (!allowed() || loading?.isActive==true)return
+        val request=if(reset)1 else page
+        if(reset)update("list")
+        loading=lifecycleScope.launch {
+            val result=PublicIssues.load(request)
+            if(!allowed())return@launch
+            if(result==null) {
+                error="Не удалось загрузить список. Проверьте сеть или повторите после сброса лимита GitHub."
+            } else {
+                if(reset)issues.clear()
+                result.issues.forEach{ issues[it.number]=it }
+                page=request+1
+                more=result.more
+                error=""
+                lastSuccess=android.text.format.DateFormat.getTimeFormat(this@showPublicIssues).format(java.util.Date())
+            }
+            loading=null
+            draw()
         }
-        panel.section("Решение")
-        for (code in item.actions) {
-            if (code == item.state) continue
-            val label = decisionNames[code] ?: continue
-            panel.row(label, icon = if (code == "approved" || code == "confirmed") Symbol.CHECK else Symbol.EDIT) {
-                if (!allowed() || selected !== item || busy) return@row
-                val question = if (code == "approved")
-                    "Подтверждаю, что проверил издание, текст и разрешение на публикацию. Текст станет доступен всем."
-                else "Заявка #${item.id} · Трек ${item.track}\nСохранить решение?"
-                host.tuneConfirm(label, if (code == "approved") "Опубликовать" else "Сохранить", question,
-                    destructive = code == "withdrawn" || code == "rejected") {
-                    if (selected === item && allowed()) load(item, code)
-                }
+        draw()
+    }
+    draw={
+        val top=panel.scroll.scrollY
+        panel.list.removeAllViews()
+        panel.row("Открыть на GitHub",icon=Symbol.LINK){github(TrackReport.ISSUES)}
+        if(lastSuccess.isNotEmpty())panel.note("Обновлено в "+lastSuccess)
+        if(error.isNotBlank())panel.note(error)
+        if(statusError.isNotBlank())panel.note(statusError)
+        if(loading!=null)panel.note("Загружаем обращения…")
+        else panel.row(if(error.isBlank())"Обновить список" else "Повторить",icon=Symbol.REPEAT){load(true)}
+        if(issues.isEmpty() && !more)panel.note("Открытых обращений нет.")
+        val now=System.currentTimeMillis()/1000
+        val done=marks.orEmpty().filterValues { !it.pending(now) }.keys.toList()
+        if(done.isNotEmpty())panel.row("Очистить заявки · "+done.size,"Закрыть обработанные на GitHub досрочно") {
+            if(allowed())tuneConfirm("Очистить заявки?", "Закрыть обработанные",
+                "Будет закрыто заявок: "+done.size+". История и комментарии сохранятся.",destructive=true) {
+                if(allowed())update("clear",done)
             }
         }
+        for(issue in issues.values) {
+            val n=issue.number
+            val mark=marks?.get(n)
+            val state=when {
+                n in changing -> "Обновляем…"
+                marks==null -> "Проверяем статус"
+                mark==null -> "Открыта"
+                mark.pending(now) -> "Ожидает закрытия на GitHub"
+                else -> "Обработано · закрытие через "+((mark.at+86400-now+3599)/3600)+" ч"
+            }
+            panel.row("#$n · "+issue.title,issue.author+" · "+issue.created+"\n"+issue.reason+" · "+state){showDetails(issue)}
+            if(marks!=null && mark?.pending(now)!=true) panel.row(if(mark==null)"Обработано" else "Отменить обработку", icon=Symbol.CHECK) {
+                update(if(mark==null)"done" else "undo",listOf(n))
+            }
+        }
+        if(more && loading==null && page>1)panel.row("Загрузить ещё") { load(false) }
+        panel.scroll.post {panel.scroll.scrollTo(0,top)}
     }
+    panel.show()
+    observer=lifecycleScope.launch { store.profile.collect { if(!allowed())panel.sheet.dismiss() } }
+    load(true)
 }

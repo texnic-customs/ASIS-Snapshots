@@ -1,7 +1,5 @@
 package music.tune.android
 
-import android.app.AlertDialog
-import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -22,6 +20,7 @@ internal object SharedLyricDraft {
         val text = plainLyricInput(input)
         if (text == null || text.length !in 3..48_000)
             throw MusicError("Проверьте текст. До 48 000 символов, 800 строк и 600 символов в строке.")
+        validateLyricTimes(text)
         privateLyrics(text)
         return text
     }
@@ -94,7 +93,7 @@ internal fun MainActivity.canPublishLyrics(track: Track): Boolean {
 /** Use the exact same admin grant as the audio editor. A private save never calls this function. */
 internal fun MainActivity.confirmSharedLyrics(
     track: Track, input: String, original: String?, active: () -> Boolean,
-    busy: (Boolean) -> Unit, onSuccess: () -> Unit,
+    busy: (Boolean) -> Unit, base: Long? = null, status: (String) -> Unit = {}, onSuccess: () -> Unit,
 ) {
     val uid = store.profile.value?.uid ?: return
     val grant = LocalGrants(store.preferences).envelope(uid) ?: return
@@ -104,51 +103,41 @@ internal fun MainActivity.confirmSharedLyrics(
         toast("Для общей публикации нужен интернет. Ваш текст можно сохранить на устройстве.")
         return
     }
-    val target: Track
-    val text: String
-    val timed: Boolean
-    try {
-        target = SharedLyricDraft.publicTrack(track)
-        val normalized = SharedLyricDraft.normalize(input)
-        text = checkedLrc(track, normalized) ?: normalized
-        timed = privateLyrics(text).timing != LyricsTiming.PLAIN
-    } catch (e: MusicError) {
-        toast(e.message ?: "Проверьте текст")
-        return
-    }
-    val timing = if (timed) "Вместе с текстом сохранятся временные метки."
-        else "На других устройствах ASIS автоматически подстроит строки по голосу."
-    val replacement = if (original != null) " Общий текст заменит вашу личную копию." else ""
-    AlertDialog.Builder(this).setTitle("Сохранить у всех?")
-        .setMessage("${target.artistText} · ${target.title}\n${target.album?.title ?: "Без альбома"} · #${target.id}\n\n" +
-            "$timing$replacement\n\nТекст увидят все слушатели ASIS. Подтвердите, что у вас есть право его опубликовать.")
-        .setNegativeButton("Отмена", null)
-        .setPositiveButton("Подтверждаю") { _, _ ->
-            if (!current()) return@setPositiveButton
-            busy(true)
-            lifecycleScope.launch {
+    busy(true)
+    status("Сохраняем…")
+    store.scope.launch {
+        try {
+            val target = SharedLyricDraft.publicTrack(track)
+            val normalized = withContext(Dispatchers.Default) { SharedLyricDraft.normalize(input) }
+            if (!current()) return@launch
+            val text = checkedLrc(track, normalized) ?: normalized
+            if (store.lyricDraft(track, uid) != original) throw MusicError("Текст изменился. Откройте его заново.")
+            if (!current()) return@launch
+            val version = withContext(Dispatchers.IO) {
+                val session = ModerationApi.open(store, uid, grant, fresh = true) { !store.offline }
                 try {
-                    if (store.lyricDraft(track, uid) != original)
-                        throw MusicError("Текст изменился. Откройте его заново.")
-                    if (!current()) return@launch
-                    withContext(Dispatchers.IO) {
-                        val session = ModerationApi.open(store, uid, grant, fresh = true) { !isDestroyed && !isFinishing }
-                        try { session.publishLyrics(target, text, rights = true) }
-                        finally { runCatching { session.end() } }
+                    session.publishLyrics(target, text, rights = true, base = base) {
+                        store.scope.launch { if (current()) status("Проверяем сохранение…") }
                     }
-                    if (!ModerationAccess.current(store, uid, grant)) return@launch
-                    val adopted = store.adoptPublishedLyrics(track, uid, text, original)
-                    if (current()) {
-                        onSuccess()
-                        toast(if (adopted) "Текст сохранён для всех" else "Текст опубликован. Личная копия осталась на устройстве.")
-                    }
-                } catch (cancel: CancellationException) { throw cancel }
-                catch (e: Exception) {
-                    if (current()) toast(when (e) {
-                        is MusicError, is ModerationFailure -> e.message ?: "Проверьте доступ и текст"
-                        else -> "Сервер не подтвердил публикацию. Проверьте сеть и повторите."
-                    })
-                } finally { busy(false) }
+                } finally { store.scope.launch(Dispatchers.IO) { runCatching { session.end() } } }
             }
-        }.show()
+            if (!ModerationAccess.current(store, uid, grant)) return@launch
+            val adopted = store.adoptPublishedLyrics(track, uid, text, original)
+            val time = android.text.format.DateFormat.getTimeFormat(this@confirmSharedLyrics).format(java.util.Date())
+            val message = "Сохранено для всех · №$version · $time" + if (adopted) "" else "\nЛичная копия осталась на устройстве"
+            if (current()) {
+                status(message)
+                onSuccess()
+            }
+            store.message(message)
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (e: Exception) {
+            val message = when (e) {
+                is MusicError, is ModerationFailure -> e.message ?: "Проверьте доступ и текст"
+                else -> "Не удалось проверить сохранение. Откройте текст повторно."
+            }
+            if (current()) status(message)
+            if (store.profile.value?.uid == uid) store.message(message)
+        } finally { if (!isDestroyed) busy(false) }
+    }
 }

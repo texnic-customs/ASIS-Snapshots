@@ -20,6 +20,7 @@ import kotlin.math.roundToInt
 /** Dashboard viewBox 360 x 228. The end targets sit on the side mirrors. */
 internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, select: (Int) -> Unit) : FrameLayout(ui.context) {
     private lateinit var dashboard: SqDashboard
+    var anchors = listOf(1000, 500, 0, -500, -1000)
     private val labels = SqPoint.entries.map { point ->
         ui.line(point.name, 17, Color.WHITE, true).apply {
             gravity = Gravity.CENTER
@@ -27,7 +28,7 @@ internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, sele
             setAutoSizeTextTypeUniformWithConfiguration(11, 18, 1, TypedValue.COMPLEX_UNIT_DIP)
             isFocusable = true
             pressFeedback()
-            setOnClickListener { select(point.ordinal * 500) }
+            setOnClickListener { select(1000 - anchors[point.ordinal]) }
             this@SqCarView.addView(this)
         }
     }
@@ -148,8 +149,8 @@ internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false, sele
         val previous = active
         active = index
         labels.forEachIndexed { i, v ->
-            v.isSelected = i * 500 == active
-            v.setTextColor(if (i * 500 == active) Color.BLACK else Color.WHITE)
+            v.isSelected = 1000 - anchors[i] == active
+            v.setTextColor(if (1000 - anchors[i] == active) Color.BLACK else Color.WHITE)
         }
         if (index < 0) indicator = 2f
         else {

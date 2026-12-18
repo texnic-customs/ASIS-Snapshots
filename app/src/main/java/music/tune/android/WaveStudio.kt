@@ -1,6 +1,8 @@
 package music.tune.android
 
 import android.graphics.Color
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
@@ -52,17 +54,15 @@ private fun MainActivity.waveSheet(
 
 internal fun MainActivity.showWaveFilters(done: (Boolean) -> Unit) {
     val uid = store.profile.value?.uid ?: return
-    val choices = listOf(
-        "Характер" to listOf("Любимое" to "settingDiversity:favorite", "Открытия" to "settingDiversity:discover", "Хиты" to "settingDiversity:popular"),
-        "Настроение" to listOf("Бодрое" to "settingMoodEnergy:active", "Весёлое" to "settingMoodEnergy:fun",
-            "Спокойное" to "settingMoodEnergy:calm", "Грустное" to "settingMoodEnergy:sad"),
-        "Язык" to listOf("Русский" to "settingLanguage:russian", "Иностранный" to "settingLanguage:not-russian",
-            "Без слов" to "settingLanguage:without-words")
-    )
+    val pref = listOf("Любимое" to "settingDiversity:favorite", "Хиты" to "settingDiversity:popular", "Незнакомое" to "settingDiversity:discover")
+    val languages = listOf("Русский" to "settingLanguage:russian", "Иностранный" to "settingLanguage:not-russian", "Без слов" to "settingLanguage:without-words")
+    var genres = emptyList<Pair<String,String>>()
+    var expanded = false
     val selected = store.preferences.getStringSet("waveSettings",emptySet()).orEmpty().toMutableSet()
     val body = ui.column().apply { setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(8)) }
     val footer = ui.row().apply { setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(12)) }
     val sheet = waveSheet("Моя волна", body, footer)
+    val initial = selected.toSet()
     fun applyFilters(start: Boolean) {
         sheet.dismiss()
         if (store.profile.value?.uid != uid) return
@@ -73,13 +73,22 @@ internal fun MainActivity.showWaveFilters(done: (Boolean) -> Unit) {
         background = ui.touch()
         setPadding(ui.dp(9), 0, ui.dp(9), 0)
     })
-    footer.addView(ui.button("Включить", true) { applyFilters(true) },
+    footer.addView(ui.button("Применить", true) { applyFilters(true) },
         LinearLayout.LayoutParams(0, ui.dp(48), 1f).apply { marginStart = ui.dp(6) })
     fun fill() {
         body.removeAllViews()
-        choices.forEach { (title,group) ->
+        val index = WaveMood.keys.indexOfFirst { it in selected }.coerceAtLeast(0)
+        val caption = ui.text(WaveMood.labels[index],14,ui.palette.muted).apply { gravity=Gravity.CENTER }
+        body.addView(WaveMoodPad(ui,index) { mood ->
+            selected.removeAll { it.startsWith("settingMoodEnergy:") }
+            if (mood!=0) selected.add(WaveMood.keys[mood])
+            caption.text=WaveMood.labels[mood]
+        },LinearLayout.LayoutParams(-1, ui.dp(214)))
+        body.addView(caption,ui.full().apply { topMargin=ui.dp(5) })
+        val shown = if(expanded) genres else genres.take(6)
+        listOf("Предпочтения" to pref, "Жанры" to shown, "Язык" to languages).forEach { (title,group) ->
             body.addView(ui.text(title,17,bold=true).apply { setPadding(0,ui.dp(14),0,ui.dp(4)) })
-            val columns = if (resources.configuration.screenWidthDp >= 530) group.size else if (group.size==4 ||
+            val columns = if (resources.configuration.screenWidthDp >= 530) 3 else if (group.size==4 ||
                 resources.configuration.screenWidthDp < 355 || resources.configuration.fontScale>1.13f) 2 else 3
             group.chunked(columns).forEach { line ->
                 body.addView(ui.row().apply {
@@ -87,7 +96,7 @@ internal fun MainActivity.showWaveFilters(done: (Boolean) -> Unit) {
                         val active = seed in selected
                         addView(ui.button(label,active) {
                             if (!selected.remove(seed)) {
-                                selected.removeAll(group.map { it.second }.toSet())
+                                selected.removeAll { it.substringBefore(':') == seed.substringBefore(':') }
                                 selected.add(seed)
                             }
                             fill()
@@ -95,19 +104,43 @@ internal fun MainActivity.showWaveFilters(done: (Boolean) -> Unit) {
                             textSize = 13f
                             isSelected = active
                             setPadding(ui.dp(2),ui.dp(9),ui.dp(2),ui.dp(9))
-                            background = ui.touch(if(active) ui.palette.accent else ui.palette.lifted,7)
+                            background = ui.touch(if(active) ui.palette.accent else ui.palette.lifted,21)
                         },LinearLayout.LayoutParams(0,-2,1f).apply { if (i>0) marginStart = ui.dp(5) })
                     }
                 },ui.full().apply { topMargin = ui.dp(5) })
             }
+            if (title=="Жанры") {
+                if (genres.isEmpty()) body.addView(ui.text("Жанры появятся после загрузки станций",13,ui.palette.muted))
+                if (genres.size>6) body.addView(ui.button(if (expanded) "Свернуть" else "Ещё") { expanded=!expanded; fill() }.apply { background=ui.touch() },ui.full())
+            }
         }
         body.addView(ui.button("Сбросить фильтры") {
-            selected.removeAll(choices.flatMap { it.second }.map { it.second }.toSet())
+            selected.removeAll { it.startsWith("genre:") || it.startsWith("settingMoodEnergy:") || it.startsWith("settingLanguage:") || it.startsWith("settingDiversity:") }
             fill()
         }.apply {
             background = ui.touch()
             setTextColor(ui.palette.muted)
         }, ui.full())
+    }
+    fun stationsForSheet(rows: List<Shelf>) {
+        val order = listOf("поп","рок","хип-хоп","метал","электроника","рэп","фонк")
+        genres=rows.flatMap { it.cards }.mapNotNull { card ->
+            card.stationSeeds().firstOrNull { it.startsWith("genre:") }?.let { card.title to it }
+        }.distinctBy { it.second }.sortedBy { (name,key) ->
+            if (key in initial) -1 else order.indexOf(name.lowercase()).takeIf { it>=0 } ?: 99
+        }
+    }
+    stationsForSheet(discovery)
+    if (!store.offline && genres.isEmpty()) {
+        val loader=lifecycleScope.launch {
+            val rows=runCatching { store.online { stations() } }.getOrNull() ?: return@launch
+            if (store.profile.value?.uid==uid && !isDestroyed) {
+                discovery=rows.filter { it.title=="Жанры" }
+                stationsForSheet(rows)
+                fill()
+            }
+        }
+        sheet.setOnDismissListener { loader.cancel() }
     }
     fill()
     sheet.show()

@@ -365,6 +365,11 @@ internal class WaveBackdrop(
         }
     }
 
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus) invalidate()
+    }
+
     private fun stepAnimation(animated: Boolean) {
         val now = SystemClock.uptimeMillis()
         if (!animated) {
@@ -438,7 +443,7 @@ internal class WaveBackdrop(
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
-        val animated = motion.enabled && !activity.hasOverlay && isShown &&
+        val animated = motion.enabled && hasWindowFocus() && !activity.hasOverlay && isShown &&
             windowVisibility == VISIBLE && getLocalVisibleRect(visibleBounds)
         stepAnimation(animated)
         ensureShaders()

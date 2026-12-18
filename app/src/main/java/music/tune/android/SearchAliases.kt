@@ -49,6 +49,14 @@ internal object SearchAliases {
     private val internalNumber = Regex("""(?<![0-9])(?:[89][0-9]{8}|[0-9]{10,})(?![0-9])""")
     fun privateQuery(text: String) = internalNumber.containsMatchIn(text)
 
+    internal fun near(a:String,b:String):Boolean {
+        if (a.length < 5 || kotlin.math.abs(a.length-b.length)>1 ||
+            a.any(Char::isDigit) || b.any(Char::isDigit)) return false
+        var i=0
+        while(i<minOf(a.length,b.length) && a[i]==b[i]) i++
+        if(i==minOf(a.length,b.length))return true
+        return a.substring(if(a.length>=b.length)i+1 else i)==b.substring(if(b.length>=a.length)i+1 else i)
+    }
     private class Query(text: String) {
         val literal = words(text.trim().take(256))
         val folded = SearchAliases.folded(literal)
@@ -79,12 +87,16 @@ internal object SearchAliases {
             if (q.literal == literal) return 0
             if (q.folded == title || q.folded == base || q.prefix && q.compact == joined) return 1
             if (q.prefix && q.compact in artist) return 4
+            var fuzzy = false
             var inTitle = 0
             var inArtist = false
             for (part in q.folded) {
                 if (q.matches(part, title)) { inTitle++; continue }
                 if (q.matches(part, artist)) { inArtist = true; continue }
-                if (!q.matches(part, album)) return -1
+                if (!q.matches(part, album)) {
+                    if(fuzzy || title.none { near(part,it) }) return -1
+                    fuzzy=true
+                }
             }
             return when {
                 inTitle == q.folded.size -> 2

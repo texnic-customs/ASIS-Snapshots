@@ -182,6 +182,7 @@ internal class PlayerPanel(
     private var lyricJob: Job? = null
     private var sharedJob: Job? = null
     private var previewFor: Pair<String, String>? = null
+    private var sharedVersion = 0L
     private var reviewBar: View? = null
     private var syncMenu: (() -> Unit)? = null
     private var syncDialog: Dialog? = null
@@ -448,11 +449,35 @@ internal class PlayerPanel(
         return true
     }
 
+    private val profileTabs = ui.row().apply { visibility = View.GONE }
+    private fun updateProfiles(device: SqDevice?) {
+        profileTabs.removeAllViews()
+        val route=device ?: if (sceneOpen) store.sqDevice() else null
+        profileTabs.visibility=if (route!=null && !route.pure) View.VISIBLE else View.GONE
+        if (route==null || route.pure) return
+        route.bank.slots.forEachIndexed { index, p ->
+            val selected = index==route.bank.active
+            profileTabs.addView(ui.line(p.name,12,if(selected) Palette.accent else Palette.muted,true).apply {
+                gravity=Gravity.CENTER
+                background=ui.touch(if(selected) AppAccents.tint(0x24) else 0x22ffffff,16)
+                contentDescription="SQ · " + p.name
+                setOnClickListener {
+                    if (selected) activity.showHqAudio()
+                    else if(store.saveSqBank(route,route.bank.copy(active=index))) {
+                        lastStatusSignature = null
+                        updateProfiles(store.sqDevice())
+                    }
+                }
+            },ui.weight().apply { if(index>0) marginStart=ui.dp(5) })
+        }
+    }
+
     private val container = ui.row().apply {
         clipChildren = false
         clipToPadding = false
         addView(ui.column().apply {
             if (!sceneOpen || geometry.heightDp >= 376 || geometry.widthDp < 480) addView(toolbar, ui.full(48))
+            addView(profileTabs,ui.full(40).apply { marginStart=ui.dp(8);marginEnd=ui.dp(8) })
             addView(layout, LinearLayout.LayoutParams(-1, 0, 1f))
         }, LinearLayout.LayoutParams(0, -1, 1f))
         side?.let { addView(it.root, LinearLayout.LayoutParams(0, -1, 1f)) }
@@ -668,6 +693,7 @@ internal class PlayerPanel(
         if (sig == lastStatusSignature) return
         lastStatusSignature = sig
 
+        updateProfiles(sq)
         statusRow.removeAllViews()
         if (details != null || cap != null) {
             val short = cap ?: (details.orEmpty().substringBefore(" · ").take(14) + if (details?.endsWith("по данным сервиса") == true) "*" else "")
@@ -809,7 +835,9 @@ internal class PlayerPanel(
                 }
             }
         }
-        val index = lyrics.lineAt(now)
+        val rawIndex = lyrics.lineAt(now)
+        val index = if (player.isPlaying && rhythm == null)
+            lyrics.visualLine(now, rawIndex, player.playbackParameters.speed) else rawIndex
         rhythm?.let { plan ->
             // Recognition, seeking and long presses always use the precise source row.
             activeLine = index
@@ -1064,6 +1092,7 @@ internal class PlayerPanel(
         exitReading()
         clearReview()
         syncMenu = null
+        sharedVersion = 0L
         syncDialog?.dismiss()
         syncDialog = null
         sharedJob?.cancel()
@@ -1108,7 +1137,7 @@ internal class PlayerPanel(
         if (!showingLyrics || currentId != track.id || track.id != activity.currentTrack()?.id ||
             store.files.playingLyricsRecording(uid, track.id) != lyricBinding ||
             lyricBinding?.edition == AudioEdition.LOCAL || abs(plan.duration - track.duration) > 2500) return null
-        return SharedLyricDraft.checkedLrc(text, plan, lyrics, rhythmShift)
+        return SharedLyricDraft.checkedLrc(text, plan, lyrics, 0L)
     }
 
     fun hasSyncControls(track: Track) = showingLyrics && currentId == track.id && syncMenu != null
@@ -1137,11 +1166,13 @@ internal class PlayerPanel(
             lyricScroll.post { progress() }
         }
         val done = ui.button("Готово") { finish() }
-        val publish = ui.button("Сохранить у всех", true) {}
+        val publish = ui.button("Сохранить у всех", true) {}.apply {
+            contentDescription = "Сохранить у всех. Подтверждаю право на публикацию"
+        }
         fun busy(value: Boolean) {
             publish.isEnabled = !value
-            done.isEnabled = !value
-            publish.text = if (value) "Сохранение…" else "Сохранить у всех"
+            done.isEnabled = true
+            publish.text = if (value) "Сохраняем…" else "Сохранить у всех"
         }
         publish.setOnClickListener {
             if (!valid()) return@setOnClickListener
@@ -1150,7 +1181,7 @@ internal class PlayerPanel(
                 val draft = store.lyricDraft(track, uid)
                 busy(false)
                 if (!valid() || draft == null) return@action
-                activity.confirmSharedLyrics(track, draft, draft, ::valid, ::busy) {
+                activity.confirmSharedLyrics(track, draft, draft, ::valid, ::busy, status = { publish.text = it }) {
                     finish()
                     refreshLyrics(track)
                 }
@@ -1187,7 +1218,7 @@ internal class PlayerPanel(
         sharedJob = activity.lifecycleScope.launch {
             activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 while (true) {
-                    kotlinx.coroutines.delay(60_000L)
+                    kotlinx.coroutines.delay(12_000L)
                     if (!current()) return@repeatOnLifecycle
                     if (store.offline || previous.source == LyricsSource.LOCAL || lyricJob?.isActive == true) continue
                     val fresh = try { store.refreshSharedLyrics(track, previous) }
@@ -1201,8 +1232,9 @@ internal class PlayerPanel(
             }
         }
         lyricJob = activity.action(onError = { emptyLyrics(track, failed = true) }) {
-            val text = published ?: store.lyrics(track, inPlayer = true, playerMs = lyricMediaLength, retry = retry)
+            val text = published ?: store.playingLyrics.load(track, lyricMediaLength, retry)
             previous = text
+            sharedVersion = text.version
             if (!showingLyrics || activity.currentTrack()?.id != track.id || uid != store.profile.value?.uid) return@action
             if (store.files.playingLyricsRecording(uid, track.id) != lyricBinding) {
                 if (retry) retryLyrics(track) else refreshLyrics(track)
@@ -1481,7 +1513,38 @@ internal class PlayerPanel(
                 startRhythm(track, plan, recognize = true)
             }
             tools.addView(voiceButton, ui.full())
-            tools.addView(ui.button("Готово", true) { sheet.dismiss() }, ui.full().apply { topMargin = ui.dp(8) })
+            val shared = sharedVersion > 0 && plan.sharedKey != null && activity.canPublishLyrics(track)
+            val scope = if (shared) android.widget.CheckBox(activity).apply {
+                setTextColor(Color.WHITE)
+                text = "Для всех · Публиковать проверенные метки по «Готово»"
+                isChecked = true
+                tools.addView(this, ui.full())
+            } else null
+            val done = ui.button("Готово", true) {}
+            done.setOnClickListener {
+                if (scope?.isChecked != true || plan.anchorCount == 0) {
+                    sheet.dismiss()
+                    return@setOnClickListener
+                }
+                if (!activity.canPublishLyrics(track) || store.hasOwnLyrics(track)) {
+                    activity.toast("Изменился доступ или выбрана личная запись")
+                    return@setOnClickListener
+                }
+                val raw = plan.plain.joinToString("\n") { it.text }
+                val checked = checkedLrc(track,raw)
+                if (checked == null) {
+                    activity.toast("Слишком мало проверенных строк. Поставьте метки или откройте редактор текста")
+                    return@setOnClickListener
+                }
+                activity.confirmSharedLyrics(track,checked,null,
+                    active = { sheet.isShowing && rhythm === plan && activity.currentTrack()?.id == track.id },
+                    busy = { done.isEnabled = !it; if (!it) done.text = "Готово" },
+                    base = sharedVersion, status = { done.text = it }) {
+                    sheet.dismiss()
+                    refreshLyrics(track)
+                }
+            }
+            tools.addView(done, ui.full().apply { topMargin = ui.dp(8) })
             sheet.setOnShowListener {
                 voiceButton.visibility = if (!recognize || wordJob?.isActive != true) View.VISIBLE else View.GONE
             }

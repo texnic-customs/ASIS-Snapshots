@@ -49,6 +49,31 @@ class WatchTouchRingTest {
         assertEquals(BezelRole.VOLUME,ring.role)
         assertEquals(1,drag(-172))
     }
+    @Test fun quickSwipeNearRimCannotBecomeWindowDismissal() {
+        for (height in listOf(45.0,395.0)) {
+            val y = (height-219)/219
+            ring.begin((150.0-219)/219,y,0)
+            assertTrue(ring.contentGesture)
+            val ticks=(1..30).sumOf { ring.move((150.0+it*5-219)/219,y,it*10L) }
+            assertEquals(if(height<219) 2 else -3, ticks)
+            assertTrue(ring.captured && ring.contentGesture)
+            ring.reset()
+            assertFalse(ring.contentGesture)
+        }
+        // A radial motion is a normal scroll, never half a window gesture.
+        ring.begin(0.0,-.8,1)
+        ring.move(.05,-.2,12)
+        assertTrue(ring.contentGesture)
+        assertFalse(ring.captured)
+        ring.cancelSelection()
+        assertTrue(ring.contentGesture && ring.captured)
+        assertNull(ring.role)
+        for (x in listOf(-.95, -.30, .30)) {
+            ring.begin(x,.06,1)
+            assertFalse(ring.contentGesture)
+        }
+    }
+
     @Test fun smallMovementsDoNotStealTapsAndCancelledGesturesCannotResume() {
         begin(-90)
         for(i in -95..-85) assertEquals(0,drag(i))
@@ -66,5 +91,22 @@ class WatchTouchRingTest {
         begin(90)
         assertEquals(0,ring.move(-.61,.61,770))
         assertNull(ring.role)
+    }
+
+    @Test fun ambiguousStartNeverStealsButtonOrScroll() {
+        for (y in listOf(0.0, .02, -.02, Double.NaN)) {
+            ring.begin(.88,y,10)
+            assertNull(ring.role)
+        }
+    }
+
+    @Test fun repeatedSlowArcsKeepInitialRoleAndDirection() {
+        for (start in listOf(-90,90)) for (sign in listOf(-1,1)) repeat(10) {
+            begin(start)
+            val ticks=(1..115).sumOf { drag(start+it*sign) }
+            assertEquals(if(start<0) BezelRole.VOLUME else BezelRole.SEEK,ring.role)
+            assertEquals(sign * (if(start<0) 5 else 7), ticks)
+            ring.reset()
+        }
     }
 }

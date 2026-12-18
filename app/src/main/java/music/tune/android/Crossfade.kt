@@ -42,6 +42,10 @@ internal fun ordinaryWindow(window: FadeWindow, durationMs: Long, nextMs: Long, 
 
 // Unequal intro and outro lengths can put both tracks near full scale at
 // once. Preserve their ratio and never amplify a quiet part of a transition.
+internal fun quickDjSpan(a: Float?, b: Float?): Long =
+    if (a != null && b != null && a in 60f..210f && abs(a-b) < .08f*a)
+        (120_000f/a).roundToLong().coerceIn(600L,1450L) else 750L
+
 internal fun crossfadeScale(outgoing: Float, incoming: Float) = 1f / maxOf(1f, outgoing + incoming)
 
 /** Reclaim time spent buffering the new track. Neither fader should run out
@@ -150,10 +154,45 @@ internal class Crossfade(
 
     init { main.addListener(this) }
 
-    fun schedule() {
+    private var requestedIndex: Int? = null
+    var manualTransition: Boolean = false
+        private set
+
+    // All controllers enter here. Keep the audible deck until the new PCM is ready.
+    fun next(): Boolean {
+        if (released || !main.isPlaying || setting()!=DJ_AUTO_SECONDS || sleepAtEnd() ||
+            main.repeatMode==Player.REPEAT_MODE_ONE) return false
+        val from = main.currentMediaItem ?: return false
+        val old = requestedIndex
+        val target = if (old == null) main.nextMediaItemIndex else main.currentTimeline.getNextWindowIndex(
+            old,main.repeatMode,main.shuffleModeEnabled)
+        if (target !in 0 until main.mediaItemCount || target==main.currentMediaItemIndex) return false
+        val current = QueueItems.track(from) ?: return false
+        val to = QueueItems.track(main.getMediaItemAt(target)) ?: return false
+        val duration = main.duration.takeIf { it > 0 } ?: current.duration
+        if (current.id == to.id || duration-main.currentPosition<650L ||
+            fadeWindow(current,to,duration,setting(),false)==null) return false
+        requestedIndex=target
+        val request=++revision
+        val last=running
+        last?.cancel()
+        scope.launch {
+            last?.join()
+            if (request!=revision || released) return@launch
+            attempted=null
+            if (running===last) running=null
+            if (main.isPlaying && main.currentMediaItem==from) schedule(target)
+            if (running==null && request==revision) requestedIndex=null
+        }
+        return true
+    }
+
+    fun schedule(manualIndex: Int? = null) {
+        val manual = manualIndex!=null
+        if (!manual && requestedIndex!=null) return
         if (released || !main.isPlaying || setting() == 0 || running != null || main.repeatMode == Player.REPEAT_MODE_ONE) return
         val from = main.currentMediaItem ?: return
-        val nextIndex = main.nextMediaItemIndex.takeIf { it != C.INDEX_UNSET && it != main.currentMediaItemIndex } ?: return
+        val nextIndex = manualIndex ?: main.nextMediaItemIndex.takeIf { it != C.INDEX_UNSET && it != main.currentMediaItemIndex } ?: return
         val to = main.getMediaItemAt(nextIndex)
         if (to.mediaId == from.mediaId || attempted == (from to nextIndex)) return
         val current = QueueItems.track(from) ?: return
@@ -164,6 +203,8 @@ internal class Crossfade(
         val duration = main.duration.takeIf { it > 0L } ?: current.duration
         val suggested = fadeWindow(current, next, duration, mode, mix) ?: return
         var window = if (mode == DJ_AUTO_SECONDS) suggested else ordinaryWindow(suggested, duration, next.duration, mode)
+        val quick = quickDjSpan(current.waveBpm,next.waveBpm)
+        if (manual) window=FadeWindow(main.currentPosition, duration, 0, quick, dj=true)
         if (main.currentPosition > window.end - 500) return
         // Publish the job before the first callback on Dispatchers.Main.immediate.
         val task = scope.launch(start = CoroutineStart.LAZY) {
@@ -172,7 +213,7 @@ internal class Crossfade(
             var warmFrom: Job? = null
             var warmTo: Job? = null
             try {
-                val analyze = analyzeEdges(current,next)
+                val analyze = !manual && analyzeEdges(current,next)
                 val album = analyze && isDjAlbumPair(current, next, context, QueueItems.context(to),
                     !main.shuffleModeEnabled && nextIndex == main.currentMediaItemIndex + 1, mode)
                 // Album analysis reuses the next item resolved by Media3's
@@ -201,7 +242,7 @@ internal class Crossfade(
                     if (album) { tail.cancel(); head.cancel() }
                     if (!stillOn(from,to,nextIndex) || sleepAtEnd()) return@launch
                 }
-                window = refine(current, next, window, duration.takeIf { album }) ?: return@launch
+                if (!manual) window = refine(current, next, window, duration.takeIf { album }) ?: return@launch
                 if (!stillOn(from, to, nextIndex) || sleepAtEnd() || main.currentPosition >= window.end - 300) return@launch
                 if (window.join) {
                     // Same timeline, no duplicated bars. Pass a short, decorrelated
@@ -210,8 +251,8 @@ internal class Crossfade(
                     while (isActive && stillOn(from, to, nextIndex) && !sleepAtEnd()) delay(120)
                     return@launch
                 }
-                window = window.fitDjWindow(main.currentPosition, main.playbackParameters.speed) ?: return@launch
-                window = window.withVariation(previousEffect)
+                if (!manual) window = window.fitDjWindow(main.currentPosition, main.playbackParameters.speed) ?: return@launch
+                if (!manual) window = window.withVariation(previousEffect)
                 attempted = from to nextIndex
                 val prepareAt = window.start - if (window.dj) 12_000 else 6_000
                 while (isActive && stillOn(from, to, nextIndex) && main.currentPosition < prepareAt) {
@@ -248,10 +289,12 @@ internal class Crossfade(
                     incoming.setShuffleOrder(ShuffleOrder.DefaultShuffleOrder(order, System.nanoTime()))
                 }
                 incoming.prepare()
+                val deadline = SystemClock.elapsedRealtime() + 10_000L
                 while (isActive && stillOn(from, to, nextIndex) && !sleepAtEnd()) {
                     val position = outgoing.currentPosition
                     val remaining = window.end - position
                     val speed = outgoing.playbackParameters.speed
+                    if (manual && SystemClock.elapsedRealtime() >= deadline) return@launch
                     if (incoming.playerError != null || remaining < maxOf(250L, (300 * speed).toLong())) return@launch
                     if (position >= window.start && incoming.playbackState == Player.STATE_READY &&
                         incoming.currentMediaItemIndex == nextIndex && readyForMix(remaining,
@@ -267,7 +310,8 @@ internal class Crossfade(
                 val timing = window.mixPlan
                 val master = outgoing.playbackParameters
                 // Leave a small guard before the old player's automatic advance.
-                val runway = window.end - outBase - (75 * master.speed).toLong()
+                val available = window.end - outBase - (75 * master.speed).toLong()
+                val runway = if (manual) minOf(available,(quick * master.speed).toLong()) else available
                 val fadeSpan = if (overlap != null) minOf(runway, 120L) else runway.coerceAtLeast(1L)
                 if (fadeSpan <= 0L) return@launch
                 val inBase = if (overlap != null) incoming.currentPosition else window.incomingStart
@@ -284,7 +328,9 @@ internal class Crossfade(
                 deck = prepared
                 auxiliary = outgoing
                 incoming.addListener(this@Crossfade)
-                promote(previous, prepared)
+                if (manual) requestedIndex=null
+                manualTransition=manual
+                try { promote(previous, prepared) } finally { manualTransition=false }
                 handingOff = false
                 transitioning = false
                 var nextAdjustment = 0L
@@ -356,6 +402,12 @@ internal class Crossfade(
                 handingOff = false
                 transitioning = false
                 activeTarget = null
+                if (manual && isActive && requestedIndex == manualIndex) {
+                    requestedIndex = null
+                    // A failed manual preroll must not turn down the old track.
+                    attempted = null
+                    reschedule = main.isPlaying
+                }
                 if (running === job) running = null
                 if (restore) restoreGain()
                 if (reschedule) scope.launch { schedule() }
@@ -408,11 +460,12 @@ internal class Crossfade(
     }
 
     private fun stillOn(from: MediaItem, to: MediaItem, nextIndex: Int) =
-        main.isPlaying && main.currentMediaItem == from && nextIndex == main.nextMediaItemIndex &&
+        main.isPlaying && main.currentMediaItem == from && nextIndex == (requestedIndex ?: main.nextMediaItemIndex) &&
             nextIndex in 0 until main.mediaItemCount && main.getMediaItemAt(nextIndex) == to
 
     private fun cancel(reset: Boolean = true) {
         if (released) return
+        requestedIndex = null
         if (reset) attempted = null
         val request = ++revision
         val previous = running

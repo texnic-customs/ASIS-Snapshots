@@ -1,0 +1,26 @@
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root" style="@style/AsisWidgetSurface">
+    <ImageView android:id="@+id/widget_background" style="@style/AsisWidgetWallpaper" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="match_parent"
+        android:layoutDirection="ltr" android:orientation="vertical" android:gravity="center_vertical"
+        android:paddingStart="6dp" android:paddingEnd="6dp">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:orientation="horizontal">
+            <ImageView android:id="@+id/widget_cover" android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent"
+                android:padding="4dp" android:scaleType="centerCrop" android:src="@drawable/asis_mono" android:contentDescription="ASIS"/>
+            <ImageButton android:id="@+id/widget_play" style="@style/AsisWidgetAction"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent"
+            android:padding="8dp" android:scaleType="fitCenter"
+            android:src="@drawable/widget_play" android:contentDescription="@string/widget_play"/>
+        </LinearLayout>
+        <LinearLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:orientation="horizontal">
+            <ImageButton android:id="@+id/widget_like" style="@style/AsisWidgetAction"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent"
+            android:padding="11dp" android:scaleType="fitCenter"
+            android:src="@drawable/widget_like" android:contentDescription="@string/widget_like"/>
+            <ImageButton android:id="@+id/widget_next" style="@style/AsisWidgetAction"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="match_parent"
+            android:padding="11dp" android:scaleType="fitCenter"
+            android:src="@drawable/widget_next" android:contentDescription="@string/widget_next"/>
+        </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

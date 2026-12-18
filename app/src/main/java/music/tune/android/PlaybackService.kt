@@ -209,6 +209,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     private var vocalPreparation: Job? = null
 
     private fun prepareVocals() {
+        store.playingLyrics.playing(QueueItems.track(player.currentMediaItem), player.duration, player.isPlaying)
         vocalPreparation?.cancel()
         vocalPreparation = null
         if (BuildConfig.IS_WATCH || !player.isPlaying ||
@@ -880,10 +881,11 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) extension?.playNext = false
         activeTrackId = mediaItem?.mediaId
         prepareVocals()
-        val automatic = reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
+        val manualFade = crossfade?.manualTransition == true
+        val automatic = !manualFade && (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
             reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT ||
-            crossfade?.transitioning == true
-        val manual = nextCommand?.takeIf {
+            crossfade?.transitioning == true)
+        val manual = if (manualFade) nextTap() else nextCommand?.takeIf {
             reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK && mediaItem != null &&
                 mediaItem.mediaId != listen?.track?.id && QueueItems.context(mediaItem) == listen?.source
         }
@@ -995,6 +997,34 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         }
     }
 
+    private var outputRetryAt = 0L
+    private var outputRetries = 0
+    private fun recoverOutput(error: PlaybackException): Boolean {
+        if (error.errorCode != PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED &&
+            error.errorCode != PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED) return false
+        val deck = player
+        val item = deck.currentMediaItem ?: return false
+        val now = SystemClock.elapsedRealtime()
+        if (now - outputRetryAt > 15_000L) outputRetries = 0
+        outputRetryAt = now
+        if (!deck.playWhenReady || outputRetries >= 3) {
+            deck.pause()
+            store.message("Аудиовыход недоступен. Проверьте подключение и нажмите «Воспроизвести».")
+            outputRetries = 0
+            return true
+        }
+        val retry = outputRetries++
+        // ExoPlayer keeps the playhead and playlist when prepare() retries a failed
+        // renderer. Never call play() here. A pause or a noisy route event must win.
+        scope.launch {
+            kotlinx.coroutines.delay(250L shl retry)
+            if (player !== deck || deck.currentMediaItem != item || deck.playerError !== error ||
+                !deck.playWhenReady || sleepArmed || sleepDue()) return@launch
+            deck.prepare()
+        }
+        return true
+    }
+
     override fun onPlayerError(error: PlaybackException) {
         cancelAlbumRequest()
         listen?.progress?.invalidate()
@@ -1002,6 +1032,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             sleepNow()
             return
         }
+        if (recoverOutput(error)) return
         val track = QueueItems.track(player.currentMediaItem) ?: return
         val detail = generateSequence(error as Throwable) { it.cause }.filterIsInstance<MusicError>().firstOrNull()
         val from = QueueItems.context(player.currentMediaItem)
@@ -1211,6 +1242,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
 
     private fun skipForward(mediaItem: Boolean) {
         if (!player.hasNextMediaItem() && continueAlbum(manual = true)) return
+        if (crossfade?.next()==true) return
         forwardCommand(nextTap()) {
             if (mediaItem) player.seekToNextMediaItem() else player.seekToNext()
         }

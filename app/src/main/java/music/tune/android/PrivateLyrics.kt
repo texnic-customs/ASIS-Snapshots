@@ -15,6 +15,7 @@ internal fun MusicStore.hasOwnLyrics(track: Track): Boolean =
 
 internal fun MusicStore.removeOwnLyrics(track: Track) {
     profile.value?.uid?.let { ownFile(track,it).delete() }
+    playingLyrics.invalidate()
 }
 
 internal fun MusicStore.ownLyrics(track: Track, uid: String, recording: LyricsRecording): LyricsText? {
@@ -50,6 +51,7 @@ internal suspend fun MusicStore.readLyricDocument(uri: Uri): String = withContex
         }
         content.toString()
     } ?: throw MusicError("Не удалось прочитать текст")
+    validateLyricTimes(text)
     privateLyrics(text)
     text
 }
@@ -83,9 +85,11 @@ internal suspend fun MusicStore.lyricDraft(track: Track, uid: String) = withCont
 
 internal suspend fun MusicStore.savePrivateLyrics(track: Track, uid: String, recording: LyricsRecording,
                                                   text: String) = withContext(Dispatchers.IO) {
+    validateLyricTimes(text)
     val data = lyricDocument(text, recording.key)
     if (profile.value?.uid != uid) throw MusicError("Аккаунт сменился")
     ownFile(track,uid).writeText(data)
+    playingLyrics.invalidate()
 }
 
 internal suspend fun MusicStore.offlineWave(): List<Track> {

@@ -58,11 +58,71 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private var seekAfter = 0L
     private var hz = 1000
     private var source = SqSignal.TONE
-    private var profile = 0
+    private var device = host.store.sqDevice()
+    private var bank = device?.bank ?: SqBank()
+    private var profile = bank.active
+    private var drafts = bank.slots.toMutableList()
+    private var comparing = false
+    private val compare = button("Сравнить со стерео") {
+        if (pure) itIsPure() else {
+            comparing = !comparing
+            if (comparing) preview.apply(SqMix(eq = SqEqualizer()))
+            else preview.apply(drafts[profile].mix)
+            refresh()
+        }
+    }
+    private val enabled = button("SQ включён") {
+        if (pure) itIsPure() else {
+            val p = drafts[profile]
+            drafts[profile] = p.copy(enabled = !p.enabled)
+            applyDraft()
+        }
+    }
+    private val eqLabel = ui.text("", 13, Palette.muted)
+    private fun applyDraft() {
+        comparing = false
+        automatic = false
+        val slot = drafts[profile]
+        preview.apply(if (slot.enabled && !pure) slot.mix else SqMix())
+        refresh()
+    }
+    private fun persist(data: SqBank, reset: Boolean = false): Boolean {
+        val route = device ?: return false
+        if (pure || !host.store.saveSqBank(route, data, reset)) {
+            alert("Проверьте выход и режим Pure Audio")
+            return false
+        }
+        device = route.copy(bank = data, pure = false)
+        bank = data
+        profile = data.active
+        return true
+    }
+    private fun resetProfiles(all: Boolean) {
+        android.app.AlertDialog.Builder(host)
+            .setMessage(if (all) "Сбросить все профили SQ и черновики для всех выходов этого аккаунта на устройстве?" else "Удалить настройки только выбранного профиля?")
+            .setNegativeButton("Отмена", null).setPositiveButton("Сбросить") { _, _ ->
+                val data = if (all) SqBank() else bank.save(SqProfile.initial(profile))
+                if (persist(data, all)) {
+                    if (all) drafts = data.slots.toMutableList() else drafts[profile] = data.selected
+                    applyDraft()
+                }
+            }.show()
+    }
+    private fun rename() {
+        val input = android.widget.EditText(host).apply { setSingleLine(); setText(drafts[profile].name); selectAll() }
+        android.app.AlertDialog.Builder(host).setTitle("Название профиля").setView(input)
+            .setNegativeButton("Отмена", null).setPositiveButton("Применить") { _, _ ->
+                val name = input.text.toString().trim().take(24)
+                if (name.isNotBlank()) {
+                    drafts[profile] = drafts[profile].copy(name = name)
+                    refresh()
+                }
+            }.show()
+    }
     private var endAt = 0L
     private val title = ui.line("", 17, bold = true)
     private val caption = ui.line("", 13, Palette.muted)
-    private val car = SqCarView(ui) { if (!pure) setMix(mix.at(it)) }
+    private val car = SqCarView(ui) { if (!pure) setMix(mix.stageAt(it)) }
     private val stageLabel = ui.line("", 15, Palette.accent, true).apply { gravity = Gravity.CENTER }
     private val pureNotice = button("Выключить Pure Audio для настройки сцены", ::togglePure).apply {
         maxLines = 2
@@ -79,15 +139,14 @@ private class SqStudio(private val host: MainActivity, private val references: B
         }
         updatePlayer()
     }
-    private val stereo = button("Стерео") { setMix(mix.at(null)) }
+    private val stereo = button("Стерео") { setMix(mix.stageAt(1000)) }
     private val auto = button("Авто") {
         if (automatic) setMix(mix)
-        else setMix(mix.at(0), cycle = true)
+        else setMix(mix.stageAt(1000-drafts[profile].anchors[0]), cycle = true)
     }
-    private val phase = button("Инверсия R") { setMix(mix.copy(invertRight = !mix.invertRight)) }
     private val delayLabel = ui.text("", 14, bold = true)
-    private val delay = slider(200, 100) { value ->
-        if (pure) itIsPure() else setMix(mix.copy(delay = (value - 100)*10), automatic)
+    private val delay = slider(2000, 1000) { value ->
+        if (pure) itIsPure() else setMix(mix.copy(delay = value - 1000), automatic)
     }
     private inner class ChannelLevel(private val left: Boolean) {
         private val name = if (left) "Левый канал · L" else "Правый канал · R"
@@ -166,13 +225,9 @@ private class SqStudio(private val host: MainActivity, private val references: B
         }
     }
     private val slots = (0..2).map { index ->
-        button("Авто ${index+1}") {
-            profile = index
-            val saved = SqMix.decode(prefs.getString("sqProfile$index", null))
-            if (saved == null) {
-                refresh()
-                alert("Пустой профиль. Настройте сцену и нажмите «Сохранить»")
-            } else setMix(saved)
+        button(drafts[index].name) {
+            if (index == profile) rename()
+            else if (persist(bank.copy(active = index))) applyDraft()
         }
     }
     private val frequency = ui.text("1 000 Гц", 15, Palette.accent, true)
@@ -202,11 +257,13 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private fun setMix(value: SqMix, cycle: Boolean = false) {
         if (pure && value.active) {
             itIsPure()
-            delay.progress = 100
+            delay.progress = 1000
             return
         }
         automatic = cycle
         autoAt = SystemClock.elapsedRealtime() + 3000
+        comparing = false
+        drafts[profile] = drafts[profile].copy(mix = value, enabled = true)
         preview.apply(value)
         refresh()
     }
@@ -214,30 +271,40 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private fun refresh() {
         car.visibility = if (pure) View.GONE else View.VISIBLE
         pureNotice.visibility = if (pure) View.VISIBLE else View.GONE
-        car.setPosition(mix.position, mix.describe())
+        val p = drafts[profile]
+        car.anchors = p.anchors
+        car.setPosition(mix.speaker, offsetText(mix.delay))
         stageLabel.text = when {
             pure -> "Pure Audio блокирует обработку"
-            automatic -> "Авто · ${mix.point?.title}"
-            mix.position != null -> mix.describe()
-            mix.active -> "Стерео с коррекцией"
-            else -> "Стерео · Выберите точку"
+            comparing -> "Сравнение · без коррекции"
+            !p.enabled -> "SQ выключен"
+            else -> p.name + (if (p != bank.slots[profile]) " *" else "") + " · " + if (mix.delay == 0) "Стерео" else offsetText(mix.delay)
+        }
+        compare.text = if (comparing) "Вернуть SQ" else "Сравнить со стерео"
+        enabled.text = if (p.enabled) "SQ включён" else "SQ выключен"
+        eqLabel.text = when {
+            p.mix.eq == null -> "Работают общие настройки эквалайзера ASIS."
+            !p.mix.eq.active -> "Эквалайзер ASIS в профиле выключен."
+            else -> "Работают полосы профиля SQ вместо общего эквалайзера."
         }
         mark(auto, automatic)
         auto.text = if (automatic) "Стоп" else "Авто"
-        mark(stereo, mix.position == null)
-        mark(phase, mix.invertRight)
+        mark(stereo, mix.delay == 0)
         mark(pureButton, pure)
         pureButton.text = if (pure) "Выключить Pure Audio" else "Включить Pure Audio"
         leftControl.refresh()
         rightControl.refresh()
         resetLevels.isEnabled = !pure && mix.hasLevels
         resetLevels.alpha = if (resetLevels.isEnabled) 1f else .4f
-        delay.progress = (mix.delay/10f).roundToInt() + 100
+        delay.progress = mix.delay + 1000
         delay.isEnabled = !pure
         val side = if (mix.delay < 0) "L" else "R"
         delayLabel.text = if (mix.delay == 0) "Задержка · 0,00 мс" else
             String.format(Locale.getDefault(), "Задержка %s · %.2f мс", side, abs(mix.delay) / 100f)
-        slots.forEachIndexed { index, v -> mark(v, index == profile) }
+        slots.forEachIndexed { index, v ->
+            v.text = drafts[index].name + if (drafts[index] != bank.slots[index]) " *" else ""
+            mark(v, index == profile)
+        }
         updateSignal()
     }
 
@@ -308,8 +375,8 @@ private class SqStudio(private val host: MainActivity, private val references: B
                 }
             }
             if (automatic && now >= autoAt) {
-                val next = ((mix.point?.ordinal ?: -1) + 1) % SqPoint.entries.size
-                setMix(mix.at(next * 500), cycle = true)
+                val next = (drafts[profile].anchors.indexOf(mix.delay) + 1) % SqPoint.entries.size
+                setMix(mix.stageAt(1000 - drafts[profile].anchors[next]), cycle = true)
             }
             val p = player
             if (a >= 0 && (p == null || repeatId != currentId(p))) clearLoop()
@@ -442,13 +509,16 @@ private class SqStudio(private val host: MainActivity, private val references: B
             insets
         }
         panel.addView(header(), ui.full())
+        if (device != null) panel.addView(ui.row().apply {
+            slots.forEachIndexed { index, v -> addView(v,ui.weight().apply { if (index>0) marginStart = ui.dp(5) }) }
+        },ui.full(46).apply { bottomMargin = ui.dp(6) })
         panel.addView(workspace(), LinearLayout.LayoutParams(-1, 0, 1f))
         heading("Настройка сцены")
-        note("Выберите точку или перетащите динамик под ней. Кнопки «Левее» и «Правее» дают шаг 0,1% от центра до зеркала. Для проверки сцены каналы сводятся в моно. «Авто» меняет точку каждые 3 секунды.")
-        group(button("Левее") { setMix(mix.at((mix.position ?: 1000)-1)) },
-            button("Центр") { setMix(mix.at(1000)) },
-            button("Правее") { setMix(mix.at((mix.position ?: 1000)+1)) })
-        group(phase,button("Сброс сцены") { setMix(SqMix()) })
+        note("Сдвиг меняет задержку без смешивания каналов. Перетащите динамик или выберите точку. Повторное нажатие на профиль меняет название. Звёздочка означает несохранённые изменения.")
+        if (device?.legacyTest == true) {
+            note("Задержка и уровни перенесены. Калибровочное моно и инверсия отключены.")
+            prefs.edit().remove("$originalOutput.notice").apply()
+        }
         content.addView(delayLabel, ui.full().apply { topMargin = ui.dp(14) })
         delay.contentDescription = "Задержка левого или правого канала"
         content.addView(delay, ui.full(50))
@@ -460,26 +530,34 @@ private class SqStudio(private val host: MainActivity, private val references: B
         leftControl.attach()
         rightControl.attach()
         group(resetLevels)
-        val device = host.store.sqDevice()
         if (device != null) {
-            note(device.name)
-            note("Сохраните сцену для этого выхода, чтобы уровни и задержка применялись при каждом подключении.")
-            group(button("Сохранить сцену SQ") {
-                if (pure) itIsPure()
-                else if (host.store.saveScene(device, mix)) {
-                    automatic = false
-                    refresh()
-                    alert("Сцена сохранена · " + device.name)
-                } else alert("Проверьте выход и режим Pure Audio")
+            note(device?.name.orEmpty())
+            group(enabled,compare)
+            group(button("Сохранить") {
+                if (persist(bank.save(drafts[profile]))) {
+                    applyDraft()
+                    alert("Профиль сохранён · " + device?.name)
+                }
+            },button("Отменить изменения") {
+                drafts[profile] = bank.selected
+                applyDraft()
             })
-            group(button("Сохранить только задержку") {
-                if (host.store.saveDelay(device, mix.delay, true)) alert("Задержка сохранена")
-                else alert("Выход изменился. Откройте студию заново")
-            })
-            group(button("Настройка выхода") {
-                if (host.store.sqDevice()?.delay == null) alert("Сначала сохраните сцену или задержку")
-                else { studio.dismiss(); host.editDelay() }
-            })
+            heading("Калибровка точек")
+            note("Подберите задержку и назначьте точку между соседними позициями. Центр всегда равен нулю.")
+            group(*listOf(0,1,3,4).map { i ->
+                button(SqPoint.entries[i].name) {
+                    val updated = drafts[profile].calibrate(i)
+                    if (updated == null) alert("Точка должна оставаться между соседними позициями")
+                    else { drafts[profile] = updated; refresh() }
+                }
+            }.toTypedArray())
+            heading("Эквалайзер SQ")
+            content.addView(eqLabel,ui.full())
+            group(button("Скопировать текущий EQ") {
+                val eq = SoundSettings.tuning(prefs)
+                setMix(mix.copy(eq = SqEqualizer(eq.gains, eq.preamp)))
+            }, button("Вернуть общий EQ") { setMix(mix.copy(eq = null)) })
+            group(button("Сбросить профиль") { resetProfiles(false) },button("Сбросить всё SQ") { resetProfiles(true) })
         } else note("Сохранение доступно, когда Android сообщает постоянный идентификатор одного аудиовыхода.")
         heading("Повтор отрезка")
         group(start, finish, button("Сброс A-B") { clearLoop() })
@@ -496,13 +574,6 @@ private class SqStudio(private val host: MainActivity, private val references: B
             levels.setPadding(0,ui.dp(10),0,0)
             content.addView(levels,ui.full())
         }
-        heading("Профили автомобилей")
-        note("Профиль хранит точку сцены, уровни L/R, задержку и инверсию. Выберите номер, настройте звук и сохраните.")
-        group(*slots.toTypedArray())
-        group(button("Сохранить профиль") {
-            prefs.edit().putString("sqProfile$profile",mix.encode()).apply()
-            alert("Профиль ${profile+1} сохранён")
-        })
         heading("Тестовые сигналы")
         note("Перед запуском уменьшите громкость. Тест поставит трек на паузу. Уровень сигнала ограничен до −26 дБ относительно цифрового максимума.")
         group(signals[0],signals[1])
@@ -511,7 +582,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
         frequencyBar.contentDescription = "Частота тона"
         content.addView(frequencyBar,ui.full(50))
         group(generate)
-        note("Сигнал остановится сам или при закрытии студии. Режим инверсии меняет полярность правого канала.")
+        note("Сигнал остановится сам или при закрытии студии.")
         host.lifecycle.addObserver(life)
         studio.setOnDismissListener {
             panel.removeCallbacks(ticker)
@@ -522,7 +593,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
         studio.setContentView(panel)
         studio.window?.setLayout(-1, -1)
         studio.show()
-        if (!pure) setMix(startAt ?: device?.effective() ?: SqScene.saved) else refresh()
+        if (!pure && startAt != null) setMix(startAt) else applyDraft()
         updatePlayer()
         panel.post(ticker)
     }
