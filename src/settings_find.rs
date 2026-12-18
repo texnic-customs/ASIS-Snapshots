@@ -91,8 +91,11 @@ const SETTINGS: &[(SettingsTab, &str, &str)] = &[
     (Downloads, "Скачанное", "загрузки память кэш кеш диск файлы офлайн offline удалить всё очистить хранение"),
     (Account, "Управление аккаунтом", "ящик профиль яндекс учетная запись"),
     (Account, "Выйти", "выход сменить аккаунт logout"),
-    (Account, "О приложении", "версия asis что нового информация история изменений поддержка помощь условия использования"),
-    (Account, "Обновления", "проверить релиз версия github апдейт установка"),
+    (Account, crate::legal::TITLE, "о приложении информация asis лицензии лицензия право поддержка помощь условия использования правообладателям конфиденциальность"),
+    #[cfg(windows)]
+    (Account, "Обновления", "проверить релиз версия asis что нового история изменений github апдейт установка создать asis exe закрепление закрепить панель задач папка программы"),
+    #[cfg(not(windows))]
+    (Account, "Обновления", "проверить релиз версия asis что нового история изменений github апдейт установка"),
     (Account, "Проверять автоматически", "автопроверка автообновления обновление github"),
     (Discord, "Показывать трек в статусе Discord", "статус присутствие дискорд rich presence rpc"),
     (Discord, "Название активности", "статус слушает"),
@@ -388,6 +391,10 @@ mod tests {
     #[test]
     fn aliases_and_words_in_any_order_target_the_right_option() {
         for (query, target) in [
+            #[cfg(windows)]
+            ("создать asis.exe", "Обновления"),
+            #[cfg(windows)]
+            ("закрепить", "Обновления"),
             ("ДИДЖЕЙ","Умный DJ"), ("crossfade","Автосведение"),
             ("FLAC", "Качество звука"), ("лЕнТа", "Шкала трека"),
             ("  источников   приоритет  ", "Сначала NetEase"),
@@ -402,6 +409,19 @@ mod tests {
         }
         assert!(find(" / ",false).is_empty());
         assert!(find("абвгд1234",false).is_empty());
+    }
+
+    #[test]
+    fn about_and_license_queries_reach_one_legal_link_and_news_stays_with_updates() {
+        for query in ["О приложении","Правовая информация","лицензии","Помощь","Условия использования"] {
+            let hits=find(query,false);
+            assert_eq!(hits.first().map(|h|(h.tab,h.name)),Some((Account,crate::legal::TITLE)),"{query}");
+            assert_eq!(hits.iter().filter(|h|h.name==crate::legal::TITLE).count(),1);
+            assert!(!hits.iter().any(|h|h.name=="О приложении"));
+        }
+        for query in ["Что нового","История изменений","версия asis"] {
+            assert_eq!(find(query,false).first().map(|h|h.name),Some("Обновления"),"{query}");
+        }
     }
 
     #[test]

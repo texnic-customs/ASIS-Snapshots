@@ -91,6 +91,8 @@ pub struct Track {
     pub language: Option<String>,
     /// Параметры Волны Яндекса (`bpm`, `energy`, `hue`), если трек пришёл из `sequence`.
     pub wave_params: Option<WaveTrackParams>,
+    // Partial Rotor data is useful for mood only. No invented BPM for DJ/lyrics.
+    pub wave_mood_hint: Option<(f32, f32)>,
     /// Похожие артисты (ID Яндекса), встроенные в карточку каталога.
     pub similar_artists: Vec<String>,
     /// Only freshly parsed, unmodified public metadata can be used in a link preview.
@@ -582,6 +584,7 @@ pub(crate) fn parse_track(v: &Value) -> Option<Track> {
         year,
         language,
         wave_params: None,
+        wave_mood_hint: None,
         similar_artists,
         share_proof: None,
     };
@@ -1540,14 +1543,13 @@ fn parse_sequence(v: &Value) -> Vec<Track> {
             let mut track = parse_track(&item["track"])?;
             track.batch = batch.clone();
             let tp = &item["trackParameters"];
-            if let (Some(bpm), Some(energy)) = (tp["bpm"].as_f64(), tp["energy"].as_f64()) {
-                if bpm.is_finite() && energy.is_finite() {
-                    track.wave_params = Some(WaveTrackParams {
-                        bpm: bpm as f32,
-                        energy: (energy as f32).clamp(0.0, 1.0),
-                        hue: tp["hue"].as_f64().filter(|h| h.is_finite()).map(|h| h as f32),
-                    });
-                }
+            let number = |key: &str| tp[key].as_f64().map(|v| v as f32).filter(|v| v.is_finite());
+            let bpm = number("bpm").filter(|&v| v > 0.);
+            let energy = number("energy").map(|v|v.clamp(0.,1.));
+            if let (Some(bpm), Some(energy)) = (bpm, energy) {
+                track.wave_params = Some(WaveTrackParams {bpm, energy, hue:number("hue")});
+            } else if bpm.is_some() || energy.is_some() {
+                track.wave_mood_hint=Some((bpm.unwrap_or(125.),energy.unwrap_or(0.5)));
             }
             Some(track)
         })
@@ -5482,6 +5484,18 @@ mod tests {
             t.wave_params,
             Some(WaveTrackParams { bpm: 128.0, energy: 0.74, hue: Some(210.0) })
         );
+    }
+
+    #[test]
+    fn partial_wave_metadata_only_informs_mood() {
+        for (params,expect) in [(json!({"bpm":130}),Some((130.,0.5))),
+            (json!({"energy":0.3}),Some((125.,0.3))),(json!({"bpm":-42}),None)] {
+            let data=json!({"sequence":[{"track":{"id":1,"title":"Test","durationMs":61000},
+                "trackParameters":params}]});
+            let tracks=parse_sequence(&data);
+            assert_eq!(tracks[0].wave_mood_hint,expect);
+            assert_eq!(tracks[0].wave_params,None);
+        }
     }
 
     #[test]

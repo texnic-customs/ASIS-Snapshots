@@ -8,6 +8,8 @@ const TTL: Duration = Duration::from_secs(300);
 struct Context {
     uid: String,
     tuning: [usize; 4],
+    point: Option<mood::Mix>,
+    genre: String,
     options: [bool; 9],
     route: String,
     calibration: Vec<String>,
@@ -47,6 +49,7 @@ impl App {
         let profile = smart_wave::view(None);
         Some(Context {
             uid: self.uid.clone()?, tuning: self.wave_tuning, route: profile.key,
+            point: self.wave_mix.point, genre: self.wave_genre.clone(),
             options: [self.dj, self.studio.pure, self.uncensor, self.catalog, self.own_in_wave,
                 self.restored_in_wave, smart_wave::enabled(), profile.bluetooth, profile.company],
             calibration: self.calibration.saved.iter().map(|t| t.id.clone()).collect(),
@@ -126,6 +129,8 @@ mod tests {
         let now = Instant::now();
         assert!(standby().take(Context { uid:"another".into(), ..Default::default() }, now).is_none());
         assert!(standby().take(Context { tuning:[1,0,0,0], ..Default::default() }, now).is_none());
+        assert!(standby().take(Context { point:Some(mood::Mix::CENTER), ..Default::default() }, now).is_none());
+        assert!(standby().take(Context { genre:"genre:rock".into(), ..Default::default() }, now).is_none());
         assert!(standby().take(Context::default(), now + TTL + Duration::from_secs(1)).is_none());
         let mut pending = standby();
         pending.left = None;

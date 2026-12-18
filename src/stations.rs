@@ -57,3 +57,59 @@ fn station_filter_with_synonyms_and_unique_ids() {
     assert_eq!(all.iter().filter(|s|s.group==3).count(),1);
     assert!(all.iter().all(|s|s.group==2||s.group==3));
 }
+
+// Only compact the genre picker, never the full station catalogue.
+pub const GENRE_PREVIEW:usize = 6;
+pub const GENRE_LIMIT:usize = GENRE_PREVIEW + 12;
+fn rank_genre(s:&Station) -> usize {
+    const GROUPS: [&[&str];18]=[
+        &["поп", "pop", "попмузыка"],
+        &["рок", "rock"],
+        &["хипхоп", "hiphop", "хипхопирэп", "hiphoprap"],
+        &["рэп", "rap"],
+        &["электроника", "electronic", "electronics", "электроннаямузыка"],
+        &["метал", "металл", "metal"],
+        &["танцевальная", "танцевальнаямузыка", "dance"],
+        &["русскийрок", "rusrock", "russianrock"],
+        &["инди", "indie"],
+        &["альтернатива", "alternative"],
+        &["фонк", "phonk"],
+        &["rnb", "rb", "рнб"],
+        &["шансон", "chanson"],
+        &["классика", "classical", "classic", "классическаямузыка"],
+        &["джаз", "jazz"],
+        &["панк", "punk"],
+        &["блюз", "blues"],
+        &["регги", "reggae"],
+    ];
+    let key=|text:&str| text.to_lowercase().chars().filter(|c|c.is_alphanumeric()).collect::<String>();
+    let name=key(&s.name);
+    let id=key(s.seed.trim_start_matches("genre:"));
+    let rank=|key:&str|GROUPS.iter().position(|group|group.contains(&key));
+    rank(&name).or_else(||rank(&id)).unwrap_or(GROUPS.len())
+}
+pub fn filter_genres<'a>(all:&'a [Station],selected:&str,expanded:bool)->Vec<&'a Station>{
+    let mut list=all.iter().filter(|s|s.group==3).collect::<Vec<_>>();
+    list.sort_by_cached_key(|s|rank_genre(s));
+    let limit=if expanded{GENRE_LIMIT}else{GENRE_PREVIEW};
+    if let Some(i)=list.iter().position(|s|s.seed==selected).filter(|&i|i>=limit) {
+        let pinned=list.remove(i);
+        list.insert(limit-1,pinned);
+    }
+    list.truncate(limit);
+    list
+}
+#[test]
+fn genre_picker_is_bounded_and_keeps_a_selected_tail(){
+    let row=|id:&str|Station{group:3,seed:format!("genre:{id}"),name:id.into(),search:String::new()};
+    let mut all=(0..70).map(|i|row(&format!("other{i}"))).collect::<Vec<_>>();
+    all.extend(["rap","hip-hop","rock","pop","metal","electronic"].map(row));
+    for (expanded,len) in [(false,6),(true,18)]{
+        let shown=filter_genres(&all,"genre:other65",expanded);
+        assert_eq!(shown.len(),len);
+        assert_eq!(shown.last().unwrap().seed,"genre:other65");
+        assert_eq!(shown.iter().take(4).map(|s|s.name.as_str()).collect::<Vec<_>>(),["pop","rock","hip-hop","rap"]);
+    }
+    assert_eq!(all.len(),76);
+    assert_eq!(filter_genres(&all[..2],"",false).len(),2);
+}

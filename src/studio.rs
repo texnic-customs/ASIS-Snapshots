@@ -23,6 +23,8 @@ pub struct Studio {
     zip_job: Option<Instant>,
     sq_confirm: Option<(u64,bool)>,
     sq_number: Option<(u64,String)>,
+    sq_delay_open: bool,
+    sq_advanced_open: bool,
     pub editor:Option<crate::library_editor::Editor>,
     issues:issues::Board,
 }
@@ -63,6 +65,10 @@ impl Studio {
         self.pending=None;
         self.playing=None;
         self.references.clear();
+        self.sq_confirm=None;
+        self.sq_number=None;
+        self.sq_delay_open=false;
+        self.sq_advanced_open=false;
         self.pending_zip=None;self.zip_job=None;
         self.note.clear();
         self.taps=0;
@@ -103,11 +109,26 @@ fn references()->Vec<PathBuf>{
     files
 }
 
+#[derive(Clone,Copy)]
+pub enum ShiftEdit { To(i16), Step(i16) }
+impl ShiftEdit {
+    fn apply(self,mut scene:crate::sq::Adjustment,side:usize)->Option<crate::sq::Adjustment> {
+        let shift=scene.shift.get_mut(side)?;
+        let value=match self {
+            Self::To(value)=>value,
+            Self::Step(delta)=>i16::from(*shift).saturating_add(delta),
+        };
+        *shift=value.clamp(-100,100) as i8;
+        Some(scene)
+    }
+}
+
 #[derive(Clone)]
 pub enum Action {
+    SqDelayPanel, SqAdvancedPanel, SqShift(u64,usize,ShiftEdit),
     Profile(u64,Sq), SqConfirm(Option<(u64,bool)>), SqNumber(u64,String), SqApply(u64),
     Tap, Code(String), Unlock, Checked(Instant,Option<Grant>), Issues(Box<issues::Event>), Close, Pure, Scene(u64,crate::sq::Adjustment,bool),
-    Refresh, Play(usize), Stop, Audit, Audited(String), ResetDsp, RefreshStatus,
+    Refresh, Play(usize), CheckImages, Stop, Audit, Audited(String), ResetDsp, RefreshStatus,
     ZipPick, ZipReady(Instant,Result<Option<std::sync::Arc<crate::sq_archive::Staged>>,()>), ZipApply, ZipCancel,
 }
 // Avoid logging digits through iced's Debug formatter.
@@ -190,7 +211,31 @@ impl App {
             Action::Pure=>{
                 let previous=self.playback_quality();
                 self.studio.pure=!self.studio.pure;
+                self.studio.sq_confirm = None;
+                self.studio.sq_number = None;
+                if let Some(p) = &self.player {
+                    if p.image_check_playing() { p.end_reference(); }
+                    p.pan.stop_editing();
+                }
                 return self.refresh_quality(previous);
+            }
+            Action::SqDelayPanel if self.studio.unlocked()=>{
+                self.studio.sq_delay_open=!self.studio.sq_delay_open;
+                self.studio.sq_number=None;
+                self.studio.sq_confirm=None;
+            }
+            Action::SqAdvancedPanel if self.studio.unlocked()=>{
+                self.studio.sq_advanced_open=!self.studio.sq_advanced_open;
+                self.studio.sq_confirm=None;
+            }
+            Action::SqShift(epoch,side,change) if self.studio.scene_enabled()=>{
+                let Some(p)=&self.player else{return self.notify_quick("Нет аудиовыхода".into())};
+                // Two rapid events may have come from the same frame. Modify
+                // only the requested image using the latest draft on this route.
+                let (now,current,_)=p.pan.status();
+                if now!=epoch{return Task::none()}
+                let Some(next)=change.apply(current,side) else{return Task::none()};
+                if next!=current{return self.studio_action(Action::Scene(epoch,next,false))}
             }
             Action::SqConfirm(value) if self.studio.unlocked()=>self.studio.sq_confirm=value,
             Action::SqNumber(epoch,s) if self.studio.unlocked()=>self.studio.sq_number=Some((epoch,s.chars().take(7).collect())),
@@ -209,10 +254,14 @@ impl App {
                 self.studio.sq_confirm=None;
                 self.studio.sq_number=None;
                 let Some(p)=&self.player else{return Task::none()};
-                let anchor=matches!(cmd,Sq::Anchor(_));
+                let anchor = if let Sq::Anchor(i) = &cmd { Some(*i) } else { None };
                 let save=matches!(cmd,Sq::Save);
                 if p.reconnecting() || !p.pan.command(epoch,cmd){
-                    return self.notify_quick(if anchor {"Точка должна оставаться между соседними позициями"} else {"Проверьте название, выход и доступ к файлу профилей"}.into());
+                    return self.notify_quick("Проверьте название, выход и доступ к файлу профилей".into());
+                }
+                if let Some(i) = anchor {
+                    let (_, bank) = p.pan.snapshot();
+                    return self.notify_quick(format!("Сохранено {} · {} · {}", SQ_MODES[i], sq_delay(bank.edit().anchors[i]), bank.edit().name))
                 }
                 if save{return self.notify_quick("Профиль SQ сохранён".into())}
             }
@@ -232,6 +281,20 @@ impl App {
                 self.studio.references=references();
                 self.studio.playing=None;
                 if let Some(p)=&self.player {p.end_reference();}
+            }
+            Action::CheckImages if self.studio.scene_enabled() => {
+                if self.starting { return self.notify_quick("Дождитесь запуска трека".into()) }
+                if self.player.as_ref().is_none_or(|p| p.reconnecting()) {
+                    return self.notify_quick("Дождитесь подключения аудиовыхода".into())
+                }
+                if self.muted || self.volume <= 0. {
+                    return self.notify_quick("Для проверки включите звук на малой громкости".into())
+                }
+                if self.active && self.is_playing() { let _ = self.handle(Message::Toggle); }
+                if let Some(p) = &self.player {
+                    if let Err(e) = p.play_image_check(self.volume) { return self.notify_quick(e) }
+                    self.studio.playing = None;
+                }
             }
             Action::Play(idx) if self.studio.unlocked()=>{
                 if self.starting {return self.notify_quick("Дождитесь запуска трека".into());}
@@ -353,51 +416,125 @@ impl App {
         let profile=bank.edit();
         let adjustment=profile.scene;
         let delay=adjustment.delay;
-        let position=(1001-delay) as u16;
-        let set=move |pos:u16| Action::Scene(epoch,crate::sq::Adjustment{delay:1001-pos as i16,..adjustment},false);
-        let step=move |delay| Action::Scene(epoch,crate::sq::Adjustment{delay,..adjustment},false);
+        let enabled=self.studio.scene_enabled();
         let command=move|cmd|Action::Profile(epoch,cmd);
-        let modes=["L","LC","C","RC","R"];
-        let selected=(0..5).fold(row![].spacing(6),|row,i|row.push(
-            button(text(modes[i]).size(13).width(Length::Fill).center()).padding([10,3]).width(Length::FillPortion(1))
-                .on_press(msg(step(profile.anchors[i]))).style(ui::chip(delay==profile.anchors[i]))));
-        let label=format!("L  {:.2} мс     R  {:.2} мс",(-delay).max(0) as f32/100.,delay.max(0) as f32/100.).replace('.',",");
-        let control=|name:&'static str,action|button(text(name).size(13)).padding([9,13]).style(ui::chip(false)).on_press(msg(action));
-        let number=self.studio.sq_number.as_ref().filter(|(e,_)|*e==epoch).map(|(_,n)|n.as_str()).unwrap_or("");
+        let control=|name:&'static str,action|button(text(name).size(13)).padding([9,13])
+            .style(ui::chip(false)).on_press_maybe(enabled.then(||msg(action)));
+        let note=|s:&'static str|text(s).size(13).color(ui::c().muted);
+        let heading=|s:&'static str|text(s).size(17).font(ui::font_medium()).color(ui::c().text);
+        let status=if self.studio.pure {"Чтобы настроить SQ, выключите Pure Audio."}
+            else if bank.comparing {"Слушаете без SQ и эквалайзера ASIS."}
+            else if bank.dirty() {"В профиле есть несохранённые изменения."}
+            else if bank.legacy {"Задержка и уровни перенесены. Калибровочное моно отключено."}
+            else {"Профиль этого аудиовыхода"};
         panel=panel.push(self.mark("HQ Audio",text("HQ Audio · студия SQ").size(25).font(ui::font_headline()).color(ui::c().text).width(Length::Fill)))
             .push(self.sq_tabs())
             .push(row![text_input("Название профиля",&profile.name).on_input(move|s|msg(Action::Profile(epoch,Sq::Rename(s)))).padding(8),
                 pill(if profile.enabled {"SQ включён"}else{"SQ выключен"},profile.enabled,command(Sq::Enable))].spacing(8))
-            .push(text(if self.studio.pure {"Pure Audio временно отключает сцену"} else if bank.comparing {"Слушаете без SQ и эквалайзера ASIS"}else if bank.dirty() {"Изменения не сохранены"}else if bank.legacy {"Задержка и уровни перенесены. Калибровочное моно отключено."}else{"Профиль этого аудиовыхода"}).size(13).color(ui::c().muted))
-            .push(canvas(Scene(position)).width(Length::Fill).height(156))
-            .push(selected)
-            .push(row![control("−",set(position.saturating_sub(1).max(1))),
-                iced::widget::slider(1u16..=2001,position,move|v|msg(set(v))).style(ui::eq_slider(!self.studio.pure,1.0)),
-                control("+",set((position+1).min(2001)))].spacing(10).align_y(iced::Alignment::Center))
-            .push(text(label).size(16).color(ui::c().text))
-            .push(row![control("L +0,01",step((delay-1).max(-1000))),
-                text_input("−L / +R, мс",number).padding(8).width(130).on_input(move|s|msg(Action::SqNumber(epoch,s))).on_submit(msg(Action::SqApply(epoch))),
-                control("Ввести",Action::SqApply(epoch)),control("R +0,01",step((delay+1).min(1000)))].spacing(8).wrap().vertical_spacing(6))
-            .push(text("Сдвиг меняет задержку без смешивания каналов. Для калибровки подберите задержку и назначьте точку. Центр всегда равен нулю.").size(13).color(ui::c().muted))
-            .push(row![control("Задать L",command(Sq::Anchor(0))),control("Задать LC",command(Sq::Anchor(1))),
-                control("Задать RC",command(Sq::Anchor(3))),control("Задать R",command(Sq::Anchor(4)))].spacing(8).wrap().vertical_spacing(6))
-            .push(row![text("Уровни каналов").size(17).font(ui::font_medium()).color(ui::c().text).width(Length::Fill),
-                control("Оба по 0 дБ",Action::Scene(epoch,crate::sq::Adjustment{trim:[0,0],..adjustment},false))].spacing(8))
-            .push(output_level(epoch,adjustment,0,!self.studio.pure))
-            .push(output_level(epoch,adjustment,1,!self.studio.pure))
-            .push(row![pill("Сохранить",bank.dirty(),command(Sq::Save)),
-                control("Отменить изменения",command(Sq::Cancel)),
-                pill(if bank.comparing {"Вернуть SQ"}else{"Сравнить со стерео"},bank.comparing,command(Sq::Compare))].spacing(8).wrap().vertical_spacing(6))
-            .push(text(match profile.eq{None=>"Работают общие настройки эквалайзера ASIS.",Some(e) if e.enabled=>"Работают полосы профиля SQ вместо общего эквалайзера.",_=>"Эквалайзер ASIS в профиле выключен."}).size(13).color(ui::c().muted))
-            .push(row![control("Скопировать текущий EQ",command(Sq::Eq)),control("Вернуть общий EQ",command(Sq::Bypass))].spacing(8).wrap().vertical_spacing(6))
-            .push(row![control("Сбросить профиль",Action::SqConfirm(Some((epoch,false)))),control("Сбросить всё SQ",Action::SqConfirm(Some((epoch,true))))].spacing(8).wrap().vertical_spacing(6));
-        if let Some((_,all))=self.studio.sq_confirm.filter(|(e,_)|*e==epoch) {
-            panel=panel.push(text(if all {"Удалить профили и черновики для всех выходов этого аккаунта на ПК?"}else{"Очистить только этот профиль на выбранном выходе?"}).size(14))
-                .push(row![control("Сбросить",command(if all {Sq::ResetAll}else{Sq::Reset})),control("Отмена",Action::SqConfirm(None))].spacing(8));
+            .push(note(status));
+
+        let mut images=column![
+            heading("Образы LC и RC"),
+            note("LC находится между левым краем и центром, RC между центром и правым краем. В стерео положение образов приблизительное. Оба сдвига действуют одновременно."),
+            note("Минус смещает образ влево, плюс вправо. Шаг кнопок 1%."),
+            image_shift(epoch,adjustment.shift[0],0,enabled),
+            image_shift(epoch,adjustment.shift[1],1,enabled)
+        ].spacing(10);
+        if delay!=0 {
+            images=images.push(row![
+                text(format!("Общая задержка {} сдвигает и L, C, R. Можно убрать её и оставить обе поправки.",sq_delay(delay)))
+                    .size(13).color(ui::c().accent).width(Length::Fill),
+                control("Убрать задержку",command(Sq::Recall(2)))
+            ].spacing(12).align_y(iced::Alignment::Center));
         }
+        images=images.push(row![
+                button(text("Сохранить оба").size(14).font(ui::font_medium())).padding([10,16]).style(ui::accent)
+                    .on_press_maybe(enabled.then(||msg(command(Sq::Save)))),
+                control("Отменить правки",command(Sq::Cancel)),
+                control(if bank.comparing {"Вернуть SQ"}else{"Сравнить со стерео"},command(Sq::Compare))
+            ].spacing(8).wrap().vertical_spacing(6))
+            .push(note("Оба сдвига сохраняются вместе с остальными правками выбранного профиля."));
+        let checking = self.player.as_ref().and_then(|p| p.image_check_label());
+        let test_button = if checking.is_some() {
+            button(text("Остановить проверку").size(14)).padding([10,16]).style(ui::accent)
+                .on_press(msg(Action::Stop))
+        } else {
+            button(text("Проверка LC и RC").size(14)).padding([10,16]).style(ui::chip(false))
+                .on_press_maybe(enabled.then(|| msg(Action::CheckImages)))
+        };
+        images=images
+            .push(note("Перед проверкой убавьте громкость. За 10 секунд сигнал пройдёт от L до R. Музыка останется на паузе."))
+            .push(row![test_button, column![
+                text(checking.unwrap_or("По 2 секунды на позицию")).size(14).font(ui::font_medium())
+                    .color(if checking.is_some() {ui::c().accent} else {ui::c().text}),
+                note("L → LC → C → RC → R")
+            ].spacing(3)].spacing(14).align_y(iced::Alignment::Center).wrap().vertical_spacing(6));
+        panel=panel.push(container(images).width(Length::Fill).padding(14).style(ui::tile))
+            .push(sq_panel("Задержка всей сцены",sq_delay(delay),self.studio.sq_delay_open,Action::SqDelayPanel));
+
+        if self.studio.sq_delay_open {
+            let position=(1001-delay) as u16;
+            let set=move |pos:u16| Action::Scene(epoch,crate::sq::Adjustment{delay:1001-pos as i16,..adjustment},false);
+            let selected=(0..5).fold(row![].spacing(6),|row,i|row.push(
+                button(text(SQ_MODES[i]).size(13).width(Length::Fill).center()).padding([10,3]).width(Length::FillPortion(1))
+                    .on_press_maybe(enabled.then(|| msg(command(Sq::Recall(i)))))
+                    .style(ui::chip(bank.editing.map_or(delay == profile.anchors[i], |j| j == i)))));
+            let label=format!("L  {:.2} мс     R  {:.2} мс",(-delay).max(0) as f32/100.,delay.max(0) as f32/100.).replace('.',",");
+            let number=self.studio.sq_number.as_ref().filter(|(e,_)|*e==epoch).map(|(_,n)|n.as_str()).unwrap_or("");
+            panel=panel
+                .push(note("Пять кнопок задают общую задержку для всей сцены. Выберите точку и передвиньте динамик. Положение C всегда убирает задержку. Отдельные поправки LC и RC сохраняются."))
+                .push(canvas(Scene { epoch, adjustment, enabled }).width(Length::Fill).height(156))
+                .push(selected)
+                .push(row![control("← 0,01 мс",set(position.saturating_sub(1).max(1))),
+                    iced::widget::slider(1u16..=2001,position,move|v|msg(set(v))).step(1u16).style(ui::eq_slider(enabled,1.0)),
+                    control("0,01 мс →",set((position+1).min(2001)))].spacing(10).align_y(iced::Alignment::Center))
+                .push(text(label).size(16).color(ui::c().text))
+                .push(note("Для точного ввода укажите миллисекунды. Минус задерживает левый канал, плюс правый."))
+                .push(row![text_input("−L / +R, мс",number).padding(8).width(130).on_input(move|s|msg(Action::SqNumber(epoch,s))).on_submit(msg(Action::SqApply(epoch))),
+                    control("Ввести",Action::SqApply(epoch)),control("Убрать задержку",command(Sq::Recall(2)))].spacing(8).wrap().vertical_spacing(6));
+            if let Some(i)=bank.editing.filter(|_|enabled) {
+                if let Some(range)=profile.anchor_range(i) {
+                    let allowed=range.contains(&delay);
+                    let a=range.start().abs();
+                    let b=range.end().abs();
+                    let side=if *range.start()>0 {"R"}else{"L"};
+                    let limits=format!("от {:.2} до {:.2} мс",a.min(b) as f32/100.,a.max(b) as f32/100.).replace('.',",");
+                    let info=format!("Кнопка {} сейчас хранит {}. Для неё доступна задержка канала {side} {limits}.",
+                        SQ_MODES[i],sq_delay(profile.anchors[i]));
+                    panel=panel.push(text(info).size(14)
+                            .color(if allowed{ui::c().text}else{ui::c().accent}))
+                        .push(button(text(format!("Запомнить {} для кнопки {}",sq_delay(delay),SQ_MODES[i])).size(14)).padding([10,14])
+                            .on_press_maybe(allowed.then(||msg(command(Sq::Anchor(i))))).style(ui::chip(allowed)));
+                }
+            }
+            panel=panel.push(note("Запись в кнопку сохраняет и весь профиль. Если сохранить только профиль, значения пяти кнопок останутся прежними."));
+        }
+
+        panel=panel
+            .push(row![heading("Уровни каналов").width(Length::Fill),
+                control("Оба по 0 дБ",Action::Scene(epoch,crate::sq::Adjustment{trim:[0,0],..adjustment},false))].spacing(8))
+            .push(output_level(epoch,adjustment,0,enabled))
+            .push(output_level(epoch,adjustment,1,enabled))
+            .push(sq_panel("Дополнительно","Эквалайзер и сброс".into(),self.studio.sq_advanced_open,Action::SqAdvancedPanel));
+
+        if self.studio.sq_advanced_open {
+            panel=panel
+                .push(heading("Эквалайзер профиля"))
+                .push(note(match profile.eq{None=>"Профиль следует общим настройкам ASIS.",Some(e) if e.enabled=>"В профиле своя копия настроек эквалайзера.",_=>"В профиле сохранена копия выключенного эквалайзера."}))
+                .push(note("Копия сохранит текущие значения, даже если позже изменить общий эквалайзер. После выбора нажмите «Сохранить профиль»."))
+                .push(row![control("Скопировать эквалайзер ASIS в профиль",command(Sq::Eq)),control("Использовать общий эквалайзер ASIS",command(Sq::Bypass))].spacing(8).wrap().vertical_spacing(6))
+                .push(heading("Сброс настроек SQ"))
+                .push(row![control("Сбросить этот профиль",Action::SqConfirm(Some((epoch,false)))),control("Сбросить SQ на всех выходах",Action::SqConfirm(Some((epoch,true))))].spacing(8).wrap().vertical_spacing(6));
+            if let Some((_,all))=self.studio.sq_confirm.filter(|(e,_)|*e==epoch) {
+                panel=panel.push(text(if all {"Удалить профили и черновики для всех выходов этого аккаунта на ПК?"}else{"Сбросить сдвиги LC и RC, задержку, позиции, уровни, эквалайзер и название этого профиля на выбранном выходе?"}).size(14))
+                    .push(row![control("Сбросить",command(if all {Sq::ResetAll}else{Sq::Reset})),control("Отмена",Action::SqConfirm(None))].spacing(8));
+            }
+        }
+        panel=panel.push(row![pill("Сохранить профиль",bank.dirty(),command(Sq::Save)),
+            control("Отменить правки",command(Sq::Cancel))].spacing(8).wrap().vertical_spacing(6));
         panel=panel
             .push(text("Эталоны SQ").size(19).font(ui::font_medium()).color(ui::c().text))
-            .push(text("Настройки сцены слышны и на эталонах. Для исходного звука выберите стерео и обнулите уровни и задержку. Начните с малой громкости.").size(13).color(ui::c().muted))
+            .push(text("Начните с малой громкости. Чтобы услышать эталон без поправок SQ, нажмите «Сравнить со стерео».").size(13).color(ui::c().muted))
             .push(row![pill(if self.studio.zip_job.is_some() {"Проверка ZIP…"}else{"Выбрать ZIP"},false,Action::ZipPick),pill("Стоп",false,Action::Stop)].spacing(8));
         let playing=self.player.as_ref().is_some_and(|p|p.reference_playing());
         if let Some(set)=self.studio.pending_zip.as_ref() {
@@ -464,6 +601,44 @@ fn github_downloads() -> Element<'static, Message> {
 fn pill(label:&'static str,on:bool,a:Action)->Element<'static,Message>{
     button(text(label).size(14)).padding([10,16]).style(ui::chip(on)).on_press(msg(a)).into()
 }
+fn shift_label(shift:i8)->String {
+    match shift {
+        0=>"0%".to_owned(),
+        n if n<0=>format!("−{}%",n.unsigned_abs()),
+        n=>format!("+{n}%"),
+    }
+}
+
+fn image_shift(epoch:u64,shift:i8,side:usize,enabled:bool)->Element<'static,Message>{
+    let value=i16::from(shift);
+    let change=move |edit|msg(Action::SqShift(epoch,side,edit));
+    let step=|label:&'static str,delta:i16| {
+        button(text(label).size(16).center()).width(36).padding([7,5])
+            .on_press_maybe((enabled && (-100..=100).contains(&(value+delta))).then(||change(ShiftEdit::Step(delta))))
+            .style(ui::chip(false))
+    };
+    row![
+        text(if side==0 {"LC"} else {"RC"}).font(ui::font_medium()).size(16).color(ui::c().text).width(28),
+        text(shift_label(shift)).font(ui::font_medium()).size(15)
+            .color(if shift!=0 && enabled{ui::c().accent}else{ui::c().muted}).width(58),
+        step("−",-1),
+        iced::widget::slider(-100i16..=100,value,move|n|change(ShiftEdit::To(n)))
+            .step(1i16).default(0i16).style(ui::eq_slider(enabled,1.)),
+        step("+",1),
+        button(text("В ноль").size(13).center()).padding([8,10]).style(ui::chip(false))
+            .on_press_maybe((enabled && shift!=0).then(||change(ShiftEdit::To(0))))
+    ].spacing(8).align_y(iced::Alignment::Center).into()
+}
+
+fn sq_panel(label:&'static str,summary:String,open:bool,action:Action)->Element<'static,Message>{
+    button(row![
+        text(label).font(ui::font_medium()).size(17).width(Length::Fill),
+        text(summary).size(14).color(ui::c().muted),
+        ui::icon(if open{ui::UP}else{ui::CHEVRON},18.,ui::c().accent),
+    ].spacing(8).align_y(iced::Alignment::Center)).width(Length::Fill).padding([11,12])
+        .on_press(msg(action)).style(ui::secondary).into()
+}
+
 fn output_level(epoch:u64, current:crate::sq::Adjustment, channel:usize, enabled:bool)->Element<'static,Message>{
     let trim = current.trim[channel];
     let update = move |value: i16| {
@@ -487,10 +662,58 @@ fn output_level(epoch:u64, current:crate::sq::Adjustment, channel:usize, enabled
         step("+",1)
     ].spacing(8).align_y(iced::Alignment::Center).into()
 }
-struct Scene(u16);
+const SQ_MODES: [&str; 5] = ["L", "LC", "C", "RC", "R"];
+
+fn sq_delay(delay: i16) -> String {
+    let side = match delay { 0 => "", d if d > 0 => "R ", _ => "L " };
+    format!("{side}{:.2} мс", delay.abs() as f32 / 100.).replace('.', ",")
+}
+
+struct Scene {
+    epoch: u64,
+    adjustment: crate::sq::Adjustment,
+    enabled: bool,
+}
+impl Scene {
+    // The five cabinet markers span 10%..90% of the dashboard width.
+    fn delay_at(x: f32, width: f32) -> i16 {
+        ((0.5 - x / width.max(1.0)) * 2500.).round().clamp(-1000., 1000.) as i16
+    }
+}
 impl canvas::Program<Message> for Scene {
-    type State=();
-    fn draw(&self,_:&(),renderer:&iced::Renderer,_:&iced::Theme,bounds:iced::Rectangle,_:iced::mouse::Cursor)->Vec<canvas::Geometry>{
+    type State = Option<(u64, f32)>;
+    fn update(&self,state:&mut Self::State,event:&canvas::Event,bounds:iced::Rectangle,cursor:iced::mouse::Cursor)->Option<canvas::Action<Message>> {
+        use iced::{mouse, widget::canvas::Event};
+        if !self.enabled || state.is_some_and(|(e,_)| e != self.epoch) { *state = None; }
+        if !self.enabled { return None }
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let at = cursor.position_in(bounds)?;
+                let speaker_x = (0.5 - self.adjustment.delay as f32 / 2500.) * bounds.width;
+                let diff = at.x - speaker_x;
+                *state = Some((self.epoch, if diff.abs() <= 16. { diff } else { 0. }));
+            }
+            Event::Mouse(mouse::Event::CursorMoved{..}) if state.is_some() => {}
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.is_some() => {
+                *state = None;
+                return Some(canvas::Action::request_redraw().and_capture())
+            }
+            Event::Window(iced::window::Event::Unfocused) => { *state = None; return None }
+            _ => return None,
+        }
+        let (_, offset) = (*state)?;
+        let delay = Self::delay_at(cursor.position()?.x - bounds.x - offset, bounds.width);
+        let next = crate::sq::Adjustment { delay, ..self.adjustment };
+        Some(canvas::Action::publish(msg(Action::Scene(self.epoch, next, false))).and_capture())
+    }
+    fn mouse_interaction(&self,state:&Self::State,bounds:iced::Rectangle,cursor:iced::mouse::Cursor)->iced::mouse::Interaction {
+        use iced::mouse::Interaction;
+        if !self.enabled { Interaction::default() }
+        else if state.is_some() { Interaction::Grabbing }
+        else if cursor.is_over(bounds) { Interaction::Grab }
+        else { Interaction::default() }
+    }
+    fn draw(&self,_:&Self::State,renderer:&iced::Renderer,_:&iced::Theme,bounds:iced::Rectangle,_:iced::mouse::Cursor)->Vec<canvas::Geometry>{
         use canvas::{Path,Stroke};
         use iced::{Color,Point,Size};
         let mut f=canvas::Frame::new(renderer,bounds.size());
@@ -518,12 +741,24 @@ impl canvas::Program<Message> for Scene {
             let point=p((i as f32+0.5)*0.2,if i==0||i==4 {0.565}else{0.43});
             f.fill(&Path::circle(point,5.),grey);
         }
-        if self.0>0 {
-            let pos=(self.0-1) as f32/500.;
+        {
+            let pos=(1000-self.adjustment.delay) as f32/500.;
             let point=p((pos+0.5)*0.2,0.43+((pos-2.).abs()-1.).max(0.)*0.135);
             for j in 1..=5 { f.fill(&Path::circle(point,10.+j as f32*5.),hot.scale_alpha(0.09)); }
             f.stroke(&Path::circle(point,15.),Stroke::default().with_width(1.8).with_color(hot));
-            f.fill(&Path::circle(point,8.),hot);
+            let speaker = Path::new(|b| {
+                for (i,(x,y)) in [(-9.,-3.),(-5.,-3.),(0.,-7.),(0.,7.),(-5.,3.),(-9.,3.)].into_iter().enumerate() {
+                    let at = Point::new(point.x+x, point.y+y);
+                    if i == 0 { b.move_to(at) } else { b.line_to(at) }
+                }
+                b.close();
+            });
+            f.fill(&speaker,hot);
+            let wave = Path::new(|b|{
+                b.move_to(Point::new(point.x+4.,point.y-5.));
+                b.bezier_curve_to(Point::new(point.x+9.,point.y-3.),Point::new(point.x+9.,point.y+3.),Point::new(point.x+4.,point.y+5.));
+            });
+            f.stroke(&wave,Stroke::default().with_width(2.).with_color(hot));
         }
         vec![f.into_geometry()]
     }
@@ -532,6 +767,32 @@ impl canvas::Program<Message> for Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn two_images_are_independent_of_delay_and_channel_levels() {
+        let base=crate::sq::Adjustment{delay:125,trim:[18,24],..Default::default()};
+        let lc=ShiftEdit::To(-20).apply(base,0).unwrap();
+        let both=ShiftEdit::To(40).apply(lc,1).unwrap();
+        assert_eq!(both,crate::sq::Adjustment{shift:[-20,40],..base});
+        let fine=ShiftEdit::Step(1).apply(both,0).unwrap();
+        assert_eq!(fine,crate::sq::Adjustment{shift:[-19,40],..base});
+        let right=ShiftEdit::To(0).apply(fine,0).unwrap();
+        assert_eq!(right,crate::sq::Adjustment{shift:[0,40],..base});
+        assert_eq!(ShiftEdit::To(0).apply(right,1),Some(base));
+        assert_eq!(ShiftEdit::Step(i16::MAX).apply(right,1).unwrap().shift,[0,100]);
+        assert_eq!(ShiftEdit::Step(i16::MIN).apply(lc,0).unwrap().shift,[-100,0]);
+        assert!(ShiftEdit::To(1).apply(both,2).is_none());
+        assert_eq!(shift_label(-1),"−1%");
+        assert_eq!(shift_label(1),"+1%");
+        assert_eq!(shift_label(0),"0%");
+    }
+    #[test] fn dashboard_matches_delay_and_clamps_at_mirrors() {
+        for (x, delay) in [(0.,1000),(100.,1000),(300.,500),(500.,0),(700.,-500),(900.,-1000),(1200.,-1000)] {
+            assert_eq!(Scene::delay_at(x,1000.), delay);
+        }
+        assert_eq!(sq_delay(499), "R 4,99 мс");
+        assert_eq!(sq_delay(-1), "L 0,01 мс");
+        assert_eq!(sq_delay(0), "0,00 мс");
+    }
     #[test]
     fn github_downloads_are_admin_only_and_mark_missing_data() {
         use crate::update::DownloadTotal;

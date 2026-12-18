@@ -143,9 +143,15 @@ fn poll(revision: u64) -> Task<Message> {
 
 impl App {
     pub fn apply_quick_wave(&mut self) -> Task<Message> {
-        // Settings edit the next run without replacing a playlist or starting a paused session.
-        if self.section == Section::Settings && !self.player_full { return Task::none(); }
-        self.update(Message::WaveStartSeeds(self.wave_base.clone(), self.wave_title.clone()))
+        // Keep playback, pending crossfades and manual queues intact. Personal
+        // batches use the new weights locally; the next session updates Rotor.
+        if self.wave_queue && self.wave_base==[crate::api::MY_WAVE] {
+            return self.notify("Настроение учтём в следующих рекомендациях. Все фильтры применятся при новом запуске волны.".into());
+        }
+        if self.current.is_some() || self.wave_loading || (self.section == Section::Settings && !self.player_full) {
+            return self.notify("Настройки сохранены для следующего запуска Моей волны.".into());
+        }
+        self.update(Message::WaveStart)
     }
 
     pub fn bind_calibration(&mut self, uid: Option<&str>) {
@@ -405,9 +411,9 @@ mod tests {
             Track{ genres:vec!["rap".into()],..track(31) },
             Track{ artists:seed.artists.clone(),artist_list:seed.artist_list.clone(),..track(88) },
         ];
-        smart_wave::sort(&mut list,&HashSet::new(),None,&[]);
+        smart_wave::sort(&mut list,&HashSet::new(),None,&[],None,&mut Default::default());
         assert_eq!(list[0].id,"31");
-        smart_wave::sort(&mut list,&HashSet::new(),None,&[seed]);
+        smart_wave::sort(&mut list,&HashSet::new(),None,&[seed],None,&mut Default::default());
         assert_eq!(list[0].id,"88");
         assert_eq!(list[1].id,"31");
     }

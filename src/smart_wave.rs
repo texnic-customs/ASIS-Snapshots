@@ -183,7 +183,9 @@ fn artist(t:&Track)->Vec<String>{
     a
 }
 fn features(t:&Track)->Value{
-    let p=audio_profile::get(&t.id);
+    features_with_profile(t,audio_profile::get(&t.id))
+}
+fn features_with_profile(t:&Track,p:Option<audio_profile::AudioProfile>)->Value{
     let bpm=t.wave_params.as_ref().map(|w|w.bpm).filter(|v|*v>0.0).or_else(||p.as_ref().map(|p|p.tempo));
     let energy=t.wave_params.as_ref().map(|w|w.energy).or_else(||p.as_ref().map(|p|p.energy));
     let genres:Vec<_>=t.genres.iter().take(4).map(|g|tag(taste::genre_family(g))).collect();
@@ -242,37 +244,112 @@ fn affinity(track:&Value,near:&[String],seeds:&[Value])->f64 {
         by_artist + if overlap(&seed["g"],&track["g"]) { 0.8 } else { 0.0 }
     }).fold(0.,f64::max)
 }
-pub fn sort(batch:&mut [Track],liked:&HashSet<String>,previous:Option<&Track>,calibration:&[Track]){
-    if batch.len()<2{return}
-    let (history,company)={
+fn mood_affinities(t:&Track,profile:Option<audio_profile::AudioProfile>)->Option<[f32;4]> {
+    use audio_profile::Mood::{Active,Fun,Calm,Sad};
+    let (p,confidence)=match profile {
+        Some(p)=>(p,1.0),
+        None=>{
+            // Rotor often has energy and tempo before ASIS has analysed the track.
+            // Keep the remaining dimensions neutral and give this estimate half weight.
+            let (bpm,energy)=t.wave_params.map(|w|(w.bpm,w.energy)).or(t.wave_mood_hint)?;
+            let tempo=bpm.is_finite() && bpm>0.0;
+            if !tempo && !energy.is_finite(){return None;}
+            (audio_profile::AudioProfile{
+                energy:if energy.is_finite(){energy.clamp(0.0,1.0)}else{0.5},
+                tempo:if tempo{bpm}else{125.0},
+                pulse:0.5,brightness:0.5,bass:0.5,mood:Active,vocal:None,timbre:None,
+            },0.5)
+        }
+    };
+    let scores=[Active,Fun,Calm,Sad].map(|m|0.5+confidence*(p.mood_affinity(m)-0.5));
+    scores.iter().all(|v|v.is_finite()).then_some(scores)
+}
+pub fn sort(batch:&mut [Track],liked:&HashSet<String>,previous:Option<&Track>,calibration:&[Track],
+            mix:Option<crate::mood::Mix>,cycle:&mut crate::mood::Cycle){
+    if batch.is_empty() || (batch.len()==1 && mix.is_none()){return}
+    let (history,company,personalize)={
         let guard=LEARNING.lock().unwrap();
         match guard.as_ref().filter(|m|m.enabled) {
-            Some(m) => (m.history(),m.profile()["company"]==true),
-            None if calibration.is_empty() => return,
-            None => (VecDeque::default(),false),
+            Some(m) => (m.history(),m.profile()["company"]==true,true),
+            None if calibration.is_empty() && mix.is_none() => return,
+            None => (VecDeque::default(),false,!calibration.is_empty()),
         }
     };
     let seeds = calibration.iter().map(features).collect::<Vec<_>>();
     let time=now();let daypart=period();
     let mut items:Vec<_>=batch.iter().enumerate().map(|(i,t)|{
-        let near=t.similar_artists.iter().take(25).map(|a|tag(a)).collect::<Vec<_>>();
-        let candidate = features(t);
-        let mut n=score(&candidate,&near,&history,time,daypart)
-            + affinity(&candidate,&near,&seeds) -i as f64*0.15;
+        let profile=audio_profile::get(&t.id);
+        let moods=mix.and_then(|_|mood_affinities(t,profile));
+        let mut n=-(i as f64)*0.15;
+        if personalize {
+            let near=t.similar_artists.iter().take(25).map(|a|tag(a)).collect::<Vec<_>>();
+            let candidate=features_with_profile(t,profile);
+            n+=score(&candidate,&near,&history,time,daypart)+affinity(&candidate,&near,&seeds);
+            if company {n-=energy_penalty(&candidate,t.loudness);}
+        }
         if liked.contains(&t.id){n+=0.35}
-        if company {n-=energy_penalty(&candidate,t.loudness);}
-        (n,artist(t))
+        (n,artist(t),moods)
     }).collect();
+    if !personalize && items.iter().all(|item|item.2.is_none()){return;}
     let mut last=previous.map(artist).unwrap_or_default();
     for i in 0..items.len(){
-        let value=|j:usize| items[j].0-if items[j].1.iter().any(|id|last.contains(id)){1.8}else{0.};
+        // A weighted mean alone would neutralise a centred point. Vary the target
+        // over positions as well, carrying any remainder into the next page.
+        let target=mix.map(|point|(point,cycle.peek(point)));
+        let value=|j:usize| {
+            let repeat=items[j].1.iter().any(|id|last.contains(id));
+            let bias=target.zip(items[j].2).map_or(0.0,|((point,k),a)|point.bias(k,a));
+            items[j].0+bias-if repeat{1.8}else{0.}
+        };
         let best=(i..items.len().min(i+32)).max_by(|a,b|value(*a).total_cmp(&value(*b)).then(b.cmp(a))).unwrap_or(i);
+        if let Some(point)=mix.filter(|_|items[best].2.is_some()){cycle.advance(point);}
         items.swap(i,best);batch.swap(i,best);last=items[i].1.clone()
     }
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn mixed_moods_reorder_personal_batches_without_experiment() {
+        let song=|label:&str,energy:f32|Track {
+            id:format!("test_mood_{label}"),
+            wave_params:Some(crate::api::WaveTrackParams { bpm:95.+60.*energy, energy,hue:None }),
+            ..Default::default()
+        };
+        let slow=song("slow",0.);
+        let fast=song("fast",1.);
+        let mut cycle=crate::mood::Cycle::default();
+        for first in [&fast,&fast,&slow,&slow] {
+            let other=if first==&fast{&slow}else{&fast};
+            let mut list=[other.clone(),first.clone()];
+            // One known slot on page one, followed by two on page two.
+            let mut peek=cycle;
+            sort(&mut list,&HashSet::new(),None,&[],Some(crate::mood::Mix::CENTER),&mut peek);
+            assert_eq!(list[0],*first);
+            sort(&mut list[..1],&HashSet::new(),None,&[],Some(crate::mood::Mix::CENTER),&mut cycle);
+        }
+        assert_eq!(cycle,crate::mood::Cycle::default());
+        let mut batch=[slow.clone(),slow,fast.clone(),fast.clone()];
+        sort(&mut batch,&HashSet::new(),None,&[],Some(crate::mood::Mix::CENTER),&mut cycle);
+        assert_eq!(batch[0],fast);
+        assert_eq!(batch[1],fast);
+        assert_ne!(batch[2],fast);
+        assert_ne!(batch[3],fast);
+    }
+    #[test]
+    fn mixed_moods_keep_unknown_tracks_in_order_and_preserve_likes() {
+        let track=|id:&str|Track{id:format!("test_mood_{id}"),..Default::default()};
+        let mut items=[track("unknown"),track("liked")];
+        let liked=HashSet::from([items[1].id.clone()]);
+        let mut cycle=crate::mood::Cycle::default();
+        let mix=Some(crate::mood::Mix::CENTER);
+        sort(&mut items,&liked,None,&[],mix,&mut cycle);
+        assert_eq!(items[0],track("unknown"));
+        assert_eq!(cycle,crate::mood::Cycle::default());
+        for t in &mut items {t.wave_params=Some(crate::api::WaveTrackParams{bpm:125.,energy:0.5,hue:None});}
+        sort(&mut items,&liked,None,&[],mix,&mut cycle);
+        assert_eq!(items[0].id,"test_mood_liked");
+    }
     #[test] fn manual_calibration_does_not_require_learning_or_repeat_bonus(){
         let anchor=json!({"a":["19"],"g":["metal"]});
         let other=json!({"a":["5"],"g":["jazz"]});

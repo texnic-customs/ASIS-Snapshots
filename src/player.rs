@@ -20,6 +20,8 @@ use crate::equalizer::{EqSettings, Equalized, Shared};
 use crate::stretch::{Clock, Speed, Stretched};
 #[path = "read_ahead.rs"]
 mod read_ahead;
+#[path = "sq_check.rs"]
+mod sq_check;
 #[path = "stream_details.rs"]
 mod stream_details;
 pub use stream_details::StreamDetails;
@@ -399,6 +401,7 @@ pub struct Player {
     pub(crate) pan: crate::sq::Control,
     strict: Arc<AtomicBool>,
     reference: Arc<rodio::Player>,
+    image_check: Arc<AtomicBool>,
     checked: Arc<Mutex<Option<(u64,String)>>>,
     recording: Arc<Mutex<Option<Recording>>>,
     ending: Arc<Mutex<Option<crate::dj::End>>>,
@@ -605,10 +608,10 @@ impl Spectrum {
 }
 
 /// Итеративное БПФ Кули — Тьюки по основанию 2 на месте.
-fn fft_in_place(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
+pub(crate) fn fft_in_place<const N: usize>(re: &mut [f32; N], im: &mut [f32; N]) {
     let mut j = 0usize;
-    for i in 1..FFT_SIZE {
-        let mut bit = FFT_SIZE >> 1;
+    for i in 1..N {
+        let mut bit = N >> 1;
         while j & bit != 0 {
             j ^= bit;
             bit >>= 1;
@@ -620,12 +623,12 @@ fn fft_in_place(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
         }
     }
     let mut len = 2usize;
-    while len <= FFT_SIZE {
+    while len <= N {
         let half = len >> 1;
         let angle = -std::f32::consts::TAU / len as f32;
         let (w_step_im, w_step_re) = angle.sin_cos();
         let mut start = 0usize;
-        while start < FFT_SIZE {
+        while start < N {
             let (mut w_re, mut w_im) = (1.0f32, 0.0f32);
             for k in 0..half {
                 let even = start + k;
@@ -767,7 +770,8 @@ fn open_device(lost:Sender<()>,live:Arc<AtomicBool>)->Result<(MixerDeviceSink,En
 
 fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Receiver<()>, signal:Sender<()>,
                 decks:Weak<[rodio::Player;2]>, reconnecting:Arc<AtomicBool>,mut live:Arc<AtomicBool>,
-                mut endpoint:Option<Endpoint>, play_request:Arc<Mutex<PlayIntent>>,pan:crate::sq::Control){
+                mut endpoint:Option<Endpoint>, play_request:Arc<Mutex<PlayIntent>>,pan:crate::sq::Control,
+                image_check:Arc<AtomicBool>){
     std::thread::spawn(move||{
         let mut last=0;
         let mut misses=0;
@@ -787,6 +791,8 @@ fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Re
             }
             let intent=play_request.lock().unwrap();
             reconnecting.store(true,Ordering::Release);
+            // Do not continue a cabin calibration tone on a different device.
+            image_check.store(false, Ordering::Release);
             live.store(false,Ordering::Release);
             let Some(outputs)=decks.upgrade() else{return};
             let resume=outputs.each_ref().map(|deck|!deck.is_paused());
@@ -1117,7 +1123,8 @@ impl Player {
         if let Some(id)=&endpoint{player.pan.output(&id.0);}
         if endpoint.is_none(){player.reconnecting.store(true,Ordering::Release);let _=signal.send(());}
         watch_device(Arc::downgrade(&slot),relay,lost,signal.clone(),Arc::downgrade(&player.outputs),
-            player.reconnecting.clone(),live,endpoint,player.play_request.clone(),player.pan.clone());
+            player.reconnecting.clone(),live,endpoint,player.play_request.clone(),player.pan.clone(),
+            player.image_check.clone());
         Ok(player)
     }
 
@@ -1161,6 +1168,7 @@ impl Player {
             recording: Arc::default(),
             ending: Arc::default(),
             reference: Arc::new(rodio::Player::connect_new(mixer)),
+            image_check: Arc::default(),
             clock: Arc::default(),
             _device: slot,
             reconnecting: Arc::default(),
@@ -1256,6 +1264,7 @@ impl Player {
         self.reference.play();
     }
     pub fn end_reference(&self) {
+        self.image_check.store(false, Ordering::Release);
         if !self.reference.empty() { discard_queue(&self.reference); }
     }
     pub fn reference_volume(&self, volume:f32) { self.reference.set_volume(volume.clamp(0.,1.)); }
@@ -1270,10 +1279,32 @@ impl Player {
             Box::new(Decoder::try_from(file).map_err(|_| "Не удалось открыть эталон")?)
         };
         self.end_reference();
-        self.reference_volume(volume);
-        self.reference.append(crate::sq::Pan::new(decoded, self.pan.clone()));
-        self.reference.play();
+        self.start_sq_reference(decoded, volume);
         Ok(())
+    }
+    fn start_sq_reference(&self, source: impl Source + Send + 'static, volume:f32) {
+        self.reference_volume(volume);
+        self.reference.append(crate::sq::Pan::new(source, self.pan.clone()));
+        self.reference.play();
+    }
+
+    pub fn play_image_check(&self, volume:f32) -> Result<(),String> {
+        let _intent = self.play_request.lock().unwrap();
+        if self.reconnecting() {
+            return Err("Дождитесь подключения аудиовыхода".into());
+        }
+        self.end_reference();
+        self.image_check.store(true, Ordering::Release);
+        self.start_sq_reference(sq_check::Signal::new(self.image_check.clone()), volume);
+        Ok(())
+    }
+
+    pub fn image_check_playing(&self) -> bool {
+        self.image_check.load(Ordering::Acquire) && self.reference_playing()
+    }
+
+    pub fn image_check_label(&self) -> Option<&'static str> {
+        self.image_check_playing().then(|| sq_check::label(self.reference.get_pos()))
     }
 
     pub fn stop(&self) -> u64 {

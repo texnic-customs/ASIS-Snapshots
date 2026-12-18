@@ -19,6 +19,8 @@ pub struct Adjustment {
     pub delay: i16,
     // Independent output attenuation in tenths of a decibel. Zero means unity.
     pub trim: [u8; 2],
+    // Independent LC/RC steering amounts, negative left and positive right.
+    pub shift: [i8; 2],
 }
 impl Adjustment {
     pub const MAX_TRIM: u8 = 120;
@@ -28,15 +30,19 @@ impl Adjustment {
             | ((self.delay as u16 as u64) << 16)
             | ((self.trim[0] as u64) << 32)
             | ((self.trim[1] as u64) << 40)
+            | ((self.shift[0] as u8 as u64) << 48)
+            | ((self.shift[1] as u8 as u64) << 56)
     }
     fn unpack(v: u64) -> Self {
         let out = Self {
             position: v as u16,
             delay: (v >> 16) as i16,
             trim: [(v >> 32) as u8, (v >> 40) as u8],
+            shift: [(v >> 48) as i8, (v >> 56) as i8],
         };
         if out.position > 2001
             || !(-1000..=1000).contains(&out.delay)
+            || out.shift.iter().any(|&n| !(-100..=100).contains(&n))
             || out.trim.iter().any(|&n| n > Self::MAX_TRIM)
         {
             Self::default()
@@ -44,6 +50,8 @@ impl Adjustment {
             out
         }
     }
+    // Only for old-format fixtures. Production profiles are JSON.
+    #[cfg(test)]
     fn record(self) -> [u8; 8] {
         let mut bytes = self.packed().to_le_bytes();
         bytes[6..].copy_from_slice(b"S2");
@@ -70,6 +78,7 @@ impl Adjustment {
     }
 }
 mod profiles;
+mod images;
 pub use profiles::{Command, SceneControl};
 const QUIET: f32 = 0.405041;
 pub fn matrix(position: u16) -> [f32; 4] {
@@ -123,6 +132,7 @@ pub struct Pan<S> {
     input: S,
     control: Control,
     current: Adjustment,
+    images: Box<images::Images>,
     gains: [f32; 4],
     levels: [Level; 2],
     target: [f32; 4],
@@ -142,6 +152,7 @@ impl<S: Source> Pan<S> {
             input,
             control,
             current,
+            images:Box::new(images::Images::new(rate)),
             gains,
             levels: current.trim.map(Level::new),
             target: gains,
@@ -199,6 +210,8 @@ impl<S: Source> Iterator for Pan<S> {
             self.delay += (self.current.delay as f32 - self.delay) / self.remaining as f32;
             self.remaining -= 1;
         }
+        let shift=if channels==2 && next.position==0 { next.shift } else { [0, 0] };
+        let [left,right] = self.images.apply([left,right],shift);
         let [a, b, c, d] = self.gains;
         let (mut l, mut r) = (a * left + b * right, c * left + d * right);
         self.ring[self.cursor] = [l, r];
@@ -238,6 +251,7 @@ impl<S: Source> Source for Pan<S> {
     }
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         self.right = None;
+        self.images.clear();
         self.ring.fill([0.; 2]);
         self.cursor = 0;
         self.input.try_seek(pos)
@@ -338,6 +352,47 @@ impl Source for Pcm {
 mod tests {
     use super::*;
     #[test]
+    fn simultaneous_images_affect_only_selected_pan_in_separated_bands() {
+        // Independent tones on all five panning positions at once. Project
+        // the actual Pan output back onto each dry tone, not the internal mask.
+        let weights=[(1.,0.), (1.,QUIET), (1.,1.), (QUIET,1.), (0.,1.)];
+        let tone=|i:usize,k:usize| {
+            let cycles=[3.25, 9.5, 17.25, 26.75, 39.5][k] * (i%2048) as f64/512.;
+            (std::f64::consts::TAU*cycles).sin() as f32
+        };
+        let mut data=Vec::new();
+        for i in 0..16384 {
+            let (mut l,mut r)=(0.,0.);
+            for (k,(a,b)) in weights.iter().enumerate() {
+                let x=0.09*tone(i,k); l+=a*x; r+=b*x;
+            }
+            data.extend_from_slice(&[l,r]);
+        }
+        for shift in [[0,0],[60,0],[0,-60],[60,-60],[-60,60]] {
+            let control=Control::default();
+            let adj=Adjustment{shift,..Default::default()};
+            assert_eq!(Adjustment::unpack(adj.packed()),adj);
+            control.current.store(adj.packed(), Ordering::Release);
+            let src=rodio::buffer::SamplesBuffer::new(
+                ChannelCount::new(2).unwrap(), SampleRate::new(48000).unwrap(),data.clone());
+            let out:Vec<_>=Pan::new(src,control).collect();
+            if shift==[0,0] {assert_eq!(out,data);continue}
+            let mut projection=[0.;5];
+            for i in 8192..16384 {
+                let j=i-512;
+                let dl=out[2*i]-data[2*j];
+                let dr=out[2*i+1]-data[2*j+1];
+                assert!((dl+dr).abs()<1e-6);
+                for (k,v) in projection.iter_mut().enumerate(){*v+=dr*tone(j,k);}
+            }
+            for (k,s) in [0,shift[0],0,shift[1],0].iter().enumerate(){
+                let d=projection[k]/4096./0.09;
+                assert!((d-0.00075*(*s as f32)*(1.+QUIET)).abs()<0.003,"{shift:?} k={k} d={d}");
+            }
+        }
+    }
+
+    #[test]
     fn stereo_preserved_and_five_positions() {
         for p in 0..6 {
             let source = rodio::buffer::SamplesBuffer::new(
@@ -406,6 +461,7 @@ mod tests {
                             position,
                             delay,
                             trim,
+                            shift: [0, 0],
                         }
                         .packed(),
                         Ordering::Release,
@@ -466,6 +522,7 @@ mod tests {
             position: 501,
             delay: -1,
             trim: [0, 0],
+            shift: [0, 0],
         };
         assert_eq!(Adjustment::from_record(&legacy), Some(original));
         let mut rec = original.record();
@@ -494,6 +551,7 @@ mod tests {
                         position: 0,
                         delay,
                         trim: [0, 0],
+                        shift: [0, 0],
                     }
                     .packed(),
                     Ordering::Release,
@@ -537,6 +595,7 @@ mod tests {
             position: 0,
             delay: -1,
             trim: [1, 63],
+            shift: [0, 0],
         };
         let a = create();
         assert!(a.adjust(a.status().0, scene, true));
@@ -565,6 +624,7 @@ mod tests {
             position: 250,
             delay: -3,
             trim: [17, 0],
+            shift: [0, 0],
         };
         assert!(!c.adjust(c.status().0, next, false));
         c.bind(Some("fixture"));

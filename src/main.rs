@@ -431,6 +431,21 @@ const QUEUE_COVERS_AROUND: usize = 5;
 const PREVIOUS_RESTART: Duration = Duration::from_secs(3);
 const PLAYLIST_COVER: &str = "playlist:";
 
+/// The first child owns the Iced scroll offset and any focused inputs. Only the
+/// second child may come and go when scrolling across the threshold.
+fn page_with_top_button(page: Element<'_, Message>, offset: f32, allowed: bool) -> Element<'_, Message> {
+    let layers = stack![page];
+    if allowed && offset >= 300.0 {
+        let top = button(text("↑ Наверх").size(14))
+            .style(ui::accent)
+            .padding([9, 16])
+            .on_press(Message::CollectionTop);
+        layers.push(container(top).center_x(Length::Fill).align_bottom(Length::Fill)).into()
+    } else {
+        layers.into()
+    }
+}
+
 /// Какие строки длинного списка надо построить при такой прокрутке.
 fn visible_rows(offset: f32, height: f32, len: usize) -> Range<usize> {
     let first = (offset.max(0.0) / ROW) as usize;
@@ -1740,6 +1755,9 @@ struct App {
     /// Выбранные настройки волны и зёрна, к которым они добавляются.
     wave_tuning: [usize; 4],
     wave_draft: [usize; 4],
+    wave_mix: mood::Tuning,
+    mood_draft: Option<mood::Mix>,
+    local_moods: mood::Cycle,
     wave_genre: String,
     genre_draft: String,
     more_genres: bool,
@@ -1966,6 +1984,7 @@ enum Message {
     WaveReset,
     /// Группа настроек и выбранный вариант.
     WaveTune(usize, usize),
+    WaveMood(Option<mood::Mix>),
     WaveApply,
     WaveGenre(String),
     WaveMoreGenres,
@@ -1981,7 +2000,7 @@ enum Message {
     LyricsSeek(String, f32),
     /// Зёрна волны и подпись, откуда она запущена.
     WaveStartSeeds(Vec<String>, Option<String>),
-    WaveStarted(u64, bool, Vec<String>, Option<String>, Result<(Vec<String>, Wave), String>),
+    WaveStarted(u64, bool, Vec<String>, Option<String>, Result<(Vec<String>, Wave, Vec<String>), String>),
     WaveMore(String, Result<Vec<Track>, String>),
     WordsLoaded(Vec<String>, Result<Vec<(String, api::WordCard)>, String>),
     WheelLoaded(Vec<String>, Result<(String, Vec<api::WheelItem>), String>),
@@ -2105,7 +2124,7 @@ enum Message {
     /// Окно закрывают: сначала надо запомнить, что играло.
     Quit,
     /// Новая сессия для волны, восстановленной после запуска.
-    WaveResumed(Vec<String>, Result<api::Wave, String>),
+    WaveResumed(Vec<String>, Result<(api::Wave, Option<Vec<String>>), String>),
     AiLessLoaded(Result<bool, String>),
     AiLessSet(bool),
     AiLessSaved(Result<(), String>),
@@ -2664,6 +2683,9 @@ impl App {
             wave_title: None,
             wave_tuning: saved.wave,
             wave_draft: saved.wave,
+            wave_mix: saved.wave_mix,
+            mood_draft: saved.wave_mix.point,
+            local_moods: Default::default(),
             wave_genre: mood::load(),
             genre_draft: String::new(),
             more_genres: false,
@@ -3032,7 +3054,7 @@ impl App {
     }
 
     fn save_settings(&self) {
-        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, pure:self.studio.pure, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, track_style: self.track_style, menu_usage: self.menu_usage, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
+        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, wave_mix: self.wave_mix, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, pure:self.studio.pure, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, track_style: self.track_style, menu_usage: self.menu_usage, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
     }
 
     /// Куда идти дальше кнопкой или по концу трека. В волне повтора нет: она бесконечна.
@@ -4455,7 +4477,7 @@ impl App {
         self.wave_wanted = self.wave_wanted.wrapping_add(1);
         // Прежнюю сессию продолжаем, как оригинал; если Яндекс её уже забыл — начинаем новую.
         let Some(token) = self.token() else { return Task::none() };
-        let asked = self.wave_asked(&seeds);
+        let asked = self.wave_asked(&seeds, self.wave_mix.sessions);
         let played: Vec<String> = self.queue.iter().filter(|t| !personal_song::is_local(&t.id)).map(Track::full_id).collect();
         let played = played[played.len().saturating_sub(WAVE_CLONE_QUEUE)..].to_vec();
         let old = saved.wave_session;
@@ -4464,9 +4486,9 @@ impl App {
             // Забытую сессию Яндекс тоже «продолжает», но уже Моей волной: такую копию не берём.
             let copy = old.and_then(|old| api::wave_clone(&old, &played, &token).inspect_err(|e| eprintln!("волна не продолжилась: {e}")).ok());
             if let Some(wave) = copy.filter(|copy| base.iter().all(|seed| copy.seeds.contains(seed))) {
-                return Ok(wave);
+                return Ok((wave,None));
             }
-            api::wave_new(&asked, &token)
+            api::wave_new(&asked, &token).map(|wave|(wave,Some(asked)))
         };
         // Карточки «Слов в волне» и колесо не ждут продолжения сессии: им хватает треков и затравок.
         let extras = Task::batch([self.words_load(saved.current), self.wheel_load()]);
@@ -4857,7 +4879,7 @@ impl App {
     fn wave_context(&self) -> taste::WaveContext {
         let end = self.queue.len();
         let recent = &self.queue[end.saturating_sub(8)..];
-        let asked = self.wave_asked(&self.wave_base);
+        let asked = self.wave_asked(&self.wave_base, self.local_moods);
         let mut ctx = taste::WaveContext::from_wave(&asked, recent);
         ctx.repelled_artists = self.wave_repelled_artists.borrow().clone();
         ctx.repelled_genres = self.wave_repelled_genres.borrow().clone();
@@ -5338,15 +5360,26 @@ impl App {
 
     /// Что просить у Яндекса: зёрна волны и настройки Моей волны. С настройками Яндекс
     /// отбрасывает зёрна волны на двоих и включает обычную Мою волну, поэтому ей их не добавляем.
-    fn wave_asked(&self, seeds: &[String]) -> Vec<String> {
+    fn wave_asked(&self, seeds: &[String], cycle: mood::Cycle) -> Vec<String> {
         let mut asked = seeds.to_vec();
         if !seeds.iter().any(|seed| seed.starts_with("multivibe:")) {
-            if !self.wave_genre.is_empty() && seeds.iter().any(|s|s==api::MY_WAVE) &&
+            if !self.wave_genre.is_empty() && seeds == [api::MY_WAVE] &&
                 !seeds.iter().any(|s|s.starts_with("genre:")) { asked.push(self.wave_genre.clone()); }
             let has_activity=seeds.iter().any(|s|s.starts_with("activity:"));
-            asked.extend(settings::wave_seeds(self.wave_tuning).into_iter().filter(|s|!has_activity || !s.starts_with("activity:")));
+            let mut tuning=self.wave_tuning;
+            tuning[2]=self.wave_mix.seed_choice(seeds,cycle);
+            asked.extend(settings::wave_seeds(tuning).into_iter().filter(|s|!has_activity || !s.starts_with("activity:")));
         }
         asked
+    }
+
+    // A clone, a failed request and a refill do not consume a new session.
+    fn commit_mood_session(&mut self) {
+        self.local_moods = Default::default();
+        if let Some(point)=self.wave_mix.point {
+            self.wave_mix.sessions.advance(point);
+            self.save_settings();
+        }
     }
 
     fn wave_load(&mut self, seeds: Vec<String>, title: Option<String>, autoplay: bool) -> Task<Message> {
@@ -5356,17 +5389,17 @@ impl App {
         self.error = None;
         self.wave_wanted = self.wave_wanted.wrapping_add(1);
         let request = self.wave_wanted;
-        let asked = self.wave_asked(&seeds);
+        let asked = self.wave_asked(&seeds, self.wave_mix.sessions);
         let (base, name) = (seeds.clone(), title.clone());
         let offline = self.offline.then(|| self.download_ids.clone());
         Task::perform(background(move || {
-            let (resolved, mut wave) = artist_wave::load(base, name.as_deref(), asked, &token, |track| {
+            let (resolved, mut wave) = artist_wave::load(base, name.as_deref(), asked.clone(), &token, |track| {
                 Self::is_track_playable(track) && offline.as_ref().is_none_or(|ids| ids.contains(&track.id))
             })?;
             wave.tracks = taste::filter_wave_page(&resolved, wave.tracks, |skipped| {
                 api::wave_more(&wave.session, &skipped, &token)
             })?;
-            Ok((resolved, wave))
+            Ok((resolved, wave, asked))
         }), move |r| Message::WaveStarted(request, autoplay, seeds.clone(), title.clone(), r))
     }
 
@@ -5393,7 +5426,7 @@ impl App {
         let seeds = vec![album.seed.clone()];
         self.album_request = Some(album.clone());
         Task::perform(background(move || album.start(&token, Self::is_track_playable)), move |result| {
-            Message::WaveStarted(request, true, seeds.clone(), Some(title.clone()), result.map(|wave| (seeds.clone(), wave)))
+            Message::WaveStarted(request, true, seeds.clone(), Some(title.clone()), result.map(|wave| (seeds.clone(), wave, seeds.clone())))
         })
     }
 
@@ -6476,9 +6509,12 @@ impl App {
             Message::Quit => {}
             Message::WaveResumed(seeds, result) => {
                 // Если волну так и не удалось продолжить, очередь всё равно доиграет.
-                let Ok(wave) = result else { return Task::none() };
+                let Ok((wave,requested)) = result else { return Task::none() };
                 if !self.wave_queue || self.wave_base != seeds || self.wave.is_some() || self.wave_pending.is_some() {
                     return Task::none();
+                }
+                if seeds == [api::MY_WAVE] && requested.is_some_and(|asked|asked == self.wave_asked(&seeds,self.wave_mix.sessions)) {
+                    self.commit_mood_session();
                 }
                 if !self.active {
                     self.wave_pending = Some(wave.session);
@@ -7580,20 +7616,19 @@ impl App {
             // Не вышло узнать — начинаем обычную Мою волну.
             Message::WaveLast(result) => {
                 if self.queue.is_empty() && !self.wave_loading {
-                    let (seeds, title) = result.unwrap_or_else(|_| (vec![api::MY_WAVE.to_string()], None));
+                    let (mut seeds, mut title) = result.unwrap_or_else(|_| (vec![api::MY_WAVE.to_string()], None));
+                    // Rotor may echo our genre next to the personal seed. Restore
+                    // it as a filter only if it still matches our own selection.
+                    if mood::is_filtered_home(&seeds,&self.wave_genre) {
+                        seeds=vec![api::MY_WAVE.to_string()];
+                        title=None;
+                    }
                     return self.wave_load(seeds, title, false);
                 }
             }
             Message::WaveReset => {
-                let previous = self.wave_tuning;
-                settings::reset_quick_wave(&mut self.wave_tuning);
-                self.save_settings();
-                let had_genre = !self.wave_genre.is_empty();
-                self.wave_genre.clear();
-                mood::save("");
-                if !had_genre && previous == self.wave_tuning {
-                    if let Some(resume) = self.resume_personal_wave() { return resume; }
-                }
+                // Returning from another station must keep the personal preferences.
+                if let Some(resume) = self.resume_personal_wave() { return resume; }
                 return self.update(Message::WaveStart);
             }
             Message::WaveSettings => {
@@ -7602,6 +7637,12 @@ impl App {
                 return Task::batch([open, tab]);
             }
             Message::Calibration(action) => return self.calibrate(action),
+            Message::WaveMood(point) => {
+                if matches!(self.dialog,Some(Dialog::WaveTune)) {
+                    self.mood_draft=point;
+                    self.wave_draft[2]=point.map_or(0,mood::Mix::choice);
+                }
+            }
             Message::WaveTune(group, choice) => {
                 if !settings::WAVE_GROUPS.get(group).is_some_and(|(_, options)| choice < options.len()) {
                     return Task::none();
@@ -7611,24 +7652,32 @@ impl App {
                     return Task::none();
                 }
                 self.wave_tuning[group] = choice;
+                self.wave_return=None;
                 self.save_settings();
                 if group == settings::ACTIVITY { return Task::none(); }
                 return self.apply_quick_wave();
             }
             Message::WaveTuneReset => {
                 settings::reset_quick_wave(&mut self.wave_draft);
+                self.mood_draft=None;
                 self.genre_draft.clear();
             }
             Message::WaveGenre(s) => self.genre_draft=s,
             Message::WaveMoreGenres => self.more_genres=!self.more_genres,
             Message::WaveApply => {
                 if !matches!(self.dialog,Some(Dialog::WaveTune)){return Task::none();}
-                let changed=self.wave_draft!=self.wave_tuning || self.wave_genre!=self.genre_draft;
+                let mood_changed=self.wave_mix.point!=self.mood_draft;
+                let changed=mood_changed || self.wave_draft!=self.wave_tuning || self.wave_genre!=self.genre_draft;
+                if mood_changed {
+                    self.wave_mix=mood::Tuning {point:self.mood_draft,..Default::default()};
+                    self.local_moods=Default::default();
+                }
                 self.wave_tuning=self.wave_draft;
                 self.wave_genre=self.genre_draft.clone();
                 self.dialog=None;
                 if changed {
                     self.save_settings();
+                    self.wave_return=None;
                     mood::save(&self.wave_genre);
                     return self.apply_quick_wave();
                 }
@@ -8211,12 +8260,12 @@ impl App {
                     if self.album_end(request.manual).as_ref() != Some(request) { return Task::none(); }
                 }
                 match result {
-                    Ok((_, wave)) if autoplay && wave.tracks.is_empty() => {
+                    Ok((_, wave, _)) if autoplay && wave.tracks.is_empty() => {
                         return self.notify("Для этой волны у Яндекса нет треков".to_string());
                     }
                     // Пока грузилась фоновая волна, пользователь мог включить свой список.
                     Ok(_) if !autoplay && self.current.is_some() && !matches!(self.preview, Some(Preview::Wave | Preview::WaveSeek | Preview::WaveSeeded | Preview::Lyrics | Preview::LyricsFull | Preview::LyricsOf(..) | Preview::WaveWords | Preview::WaveWheel | Preview::WaveWheelHalf)) => {}
-                    Ok((resolved, wave)) => {
+                    Ok((resolved, wave, asked)) => {
                         if album.as_ref().is_some_and(|request| request.manual) && self.active {
                             self.skip_feedback();
                             self.change_reason = Some("skip");
@@ -8239,14 +8288,19 @@ impl App {
                         self.wave_title = title;
                         self.wave_base = resolved;
                         self.queue = wave.tracks;
+                        // Apply can run while a request is in flight. Its old seed must
+                        // not consume a new mood or get cached under the new filters.
+                        let matches_tuning=asked == self.wave_asked(&self.wave_base,self.wave_mix.sessions);
                         if self.wave_base == [api::MY_WAVE] {
+                            if matches_tuning { self.commit_mood_session(); }
                             smart_wave::filter(&mut self.queue);
-                            smart_wave::sort(&mut self.queue,&self.liked_set,None,&self.calibration.saved);
+                            smart_wave::sort(&mut self.queue,&self.liked_set,None,&self.calibration.saved,
+                                self.wave_mix.point,&mut self.local_moods);
                             if self.dj && !self.studio.pure { dj::rank(&mut self.queue, None); }
                             taste::mark_played(&self.wave_base, self.queue.iter().filter(|t| t.ugc));
                         }
                         self.wave_queue = true;
-                        self.begin_wave_return();
+                        if matches_tuning { self.begin_wave_return(); } else { self.wave_return=None; }
                         self.queue_order = Default::default();
                         self.wave_fetching = false;
                         self.current = Some(0).filter(|_| !self.queue.is_empty());
@@ -8293,7 +8347,10 @@ impl App {
                         // Удалённый трек по вкусу, иначе иногда — свой.
                         let extra = self.restored_pick(&fresh).or_else(|| self.own_wave_pick(&fresh));
                         let personal = self.wave_base == [api::MY_WAVE];
-                        if personal {smart_wave::sort(&mut fresh,&self.liked_set,self.queue.last(),&self.calibration.saved);}
+                        if personal {
+                            smart_wave::sort(&mut fresh,&self.liked_set,self.queue.last(),&self.calibration.saved,
+                                self.wave_mix.point,&mut self.local_moods);
+                        }
                         if personal && self.dj && !self.studio.pure {
                             dj::rank(&mut fresh, extra.as_ref().or_else(|| self.queue.last()));
                         }
@@ -8557,6 +8614,7 @@ impl App {
                 self.dialog = Some(dialog);
                 if matches!(self.dialog,Some(Dialog::WaveTune)){
                     self.wave_draft=self.wave_tuning;
+                    self.mood_draft=self.wave_mix.point;
                     self.genre_draft=self.wave_genre.clone();
                     self.more_genres=false;
                     if !self.station_loaded {
@@ -10524,7 +10582,7 @@ impl App {
         let look = if self.look == Look::System && visible { time::every(SYSTEM_LOOK_CHECK).map(|_| Message::SystemLookCheck) } else { Subscription::none() };
         let updates = if self.upd.auto && self.preview.is_none() { time::every(UPDATE_EVERY).map(|_| Message::UpdateCheck(false)) } else { Subscription::none() };
         let references = if self.studio.unlocked() && (self.studio.editor.as_ref().is_some_and(library_editor::Editor::posting) || self.player.as_ref().is_some_and(Player::reference_playing)) {
-            time::every(Duration::from_millis(500)).map(|_|Message::Studio(studio::Action::RefreshStatus))
+            time::every(Duration::from_millis(if self.player.as_ref().is_some_and(Player::image_check_playing) {80} else {500})).map(|_|Message::Studio(studio::Action::RefreshStatus))
         } else { Subscription::none() };
         let stop_scroll = if self.queue_scroll.is_some() {
             event::listen_with(|event,_,_|match event {
@@ -10605,7 +10663,9 @@ impl App {
         });
         let track = ui::c().muted.scale_alpha(0.44 * alpha);
         let bar = container(row![Space::new().width(start), shine]).width(width).height(3).clip(true).style(move |_| container::Style::default().background(track).border(iced::border::rounded(2)));
-        let content = column![mark, name, Space::new().height(18), bar].spacing(10).align_x(Alignment::Center);
+        let closing=self.splash.and_then(|(shown,closing)|closing.map(|at|at.saturating_duration_since(shown).as_secs_f32()));
+        let byline=text(legal::BYLINE).size(13).color(ui::c().muted.scale_alpha(alpha*legal::credit_alpha(since,closing)));
+        let content = column![mark, name, container(byline).height(18), bar].spacing(10).align_x(Alignment::Center);
         let content = container(column![content].padding(Padding::ZERO.top(10.0 * (1.0 - rise)))).center(Length::Fill);
         let back = ui::c().base.scale_alpha(level);
         let screen = container(content).width(Length::Fill).height(Length::Fill).style(move |_| container::Style::default().background(back));
@@ -10682,7 +10742,7 @@ impl App {
         if let Some(error) = &self.error {
             content = content.push(text(human_error(error)).color(ui::c().danger));
         }
-        content=content.push(button(text("О приложении · Правовая информация").size(14)).style(ui::ghost).padding([9,12]).on_press(Message::Legal(Some(0))));
+        content=content.push(button(text(legal::TITLE).size(14)).style(ui::ghost).padding([9,12]).on_press(Message::Legal(Some(0))));
         stack![container(content).center(Length::Fill).style(ui::root), self.view_caption()].into()
     }
 
@@ -10748,11 +10808,12 @@ impl App {
             }
             None => page,
         };
-        let page:Element<'_, Message>=if self.list_offset>=300. && self.queue_scroll.is_none() && self.scroll_wait.is_none()
-            && !matches!(self.section, Section::Lyrics | Section::Wave) {
-            let top=button(text("↑ Наверх").size(14)).style(ui::accent).padding([9,16]).on_press(Message::CollectionTop);
-            stack![page,container(top).center_x(Length::Fill).align_bottom(Length::Fill)].into()
-        }else{page};
+        let page = page_with_top_button(
+            page,
+            self.list_offset,
+            self.queue_scroll.is_none() && self.scroll_wait.is_none()
+                && !matches!(self.section, Section::Lyrics | Section::Wave),
+        );
         let mut page = column![page].spacing(12).height(Length::Fill);
         if self.offline {
             let mut line = row![ui::icon(ui::OFFLINE, 20.0, ui::c().muted), text("Нет подключения к интернету. Скачанное слушать можно, остальное загрузится, когда связь вернётся").color(ui::c().text).width(Length::Fill)].spacing(12).align_y(Alignment::Center);
@@ -11273,14 +11334,23 @@ impl App {
         if self.section == Section::Settings && !self.player_full {
             body = body.push(text("Со следующего запуска волны").size(14).color(ui::c().muted.scale_alpha(alpha)));
         }
-        let label=|s:&'static str,i:usize|button(text(s).size(14)).padding([6,14])
-            .style(ui::chip_faded(self.wave_draft[2]==i,alpha)).on_press(Message::WaveTune(2,i));
-        let pad=iced::widget::canvas::Canvas::new(mood::Pad(self.wave_draft[2])).width(Length::Fill).height(150);
+        let shares=self.mood_draft.map(mood::Mix::percentages);
+        let label=|s:&'static str,i:usize| {
+            let name=shares.map_or_else(||s.to_owned(),|p|format!("{s}  {}%",p[i-1]));
+            let point=mood::Mix::from_choice(i);
+            button(text(name).size(14)).padding([6,12])
+                .style(ui::chip_faded(self.mood_draft==point,alpha)).on_press(Message::WaveMood(point))
+        };
+        let pad=iced::widget::canvas::Canvas::new(mood::Pad(self.mood_draft)).width(Length::Fill).height(150);
+        let option=|s:&'static str,p|button(text(s).size(14)).padding([6,12])
+            .style(ui::chip_faded(self.mood_draft==p,alpha)).on_press(Message::WaveMood(p));
         body=body.push(column![
-            row![label("Энергичный",1),Space::new().width(Length::Fill),label("Весёлый",2)],
+            row![label("Энергично",1),Space::new().width(Length::Fill),label("Весело",2)],
             pad,
-            row![label("Грустный",4),Space::new().width(Length::Fill),label("Любое",0),Space::new().width(Length::Fill),label("Спокойный",3)]
-        ].spacing(3));
+            row![label("Грустно",4),Space::new().width(Length::Fill),label("Спокойно",3)],
+            row![option("Без фильтра настроения",None), option("Поровну",Some(mood::Mix::CENTER))].spacing(8),
+            text("Передвигайте точку ближе к нужному настроению. В центре у всех четырёх одинаковый вес.").size(13).color(ui::c().muted.scale_alpha(alpha)),
+        ].spacing(6));
         for group in [1,3] {
             let (_, options) = &settings::WAVE_GROUPS[group];
             let title=if group==1 {"Предпочтения"}else{"Язык"};
@@ -11291,14 +11361,13 @@ impl App {
             });
             body=body.push(column![text(title).font(ui::font_medium()),chips.wrap().vertical_spacing(8)].spacing(8));
             if group==1 {
-                let mut genres=self.station_list.iter().filter(|s|s.group==3).collect::<Vec<_>>();
-                let choices=["поп","рок","хип-хоп","метал","электроника","рэп","фонк"];
-                genres.sort_by_key(|s| if s.seed==self.genre_draft {0} else {1+choices.iter().position(|k|*k==s.name.to_lowercase()).unwrap_or(100)});
+                let genres=stations::filter_genres(&self.station_list,&self.genre_draft,self.more_genres);
+                let expandable=self.station_list.iter().filter(|s|s.group==3).nth(stations::GENRE_PREVIEW).is_some();
                 let mut tags=row![button(text("Любой").size(14)).padding([7,13]).style(ui::chip_faded(self.genre_draft.is_empty(),alpha)).on_press(Message::WaveGenre(String::new()))].spacing(8);
-                for item in genres.iter().take(if self.more_genres {genres.len()}else{7}){
+                for item in &genres{
                     tags=tags.push(button(text(item.name.clone()).size(14)).padding([7,13]).style(ui::chip_faded(item.seed==self.genre_draft,alpha)).on_press(Message::WaveGenre(item.seed.clone())));
                 }
-                if genres.len()>7 { tags=tags.push(button(text(if self.more_genres{"Свернуть"}else{"Ещё"}).size(14)).padding([7,13]).style(ui::secondary).on_press(Message::WaveMoreGenres)); }
+                if expandable { tags=tags.push(button(text(if self.more_genres{"Свернуть"}else{"Ещё"}).size(14)).padding([7,13]).style(ui::secondary).on_press(Message::WaveMoreGenres)); }
                 body=body.push(column![text("Жанры").font(ui::font_medium()),tags.wrap().vertical_spacing(8)].spacing(8));
                 if genres.is_empty(){ body=body.push(text("Жанры появятся после загрузки станций").size(13).color(ui::c().muted)); }
             }
@@ -12295,7 +12364,7 @@ impl App {
             column![
                 hint(button(row![ui::brand(36.0), text("ASIS").size(24).font(ui::font_headline()).color(ui::c().strong)]
                     .spacing(6).align_y(Alignment::Center)).padding(Padding::ZERO.left(6)).style(ui::ghost)
-                    .on_press(Message::Legal(Some(0))),"made by TEXNIC CUSTOMS"),
+                    .on_press(Message::Legal(Some(0))),legal::TITLE),
                 Space::new().height(8),
                 column![
                     item(ui::WAVE, "Моя волна", Section::Wave),
@@ -12372,7 +12441,13 @@ impl App {
     }
 
     fn wave_columns(&self, area: Size) -> Element<'_, Message> {
-        let tuned = settings::wave_names(self.wave_tuning).join(", ");
+        let mut tuning=self.wave_tuning;
+        if self.wave_base!=[api::MY_WAVE] { tuning[2]=0; }
+        let mut names = settings::wave_names(tuning);
+        if self.wave_base==[api::MY_WAVE] && tuning[2]==0 && self.wave_mix.point.is_some() {
+            names.push(if self.wave_mix.point==Some(mood::Mix::CENTER) {"Настроения поровну"} else {"Смесь настроений"});
+        }
+        let tuned = names.join(", ");
         let title = match &self.wave_title {
             Some(title) if self.wave_queue => clipped(title, WAVE_LABEL),
             _ => "Моя волна".to_string(),
@@ -12480,6 +12555,9 @@ impl App {
         if let Some(note) = word {
             body = body.push(Space::new().height(14)).push(note);
         }
+        if layout.rail==0.0 {
+            body=body.push(legal::project_footer());
+        }
         // Две независимые области. Длинные названия и развёрнутая заметка не двигают подборки.
         let stage = ui::scroll_y_thin(container(body).center_x(Length::Fill).padding([4, 0]))
             .id(Id::new(WAVE_SCROLL)).height(Length::Shrink);
@@ -12542,6 +12620,7 @@ impl App {
             for (at, item) in hints.iter().enumerate() {
                 cards = cards.push(card(at, item));
             }
+            cards=cards.push(container(legal::project_footer()).width(card_w));
             let list = ui::scroll_y_thin(cards).width(Length::Fill).height(Length::Fill).id(Id::new(PICKS_SCROLL));
             page = page.push(column![header, list].spacing(12).width(layout.rail).height(Length::Fill));
         }
@@ -13196,15 +13275,11 @@ impl App {
             SettingsTab::Hotkeys => view_hotkeys(self),
             SettingsTab::Account => column![
                 self.studio_access(),
-                column![title("Аккаунт"), row![self.mark("Управление аккаунтом",link("Управление аккаунтом", Message::DialogOpen(Dialog::Account))), self.mark("Выйти",link("Выйти", Message::DialogOpen(Dialog::Logout)))].spacing(8).wrap().vertical_spacing(8)].spacing(12),
-                self.mark("О приложении", column![
-                    title("О приложении"),
-                    text("Доработки ASIS от TEXNIC CUSTOMS на основе Tune").size(15).color(ui::c().muted),
-                    link("Правовая информация и лицензии",Message::Legal(Some(0))),
-                    button(text(format!("ASIS, версия {}", env!("CARGO_PKG_VERSION"))).color(ui::c().muted)).style(ui::row).padding([8,2]).on_press(Message::Studio(studio::Action::Tap)),
-                    row![link("Что нового", Message::NewsOpen), link("Помощь", Message::OpenLink("https://yandex.ru/support/music/")), link("Условия использования", Message::OpenLink("https://yandex.ru/legal/music_termsofuse/"))].spacing(8).wrap().vertical_spacing(8),
-                ]
-                .spacing(12)),
+                column![title("Аккаунт"), row![
+                    self.mark("Управление аккаунтом",link("Управление аккаунтом", Message::DialogOpen(Dialog::Account))),
+                    self.mark(legal::TITLE,link(legal::TITLE,Message::Legal(Some(0)))),
+                    self.mark("Выйти",link("Выйти", Message::DialogOpen(Dialog::Logout)))
+                ].spacing(8).wrap().vertical_spacing(8)].spacing(12),
                 self.mark("Обновления",self.view_updates()),
             ]
             .spacing(28)
@@ -13214,7 +13289,8 @@ impl App {
             tabs.push(shine(button(text(tab.label()).wrapping(Wrapping::None)).padding([7, 16]).style(ui::chip(tab == self.settings_tab)).on_press(Message::SettingsTabSet(tab)), 18.0))
         });
         let head = column![header, tabs.wrap().vertical_spacing(8)].spacing(14);
-        let body = container(content).max_width(700).padding(Padding::ZERO.right(20));
+        // The last action must be reachable above the floating return button.
+        let body = container(content).max_width(700).padding(Padding::ZERO.right(20).bottom(52));
         let scroll = ui::scroll(body).id(LIST).on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y)).width(Length::Fill).height(Length::Fill);
         // Keep the scrollable at a stable tree depth. Changing wrappers
         // after a transition would discard the jump offset and input focus.
@@ -13237,12 +13313,21 @@ impl App {
             }
             None => actions = actions.push(link("Проверить обновления".to_string(), (!busy).then_some(Message::UpdateCheck(true)), false)),
         }
-        let mut block = column![title].spacing(12);
+        let mut version=format!("ASIS, версия {}",update::VERSION);
         #[cfg(target_os="linux")]
-        { block=block.push(text(format!("ASIS {} · Linux · {}",update::VERSION,update::linux_suffix())).size(13).color(ui::c().muted)); }
+        version.push_str(&format!(" · Linux · {}",update::linux_suffix()));
         #[cfg(windows)]
-        if let Ok(path)=std::env::current_exe(){
-            block=block.push(text(format!("ASIS {} · {}",update::VERSION,path.display())).size(13).color(ui::c().muted))
+        let exe=std::env::current_exe();
+        #[cfg(windows)]
+        if let Ok(path)=&exe {version.push_str(&format!(" · {}",path.display()));}
+        let mut block = column![title,
+            button(text(version).size(13).color(ui::c().muted)).style(ui::row).padding([8,2])
+                .on_press(Message::Studio(studio::Action::Tap)),
+            link("Что нового".into(),Some(Message::NewsOpen),false)
+        ].spacing(12);
+        #[cfg(windows)]
+        if let Ok(path)=exe {
+            block=block
                 .push(row![link("Папка программы".into(),Some(Message::RevealFile(path)),false),
                     link("Создать ASIS.exe для закрепления".into(),Some(Message::PinCopy),false)].spacing(8).wrap())
                 .push(text("Закрепите ASIS.exe один раз. После обновления запускайте его с панели задач.").size(13).color(ui::c().muted));
@@ -16428,6 +16513,118 @@ mod lyrics_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn likes_scrollbar_stays_grabbed_over_4120_tracks() {
+        use super::{page_with_top_button, ui, Message, Space};
+        use iced::advanced::{clipboard, layout, renderer::Headless, widget::Tree, Layout, Shell};
+        use iced::futures::FutureExt;
+        use iced::{mouse, Event, Length, Pixels, Point, Rectangle, Size};
+        let renderer = <iced::Renderer as Headless>::new(
+            iced::Font::default(), Pixels(16.0), Some("tiny-skia"),
+        ).now_or_never().flatten().expect("tiny-skia is synchronous");
+        let render = |y| {
+            let body = ui::scroll(Space::new().width(Length::Fill).height(4120.0 * 56.0))
+                .height(Length::Fill)
+                .on_scroll(|v| Message::Scrolled(v.absolute_offset().y));
+            page_with_top_button(body.into(), y, true)
+        };
+        let size = Size::new(700.0, 400.0);
+        let limits = layout::Limits::new(Size::ZERO, size);
+        let mut tree = Tree::new(&render(0.0));
+        let mut y = 0.0;
+        // Start dragging the thumb, cross the top-button threshold, drag all
+        // the way down and back up without pressing the pointer a second time.
+        for cy in [2.0, 60.0, 210.0, 399.0, 160.0, 0.0] {
+            let mut page = render(y);
+            tree.diff(&page);
+            let node = page.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let mut events=Vec::new();
+            let pos=Point::new(693.0, cy);
+            let event=if cy==2.0 { mouse::Event::ButtonPressed(mouse::Button::Left) }
+                else { mouse::Event::CursorMoved{position:pos} };
+            page.as_widget_mut().update(&mut tree, &Event::Mouse(event), Layout::new(&node),
+                mouse::Cursor::Available(pos), &renderer,&mut clipboard::Null,&mut Shell::new(&mut events),
+                &Rectangle::with_size(size));
+            if cy==2.0 { continue; }
+            let next = events.iter().find_map(|msg| match msg {
+                Message::Scrolled(new_y) => Some(*new_y),
+                _ => None,
+            }).expect("drag must survive the view rebuild");
+            if cy>0.0 && cy!=160.0 {assert!(next>y)} else {assert!(next<y)}
+            if cy==399.0 {assert!(next>229000.)}
+            y=next;
+        }
+        assert_eq!(y,0.);
+    }
+
+    #[test]
+    fn account_mouse_wheel_reaches_and_leaves_bottom() {
+        use super::{page_with_top_button, ui, Message, Space};
+        use iced::advanced::{clipboard, layout, renderer::Headless, widget::Tree, Layout, Shell};
+        use iced::futures::FutureExt;
+        use iced::{mouse, Event, Length, Pixels, Point, Rectangle, Size};
+        let renderer = <iced::Renderer as Headless>::new(
+            iced::Font::default(), Pixels(16.0), Some("tiny-skia"),
+        ).now_or_never().flatten().expect("tiny-skia is synchronous");
+        let render = |y| {
+            let body = ui::scroll(Space::new().width(Length::Fill).height(1600))
+                .height(Length::Fill)
+                .on_scroll(|v| Message::Scrolled(v.absolute_offset().y));
+            page_with_top_button(body.into(), y, true)
+        };
+        let size = Size::new(700.0, 400.0);
+        let limits = layout::Limits::new(Size::ZERO, size);
+        let mut tree = Tree::new(&render(0.0));
+        let mut y = 0.0;
+        for dy in [-100.0, 100.0] {
+            for _ in 0..12 {
+                let mut page = render(y);
+                tree.diff(&page);
+                let node = page.as_widget_mut().layout(&mut tree, &renderer, &limits);
+                let mut events = Vec::new();
+                page.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Mouse(mouse::Event::WheelScrolled {
+                        delta: mouse::ScrollDelta::Pixels { x: 0.0, y: dy },
+                    }),
+                    Layout::new(&node),
+                    mouse::Cursor::Available(Point::new(250.0, 170.0)),
+                    &renderer, &mut clipboard::Null, &mut Shell::new(&mut events),
+                    &Rectangle::with_size(size),
+                );
+                let next = events.iter().find_map(|msg| match msg {
+                    Message::Scrolled(new_y) => Some(*new_y),
+                    _ => None,
+                }).expect("mouse wheel should move the list");
+                assert_eq!(next, y - dy);
+                y = next;
+            }
+        }
+        assert_eq!(y, 0.0);
+    }
+
+    #[test]
+    fn account_scroll_survives_showing_and_hiding_the_top_button() {
+        use super::{page_with_top_button, ui, Message, Space};
+        use iced::advanced::widget::{tree::State, Tree};
+        let render = |offset, allowed| {
+            let body = ui::scroll::<Message>(Space::new().height(1700));
+            page_with_top_button(body.into(), offset, allowed)
+        };
+        let mut tree = Tree::new(&render(0.0, true));
+        // The private Scrollable state can be marked for this reconciliation
+        // test: rebuilding the widget would replace this marker.
+        tree.children[0].state = State::new(221u32);
+        for (offset, allowed, layers) in [
+            (299.0, true, 1), (300.0, true, 2), (960.0, true, 2),
+            (960.0, false, 1), (321.0, true, 2), (250.0, true, 1), (0.0, true, 1),
+        ] {
+            tree.diff(&render(offset, allowed));
+            assert_eq!(tree.children.len(), layers);
+            assert_eq!(*tree.children[0].state.downcast_ref::<u32>(), 221);
+        }
+    }
+
     #[test]
     fn scroll_requests_only_rows_entering_the_view_and_keeps_likes_placeholders() {
         use super::{entered_rows, near_page_end, visible_rows, ROW, ROW_MARGIN};
