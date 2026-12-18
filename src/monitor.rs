@@ -23,7 +23,7 @@ impl canvas::Program<Message> for Spectrum {
     fn update(&self, _: &mut (), event: &Event, _: Rectangle, _: mouse::Cursor) -> Option<Action<Message>> {
         let Event::Window(window::Event::RedrawRequested(now)) = event else { return None };
         if !self.live || !crate::caption::visible() { return None; }
-        Some(Action::request_redraw_at(*now + Duration::from_millis(if self.lite { 84 } else { 33 })))
+        Some(Action::request_redraw_at(*now + crate::frame_budget::delay(if self.lite { 84 } else { 33 })))
     }
     fn draw(&self, _: &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         if bounds.width < 64. || bounds.height < 6. { return vec![]; }

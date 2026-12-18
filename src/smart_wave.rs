@@ -11,6 +11,9 @@ use std::fs;
 const MAX:usize=256;
 fn tag(v:&str)->String{Sha256::digest(v.as_bytes())[..12].iter().map(|b|format!("{b:02x}")).collect()}
 fn now()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()}
+#[cfg(target_os="linux")]
+fn period()->u16 { (crate::linux::local_time().tm_hour / 4) as u16 }
+#[cfg(windows)]
 fn period()->u16{
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     // SAFETY: GetLocalTime writes one initialized SYSTEMTIME.

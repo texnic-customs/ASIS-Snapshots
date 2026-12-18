@@ -1,16 +1,23 @@
 //! Подсветка клавиатуры: настройки, фоновый поток 30 FPS и универсальный выбор подключения
 //! (прямой USB HID Chilkey/QMK/VIA, OpenRGB SDK, Logitech LIGHTSYNC, Razer Chroma, SteelSeries GG, Windows Dynamic Lighting).
 
+#[cfg(windows)]
 pub mod chilkey;
 pub mod effects;
+#[cfg(windows)]
 pub mod hid;
+#[cfg(windows)]
 pub mod lamparray;
 pub mod layout;
+#[cfg(windows)]
 pub mod logitech;
 pub mod openrgb;
 pub mod preview;
+#[cfg(windows)]
 pub mod qmk;
+#[cfg(windows)]
 pub mod razer;
+#[cfg(windows)]
 pub mod steelseries;
 
 use std::fs;
@@ -39,6 +46,9 @@ pub enum BackendKind {
 }
 
 impl BackendKind {
+    #[cfg(target_os="linux")]
+    pub const ALL: [BackendKind; 3] = [Self::Auto,Self::OpenRgb,Self::PreviewOnly];
+    #[cfg(windows)]
     pub const ALL: [BackendKind; 5] = [
         BackendKind::Auto,
         BackendKind::DirectHid,
@@ -313,81 +323,119 @@ impl Drop for Handle {
 }
 
 enum ActiveBackend {
+    #[cfg(windows)]
     DirectChilkey(chilkey::Client),
+    #[cfg(windows)]
     DirectQmk(qmk::Client),
     OpenRgb(openrgb::Client),
+    #[cfg(windows)]
     Logitech(logitech::Client),
+    #[cfg(windows)]
     Razer(razer::Client),
+    #[cfg(windows)]
     SteelSeries(steelseries::Client),
+    #[cfg(windows)]
     DynamicLighting(lamparray::Client),
 }
 
 impl ActiveBackend {
     fn label(&self) -> &'static str {
         match self {
+            #[cfg(windows)]
             ActiveBackend::DirectChilkey(_) => "USB HID",
+            #[cfg(windows)]
             ActiveBackend::DirectQmk(_) => "QMK / VIA",
             ActiveBackend::OpenRgb(_) => "OpenRGB",
+            #[cfg(windows)]
             ActiveBackend::Logitech(_) => "Logitech LIGHTSYNC",
+            #[cfg(windows)]
             ActiveBackend::Razer(_) => "Razer Chroma",
+            #[cfg(windows)]
             ActiveBackend::SteelSeries(_) => "SteelSeries GG",
+            #[cfg(windows)]
             ActiveBackend::DynamicLighting(_) => "Windows Dynamic Lighting",
         }
     }
 
     fn summary(&self) -> (String, usize) {
         match self {
+            #[cfg(windows)]
             ActiveBackend::DirectChilkey(c) => c.device_summary(),
+            #[cfg(windows)]
             ActiveBackend::DirectQmk(c) => c.device_summary(),
             ActiveBackend::OpenRgb(c) => c.device_summary(),
+            #[cfg(windows)]
             ActiveBackend::Logitech(c) => c.device_summary(),
+            #[cfg(windows)]
             ActiveBackend::Razer(c) => c.device_summary(),
+            #[cfg(windows)]
             ActiveBackend::SteelSeries(c) => c.device_summary(),
+            #[cfg(windows)]
             ActiveBackend::DynamicLighting(c) => c.device_summary(),
         }
     }
 
     fn apply(&mut self, engine: &Engine, prefs: &Prefs, cover: Rgb, accent: Rgb) -> Result<(), String> {
         match self {
+            #[cfg(windows)]
             ActiveBackend::DirectChilkey(c) => c.apply(engine, prefs, cover, accent),
+            #[cfg(windows)]
             ActiveBackend::DirectQmk(c) => c.apply(engine, prefs, cover, accent),
             ActiveBackend::OpenRgb(c) => c.apply(engine, prefs, cover, accent).map_err(|e| e.to_string()),
+            #[cfg(windows)]
             ActiveBackend::Logitech(c) => c.apply(engine, prefs, cover, accent),
+            #[cfg(windows)]
             ActiveBackend::Razer(c) => c.apply(engine, prefs, cover, accent),
+            #[cfg(windows)]
             ActiveBackend::SteelSeries(c) => c.apply(engine, prefs, cover, accent),
+            #[cfg(windows)]
             ActiveBackend::DynamicLighting(c) => c.apply(engine, prefs, cover, accent),
         }
     }
 
     fn resume(&mut self) {
         match self {
+            #[cfg(windows)]
             ActiveBackend::DirectChilkey(c) => c.resume(),
+            #[cfg(windows)]
             ActiveBackend::DirectQmk(c) => c.resume(),
             ActiveBackend::OpenRgb(c) => c.resume(),
+            #[cfg(windows)]
             ActiveBackend::Logitech(c) => c.resume(),
+            #[cfg(windows)]
             ActiveBackend::SteelSeries(c) => c.resume(),
+            #[cfg(windows)]
             ActiveBackend::DynamicLighting(c) => c.resume(),
+            #[cfg(windows)]
             ActiveBackend::Razer(_) => {}
         }
     }
 
     fn restore(&mut self) {
         match self {
+            #[cfg(windows)]
             ActiveBackend::DirectChilkey(c) => c.restore(),
+            #[cfg(windows)]
             ActiveBackend::DirectQmk(c) => c.restore(),
             ActiveBackend::OpenRgb(c) => c.restore(),
+            #[cfg(windows)]
             ActiveBackend::Logitech(c) => c.restore(),
+            #[cfg(windows)]
             ActiveBackend::Razer(c) => c.restore(),
+            #[cfg(windows)]
             ActiveBackend::SteelSeries(c) => c.restore(),
+            #[cfg(windows)]
             ActiveBackend::DynamicLighting(c) => c.restore(),
         }
     }
 
     fn heartbeat(&mut self) {
         match self {
+            #[cfg(windows)]
             ActiveBackend::Razer(c) => {
                 let _ = c.heartbeat();
             }
+            #[cfg(windows)]
             ActiveBackend::SteelSeries(c) => {
                 let _ = c.heartbeat();
             }
@@ -397,17 +445,29 @@ impl ActiveBackend {
 
     fn is_alive(&mut self) -> bool {
         match self {
+            #[cfg(windows)]
             ActiveBackend::DirectChilkey(c) => c.is_alive(),
+            #[cfg(windows)]
             ActiveBackend::DirectQmk(c) => c.is_alive(),
             ActiveBackend::OpenRgb(c) => c.is_alive(),
+            #[cfg(windows)]
             ActiveBackend::Logitech(c) => c.is_alive(),
+            #[cfg(windows)]
             ActiveBackend::Razer(c) => c.is_alive(),
+            #[cfg(windows)]
             ActiveBackend::SteelSeries(c) => c.is_alive(),
+            #[cfg(windows)]
             ActiveBackend::DynamicLighting(c) => c.is_alive(),
         }
     }
 }
 
+#[cfg(target_os="linux")]
+fn detected_keyboard_names()->Vec<String>{
+    // OpenRGB handles peripheral discovery, never probe raw HID endpoints.
+    Vec::new()
+}
+#[cfg(windows)]
 fn detected_keyboard_names() -> Vec<String> {
     let mut names = Vec::new();
     for kb in hid::connected_keyboards() {
@@ -423,6 +483,7 @@ fn detected_keyboard_names() -> Vec<String> {
     names
 }
 
+#[cfg(windows)]
 fn try_connect(kind: BackendKind, openrgb_addr: &str) -> Option<ActiveBackend> {
     match kind {
         BackendKind::Auto => {
@@ -637,6 +698,9 @@ fn run_worker(
             sig_inflight = true;
             let stx = sig_tx.clone();
             std::thread::spawn(move || {
+                #[cfg(target_os="linux")]
+                let _ = stx.send((Vec::new(),Vec::new()));
+                #[cfg(windows)]
                 let _ = stx.send((hid::keyboard_signature(), detected_keyboard_names()));
             });
         }
@@ -757,12 +821,15 @@ fn run_worker(
     }
 }
 
+#[cfg(windows)]
 static WATCHDOG_SPAWNED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(windows)]
 pub fn restore_from_backup() -> bool {
     chilkey::restore_from_backup() | qmk::restore_from_backup()
 }
 
+#[cfg(windows)]
 pub(crate) fn ensure_watchdog() {
     if WATCHDOG_SPAWNED.swap(true, Ordering::AcqRel) {
         return;
@@ -777,6 +844,7 @@ pub(crate) fn ensure_watchdog() {
         .spawn();
 }
 
+#[cfg(windows)]
 pub fn run_watchdog(parent_pid: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
@@ -817,3 +885,12 @@ mod tests {
         assert_eq!(parsed, orig);
     }
 }
+
+#[cfg(target_os="linux")]
+fn try_connect(kind: BackendKind, openrgb_addr: &str) -> Option<ActiveBackend> {
+    if kind == BackendKind::PreviewOnly { return None; }
+    openrgb::Client::connect(openrgb_addr).ok().map(ActiveBackend::OpenRgb)
+}
+
+#[cfg(target_os="linux")]
+pub fn restore_from_backup() -> bool { false }

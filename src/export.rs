@@ -54,6 +54,14 @@ impl Format {
 }
 
 /// Папка «Загрузки» пользователя, где бы она ни лежала.
+#[cfg(target_os="linux")]
+pub fn downloads_dir() -> PathBuf {
+    std::process::Command::new("xdg-user-dir").arg("DOWNLOAD").output().ok()
+        .filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s|PathBuf::from(s.trim_end_matches('\n'))).filter(|p|p.is_absolute())
+        .unwrap_or_else(|| crate::linux::home().join("Downloads"))
+}
+#[cfg(windows)]
 pub fn downloads_dir() -> PathBuf {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};

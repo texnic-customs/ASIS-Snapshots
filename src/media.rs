@@ -22,6 +22,12 @@ pub enum Event {
     Next,
     Previous,
     Seek(Duration),
+    #[cfg(target_os="linux")]
+    Relative(bool,Duration),
+    #[cfg(target_os="linux")]
+    Raise,
+    #[cfg(target_os="linux")]
+    Quit,
 }
 
 type Channel = (UnboundedSender<Event>, Mutex<Option<UnboundedReceiver<Event>>>);
@@ -49,6 +55,14 @@ fn convert(event: MediaControlEvent) -> Option<Event> {
         MediaControlEvent::Toggle => Event::Toggle,
         MediaControlEvent::Next => Event::Next,
         MediaControlEvent::Previous => Event::Previous,
+        #[cfg(target_os="linux")]
+        MediaControlEvent::Seek(dir) => Event::Relative(dir==souvlaki::SeekDirection::Forward,Duration::from_secs(10)),
+        #[cfg(target_os="linux")]
+        MediaControlEvent::SeekBy(dir,time) => Event::Relative(dir==souvlaki::SeekDirection::Forward,time),
+        #[cfg(target_os="linux")]
+        MediaControlEvent::Raise => Event::Raise,
+        #[cfg(target_os="linux")]
+        MediaControlEvent::Quit => Event::Quit,
         MediaControlEvent::SetPosition(MediaPosition(position)) => Event::Seek(position),
         _ => return None,
     })
@@ -80,7 +94,7 @@ impl Media {
     }
 
     fn create(&self) -> Option<MediaControls> {
-        let mut controls = MediaControls::new(PlatformConfig { display_name: "ASIS", dbus_name: "asis_music", hwnd: Some(self.hwnd as *mut c_void) }).ok()?;
+        let mut controls = MediaControls::new(PlatformConfig { display_name: "ASIS", dbus_name: "asis_music", hwnd: cfg!(windows).then_some(self.hwnd as *mut c_void) }).ok()?;
         let tx = channel().0.clone();
         controls
             .attach(move |event| {

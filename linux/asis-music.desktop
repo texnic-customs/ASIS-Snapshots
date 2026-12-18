@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=ASIS
+GenericName=Music player
+GenericName[ru]=Музыкальный плеер
+Comment=Listen to My Wave, browse your library, follow lyrics and adjust sound
+Comment[ru]=Моя волна, коллекция, тексты и настройки звука
+Exec=asis-music %u
+TryExec=asis-music
+Terminal=false
+Icon=asis-music
+Categories=AudioVideo;Audio;Player;
+MimeType=x-scheme-handler/asis;x-scheme-handler/yandexmusic;
+StartupNotify=true

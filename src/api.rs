@@ -16,7 +16,8 @@ use sha2::Sha256;
 #[path = "discography.rs"]
 pub mod discography;
 
-#[path = "account.rs"]
+#[cfg_attr(windows,path="account.rs")]
+#[cfg_attr(target_os="linux",path="linux/account.rs")]
 mod account;
 pub(crate) use account::protected_bytes;
 
@@ -294,6 +295,15 @@ fn music_agent(url: &str, token: &str) -> Result<&'static ureq::Agent, String> {
     Ok(&MUSIC)
 }
 
+#[cfg(target_os = "linux")]
+pub use crate::linux::{data_dir,config_dir,cache_dir,state_dir};
+#[cfg(windows)]
+pub use data_dir as config_dir;
+#[cfg(windows)]
+pub use data_dir as state_dir;
+#[cfg(windows)]
+pub use data_dir as cache_dir;
+#[cfg(windows)]
 pub fn data_dir() -> PathBuf {
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from)
@@ -313,13 +323,19 @@ pub(crate) fn valid_token(token: &str) -> bool {
 }
 
 fn token_path() -> PathBuf {
-    data_dir().join("session.dpapi")
+    #[cfg(windows)]
+    let name="session.dpapi";
+    #[cfg(target_os="linux")]
+    let name="session.aead";
+    data_dir().join(name)
 }
 
 pub fn load_token() -> Option<String> {
     account::load(&token_path())
 }
 
+#[cfg(target_os="linux")]
+pub(crate) use account::{session_only, remember};
 pub fn save_token(token: &str) -> std::io::Result<()> {
     account::save(&token_path(), token)
 }
@@ -330,6 +346,8 @@ pub fn login_data_dir() -> PathBuf {
 }
 
 pub fn logout() {
+    #[cfg(target_os="linux")]
+    account::forget();
     clear_sync_session();
     forget_cache();
     let _ = std::fs::remove_file(token_path());
@@ -499,7 +517,7 @@ fn parse_track_artists(v: &Value) -> Vec<(String, String)> {
     names.into_iter().map(|name| (name.to_string(), single.clone().unwrap_or_default())).collect()
 }
 
-fn parse_track(v: &Value) -> Option<Track> {
+pub(crate) fn parse_track(v: &Value) -> Option<Track> {
     let patched = crate::uncensor::patch_track(v);
     let v = patched.as_ref().unwrap_or(v);
     let id = match &v["id"] {
@@ -1744,7 +1762,7 @@ fn parse_album(v: &Value) -> Option<Album> {
         disclaimer: Vec::new(),
         modal: None,
         labels: v["labels"].as_array().into_iter().flatten().filter_map(|label| Some((id_text(&label["id"]), label["name"].as_str().or(label.as_str())?.to_string()))).collect(),
-        released: v["releaseDate"].as_str().and_then(release_date),
+        released: edition_date(v),
         versions: parse_cards(&v["duplicates"], version_card),
         kind: AlbumKind::parse(v),
         description: html_text(v["description"].as_str().unwrap_or_default()),
@@ -1757,9 +1775,28 @@ fn parse_album(v: &Value) -> Option<Album> {
 /// «2011-01-01T00:00:00+03:00» → «1 января 2011».
 fn release_date(iso: &str) -> Option<String> {
     const MONTHS: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
-    let mut parts = iso.get(..10)?.split('-');
-    let (year, month, day) = (parts.next()?, parts.next()?.parse::<usize>().ok()?, parts.next()?.parse::<u32>().ok()?);
-    Some(format!("{day} {} {year}", MONTHS.get(month.checked_sub(1)?)?))
+    const MONTH: [&str; 12] = ["январь","февраль","март","апрель","май","июнь","июль","август","сентябрь","октябрь","ноябрь","декабрь"];
+    // Release dates are local calendar dates. Never reinterpret them as UTC.
+    let date=iso.split(['T',' ']).next()?;
+    let fields:Vec<_>=date.split('-').collect();
+    if !(2..=3).contains(&fields.len()) || fields[0].len()!=4 || fields[1].len()!=2 {return None}
+    let year=fields[0].parse::<u32>().ok().filter(|y|*y>0)?;
+    let month=fields[1].parse::<usize>().ok().filter(|m|(1..=12).contains(m))?;
+    if fields.len()==2{return Some(format!("{} {year}",MONTH[month-1]))}
+    if fields[2].len()!=2{return None}
+    let leap=year%4==0 && (year%100!=0 || year%400==0);
+    let limit=[31,if leap{29}else{28},31,30,31,30,31,31,30,31,30,31][month-1];
+    let day=fields[2].parse::<u32>().ok().filter(|d|(1..=limit).contains(d))?;
+    Some(format!("{day} {} {year}",MONTHS[month-1]))
+}
+
+fn edition_date(v:&Value)->Option<String>{
+    let iso=v["releaseDate"].as_str().map(str::trim).unwrap_or("");
+    release_date(iso).or_else(|| {
+        let year=if iso.len()==4{iso.parse::<u64>().ok()}else{None}
+            .or_else(||v["year"].as_u64()).or_else(||v["year"].as_str()?.parse().ok())?;
+        (1..=9999).contains(&year).then(||year.to_string())
+    })
 }
 
 /// Издание альбома: подпись — его пометка, а если её нет, то год.
@@ -1789,12 +1826,13 @@ fn album_subtitle(v: &Value) -> String {
     // На лендинге книг и подкастов вид альбома лежит в albumType.
     let kind = match v["type"].as_str().or(v["albumType"].as_str()) {
         Some("single") => Some("Сингл"),
+        Some("ep" | "EP") => Some("EP"),
         Some("compilation") => Some("Сборник"),
         Some("podcast") => Some("Подкаст"),
         Some("audiobook") => Some("Аудиокнига"),
         _ => None,
     };
-    match (v["year"].as_u64(), kind) {
+    match (edition_date(v),kind) {
         (Some(year), Some(kind)) => format!("{year} · {kind}"),
         (Some(year), None) => year.to_string(),
         (None, Some(kind)) => kind.to_string(),
@@ -4784,20 +4822,27 @@ pub fn parse_lrc(text: &str) -> Vec<(Option<f32>, String)> {
 }
 
 fn parse_lrc_lines(text: &str) -> Vec<(Option<f32>, String)> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            let timed = line.strip_prefix('[').and_then(|rest| rest.split_once(']')).and_then(|(stamp, words)| {
-                let (minutes, seconds) = stamp.split_once(':')?;
-                Some((minutes.parse::<f32>().ok()? * 60.0 + seconds.parse::<f32>().ok()?, words.trim()))
-            });
-            match timed {
-                Some((time, words)) => Some((Some(time), words.to_string())),
-                None if line.is_empty() => None,
-                None => Some((None, line.to_string())),
-            }
-        })
-        .collect()
+    let mut rows = Vec::new();
+    let mut repeated = false;
+    for source in text.lines() {
+        let mut line = source.trim();
+        let mut times = Vec::new();
+        while let Some((stamp, rest)) = line.strip_prefix('[').and_then(|v| v.split_once(']')) {
+            let Some((m,s)) = stamp.split_once(':') else {break};
+            let (Ok(m),Ok(s))=(m.parse::<u32>(),s.replace(',',".").parse::<f32>()) else {break};
+            if !(0.0..60.0).contains(&s) {break;}
+            times.push(m as f32 * 60.0+s);
+            line=rest.trim();
+        }
+        if times.is_empty() {
+            if !line.is_empty() { rows.push((None,line.to_owned())); }
+        } else {
+            repeated |= times.len()>1;
+            for t in times { rows.push((Some(t),line.to_owned())); }
+        }
+    }
+    if repeated { rows.sort_by(|a,b| a.0.unwrap_or(f32::INFINITY).total_cmp(&b.0.unwrap_or(f32::INFINITY))); }
+    rows
 }
 
 fn lyrics_in(id: &str, format: &'static str, token: &str) -> Result<Option<Lyrics>, String> {
@@ -5131,7 +5176,7 @@ const PLUS_PAGE: &str = "https://plus.yandex.ru/";
 /// Обложка нужного размера, например 100x100. Нет сети — останется заглушка.
 pub fn cover(uri: &str, size: &str) -> Option<Vec<u8>> {
     if crate::personal_song::is_local(uri) { return None; }
-    if uri.starts_with(crate::library::BASE) {
+    if uri.starts_with(crate::library::PREFIX) {
         let hash = crate::library::picture_hash(uri)?;
         let mut resp = agent().get(uri).call().ok()?;
         if resp.status().as_u16() != 200 { return None; }
@@ -5387,6 +5432,11 @@ mod tests {
         assert_eq!(release_date("1977-10-28").as_deref(), Some("28 октября 1977"));
         assert_eq!(release_date("2011-13-01"), None);
         assert_eq!(release_date("2011"), None);
+        assert_eq!(release_date("2024-02-29T23:59:59-11:00").as_deref(),Some("29 февраля 2024"));
+        assert_eq!(release_date("2023-02-29"),None);
+        assert_eq!(release_date("2026-03-00"),None);
+        assert_eq!(release_date("2026-12").as_deref(),Some("декабрь 2026"));
+        assert_eq!(album_subtitle(&serde_json::json!({"type":"single","releaseDate":"2026-05-15T00:01:00+12:00","year":1997})), "15 мая 2026 · Сингл");
         let v = json!({"id":1,"title":"A","version":" Deluxe ","labels":[{"id":1,"name":"Universal"},"EMI"],"duplicates":[{"id":2,"title":"A","year":1977,"version":"Remaster"},{"id":3,"title":"A","year":1980}]});
         let album = parse_album(&v).unwrap();
         assert_eq!(album.version, "Deluxe");

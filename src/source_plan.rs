@@ -86,7 +86,7 @@ impl Plan {
             && uncensor::own(uncensor::Kind::Track, &id).get(SERVICE_AUDIO)
                 .and_then(serde_json::Value::as_bool) == Some(true);
         let full = if prefer_service(choice, preview, pinned) { None }
-            else { Replacement::lookup(&id).filter(|x|!x.url.starts_with(crate::library::BASE) ||
+            else { Replacement::lookup(&id).filter(|x|!x.url.starts_with(crate::library::PREFIX) ||
                 crate::library::item(&id).is_some_and(|e|track.album.as_ref().is_none_or(|a|*a==e.album) && (track.duration.is_zero()||e.ms.abs_diff(track.duration.as_millis() as u64)<2500))) };
         let saved=app.downloads.iter().find(|saved| !preview && saved.track.id==id).cloned();
         let edition=if app.uncensor && !app.offline && !preview && !track.ugc && !track.remember && !pinned
@@ -320,7 +320,7 @@ impl App {
         // Preflight the alternate path before interrupting an offline song.
         if self.offline {
             let mut probe = Plan::new(self, track, Choice::Auto);
-            probe.full = if service { None } else { Replacement::lookup(&id).filter(|x|!x.url.starts_with(crate::library::BASE) ||
+            probe.full = if service { None } else { Replacement::lookup(&id).filter(|x|!x.url.starts_with(crate::library::PREFIX) ||
                 crate::library::item(&id).is_some_and(|e|track.album.as_ref().is_none_or(|a|*a==e.album) && (track.duration.is_zero()||e.ms.abs_diff(track.duration.as_millis() as u64)<2500))) };
             if probe.saved.as_ref().is_some_and(|s| !s.path().is_file()) { probe.saved = None; }
             if probe.route().is_err() {

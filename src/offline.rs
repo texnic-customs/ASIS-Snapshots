@@ -179,12 +179,12 @@ pub fn cover(id: &str) -> Option<Vec<u8>> {
     if is_track(id) {
         return fs::read(cover_path(id)).ok();
     }
-    fs::read(api::data_dir().join("covers").join(format!("{}.jpg", safe(id)))).ok()
+    fs::read(api::cache_dir().join("covers").join(format!("{}.jpg", safe(id)))).ok()
 }
 
 /// Сохраняет обложку, которая нужна и без сети: закреплённого и аватарки.
 pub fn keep_cover(id: &str, bytes: &[u8]) {
-    let dir = api::data_dir().join("covers");
+    let dir = api::cache_dir().join("covers");
     if fs::create_dir_all(&dir).is_ok() {
         let _ = fs::write(dir.join(format!("{}.jpg", safe(id))), bytes);
     }

@@ -1,17 +1,23 @@
 //! Optional, pinned offline Vosk model. No strings or audio enter the HTTP client.
 //! The official x64 Python wheel supplies the standalone native C API and its DLLs.
 use super::{digest, Language, Word};
+#[cfg(windows)]
 use libloading::os::windows::Library;
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
+#[cfg(target_os="linux")]
+use libloading::Library;
 use std::{
     ffi::{c_char, c_void, CStr, CString},
     fs::{self, File, OpenOptions},
     io::Read,
-    os::windows::fs::OpenOptionsExt,
+
     path::{Path, PathBuf},
     time::Duration,
 };
 include!("speech_assets.rs");
 
+#[cfg(windows)]
 const ENGINE: &str = "https://files.pythonhosted.org/packages/c0/4c/deb0861f7da9696f8a255f1731bb73e9412cca29c4b3888a3fcb2a930a59/vosk-0.3.45-py3-none-win_amd64.whl";
 pub(super) const INVALID: &str = "Не удалось проверить файлы Vosk";
 const SAVE: &str = "Не удалось сохранить модель на компьютере";
@@ -26,6 +32,21 @@ struct Archive {
     folder: &'static str,
 }
 
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+const RUNTIME: Archive = Archive {
+    url: "https://files.pythonhosted.org/packages/fc/ca/83398cfcd557360a3d7b2d732aee1c5f6999f68618d1645f38d53e14c9ff/vosk-0.3.45-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.whl",
+    bytes:7173758, hash:"25e025093c4399d7278f543568ed8cc5460ac3a4bf48c23673ace1e25d26619f",
+    entries:&[("libvosk.so",45,7164645,25986496,"85c4654de3acdeb99abab86eeb2a6e603927d37089597c0fcc33d8638dc2ccaf")],
+    folder:"vosk-0.3.45-x64"
+};
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+const RUNTIME: Archive = Archive {
+    url:"https://files.pythonhosted.org/packages/a4/23/3130a69fa0bf4f5566a52e415c18cd854bf561547bb6505666a6eb1bb625/vosk-0.3.45-py3-none-manylinux2014_aarch64.whl",
+    bytes:2368543, hash:"54efb47dd890e544e9e20f0316413acec7f8680d04ec095c6140ab4e70262704",
+    entries:&[("libvosk.so",2550,2359447,7496288,"0e9df29f060a93cf3df3263a4d3635e1b75688a5fd84e86ade1599372e3c9597")],
+    folder:"vosk-0.3.45-arm64"
+};
+#[cfg(windows)]
 const RUNTIME: Archive = Archive {
     url: ENGINE, bytes: 13997596, hash: "6994ddc68556c7e5730c3b6f6bad13320e3519b13ce3ed2aa25a86724e7c10ac",
     entries: DLL, folder: "vosk-0.3.45",
@@ -90,7 +111,10 @@ impl Archive {
     fn verify(&self, base: &Path) -> Result<Vec<File>> {
         let dir = base.join(self.folder);
         self.entries.iter().map(|&(name, _, _, size, hash)| {
-            let file = OpenOptions::new().read(true).share_mode(1).open(dir.join(name)).map_err(|_| INVALID)?;
+            let mut opts = OpenOptions::new();
+            #[cfg(windows)]
+            opts.share_mode(1);
+            let file = opts.read(true).open(dir.join(name)).map_err(|_| INVALID)?;
             let mut bytes = Vec::with_capacity(size);
             (&file).take(size as u64 + 1).read_to_end(&mut bytes).map_err(|_| INVALID)?;
             if bytes.len() != size || digest(&bytes) != hash { return Err(INVALID); }
@@ -127,7 +151,13 @@ impl Recognizer {
         let model_files = model(lang);
         let mut handles = RUNTIME.verify(base)?;
         handles.extend(model_files.verify(base)?);
+        #[cfg(windows)]
         let path = base.join(RUNTIME.folder).join("libvosk.dll");
+        #[cfg(target_os="linux")]
+        let path = {
+            use std::os::fd::AsRawFd;
+            PathBuf::from(format!("/proc/self/fd/{}",handles[0].as_raw_fd()))
+        };
         let dir = base.join(model_files.folder);
         let name = CString::new(dir.to_str().ok_or(OPEN)?).map_err(|_| OPEN)?;
         if !path.is_absolute() { return Err(OPEN); }
@@ -135,6 +165,9 @@ impl Recognizer {
         // are resolved before allocating any native objects. Only search
         // the pinned DLL folder and System32 for its runtime dependencies.
         unsafe {
+            #[cfg(target_os="linux")]
+            let dll = Library::new(path).map_err(|_| OPEN)?;
+            #[cfg(windows)]
             let dll = Library::load_with_flags(path, 0x100 | 0x800).map_err(|_| OPEN)?;
             let log = *dll.get::<unsafe extern "C" fn(i32)>(b"vosk_set_log_level\0").map_err(|_| OPEN)?;
             let load = *dll.get::<unsafe extern "C" fn(*const c_char) -> Handle>(b"vosk_model_new\0").map_err(|_| OPEN)?;

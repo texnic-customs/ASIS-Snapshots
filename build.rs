@@ -21,6 +21,7 @@ fn main() {
     for face in ["text", "strong", "display", "lyrics"] {
         face_for_iced(face);
     }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") { return; }
     resources();
     let source = PathBuf::from("vendor/mpv/libmpv-2.dll");
     println!("cargo:rerun-if-changed={}", source.display());

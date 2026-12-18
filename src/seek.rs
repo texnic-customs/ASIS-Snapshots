@@ -348,7 +348,7 @@ impl canvas::Program<Message> for Preview {
             return None;
         }
         state.2 = phase_delta(self.style, elapsed) % TAU;
-        Some(Action::request_redraw_at(*now + Duration::from_millis(33)))
+        Some(Action::request_redraw_at(*now + crate::frame_budget::delay(33)))
     }
 
     fn draw(&self, state: &Self::State, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
@@ -419,7 +419,7 @@ impl canvas::Program<Message> for TrackSeek {
                 } else {
                     33
                 };
-                return Some(Action::request_redraw_at(*now + Duration::from_millis(millis)));
+                return Some(Action::request_redraw_at(*now + crate::frame_budget::delay(millis)));
             }
         }
         if action.is_none() && matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. })) && cursor.is_over(bounds) {

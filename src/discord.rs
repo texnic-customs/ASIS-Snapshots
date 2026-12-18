@@ -5,7 +5,10 @@
 //! запустили позже или перезапустили. Своё приложение Discord регистрировать не нужно:
 //! название активности задаётся полем `name`, картинки — ссылками.
 
+#[cfg(windows)]
 use std::fs::{File, OpenOptions};
+#[cfg(target_os="linux")]
+use std::os::unix::net::UnixStream as File;
 use std::io::{Read, Write};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -294,6 +297,18 @@ struct Pipe {
 impl Pipe {
     fn connect(app_id: &str) -> Option<Pipe> {
         (0..10).find_map(|index| {
+            #[cfg(target_os="linux")]
+            let file = {
+                let root=std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+                if !root.is_absolute(){return None}
+                let socket=File::connect(root.join(format!("discord-ipc-{index}"))).ok()?;
+                if !crate::pipe::same_user(&socket){return None}
+                let timeout=Some(Duration::from_secs(2));
+                socket.set_read_timeout(timeout).ok()?;
+                socket.set_write_timeout(timeout).ok()?;
+                socket
+            };
+            #[cfg(windows)]
             let file = OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\discord-ipc-{index}")).ok()?;
             let mut pipe = Pipe { file, nonce: 0 };
             pipe.send(0, &json!({ "v": 1, "client_id": app_id })).ok()?;

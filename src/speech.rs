@@ -108,10 +108,20 @@ fn align(lines: &[String], heard: &[Word], duration: f32) -> Option<Marks> {
                 && first.token.chars().count() + w.token.chars().count() >= 5
         });
         // Never set the start of the line to a lone match at its end.
-        if skip > 2 || (second.is_none() && (skip > 0 || first.confidence < 0.84 || first.token.chars().count() < 5)) {
+        if skip > 2 || second.is_none() || first.confidence < 0.65 ||
+            second.is_some_and(|(_, w)| w.confidence < 0.65 || w.at <= first.at) {
             continue;
         }
         let step = second.map_or(0.0, |(k, word)| ((word.at - first.at) / (k - skip) as f32).clamp(0.10, 0.44));
+        // Fit each phrase to the local delivery rate. A long gap before a
+        // new vocalist does not change timestamps in earlier sections.
+        let mut steps = hits.windows(2).filter_map(|pair| {
+            let dt = pair[1].1.at - pair[0].1.at;
+            let rate = dt / (pair[1].0 - pair[0].0) as f32;
+            (0.08..=0.56).contains(&rate).then_some(rate)
+        }).collect::<Vec<_>>();
+        steps.sort_by(f32::total_cmp);
+        let step = steps.get(steps.len()/2).copied().unwrap_or(step);
         let at = (first.at - skip as f32 * step).max(row as f32 * 0.005);
         if at.is_finite() && at < duration && marks.last().is_none_or(|&(_, prev)| at > prev + 0.15) {
             marks.push((row, at));
@@ -158,7 +168,7 @@ struct Progress {
     stop: AtomicBool,
 }
 fn cache_key(owner: &str, id: &str, duration: f32, bytes: u64, lines: &[String], pcm: &[i16]) -> String {
-    let key = serde_json::to_vec(&(2, owner, id, duration.to_bits(), bytes, lines, pcm)).unwrap_or_default();
+    let key = serde_json::to_vec(&(3, owner, id, duration.to_bits(), bytes, lines, pcm)).unwrap_or_default();
     digest(&key)
 }
 fn cache_write(path: &std::path::Path, marks: &Marks) {
@@ -435,6 +445,18 @@ mod tests {
         let rows = ["Ветер меняет дорогу", "Свет за окном"].map(String::from);
         let marks = align(&rows, &words("меняет дорогу свет за окном"), 60.).unwrap();
         assert!((marks[0].1 - 0.6).abs() < 0.01);
+    }
+
+    #[test]
+    fn change_of_voice_keeps_local_tempo_and_rejects_lone_backing_word() {
+        let rows=["Тихая дорога домой","Вдалеке", "Новый ритм этой строки","Темп снова меняется"].map(String::from);
+        let mut heard=words("тихая дорога домой вдалеке ритм этой строки темп снова меняется");
+        for (ix,word) in heard.iter_mut().enumerate().skip(4) { word.at=20.0+(ix-4) as f32 * 0.18; }
+        let marks=align(&rows,&heard,32.).unwrap();
+        assert_eq!(marks[0],(0,1.0));
+        assert_eq!(marks[1].0,2);
+        assert!((marks[1].1-19.82).abs()<0.005);
+        assert_eq!(marks[2].0,3);
     }
 
     #[test]

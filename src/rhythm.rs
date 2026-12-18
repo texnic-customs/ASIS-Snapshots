@@ -22,6 +22,18 @@ pub struct Guide {
     next_profile_check: Option<f32>,
 }
 
+pub fn visual_line(words:&Lyrics, row:Option<usize>, next:Option<f32>, position:f32, speed:f32,
+                   time:impl Fn(usize) -> Option<f32>) -> (Option<usize>,Option<f32>) {
+    let (Some(i), Some(at)) = (row, next) else { return (row,next) };
+    let Some(start) = time(i) else { return (row,next) };
+    if time(i+1) != Some(at) || words.lines[i].1.trim().is_empty() ||
+       words.lines.get(i+1).is_none_or(|line| line.1.trim().is_empty()) { return (row,next); }
+    let syllables = words.lines[i].1.to_lowercase().chars().filter(|c| "аеёиоуыэюяaeiouy".contains(*c)).count();
+    let room = (at - start - (syllables as f32 * 0.16).max(0.76)) / 3.;
+    let lead = room.clamp(0., (0.15 * speed).clamp(0.1,0.2));
+    if position >= at - lead { (Some(i+1),time(i+2)) } else { (row,Some(at-lead)) }
+}
+
 fn heading(line: &str) -> bool {
     let line = line.trim();
     line.is_empty() || (line.starts_with('[') && line.ends_with(']'))
@@ -227,7 +239,7 @@ impl Guide {
         let mut lines = Vec::with_capacity(self.starts.len());
         for (i, (_, words)) in lyrics.lines.iter().enumerate() {
             if words.trim().is_empty() { continue; }
-            let ms = (self.seek(i)? * 1000.0).floor() as u64;
+            let ms = (self.starts.get(i)? * 1000.0).round() as u64;
             lines.push(format!("[{:02}:{:02}.{:03}]{}", ms / 60_000, (ms / 1000) % 60, ms % 1000, words));
         }
         Some(lines.join("\n"))
@@ -268,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn publish_only_checked_marks_with_the_same_timing_as_preview() {
+    fn publish_checked_marks_without_device_delay() {
         let words = plain(&["Первая строка песни", "Вторая строка песни", "Третья строка песни"]);
         let mut guide = Guide::new(&words, 32., None).unwrap();
         assert_eq!(guide.for_publication(&words), None);
@@ -281,8 +293,17 @@ mod tests {
         assert_eq!(replay.lines.len(), words.lines.len());
         for (i, (time, line)) in replay.lines.iter().enumerate() {
             assert_eq!(line, &words.lines[i].1);
-            assert_eq!(*time, guide.seek(i));
+            assert_eq!(*time, guide.seek(i).map(|t|t-0.5));
         }
+    }
+
+    #[test]
+    fn visual_lead_is_limited_to_the_silent_gap() {
+        let mut words=plain(&["Да", "Один", "Два"]);
+        let cue=|i:usize| [0.0,2.0,3.0].get(i).copied();
+        assert_eq!(visual_line(&words,Some(0),Some(2.),1.90,1.,cue).0,Some(1));
+        words.lines[0].1="Слишком много слогов на одну быструю строчку".into();
+        assert_eq!(visual_line(&words,Some(0),Some(2.),1.99,1.,cue).0,Some(0));
     }
 
     #[test]

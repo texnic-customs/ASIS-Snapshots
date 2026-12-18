@@ -35,6 +35,28 @@ pub(crate) fn normalize(raw: &str) -> Result<String, &'static str> {
     Ok(raw)
 }
 
+pub(crate) fn validate_times(raw:&str)->Result<(),String>{
+    let mut previous=None;
+    for (i,row) in raw.lines().enumerate() {
+        let mut line=row.trim_start();
+        let mut last=None;
+        while line.starts_with('[') && line.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+            let Some((m,rest))=line[1..].split_once(':') else {break};
+            if !m.bytes().all(|b|b.is_ascii_digit()){break}
+            let bad=||format!("Строка {} · проверьте метку и порядок строк",i+1);
+            let (s,tail)=rest.split_once(']').ok_or_else(bad)?;
+            let seconds=s.replace(',',".").parse::<f64>().map_err(|_|bad())?;
+            if !(0.0..60.0).contains(&seconds) || m.len()>6 || !s.bytes().all(|b|b.is_ascii_digit() || matches!(b,b'.'|b',')) {return Err(bad());}
+            let at=m.parse::<f64>().map_err(|_|bad())?*60.+seconds;
+            if last.or(previous).is_some_and(|t|at<=t) {return Err(bad());}
+            if last.is_none(){previous=Some(at);}
+            last=Some(at);
+            line=tail.trim_start();
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn parse(raw: &str) -> Result<api::Lyrics, &'static str> {
     let mut lines = api::parse_lrc(raw);
     if !lines.iter().any(|(_, words)| !words.is_empty()) {
@@ -58,6 +80,7 @@ pub(crate) fn read(path: &Path) -> Option<String> {
 
 pub(crate) fn import(path: &Path) -> Result<String, String> {
     let raw = read(path).ok_or("Выберите TXT или LRC в UTF-8 до 96 КБ.")?;
+    validate_times(&raw)?;
     parse(&raw)?;
     Ok(raw)
 }
@@ -170,6 +193,8 @@ struct Draft {
     content: text_editor::Content,
     waiting: bool,
     note: &'static str,
+    changed: bool,
+    undo: Option<(String,text_editor::Cursor)>,
 }
 
 impl Draft {
@@ -177,7 +202,7 @@ impl Draft {
         Self {
             content: text_editor::Content::with_text(saved.unwrap_or("")),
             waiting: saved.is_none(),
-            note: "",
+            note: "", changed: false, undo: None,
         }
     }
 
@@ -190,8 +215,46 @@ impl Draft {
         }
     }
 
+    fn line(&self) -> Option<(usize,Option<f32>,String)> {
+        let i=self.content.cursor().position.line;
+        let raw=self.content.text();
+        let row=raw.lines().nth(i)?;
+        if row.contains('<') && row.contains('>') { return None; }
+        let mut lines=api::parse_lrc(row);
+        lines.retain(|(_,words)| !words.trim().is_empty());
+        if lines.len()!=1 {return None;}
+        let (at,words)=lines.pop()?;
+        (!words.trim().is_empty()).then_some((i,at,words))
+    }
+    fn restore(&mut self, value:&str, cursor:text_editor::Cursor) {
+        self.content=text_editor::Content::with_text(value);
+        self.content.move_to(cursor);
+        self.changed=true;
+        self.waiting=false;
+    }
+    fn mark(&mut self, position:f32, duration:f32, delta:Option<i32>) {
+        let Some((i,old,words))=self.line() else {self.note="Выберите одну строку без словесных меток";return};
+        let at=match delta {
+            None=>position,
+            Some(step)=>match old {
+                Some(t)=>t+step as f32 * 0.001,
+                None=>{ self.note="Сначала поставьте метку";return; }
+            }
+        };
+        if !(0.0..duration).contains(&at) {self.note="Метка за пределами трека";return;}
+        let ms=(at*1000.).round() as u64;
+        let raw=self.content.text();
+        let cursor=self.content.cursor();
+        let mut rows:Vec<_>=raw.split('\n').map(str::to_owned).collect();
+        rows[i]=format!("[{:02}:{:02}.{:03}]{}",ms/60000,ms/1000%60,ms%1000,words);
+        self.undo=Some((raw,cursor));
+        self.restore(&rows.join("\n"),cursor);
+        self.note="Проверьте начало строки";
+    }
+
     fn edit(&mut self, action: text_editor::Action) {
         if action.is_edit() {
+            self.changed = true;
             self.waiting = false;
             self.note = "";
         }
@@ -209,6 +272,7 @@ impl Draft {
 pub struct State {
     uid: Option<String>,
     track: Option<String>,
+    edition: Option<(Option<String>, Duration, bool)>,
     revision: u64,
     pub saved: Option<String>,
     pub failed: bool,
@@ -218,6 +282,10 @@ pub struct State {
     review: bool,
     posting: Option<Arc<AtomicBool>>,
     next_check: Option<Instant>,
+    details: String,
+    base: Option<u64>,
+    history: Vec<library_api::Revision>,
+    since: Option<Instant>,
 }
 
 impl State {
@@ -239,7 +307,7 @@ impl State {
     }
 
     pub fn refresh_soon(&mut self) { self.next_check = Some(Instant::now()); }
-    pub fn checked(&mut self) { self.next_check = Some(Instant::now() + Duration::from_secs(45)); }
+    pub fn checked(&mut self) { self.next_check = Some(Instant::now() + Duration::from_secs(12)); }
 
     pub fn revision(&self) -> u64 { self.revision }
 
@@ -249,6 +317,10 @@ impl State {
         self.review = false;
         if let Some(flag) = self.posting.take() { flag.store(true, Ordering::Release); }
         self.draft = None;
+        self.details.clear();
+        self.history.clear();
+        self.base = None;
+        self.since = None;
         self.removing = false;
         self.revision = self.revision.wrapping_add(1);
         had
@@ -272,7 +344,14 @@ pub enum Action {
     Import,
     Imported(Result<Option<String>, String>),
     Publish,
-    Published(Result<(String, Publication), String>),
+    Published(Result<(String, Publication, u64), String>),
+    Status(Result<library_api::Status,String>),
+    History,
+    HistoryReady(Result<Vec<library_api::Revision>,String>),
+    Restore(usize),
+    Stamp(Option<i32>),
+    Audition,
+    UndoMark,
     Shared(Result<Option<api::Lyrics>, ()>),
     Open,
     Clipboard(Option<String>),
@@ -304,8 +383,10 @@ impl App {
 
     pub fn sync_lyric_owner(&mut self) {
         let track = self.current_track().map(|t| t.id.as_str());
-        if !self.manual.active(self.uid.as_deref(), track) {
+        let edition = self.current_track().map(|t| (t.album.clone(), t.duration, t.ugc));
+        if self.manual.edition != edition || !self.manual.active(self.uid.as_deref(), track) {
             let track = track.map(str::to_owned);
+            self.manual.edition = edition;
             self.manual.bind(self.uid.clone(), track);
             self.clear_lyric_cache();
         } else if !self.lyrics_visible() || self.lyrics_closing.is_some() {
@@ -327,7 +408,8 @@ impl App {
     }
 
     pub fn check_shared(&mut self) -> Task<Message> {
-        if self.offline || !self.lyrics_sources.enabled || !self.lyrics_visible() || self.lyrics_closing.is_some()
+        if self.offline || !self.lyrics_sources.enabled ||
+            (!self.lyrics_visible() && (!self.is_playing() || self.traffic.cap().is_some())) || self.lyrics_closing.is_some()
             || self.manual.editing() || self.manual.saved.is_some() || self.manual.posting.is_some()
             || self.manual.next_check.is_none_or(|t| t > Instant::now()) {
             return Task::none();
@@ -341,14 +423,14 @@ impl App {
 
     pub fn manual_action(&mut self, rev: u64, action: Action) -> Task<Message> {
         let id = self.current_track().map(|t| t.id.as_str());
-        if !self.lyrics_visible() || self.lyrics_closing.is_some() ||
+        if (!self.lyrics_visible() && !matches!(&action, Action::Shared(_))) || self.lyrics_closing.is_some() ||
             !self.manual.accept(rev, self.uid.as_deref(), id) {
             return Task::none();
         }
         let Some((id, words)) = self.lyrics.as_ref().filter(|(known, _)| Some(known.as_str()) == id) else {
             return Task::none();
         };
-        if self.manual.posting.is_some() && !matches!(&action, Action::Published(_)) {
+        if self.manual.posting.is_some() && !matches!(&action, Action::Published(_) | Action::Cancel | Action::Edit(_)) {
             return Task::none();
         }
         match action {
@@ -366,7 +448,11 @@ impl App {
                 }), move |v| Message::ManualLyrics(rev, Action::Imported(v)));
             }
             Action::Imported(result) if self.manual.editing() => match result {
-                Ok(Some(raw)) => self.manual.draft = Some(Draft::new(Some(&raw))),
+                Ok(Some(raw)) => {
+                    let mut imported=Draft::new(Some(&raw));
+                    imported.changed=true;
+                    self.manual.draft=Some(imported);
+                }
                 Err(msg) => return self.notify_quick(msg),
                 _ => {}
             },
@@ -405,18 +491,27 @@ impl App {
                 };
                 let (uid, grant) = (uid.clone(), grant.to_owned());
                 let cancel = Arc::new(AtomicBool::new(false));
-                let local = Publication::snapshot(&uid, &edition.id);
+                let base = self.manual.base;
+                self.manual.since = Some(Instant::now());
                 self.manual.posting = Some(cancel.clone());
                 return Task::perform(background(move || {
-                    library_api::publish_lyrics(&uid, &grant, &edition, &raw, &cancel).map(|_| (raw, local.confirmed()))
+                    let local = Publication::snapshot(&uid, &edition.id);
+                    library_api::publish_revision(&uid, &grant, &edition, &raw, &cancel, base)
+                        .map(|version| (raw, local.confirmed(), version))
                 }), move |r| Message::ManualLyrics(rev, Action::Published(r)));
             }
             Action::Published(result) if self.manual.posting.take().is_some() => {
-                let (raw, local) = match result {
+                let (raw, local, version) = match result {
                     Ok(data) => data,
                     Err(note) => return self.notify(note),
                 };
-                let note = format!("Текст сохранён для всех.{}", local.apply(&mut self.manual));
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                let note = format!("Сохранено для всех · №{version} · {:02}:{:02} UTC.{}", now/3600%24, now/60%60, local.apply(&mut self.manual));
+                if self.manual.draft.as_ref().is_some_and(|d| d.content.text().trim()!=raw.trim()) {
+                    self.manual.base = Some(version);
+                    self.manual.details = format!("{note} Остались новые правки.");
+                    return Task::none();
+                }
                 if local.kept || self.manual.saved.is_some() {
                     self.manual.cancel();
                     self.clear_lyric_cache();
@@ -443,11 +538,79 @@ impl App {
                 let rev = self.manual.revision;
                 self.manual.draft = Some(Draft::new(source.as_deref()));
                 let focus = operation::focus(Id::new(EDITOR));
+                if let (Some(uid),Some(edition),true)=(self.uid.clone(),self.current_track().and_then(Edition::new), !self.offline && self.studio.admin_stamp().is_some()) {
+                    self.manual.details=format!("Проверяем сохранение… · #{} · альбом {} · {} мс",edition.id,edition.album,edition.duration);
+                    return Task::batch([focus,Task::perform(background(move || library_api::reconcile(&uid,&edition)),
+                        move |status|Message::ManualLyrics(rev,Action::Status(status)))]);
+                }
                 if source.is_none() {
                     let paste = iced::clipboard::read().map(move |d| Message::ManualLyrics(rev, Action::Clipboard(d)));
                     return Task::batch([focus, paste]);
                 }
                 return focus;
+            }
+            Action::Status(result) if self.manual.editing() && self.studio.admin_stamp().is_some() => {
+                match result {
+                    Ok(info)=>{
+                        self.manual.base = Some(info.base);
+                        if let Some(editor)=self.manual.draft.as_mut().filter(|d| !d.changed) {
+                            let source=info.draft.or_else(||(self.manual.saved.is_none() && info.current.version>0).then_some(info.current.text));
+                            if let Some(raw)=source {*editor=Draft::new(Some(&raw));}
+                        }
+                        self.manual.details=info.note;
+                    }
+                    Err(e)=>self.manual.details=e
+                }
+            }
+            Action::History if self.manual.editing() => {
+                let (Some(grant),Some(uid),Some(edition))=(self.studio.admin_stamp().map(str::to_owned),self.uid.clone(),self.current_track().and_then(Edition::new))
+                    else {return Task::none()};
+                if self.offline {return self.notify_quick("История доступна при подключении к сети".into());}
+                self.manual.details="Загружаем историю…".into();
+                return Task::perform(background(move || library_api::lyrics_history(&uid,&grant,&edition)),
+                    move |response|Message::ManualLyrics(rev,Action::HistoryReady(response)));
+            }
+            Action::HistoryReady(result) if self.manual.editing() && self.studio.admin_stamp().is_some() => {
+                match result {
+                    Ok(records)=>{
+                        self.manual.details=if records.is_empty() {"История пока пуста".into()} else {"Выберите редакцию. Вернуть свой текст можно кнопкой «Отменить».".into()};
+                        self.manual.history=records;
+                    }
+                    Err(e)=>self.manual.details=e,
+                }
+            }
+            Action::Restore(index) if self.manual.editing() && self.studio.admin_stamp().is_some() => {
+                let Some(version)=self.manual.history.get(index) else {return Task::none()};
+                if let Some(editor)=self.manual.draft.as_mut() {
+                    let before=editor.content.text();
+                    let cursor=editor.content.cursor();
+                    editor.undo=Some((before.clone(),cursor));
+                    editor.content=text_editor::Content::with_text(&version.text);
+                    editor.changed=true;
+                    self.manual.base=self.manual.history.first().map(|r| r.version);
+                    self.manual.details=format!("Редакция №{} · {} изменённых строк. Сохраните для возврата.",version.version,
+                        before.lines().zip(version.text.lines()).filter(|(a,b)|a!=b).count()+before.lines().count().abs_diff(version.text.lines().count()));
+                }
+            }
+            Action::Stamp(delta) => {
+                let position=self.player.as_ref().filter(|_| self.active).map_or(self.position,|p|p.position()).as_secs_f32();
+                let duration=self.current_track().map_or(0.,|t|t.duration.as_secs_f32());
+                if let Some(draft)=self.manual.draft.as_mut() { draft.mark(position,duration,delta); }
+            }
+            Action::UndoMark => {
+                if let Some(draft)=self.manual.draft.as_mut() {
+                    if let Some((text,cursor))=draft.undo.take(){ draft.restore(&text,cursor); draft.note="Правка отменена"; }
+                }
+            }
+            Action::Audition => {
+                let Some((_,Some(at),_))=self.manual.draft.as_ref().and_then(Draft::line)
+                    else {return self.notify_quick("Выберите строку с меткой времени".into())};
+                if self.current_track().is_some_and(|track| (0.0..track.duration.as_secs_f32()).contains(&at)) {
+                    self.seeking=Some(at);
+                    let seek=self.handle(Message::SeekDone);
+                    if !self.is_playing() {return Task::batch([seek,self.handle(Message::Toggle)]);}
+                    return seek;
+                }
             }
             Action::Clipboard(data) => {
                 if let Some(draft) = &mut self.manual.draft { draft.clipboard(data); }
@@ -461,6 +624,7 @@ impl App {
                     Ok(raw) => raw,
                     Err(note) => { draft.note = note; return Task::none(); }
                 };
+                if let Err(message)=validate_times(&raw) {return self.notify_quick(message);}
                 let parsed = match parse(&raw) {
                     Ok(words) => words,
                     Err(note) => { draft.note = note; return Task::none(); }
@@ -560,23 +724,46 @@ impl State {
         let mut body = column![
             text("Текст песни").font(ui::font_headline()).size(21).color(ui::c().text),
             text(if admin {
-                "Сохраните у себя для проверки. Общая версия заменит вашу личную. Публикуйте только текст, который вы вправе распространять."
+                if self.saved.is_none() && self.base.is_some_and(|v|v>0) {
+                    "Для всех · «Готово» опубликует правку. Сохраните у себя для личной копии."
+                } else { "Для себя · Сохраняя у всех, вы подтверждаете право на публикацию текста." }
             } else { "Текст останется на этом компьютере в вашем профиле ASIS." })
                 .size(14).color(ui::c().muted),
             editor,
         ].height(Length::Fill).spacing(11);
+        if admin && !self.details.is_empty() {
+            body=body.push(text(&self.details).size(13).color(ui::c().muted));
+        }
+        if admin && !self.history.is_empty() {
+            let versions=self.history.iter().enumerate().fold(row![].spacing(6),|bar,(i,revision)| {
+                bar.push(button(text(format!("№{}",revision.version)).size(13)).style(ui::secondary).on_press(self.message(Action::Restore(i))))
+            });
+            body=body.push(versions.wrap());
+        }
         if !draft.note.is_empty() {
             body = body.push(text(draft.note).size(14).color(ui::c().accent));
         }
         if self.posting.is_some() {
-            body = body.push(text("Сохраняем текст для всех…").size(14).color(ui::c().accent));
+            let status=if self.since.is_some_and(|t|t.elapsed()>Duration::from_secs(8)) { "Проверяем сохранение…" } else {"Сохраняем…"};
+            body = body.push(row![text(status).size(14).color(ui::c().accent),self.button("Назад",Action::Cancel,false)].spacing(12));
         } else {
             let mut buttons = row![
                 self.button("TXT / LRC", Action::Import, false),
                 self.button("Отмена", Action::Cancel, false),
                 self.button("Сохранить у себя", Action::Save, !admin),
             ].spacing(8);
-            if admin { buttons = buttons.push(self.button("Сохранить у всех", Action::Publish, true)); }
+            if admin {
+                buttons=buttons.push(self.button("История",Action::History,false))
+                    .push(self.button(if self.saved.is_none() && self.base.is_some_and(|v|v>0) {"Готово · Для всех"} else {"Сохранить у всех"}, Action::Publish, true));
+            }
+            let mut timing=row![
+                self.button("Слушать строку",Action::Audition,false),
+                self.button("Метка",Action::Stamp(None),false),
+                self.button("-50 мс",Action::Stamp(Some(-50)),false),
+                self.button("+50 мс",Action::Stamp(Some(50)),false)
+            ].spacing(6);
+            if draft.undo.is_some() {timing=timing.push(self.button("Отменить",Action::UndoMark,false));}
+            body=body.push(timing.wrap());
             body = body.push(buttons.wrap().vertical_spacing(6));
         }
         Some(container(container(body).max_width(780)).height(Length::Fill).center_x(Length::Fill).into())
@@ -626,6 +813,30 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_cues_sorted_and_bad_rows_identified(){
+        let raw="[00:01.123][00:10.456]Припев\n[00:04,20]Куплет";
+        assert!(validate_times(raw).is_ok());
+        let rows=api::parse_lrc(raw);
+        assert_eq!(rows.len(),3);
+        assert_eq!(rows[1],(Some(4.2),"Куплет".into()));
+        assert!(validate_times("[00:01.00]A\n[00:66]B").unwrap_err().contains("Строка 2"));
+        assert!(validate_times("[00:02.500]A\n[00:01.100]B").is_err());
+    }
+
+    #[test]
+    fn cursor_timing_is_precise_and_bounded() {
+        let mut d=Draft::new(Some("[00:00.500]Лес\n[00:02.500]Поле"));
+        d.mark(1.,4.,Some(-50));
+        assert!(d.content.text().starts_with("[00:00.450]Лес"));
+        assert!(d.content.text().contains("[00:02.500]Поле"));
+        d.mark(4.5,4.,None);
+        assert!(d.content.text().starts_with("[00:00.450]Лес"));
+        let (raw,cursor)=d.undo.take().unwrap();
+        d.restore(&raw,cursor);
+        assert!(d.content.text().starts_with("[00:00.500]Лес"));
+    }
+
     #[test]
     fn publication_archives_only_the_unchanged_private_copy() {
         let root = std::env::temp_dir().join(format!("asis-publication-{}", std::process::id()));

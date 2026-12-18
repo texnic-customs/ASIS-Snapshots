@@ -407,7 +407,7 @@ pub struct Player {
     reconnecting: Arc<AtomicBool>,
     /// Сигнал, что устройство пропало и его надо открыть заново.
     device_lost: Sender<()>,
-    play_request: Arc<AtomicBool>,
+    play_request: Arc<Mutex<PlayIntent>>,
     levels: Arc<[AtomicU32; 3]>,
     spectrum: Arc<[AtomicU32; SPECTRUM_BANDS]>,
     want_levels: Arc<AtomicBool>,
@@ -715,31 +715,64 @@ impl Source for LiveRelay {
     fn total_duration(&self)->Option<Duration>{None}
 }
 type Endpoint=(String,u16,u32);
+// Keep the last explicit decision separate from a temporary pause caused by the driver.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum PlayIntent { #[default] Follow, Resume, Pause }
+impl PlayIntent {
+    fn play(self, same:bool, was_playing:bool)->bool {
+        self==Self::Resume || (self==Self::Follow && same && was_playing)
+    }
+}
+
+// WASAPI and Bluetooth drivers can stall in open/configure. A late successful open
+// must never acquire the mixer. Limit abandoned driver calls even after long sleep.
+fn bounded_driver<T:Send+'static>(calls:&Arc<AtomicUsize>, wait:Duration, job:impl FnOnce()->T+Send+'static)->Option<T>{
+    calls.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<3).then_some(n+1)).ok()?;
+    let count=calls.clone();
+    let (tx,rx)=mpsc::sync_channel(0);
+    std::thread::spawn(move||{
+        struct Claim(Arc<AtomicUsize>);
+        impl Drop for Claim {fn drop(&mut self){self.0.fetch_sub(1,Ordering::AcqRel);}}
+        let _claim=Claim(count);
+        let _=tx.send(job());
+    });
+    rx.recv_timeout(wait).ok()
+}
 fn output_id()->Option<Endpoint>{
     use rodio::cpal::traits::{HostTrait,DeviceTrait};
     let device=rodio::cpal::default_host().default_output_device()?;
     let config=device.default_output_config().ok()?;
-    Some((device.id().ok()?.to_string(),config.channels(),config.sample_rate()))
+    let id=device.id().ok()?.to_string();
+    #[cfg(target_os="linux")]
+    let id=crate::linux::audio::endpoint(id);
+    Some((id,config.channels(),config.sample_rate()))
 }
 fn open_device(lost:Sender<()>,live:Arc<AtomicBool>)->Result<(MixerDeviceSink,Endpoint),String>{
     use rodio::cpal::traits::{HostTrait,DeviceTrait};
     let raw=rodio::cpal::default_host().default_output_device().ok_or("Нет выхода")?;
     let id=raw.id().map_err(|e|e.to_string())?.to_string();
+    #[cfg(target_os="linux")]
+    let id=crate::linux::audio::endpoint(id);
+    // Compare like with like. The stream may use a fallback sample rate that
+    // differs from the endpoint default even while the route is perfectly healthy.
+    let config=raw.default_output_config().map_err(|e|e.to_string())?;
     let mut device=DeviceSinkBuilder::from_device(raw).map_err(|e|e.to_string())?
         .with_error_callback(move |_e:rodio::cpal::Error|{
             if live.swap(false,Ordering::AcqRel){let _=lost.send(());}
         }).open_sink_or_fallback().map_err(|e|e.to_string())?;
     device.log_on_drop(false);
-    let endpoint=(id, device.config().channel_count().get(),device.config().sample_rate().get());
+    let endpoint=(id,config.channels(),config.sample_rate());
     Ok((device,endpoint))
 }
 
 fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Receiver<()>, signal:Sender<()>,
                 decks:Weak<[rodio::Player;2]>, reconnecting:Arc<AtomicBool>,mut live:Arc<AtomicBool>,
-                mut endpoint:Option<Endpoint>, play_request:Arc<AtomicBool>,pan:crate::sq::Control){
+                mut endpoint:Option<Endpoint>, play_request:Arc<Mutex<PlayIntent>>,pan:crate::sq::Control){
     std::thread::spawn(move||{
         let mut last=0;
         let mut misses=0;
+        let probes=Arc::new(AtomicUsize::new(0));
+        let opens=Arc::new(AtomicUsize::new(0));
         loop {
             let event=lost.recv_timeout(Duration::from_millis(850));
             if slot.strong_count()==0{return}
@@ -747,14 +780,19 @@ fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Re
                 let now=relay.heartbeat.load(Ordering::Relaxed);
                 misses=if last==now {misses+1}else{0};
                 last=now;
-                if endpoint.is_some() && endpoint==output_id() && misses<3 && live.load(Ordering::Acquire){continue}
+                if endpoint.is_some() && misses<3 && live.load(Ordering::Acquire) {
+                    let current=bounded_driver(&probes, Duration::from_millis(650),output_id);
+                    if current.is_none() || current.as_ref()==Some(&endpoint){continue}
+                }
             }
+            let intent=play_request.lock().unwrap();
             reconnecting.store(true,Ordering::Release);
             live.store(false,Ordering::Release);
             let Some(outputs)=decks.upgrade() else{return};
             let resume=outputs.each_ref().map(|deck|!deck.is_paused());
             for deck in outputs.iter(){deck.pause();}
             drop(outputs);
+            drop(intent);
             let retired=slot.upgrade().and_then(|s|s.lock().ok()?.take());
             // CPAL joins its rendering thread on Drop. Do not join on the UI
             // thread or hold the lock while a Bluetooth endpoint is draining.
@@ -764,22 +802,43 @@ fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Re
             loop {
                 if slot.strong_count()==0{return}
                 live=Arc::new(AtomicBool::new(true));
-                if let Ok((device,id))=open_device(signal.clone(),live.clone()){
+                let callback=signal.clone();
+                let lease=live.clone();
+                let opened=bounded_driver(&opens, Duration::from_secs(3),move||{
+                    let (device,id)=open_device(callback,lease.clone()).ok()?;
+                    // Wait for this sink to actually pull audio. Silent probe keeps
+                    // the queue and playhead untouched until the driver is ready.
+                    let ready=Arc::new(AtomicBool::new(false));
+                    let flag=ready.clone();
+                    let silence=rodio::source::Zero::new(device.config().channel_count(), device.config().sample_rate())
+                        .take_duration(Duration::from_millis(35))
+                        .periodic_access(Duration::from_millis(5),move |_|flag.store(true,Ordering::Release));
+                    device.mixer().add(silence);
+                    for _ in 0..50 {
+                        if !lease.load(Ordering::Acquire){return None}
+                        if ready.load(Ordering::Acquire){return Some((SendDevice(device),id))}
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    None
+                }).flatten();
+                if let Some((device,id))=opened{
                     let Some(slot)=slot.upgrade() else{return};
                     pan.output(&id.0);
-                    device.mixer().add(LiveRelay{relay:relay.clone(),live:live.clone()});
-                    *slot.lock().unwrap()=Some(SendDevice(device));
+                    device.0.mixer().add(LiveRelay{relay:relay.clone(),live:live.clone()});
+                    *slot.lock().unwrap()=Some(device);
                     let same=endpoint.as_ref().is_some_and(|old|old.0==id.0);
                     endpoint=Some(id);
                     misses=0;
                     last=relay.heartbeat.load(Ordering::Relaxed);
-                    reconnecting.store(false,Ordering::Release);
-                    let play=play_request.swap(false,Ordering::AcqRel);
+                    let mut intent=play_request.lock().unwrap();
+                    let play=std::mem::take(&mut *intent);
                     if let Some(outputs)=decks.upgrade(){
-                        for (i,d) in outputs.iter().enumerate(){if play || (same && resume[i]){d.play()}}
+                        for (i,d) in outputs.iter().enumerate(){if play.play(same,resume[i]){d.play()} else if play==PlayIntent::Pause {d.pause()}}
                     }
+                    reconnecting.store(false,Ordering::Release);
                     break
                 }
+                live.store(false,Ordering::Release);
                 let _=lost.recv_timeout(retry);
                 retry=(retry*2).min(Duration::from_millis(1200));
             }
@@ -1075,6 +1134,7 @@ impl Player {
             player
         });
         let control = relay.source.lock().unwrap();
+        let pan = crate::sq::Control::default();
         Self {
             outputs: Arc::new(outputs),
             output_rate: relay.rate,
@@ -1093,11 +1153,11 @@ impl Player {
             preparing: Arc::default(),
             generation: Arc::default(),
             hold: Arc::default(),
-            eq: Shared::default(),
+            eq: pan.eq.clone(),
             speed: Speed::default(),
             reverb: crate::reverb::Amount::default(),
             eight_d: crate::spatial::Shared::default(),
-            pan: Arc::default(), strict: Arc::default(), checked: Arc::default(),
+            pan, strict: Arc::default(), checked: Arc::default(),
             recording: Arc::default(),
             ending: Arc::default(),
             reference: Arc::new(rodio::Player::connect_new(mixer)),
@@ -1217,6 +1277,7 @@ impl Player {
     }
 
     pub fn stop(&self) -> u64 {
+        *self.play_request.lock().unwrap()=PlayIntent::Pause;
         // Invalidate queued requests and unblock an active decoder before
         // waiting for an old seek to relinquish the audio output.
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
@@ -1507,7 +1568,10 @@ impl Player {
         }
         let preserve_pause = incoming.is_some() && !self.outputs[1 - deck].empty() && self.outputs[1 - deck].is_paused();
         output.append(crate::dj::Joined::new(rendered, previous, end));
-        if self.hold.swap(false, Ordering::AcqRel) || preserve_pause {
+        let mut request=self.play_request.lock().unwrap();
+        let pause=self.hold.swap(false, Ordering::AcqRel) || preserve_pause;
+        *request=if self.reconnecting(){if pause {PlayIntent::Pause}else{PlayIntent::Resume}}else{PlayIntent::Follow};
+        if pause || self.reconnecting() {
             output.pause();
         } else {
             output.play();
@@ -1529,8 +1593,17 @@ impl Player {
 
     pub fn reconnecting(&self) -> bool { self.reconnecting.load(Ordering::Acquire) }
 
+    pub fn toggle_waiting(&self)->bool {
+        let mut request=self.play_request.lock().unwrap();
+        if !self.reconnecting(){return false}
+        *request=if *request==PlayIntent::Resume{PlayIntent::Pause}else{PlayIntent::Resume};
+        // The watchdog already owns one live reconnect attempt. Do not enqueue
+        // another disconnect for a newly opened sink.
+        true
+    }
+
     pub fn reopen_device(&self) {
-        self.play_request.store(true,Ordering::Release);
+        *self.play_request.lock().unwrap()=PlayIntent::Resume;
         let _ = self.device_lost.send(());
     }
 
@@ -1570,6 +1643,7 @@ impl Player {
     }
 
     pub fn is_paused(&self) -> bool {
+        if self.reconnecting(){return *self.play_request.lock().unwrap()!=PlayIntent::Resume;}
         // The freshly cleared deck is paused while its decoder opens.
         // Use the audible deck until both are attached to the mixer.
         let active = self.active.load(Ordering::Acquire);
@@ -1616,7 +1690,7 @@ impl Player {
 
     /// Новые настройки эквалайзера слышны сразу, в том числе в играющем треке.
     pub fn set_eq(&self, settings: EqSettings) {
-        self.eq.set(settings);
+        self.pan.base_eq(settings);
     }
 
     pub fn set_volume(&self, volume: f32, normalize: bool, pure: bool) {
@@ -1686,7 +1760,7 @@ mod tests {
         let p=Player::new().unwrap();
         assert!(p._device.lock().unwrap().is_some());
         eprintln!("{}",p.output_label());
-        for _ in 0..4 {
+        for _ in 0..10 {
             let weak=Arc::downgrade(&p.outputs);
             p.output().append(rodio::source::SineWave::new(440.).amplify(0.0));
             p.output().play();
@@ -1694,7 +1768,11 @@ mod tests {
             let before=p.output().get_pos();
             assert!(before>Duration::ZERO);
             p.reopen_device();
-            std::thread::sleep(Duration::from_millis(900));
+            let deadline=std::time::Instant::now()+Duration::from_secs(5);
+            while std::time::Instant::now()<deadline && (*p.play_request.lock().unwrap()!=PlayIntent::Follow || p.reconnecting() || p.output().get_pos()<=before) {
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            assert_eq!(*p.play_request.lock().unwrap(), PlayIntent::Follow);
             assert!(!p.reconnecting());
             assert!(p.output().get_pos()>before);
             assert!(weak.upgrade().is_some());
@@ -2209,5 +2287,27 @@ Content-Length: 1000
         let mid = bands[7..=10].iter().copied().fold(0.0f32, f32::max);
         let high = bands[13..=15].iter().copied().fold(0.0f32, f32::max);
         assert!(low > 0.08 && mid > 0.08 && high > 0.08, "low={low} mid={mid} high={high}, bands={bands:?}");
+    }
+}
+
+
+#[cfg(test)]
+mod endpoint_regression {
+    use super::*;
+    #[test] fn route_never_spills_on_speakers_and_pause_wins() {
+        for _ in 0..10 {
+            assert!(PlayIntent::Follow.play(true,true));
+            assert!(!PlayIntent::Follow.play(false,true));
+            assert!(!PlayIntent::Follow.play(true,false));
+            assert!(PlayIntent::Resume.play(false,false));
+            assert!(!PlayIntent::Pause.play(true,true));
+        }
+    }
+    #[test] fn late_driver_cannot_claim_sink() {
+        let calls=Arc::new(AtomicUsize::new(0));
+        let (tx,rx)=mpsc::channel::<u8>();
+        assert_eq!(bounded_driver(&calls,Duration::from_millis(10),move||rx.recv().unwrap()),None);
+        assert_eq!(bounded_driver(&calls,Duration::from_secs(1),||42),Some(42));
+        tx.send(7).unwrap();
     }
 }

@@ -1,11 +1,19 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows,not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::{caption,protocol,tray,set_autostart,local_today,system_light,open_in_browser,wait_for_exit};
+mod volume_scale;
+mod frame_budget;
+mod mood;
+mod song_match;
 mod api;
 mod hires;
 mod studio;
 mod studio_grant;
 mod sq;
-mod sq_remote;
+mod sq_archive;
 mod artist_wave;
 mod album_wave;
 mod anim;
@@ -18,18 +26,25 @@ mod ynison;
 mod discord;
 #[path = "keyboard/mod.rs"]
 mod keylight;
+#[cfg(windows)]
 mod shell;
+#[cfg(windows)]
 mod tray;
 mod uncensor;
 mod export;
 mod skin;
 mod update;
 mod everywhere;
+#[cfg(windows)]
 mod placement;
 mod taste;
+#[cfg(windows)]
 mod protocol;
+#[cfg(windows)]
 mod dpi;
+#[cfg(windows)]
 mod caption;
+#[cfg_attr(target_os="linux",path="linux/pipe.rs")]
 mod pipe;
 mod glow;
 mod login;
@@ -40,6 +55,7 @@ mod personal_song;
 mod song_editor;
 mod library_mp3;
 mod library_editor;
+mod legal;
 mod bridge;
 mod smart_wave;
 mod audio_pin;
@@ -49,6 +65,7 @@ mod traffic;
 mod wave_calibration;
 mod rhythm;
 mod media;
+#[cfg_attr(target_os="linux",path="linux/heaac.rs")]
 mod heaac;
 mod player;
 mod speech;
@@ -65,6 +82,7 @@ mod fit;
 mod offline;
 mod stretch;
 use fit::{fit, fit_row};
+#[cfg_attr(target_os="linux",path="linux/pick.rs")]
 mod pick;
 mod equalizer;
 mod reverb;
@@ -1256,6 +1274,7 @@ struct Portrait {
     id:String, name:String, urls:Vec<String>, index:usize, image:Option<image::Handle>, zoom:bool,
 }
 struct App {
+    legal:Option<usize>,
     studio: studio::Studio,
     screen: Screen,
     section: Section,
@@ -1720,6 +1739,10 @@ struct App {
     wave_title: Option<String>,
     /// Выбранные настройки волны и зёрна, к которым они добавляются.
     wave_tuning: [usize; 4],
+    wave_draft: [usize; 4],
+    wave_genre: String,
+    genre_draft: String,
+    more_genres: bool,
     calibration: wave_calibration::State,
     wave_base: Vec<String>,
     /// Текст: для какого трека он загружен, что загружается, куда прокручена страница.
@@ -1791,6 +1814,7 @@ enum Message {
     Bluetooth(smart_wave::Route),
     Studio(studio::Action),
     SaveFlac(Track),
+    Legal(Option<usize>),
     LoginOpen,
     LoginFinished,
     Logout,
@@ -1942,6 +1966,9 @@ enum Message {
     WaveReset,
     /// Группа настроек и выбранный вариант.
     WaveTune(usize, usize),
+    WaveApply,
+    WaveGenre(String),
+    WaveMoreGenres,
     WaveTuneReset,
     WaveSettings,
     Calibration(wave_calibration::Action),
@@ -2139,6 +2166,7 @@ enum Message {
     DragEnd,
     TrackMoved(Result<(), String>),
     CollectionTop,
+    StopScroll,
     CrossfadeToggle,
     FadeSeconds(u8),
     PersistFade,
@@ -2205,10 +2233,12 @@ enum Message {
     CopyLink(Track),
     StartReport(Track),
     ReportReason(sharing::Problem),
+    ReportComment(String),
     OpenReport,
     CopyTitle,
     NoticeClear(u64),
     WindowReady(Option<isize>),
+    WindowFocus(bool),
     WindowSize(Size),
     /// Крестик окна: во время музыки окно уходит в трей, как у оригинала.
     CloseWindow,
@@ -2317,6 +2347,7 @@ impl App {
             preview => (preview, task),
         };
         let app = Self {
+            legal:None,
             screen: token.map_or(Screen::Login(false), Screen::Main),
             section: Section::Wave,
             history: Vec::new(),
@@ -2632,6 +2663,10 @@ impl App {
             notice_fade: Fade::new(NOTICE_OPEN, NOTICE_CLOSE),
             wave_title: None,
             wave_tuning: saved.wave,
+            wave_draft: saved.wave,
+            wave_genre: mood::load(),
+            genre_draft: String::new(),
+            more_genres: false,
             calibration: Default::default(),
             wave_base: vec![api::MY_WAVE.to_string()],
             manual: manual_lyrics::State::default(),
@@ -2901,6 +2936,7 @@ impl App {
     fn apply_look(&self) {
         // Темы с фоном всегда тёмные: светлый текст поверх стекла и арта.
         ui::set_light(look_light(self.look) && !self.skin.has_backdrop());
+        #[cfg(windows)]
         if let Some(hwnd) = self.hwnd {
             paint_caption(hwnd);
         }
@@ -3382,6 +3418,7 @@ impl App {
             found.tracks.splice(0..0, restored);
             self.songs.merge_results(self.query.trim(), &mut found.tracks);
             library::merge(self.query.trim(), &mut found.tracks);
+            song_match::merge(self.query.trim(), &mut found.tracks,self.current_track());
         }
         self.results = found.tracks.clone();
         self.found = found;
@@ -3879,6 +3916,9 @@ impl App {
                 if list.source == Source::Album {
                     let mut items = link_and_pin(PinRef::Album(list.kind.clone()), format!("https://music.yandex.ru/album/{}", list.kind));
                     if let Some(album) = &self.album {
+                        if self.studio.admin() && album.kind==AlbumKind::Music {
+                            items.insert(0,(ui::PLUS,"Добавить трек".into(),library_editor::create(album),false));
+                        }
                         items.push((ui::LINK, "HTML-код".to_string(), Message::DialogOpen(Dialog::Embed(Embed::album(&album.id, &album.title, &album.artists))), false));
                     }
                     if let Some(album) = self.album.as_ref().filter(|album| album.kind != AlbumKind::Music) {
@@ -4664,7 +4704,7 @@ impl App {
                 }
             }
         }
-        if caption::visible() { TICK } else { TICK_HIDDEN }
+        if caption::visible() && frame_budget::focused() { TICK } else { TICK_HIDDEN }
     }
 
     /// Как только трек заиграл, начинает качать следующий: переключение на него и переход
@@ -5301,6 +5341,8 @@ impl App {
     fn wave_asked(&self, seeds: &[String]) -> Vec<String> {
         let mut asked = seeds.to_vec();
         if !seeds.iter().any(|seed| seed.starts_with("multivibe:")) {
+            if !self.wave_genre.is_empty() && seeds.iter().any(|s|s==api::MY_WAVE) &&
+                !seeds.iter().any(|s|s.starts_with("genre:")) { asked.push(self.wave_genre.clone()); }
             let has_activity=seeds.iter().any(|s|s.starts_with("activity:"));
             asked.extend(settings::wave_seeds(self.wave_tuning).into_iter().filter(|s|!has_activity || !s.starts_with("activity:")));
         }
@@ -5976,6 +6018,12 @@ impl App {
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
+        if let Some(page)=self.legal {
+            if matches!(message, Message::MenuClose | Message::Back) {
+                self.legal=(page>0).then_some(0);
+                return Task::none()
+            }
+        }
         let message=if self.portrait.is_some(){match message {
             Message::MenuClose=>Message::PortraitClose,
             Message::SeekBy(d)=>Message::PortraitMove(if d>0. {1}else{-1}),
@@ -6066,6 +6114,12 @@ impl App {
                 Ok(alert) => self.red_alert = alert,
                 Err(error) => api::log(&format!("сообщения Плюса: {error}")),
             },
+            Message::Legal(page) => {
+                self.legal=page;
+                if page.is_some() {
+                    return operation::scroll_to(Id::new(legal::SCROLLER),scrollable::AbsoluteOffset{x:0.,y:0.});
+                }
+            }
             Message::LoginOpen => {
                 if matches!(self.screen, Screen::Login(true)) {
                     return Task::none();
@@ -6076,6 +6130,8 @@ impl App {
             Message::LoginFinished => {
                 if let Some(token) = api::load_token() {
                     self.error = None;
+                    #[cfg(target_os="linux")]
+                    if api::session_only(){ self.error = Some("Связка ключей закрыта. Вход сохранён только до выхода из ASIS.".into()); }
                     self.screen = Screen::Main(token.clone());
                     return load_account(token);
                 }
@@ -7021,7 +7077,21 @@ impl App {
                     return Task::perform(background(load), move |r| Message::CardsLoaded(title.clone(), r));
                 }
             },
+            #[cfg(target_os="linux")]
             Message::LinkFromOutside(text) => {
+                let show = window::latest().then(|id| id.map_or(Task::none(), |id|
+                    Task::batch([window::minimize(id,false), window::gain_focus(id)])));
+                let Some(link) = api::parse_link(&text) else { return show };
+                let Some(token) = self.token().filter(|_| self.uid.is_some()) else {
+                    self.pending_link = Some(link);
+                    return show;
+                };
+                self.player_full = false;
+                return Task::batch([show,self.link_open(link,token)]);
+            }
+            #[cfg(windows)]
+            Message::LinkFromOutside(text) => {
+                #[cfg(windows)]
                 if let Some(hwnd) = self.hwnd {
                     show_window(hwnd);
                 }
@@ -7195,7 +7265,7 @@ impl App {
                 let (Some(uid), Some(token), Some(album)) = (self.uid.clone(), self.token(), self.album.clone()) else { return Task::none() };
                 let liked = !self.liked_albums.iter().any(|c| c.id == album.id);
                 if liked {
-                    let subtitle = album.year.map_or_else(|| "Альбом".to_string(), |year| year.to_string());
+                    let subtitle = album.released.clone().or_else(||album.year.map(|year|year.to_string())).unwrap_or_else(||"Альбом".into());
                     self.liked_albums.insert(0, Card { id: album.id.clone(), title: album.title.clone(), subtitle, cover: album.cover.clone() });
                 } else {
                     self.liked_albums.retain(|c| c.id != album.id);
@@ -7518,7 +7588,10 @@ impl App {
                 let previous = self.wave_tuning;
                 settings::reset_quick_wave(&mut self.wave_tuning);
                 self.save_settings();
-                if previous == self.wave_tuning {
+                let had_genre = !self.wave_genre.is_empty();
+                self.wave_genre.clear();
+                mood::save("");
+                if !had_genre && previous == self.wave_tuning {
                     if let Some(resume) = self.resume_personal_wave() { return resume; }
                 }
                 return self.update(Message::WaveStart);
@@ -7533,15 +7606,32 @@ impl App {
                 if !settings::WAVE_GROUPS.get(group).is_some_and(|(_, options)| choice < options.len()) {
                     return Task::none();
                 }
+                if matches!(self.dialog,Some(Dialog::WaveTune)) {
+                    self.wave_draft[group] = choice;
+                    return Task::none();
+                }
                 self.wave_tuning[group] = choice;
                 self.save_settings();
                 if group == settings::ACTIVITY { return Task::none(); }
                 return self.apply_quick_wave();
             }
             Message::WaveTuneReset => {
-                settings::reset_quick_wave(&mut self.wave_tuning);
-                self.save_settings();
-                return self.apply_quick_wave();
+                settings::reset_quick_wave(&mut self.wave_draft);
+                self.genre_draft.clear();
+            }
+            Message::WaveGenre(s) => self.genre_draft=s,
+            Message::WaveMoreGenres => self.more_genres=!self.more_genres,
+            Message::WaveApply => {
+                if !matches!(self.dialog,Some(Dialog::WaveTune)){return Task::none();}
+                let changed=self.wave_draft!=self.wave_tuning || self.wave_genre!=self.genre_draft;
+                self.wave_tuning=self.wave_draft;
+                self.wave_genre=self.genre_draft.clone();
+                self.dialog=None;
+                if changed {
+                    self.save_settings();
+                    mood::save(&self.wave_genre);
+                    return self.apply_quick_wave();
+                }
             }
             Message::LyricsToggle => {
                 if self.player_full {
@@ -7852,7 +7942,11 @@ impl App {
             Message::RevealFile(path) => {
                 // Explorer не понимает «/select,путь» целиком в кавычках, как их ставит Rust для
                 // пути с пробелами, и открывает «Документы»: кавычки только вокруг пути.
+                #[cfg(target_os="linux")]
+                if let Some(dir) = path.parent(){ linux::reveal(dir); }
+                #[cfg(windows)]
                 use std::os::windows::process::CommandExt;
+                #[cfg(windows)]
                 let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
             }
             Message::RestoredInWaveToggle => {
@@ -8461,6 +8555,17 @@ impl App {
                 }
                 let focus = !matches!(dialog, Dialog::StreamInfo | Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Calibration | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_) | Dialog::Songs | Dialog::Library | Dialog::PersonalUpload(..));
                 self.dialog = Some(dialog);
+                if matches!(self.dialog,Some(Dialog::WaveTune)){
+                    self.wave_draft=self.wave_tuning;
+                    self.genre_draft=self.wave_genre.clone();
+                    self.more_genres=false;
+                    if !self.station_loaded {
+                        if let Some(token)=self.token(){
+                            let owner=self.uid.clone();
+                            return Task::perform(background(move || api::stations(&token)),move |items|Message::StationsLoaded(owner.clone(),items));
+                        }
+                    }
+                }
                 if focus {
                     return operation::focus(Id::new(DIALOG_INPUT));
                 }
@@ -9021,6 +9126,11 @@ impl App {
                     report.problem = reason;
                 }
             }
+            Message::ReportComment(comment) => {
+                if let Some(Dialog::TrackReport(report))=self.dialog.as_mut(){
+                    report.comment=comment.chars().filter(|c|!c.is_control()).take(180).collect();
+                }
+            }
             Message::OpenReport => {
                 // Only this explicit button can hand the reviewed draft to the browser.
                 let Some(Dialog::TrackReport(report)) = &self.dialog else { return Task::none() };
@@ -9122,9 +9232,11 @@ impl App {
             Message::PersistFade => {
                 if !dj::save_seconds(self.fade_seconds) { return self.notify_quick("Не удалось сохранить длительность".into()); }
             }
+            Message::StopScroll => {self.queue_scroll=None;}
             Message::CollectionTop => {
-                self.list_offset=0.;
-                return operation::scroll_to(Id::new(LIST),scrollable::AbsoluteOffset{x:0.,y:0.});
+                if motion_allowed() { return self.queue_scroll_start(0) }
+                self.queue_scroll=None;
+                return Task::batch([self.scroll_update(0.),operation::scroll_to(Id::new(LIST),scrollable::AbsoluteOffset{x:0.,y:0.})]);
             }
             Message::CrossfadeToggle => {
                 self.crossfade = !self.crossfade;
@@ -9407,6 +9519,11 @@ impl App {
             }
             Message::UpdateDone(result) => match result {
                 Ok(()) => {
+                    #[cfg(target_os="linux")]
+                    if !update::linux_suffix().ends_with(".AppImage"){
+                        self.upd_status = UpdStatus::Idle;
+                        return self.notify("ASIS проверил подпись и сохранил обновление в загрузках.".into());
+                    }
                     self.upd_status = UpdStatus::Installing;
                     // Установщик ждёт, пока Tune закроется, и запускает новую версию сам.
                     return self.update(Message::Quit);
@@ -9606,9 +9723,11 @@ impl App {
                     self.notice = None;
                 }
             }
+            Message::WindowFocus(active) => frame_budget::focus(active),
             Message::WindowSize(size) => *WINDOW.lock().unwrap() = (size.width, size.height),
             Message::WindowReady(hwnd) => {
                 self.hwnd = hwnd;
+                #[cfg(windows)]
                 if let Some(hwnd) = hwnd {
                     paint_caption(hwnd);
                     dpi::guard(hwnd);
@@ -9624,12 +9743,16 @@ impl App {
                         }
                     }
                 }
-                self.media = hwnd.map(Media::new);
+                #[cfg(windows)]
+                { self.media = hwnd.map(Media::new); }
+                #[cfg(target_os="linux")]
+                { self.media = Some(Media::new(0)); }
                 let vis = self.sync_visibility();
                 let backdrop = Task::batch([self.backdrop_load(), self.updates_start(), vis]);
                 // У предпросмотров значка нет: их закрывают снаружи, и он оставался бы висеть.
                 // Статуса в Discord у них тоже нет: он затёр бы статус настоящего Tune.
                 if self.preview.is_none() {
+                    #[cfg(windows)]
                     tray::start();
                     self.discord = Some(discord::spawn(self.discord_prefs.clone()));
                     if !self.keyboard_prefs.enabled {
@@ -9645,6 +9768,9 @@ impl App {
                 return backdrop;
             }
             // Как у Tune Client: крестик прячет окно в трей, если это не выключено в настройках.
+            #[cfg(target_os="linux")]
+            Message::CloseWindow => return self.update(Message::Quit),
+            #[cfg(windows)]
             Message::CloseWindow => match self.hwnd.filter(|_| self.window_prefs.close_to_tray) {
                 Some(hwnd) => {
                     hide_window(hwnd);
@@ -9906,6 +10032,9 @@ impl App {
             }
             Message::SpoofTrack(Err(e)) => api::log(&format!("Подмена: трек не обновился: {e}")),
             Message::CaptionMinimize => {
+                #[cfg(target_os="linux")]
+                return window::latest().then(|id| id.map_or(Task::none(), |id|window::minimize(id,true)));
+                #[cfg(windows)]
                 if let Some(hwnd) = self.hwnd {
                     caption::minimize(hwnd);
                 }
@@ -9914,12 +10043,14 @@ impl App {
             Message::CaptionRefresh => return self.sync_visibility(),
             Message::Tray(event) => match event {
                 tray::Event::Show => {
+                    #[cfg(windows)]
                     if let Some(hwnd) = self.hwnd {
                         show_window(hwnd);
                     }
                     return self.sync_visibility();
                 }
                 tray::Event::Settings => {
+                    #[cfg(windows)]
                     if let Some(hwnd) = self.hwnd {
                         show_window(hwnd);
                     }
@@ -9945,6 +10076,18 @@ impl App {
                     media::Event::Toggle => return self.update(Message::Toggle),
                     media::Event::Next => return self.update(Message::Next),
                     media::Event::Previous => return self.update(Message::Previous),
+                    #[cfg(target_os="linux")]
+                    media::Event::Relative(forward,offset) => {
+                        let Some(player)=self.player.as_ref() else { return Task::none() };
+                        let current=player.position();
+                        let target=if forward {current.saturating_add(offset)} else {current.saturating_sub(offset)};
+                        let end=self.current_track().map_or(target,|track|track.duration);
+                        return self.update(Message::Media(media::Event::Seek(target.min(end))));
+                    }
+                    #[cfg(target_os="linux")]
+                    media::Event::Raise => return self.update(Message::LinkFromOutside(String::new())),
+                    #[cfg(target_os="linux")]
+                    media::Event::Quit => return self.update(Message::Quit),
                     media::Event::Seek(position) => {
                         self.seeking = Some(position.as_secs_f32());
                         return self.update(Message::SeekDone);
@@ -10072,9 +10215,8 @@ impl App {
                 }
             }
             Message::Toggle => {
-                if let Some(p) = self.player.as_ref().filter(|p| p.reconnecting()) {
-                    p.reopen_device();
-                    return self.notify("Переподключаем аудиовыход. Воспроизведение продолжится после подключения.".into());
+                if self.active && self.player.as_ref().is_some_and(|p|p.toggle_waiting()) {
+                    return Task::none();
                 }
                 // A user pause during decoder startup or a pending resume
                 // must survive the final asynchronous seek completion.
@@ -10122,6 +10264,12 @@ impl App {
                     }
                 }
                 if let Some(next) = self.next_index() {
+                    let paused=(self.active && self.player.as_ref().is_some_and(|p|p.is_paused())) || (self.starting && self.starting_paused);
+                    self.cross_plan=if !paused && self.dj && !self.studio.pure && !self.muted && self.active && !self.seeks.pending() {
+                        self.player.as_ref().filter(|p|!p.reconnecting() && !p.is_empty())
+                            .and_then(|p|dj::quick(self.current_track()?,self.queue.get(next)?,p.position().as_secs_f32()))
+                    }else{None};
+                    if paused {self.restart=Some(true);}
                     self.skip_feedback();
                     self.change_reason = Some("skip");
                     return self.play(next);
@@ -10274,10 +10422,10 @@ impl App {
             // Шагов, а не долей: размер шага — в настройках.
             // Громкость встаёт на ровную сетку шага: с 26 % шагом 5 — на 30 %, а не на 31 %.
             Message::VolumeBy(steps) => {
-                let (now, step) = ((self.volume * 100.0).round() as i32, i32::from(self.volume_step));
+                let (now, step) = ((volume_scale::position(self.volume) * 100.0).round() as i32, i32::from(self.volume_step));
                 let next = if steps > 0.0 { now.div_euclid(step) * step + step } else { (now + step - 1).div_euclid(step) * step - step };
                 let volume = next.clamp(0, 100);
-                let task = self.handle(Message::Volume(volume as f32 / 100.0));
+                let task = self.handle(Message::Volume(volume_scale::gain(volume as f32 / 100.0)));
                 return Task::batch([task, self.notify_quick(format!("Громкость {volume} %"))]);
             }
             Message::VolumeWheel(notches) => {
@@ -10357,7 +10505,11 @@ impl App {
         };
         // Клипу хватает 60 кадров в секунду: окно не перерисовывается на каждый кадр монитора
         // (на 240 Гц это вчетверо больше работы видеокарте, а нового кадра видео нет).
-        let frames = if self.ui_animating() {
+        let frames = if !visible {
+            Subscription::none()
+        } else if !frame_budget::focused() && self.animating() {
+            time::every(frame_budget::delay(16)).map(|_| Message::Frame(Instant::now()))
+        } else if self.ui_animating() {
             window::frames().map(Message::Frame)
         } else if self.animating() {
             time::every(CLIP_FRAME).map(|_| Message::Frame(Instant::now()))
@@ -10366,21 +10518,29 @@ impl App {
         };
         let online = if self.offline { time::every(ONLINE_CHECK).map(|_| Message::OnlineCheck) } else { Subscription::none() };
         let sync = match &self.screen {
-            Screen::Main(_) if !self.offline && self.uid.is_some() => time::every(if visible { SYNC_EVERY } else { SYNC_HIDDEN }).map(|_| Message::SyncTick),
+            Screen::Main(_) if !self.offline && self.uid.is_some() => time::every(if visible && frame_budget::focused() { SYNC_EVERY } else { SYNC_HIDDEN }).map(|_| Message::SyncTick),
             _ => Subscription::none(),
         };
         let look = if self.look == Look::System && visible { time::every(SYSTEM_LOOK_CHECK).map(|_| Message::SystemLookCheck) } else { Subscription::none() };
         let updates = if self.upd.auto && self.preview.is_none() { time::every(UPDATE_EVERY).map(|_| Message::UpdateCheck(false)) } else { Subscription::none() };
-        let references = if self.studio.unlocked() && (self.studio.online.busy() || self.studio.editor.as_ref().is_some_and(library_editor::Editor::posting) || self.player.as_ref().is_some_and(Player::reference_playing)) {
+        let references = if self.studio.unlocked() && (self.studio.editor.as_ref().is_some_and(library_editor::Editor::posting) || self.player.as_ref().is_some_and(Player::reference_playing)) {
             time::every(Duration::from_millis(500)).map(|_|Message::Studio(studio::Action::RefreshStatus))
         } else { Subscription::none() };
-        Subscription::batch([ticks, frames, online, look, sync, updates, references, self.song_drops()]).pipe_media()
+        let stop_scroll = if self.queue_scroll.is_some() {
+            event::listen_with(|event,_,_|match event {
+                Event::Mouse(mouse::Event::WheelScrolled{..} | mouse::Event::ButtonPressed(_)) |
+                Event::Keyboard(keyboard::Event::KeyPressed{..}) | Event::Touch(_) =>Some(Message::StopScroll),
+                _=>None,
+            })
+        } else { Subscription::none() };
+        Subscription::batch([ticks, frames, online, look, sync, updates, references, self.song_drops(),stop_scroll]).pipe_media()
     }
 
     fn view(&self) -> Element<'_, Message> {
         if !caption::visible() {
             return Space::new().into();
         }
+        if let Some(page)=self.legal {return self.legal_page(page)}
         if let Some(p)=&self.portrait {
             let action=|s:&'static str,m|button(text(s).size(18)).on_press(m).padding([10,16]).style(ui::secondary);
             let mut side=row![text(p.name.clone()).size(20).width(Length::Fill)].align_y(Alignment::Center).spacing(10);
@@ -10522,6 +10682,7 @@ impl App {
         if let Some(error) = &self.error {
             content = content.push(text(human_error(error)).color(ui::c().danger));
         }
+        content=content.push(button(text("О приложении · Правовая информация").size(14)).style(ui::ghost).padding([9,12]).on_press(Message::Legal(Some(0))));
         stack![container(content).center(Length::Fill).style(ui::root), self.view_caption()].into()
     }
 
@@ -10587,6 +10748,11 @@ impl App {
             }
             None => page,
         };
+        let page:Element<'_, Message>=if self.list_offset>=300. && self.queue_scroll.is_none() && self.scroll_wait.is_none()
+            && !matches!(self.section, Section::Lyrics | Section::Wave) {
+            let top=button(text("↑ Наверх").size(14)).style(ui::accent).padding([9,16]).on_press(Message::CollectionTop);
+            stack![page,container(top).center_x(Length::Fill).align_bottom(Length::Fill)].into()
+        }else{page};
         let mut page = column![page].spacing(12).height(Length::Fill);
         if self.offline {
             let mut line = row![ui::icon(ui::OFFLINE, 20.0, ui::c().muted), text("Нет подключения к интернету. Скачанное слушать можно, остальное загрузится, когда связь вернётся").color(ui::c().text).width(Length::Fill)].spacing(12).align_y(Alignment::Center);
@@ -10786,7 +10952,12 @@ impl App {
             if submit.is_none() {
                 fields = fields.push(label("Укажите время в пределах песни, например 00:43."));
             }
-            fields = fields.push(label("При открытии формы GitHub получит показанные данные. Заявка станет публичной, когда вы отправите её в браузере от своего имени."));
+            fields=fields.push(text_input("Комментарий без личных данных",&report.comment)
+                .on_input(Message::ReportComment).padding([7,12]).style(ui::input_faded(alpha)));
+            if let Some(preview)=report.preview(&self.dialog_text){
+                fields=fields.push(text(preview).size(13).color(ui::c().text.scale_alpha(alpha)));
+            }
+            fields=fields.push(label("Понадобится вход в GitHub. Заявка станет публичной после отправки от вашего имени. Не прикладывайте текст песни и личные данные."));
             let room = (WINDOW.lock().unwrap().1 - 220.0).clamp(240.0, 440.0);
             body = body.push(container(ui::scroll(fields.padding(Padding::ZERO.right(12)))).max_height(room));
         } else if let Dialog::Embed(embed) = dialog {
@@ -11102,20 +11273,43 @@ impl App {
         if self.section == Section::Settings && !self.player_full {
             body = body.push(text("Со следующего запуска волны").size(14).color(ui::c().muted.scale_alpha(alpha)));
         }
-        for group in settings::QUICK_WAVE {
-            let (title, options) = &settings::WAVE_GROUPS[group];
+        let label=|s:&'static str,i:usize|button(text(s).size(14)).padding([6,14])
+            .style(ui::chip_faded(self.wave_draft[2]==i,alpha)).on_press(Message::WaveTune(2,i));
+        let pad=iced::widget::canvas::Canvas::new(mood::Pad(self.wave_draft[2])).width(Length::Fill).height(150);
+        body=body.push(column![
+            row![label("Энергичный",1),Space::new().width(Length::Fill),label("Весёлый",2)],
+            pad,
+            row![label("Грустный",4),Space::new().width(Length::Fill),label("Любое",0),Space::new().width(Length::Fill),label("Спокойный",3)]
+        ].spacing(3));
+        for group in [1,3] {
+            let (_, options) = &settings::WAVE_GROUPS[group];
+            let title=if group==1 {"Предпочтения"}else{"Язык"};
             let chips = options.iter().enumerate().fold(row![].spacing(8), |chips, (choice, (name, _))| {
-                let active = self.wave_tuning[group] == choice;
-                chips.push(shine(button(text(*name).wrapping(Wrapping::None)).padding([7, 14]).style(ui::chip_faded(active, alpha)).on_press(Message::WaveTune(group, choice)), 18.0))
+                let active = self.wave_draft[group] == choice;
+                let name=if group==1 && choice==3{"Хиты"}else{*name};
+                chips.push(shine(button(text(name).size(14)).padding([7,13]).style(ui::chip_faded(active,alpha)).on_press(Message::WaveTune(group,choice)),18.0))
             });
-            body = body.push(column![text(*title).size(14).color(ui::c().muted.scale_alpha(alpha)), chips.wrap().vertical_spacing(8)].spacing(8));
+            body=body.push(column![text(title).font(ui::font_medium()),chips.wrap().vertical_spacing(8)].spacing(8));
+            if group==1 {
+                let mut genres=self.station_list.iter().filter(|s|s.group==3).collect::<Vec<_>>();
+                let choices=["поп","рок","хип-хоп","метал","электроника","рэп","фонк"];
+                genres.sort_by_key(|s| if s.seed==self.genre_draft {0} else {1+choices.iter().position(|k|*k==s.name.to_lowercase()).unwrap_or(100)});
+                let mut tags=row![button(text("Любой").size(14)).padding([7,13]).style(ui::chip_faded(self.genre_draft.is_empty(),alpha)).on_press(Message::WaveGenre(String::new()))].spacing(8);
+                for item in genres.iter().take(if self.more_genres {genres.len()}else{7}){
+                    tags=tags.push(button(text(item.name.clone()).size(14)).padding([7,13]).style(ui::chip_faded(item.seed==self.genre_draft,alpha)).on_press(Message::WaveGenre(item.seed.clone())));
+                }
+                if genres.len()>7 { tags=tags.push(button(text(if self.more_genres{"Свернуть"}else{"Ещё"}).size(14)).padding([7,13]).style(ui::secondary).on_press(Message::WaveMoreGenres)); }
+                body=body.push(column![text("Жанры").font(ui::font_medium()),tags.wrap().vertical_spacing(8)].spacing(8));
+                if genres.is_empty(){ body=body.push(text("Жанры появятся после загрузки станций").size(13).color(ui::c().muted)); }
+            }
         }
         let buttons = row![
             shine(button(text("Сбросить").color(ui::c().text.scale_alpha(alpha))).padding([8, 18]).style(ui::button_faded(ui::secondary, alpha)).on_press(Message::WaveTuneReset), 24.0),
             Space::new().width(Length::Fill),
-            shine(button(text("Готово").font(ui::font_medium()).color(ui::c().on_accent.scale_alpha(alpha))).padding([8, 18]).style(ui::button_faded(ui::accent, alpha)).on_press(Message::MenuClose), 24.0),
+            shine(button(text("Применить").font(ui::font_medium()).color(ui::c().on_accent.scale_alpha(alpha))).padding([8, 18]).style(ui::button_faded(ui::accent, alpha)).on_press(Message::WaveApply), 24.0),
         ];
-        let window = reveal(container(body.push(buttons)).width(TUNE_WIDTH).padding(24).style(ui::popover_faded(alpha))).scale(0.94 + 0.06 * alpha, 0.5, 0.5).shift(0.0, 10.0 * (1.0 - alpha));
+        let height=(WINDOW.lock().unwrap().1-140.).clamp(120.,600.);
+        let window = reveal(container(column![ui::scroll_y_thin(body.padding(Padding::ZERO.right(12))).height(height),buttons].spacing(16)).width(TUNE_WIDTH).padding(24).style(ui::popover_faded(alpha))).scale(0.94 + 0.06 * alpha, 0.5, 0.5).shift(0.0, 10.0 * (1.0 - alpha));
         let dim = iced::Color::BLACK.scale_alpha(0.6 * alpha);
         reveal(mouse_area(container(mouse_area(window).on_press(Message::DialogInput(self.dialog_text.clone()))).center(Length::Fill).style(move |_| container::Style::default().background(dim))).on_press(Message::MenuClose)).inert(!self.dialog_fade.live).into()
     }
@@ -11273,7 +11467,11 @@ impl App {
         self.sync_lyric_owner();
         let preview_lyrics = self.keyboard_preview_shown()
             && self.keyboard_prefs.mode.uses_lyrics();
-        let need_lyrics = self.lyrics_visible()
+        let warming = self.active && self.is_playing() && !self.offline &&
+            self.traffic.cap().is_none() && self.current_track().is_some_and(|track|
+                !track.ugc && !personal_song::is_local(&track.id)) &&
+            self.player.as_ref().is_some_and(|player| player.position() > Duration::from_millis(550));
+        let need_lyrics = self.lyrics_visible() || warming
             || (self.keyboard_prefs.enabled && self.keyboard_prefs.mode.uses_lyrics())
             || preview_lyrics;
         if !need_lyrics {
@@ -11333,6 +11531,11 @@ impl App {
                 .find_map(|(t, _)| t.filter(|v| v.is_finite() && *v > position));
             (line, next)
         };
+        let (line, next) = if self.active && self.is_playing() && self.lyrics_jump.is_none() {
+            let time = |i: usize| self.lyrics_rhythm.as_ref().map_or_else(
+                || lyrics.lines.get(i).and_then(|row| row.0), |g| g.seek(i));
+            rhythm::visual_line(lyrics, line, next, position, self.current_track().map_or(1., |t| self.speed_for(t)), time)
+        } else { (line, next) };
         if self.lyrics_due.is_none() && self.active && self.is_playing() {
             let speed = self.current_track().map_or(1.0, |track| self.speed_for(track));
             self.lyrics_due = lyric_pane::wake_up(now, position, next, speed);
@@ -12090,8 +12293,9 @@ impl App {
         };
         container(
             column![
-                container(row![ui::brand(36.0), text("ASIS").size(24).font(ui::font_headline()).color(ui::c().strong)]
-                    .spacing(6).align_y(Alignment::Center)).padding(Padding::ZERO.left(6)),
+                hint(button(row![ui::brand(36.0), text("ASIS").size(24).font(ui::font_headline()).color(ui::c().strong)]
+                    .spacing(6).align_y(Alignment::Center)).padding(Padding::ZERO.left(6)).style(ui::ghost)
+                    .on_press(Message::Legal(Some(0))),"made by TEXNIC CUSTOMS"),
                 Space::new().height(8),
                 column![
                     item(ui::WAVE, "Моя волна", Section::Wave),
@@ -12464,7 +12668,11 @@ impl App {
         } else {
             tools.push(Space::new().width(Length::Fill)).push(volume).width(line).into()
         };
-        let controls = column![
+        let mut controls=column![].width(line).align_x(Alignment::Center);
+        if self.studio.scene_enabled() && self.player.as_ref().is_some_and(|p|p.pan.get()!=Default::default()) {
+            controls=controls.push(self.sq_tabs()).push(Space::new().height(8.));
+        }
+        let controls = controls.push(column![
             reveal(info).shift(0.0, shift),
             Space::new().height(if small { 12.0 } else { 20.0 }),
             self.seek_line(track, Length::Fixed(line)),
@@ -12473,7 +12681,7 @@ impl App {
             transport,
             Space::new().height(if small { 24.0 } else { 38.0 }),
             tools,
-        ].width(line).align_x(Alignment::Center);
+        ].width(line).align_x(Alignment::Center));
         if showing && wide {
             let mut deck = column![].width(line).align_x(Alignment::Center).spacing(16);
             let edge=sleeve.unwrap_or(72.);
@@ -12598,11 +12806,11 @@ impl App {
     }
 
     fn view_volume<'a>(&self, icon: f32, width: Option<f32>) -> Element<'a, Message> {
-        let shown = if self.muted { 0.0 } else { self.volume };
+        let shown = if self.muted { 0.0 } else { volume_scale::position(self.volume) };
         let mute = glow(button(ui::icon(if self.muted { ui::VOLUME_OFF } else { ui::VOLUME }, icon, ui::c().muted)).padding(4).style(ui::ghost).on_press(Message::ToggleMute), 20.0);
         let mut line = row![hint(mute, if self.muted { "Включить звук" } else { "Выключить звук" })].spacing(6).align_y(Alignment::Center);
         if let Some(width) = width {
-            line = line.push(canvas(seek::Seek { value: shown, total: 1.0, on_change: Message::Volume, on_done: None }).width(width).height(SEEK_HEIGHT));
+            line = line.push(canvas(seek::Seek { value: shown, total: 1.0, on_change: |p| Message::Volume(volume_scale::gain(p)), on_done: None }).width(width).height(SEEK_HEIGHT));
         }
         line.into()
     }
@@ -12742,8 +12950,13 @@ impl App {
                 };
                 column![
                     group("Запуск", vec![
+                        #[cfg(target_os="linux")]
+                        toggle("Запускать при входе", "Открывать ASIS при запуске рабочего стола", Some(prefs.autostart), set(|p| p.autostart = !p.autostart)),
+                        #[cfg(windows)]
                         toggle("Запускать вместе с Windows", "ASIS стартует свёрнутым в трей", Some(prefs.autostart), set(|p| p.autostart = !p.autostart)),
+                        #[cfg(windows)]
                         toggle("Запускать свёрнутым", "Окно не появится при обычном запуске — откройте его из трея", Some(prefs.start_minimized), set(|p| p.start_minimized = !p.start_minimized)),
+                        #[cfg(windows)]
                         toggle("Сворачивать в трей при закрытии", "Музыка продолжит играть. Выйти совсем — из меню значка в трее", Some(prefs.close_to_tray), set(|p| p.close_to_tray = !p.close_to_tray)),
                     ]),
                     group("Ссылки", vec![
@@ -12756,7 +12969,7 @@ impl App {
                         };
                         let choices = settings::Render::ALL.into_iter().fold(row![].spacing(8), |line, render| line.push(choice(render)));
                         let about = match prefs.render {
-                            settings::Render::Auto => "Видеокарта через DirectX 12: меньше всего памяти. Если окно рябит, мерцает или по нему идут полосы, попробуйте Vulkan",
+                            settings::Render::Auto => if cfg!(windows) { "Видеокарта через DirectX 12. Если при запуске появляется оверлей NVIDIA, попробуйте Vulkan или режим процессора только для ASIS." } else { "Автоматический выбор графики через Vulkan." },
                             settings::Render::Vulkan => "Видеокарта через Vulkan: помогает, когда у DirectX 12 на этой видеокарте рябь или полосы",
                             settings::Render::Cpu => "Без видеокарты: работает везде, но прокрутка медленнее, а живой фон тем и клипы не показываются",
                         };
@@ -12909,7 +13122,7 @@ impl App {
                     self.mark("Качество звука",sound),
                     group("Громкость", vec![
                         self.mark("Громкость",container(row![
-                            text(if self.muted { "Звук выключен".to_string() } else { format!("Уровень ASIS · {:.0} %", self.volume * 100.0) }).color(ui::c().text),
+                            text(if self.muted { "Звук выключен".to_string() } else { format!("Уровень ASIS · {:.0} %", volume_scale::position(self.volume) * 100.0) }).color(ui::c().text),
                             self.view_volume(22.0, Some(132.0)),
                             button(text("100 %").size(14)).style(ui::secondary).padding([7, 14])
                                 .on_press_maybe((!self.muted && self.volume < 1.0).then_some(Message::Volume(1.0))),
@@ -12956,7 +13169,7 @@ impl App {
                         Some(bt.bluetooth),Some(Message::Bluetooth(Route::Toggle))));
                     if bt.bluetooth {
                         if bt.key.is_empty(){
-                            wave=wave.push(text("Выберите Bluetooth-устройство для вывода звука в Windows").size(14).color(ui::c().muted));
+                            wave=wave.push(text("Выберите Bluetooth-устройство для вывода звука в системе").size(14).color(ui::c().muted));
                         }else{
                             let key=bt.key.clone();
                             let name=text_input("Название профиля",&bt.alias)
@@ -12986,6 +13199,8 @@ impl App {
                 column![title("Аккаунт"), row![self.mark("Управление аккаунтом",link("Управление аккаунтом", Message::DialogOpen(Dialog::Account))), self.mark("Выйти",link("Выйти", Message::DialogOpen(Dialog::Logout)))].spacing(8).wrap().vertical_spacing(8)].spacing(12),
                 self.mark("О приложении", column![
                     title("О приложении"),
+                    text("Доработки ASIS от TEXNIC CUSTOMS на основе Tune").size(15).color(ui::c().muted),
+                    link("Правовая информация и лицензии",Message::Legal(Some(0))),
                     button(text(format!("ASIS, версия {}", env!("CARGO_PKG_VERSION"))).color(ui::c().muted)).style(ui::row).padding([8,2]).on_press(Message::Studio(studio::Action::Tap)),
                     row![link("Что нового", Message::NewsOpen), link("Помощь", Message::OpenLink("https://yandex.ru/support/music/")), link("Условия использования", Message::OpenLink("https://yandex.ru/legal/music_termsofuse/"))].spacing(8).wrap().vertical_spacing(8),
                 ]
@@ -13023,12 +13238,16 @@ impl App {
             None => actions = actions.push(link("Проверить обновления".to_string(), (!busy).then_some(Message::UpdateCheck(true)), false)),
         }
         let mut block = column![title].spacing(12);
+        #[cfg(target_os="linux")]
+        { block=block.push(text(format!("ASIS {} · Linux · {}",update::VERSION,update::linux_suffix())).size(13).color(ui::c().muted)); }
+        #[cfg(windows)]
         if let Ok(path)=std::env::current_exe(){
             block=block.push(text(format!("ASIS {} · {}",update::VERSION,path.display())).size(13).color(ui::c().muted))
                 .push(row![link("Папка программы".into(),Some(Message::RevealFile(path)),false),
                     link("Создать ASIS.exe для закрепления".into(),Some(Message::PinCopy),false)].spacing(8).wrap())
                 .push(text("Закрепите ASIS.exe один раз. После обновления запускайте его с панели задач.").size(13).color(ui::c().muted));
         }
+        #[cfg(windows)]
         if self.upd_found.is_some() && !update::installed() {
             block = block.push(text("Новая версия сохранится рядом с текущим EXE. ASIS проверит SHA-256 перед запуском.").size(13).color(ui::c().muted));
         }
@@ -13427,7 +13646,7 @@ impl App {
             .vertical_spacing(8);
 
         let mut conn = column![
-            self.mark("Подключение",self.explain("Подключение", "В режиме «Авто» ASIS ищет USB HID, OpenRGB, Logitech G HUB, Razer Synapse, SteelSeries GG и Windows Dynamic Lighting. При работе в трее Windows Dynamic Lighting недоступен.")),
+            self.mark("Подключение",self.explain("Подключение", if cfg!(windows) { "В режиме «Авто» ASIS ищет USB HID, OpenRGB, Logitech G HUB, Razer Synapse, SteelSeries GG и Windows Dynamic Lighting. При работе в трее Windows Dynamic Lighting недоступен." } else { "Включите сервер OpenRGB на компьютере и выберите подключение к нему или режим предпросмотра." })),
             backends,
             toggle("Возвращать подсветку на паузе", "Когда трек на паузе или выключен, клавиатура вернётся к своему обычному свету", prefs.pause_restore, with(&|p| p.pause_restore = !p.pause_restore)),
         ]
@@ -13591,9 +13810,7 @@ impl App {
             page = page.push(Space::new().height(8)).push(artists);
         }
         let list = ui::scroll(page).id(LIST).on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y)).width(Length::Fill).height(Length::Fill);
-        if self.list_offset < 300. { return list.into(); }
-        let top = button(text("↑ Наверх").size(14)).style(ui::accent).padding([8,15]).on_press(Message::CollectionTop);
-        iced::widget::stack![list, container(top).padding(18).align_right(Length::Fill).align_bottom(Length::Fill)].into()
+        list.into()
     }
 
     fn view_card_page<'a>(&'a self, title: &'a str, cards: &'a [Card], prefix: &str, round: bool, empty: &'a str) -> Element<'a, Message> {
@@ -14140,7 +14357,7 @@ impl App {
             return self.view_book(playlist, album);
         }
         let count = self.playlist_tracks.len();
-        let mut about: Vec<String> = album.year.map(|year| year.to_string()).into_iter().collect();
+        let mut about: Vec<String> = album.released.clone().or_else(||album.year.map(|year| year.to_string())).into_iter().collect();
         about.push(format!("{count} {}", tracks_word(count)));
         if album.volumes.len() > 1 {
             about.push(format!("{} {}", album.volumes.len(), disks_word(album.volumes.len())));
@@ -14160,7 +14377,7 @@ impl App {
     fn view_book<'a>(&'a self, playlist: &'a Playlist, album: &'a Album) -> Element<'a, Message> {
         let podcast = album.kind == AlbumKind::Podcast;
         let count = if podcast { self.episodes.len() } else { self.playlist_tracks.len() };
-        let mut about: Vec<String> = album.year.map(|year| year.to_string()).into_iter().collect();
+        let mut about: Vec<String> = album.released.clone().or_else(||album.year.map(|year| year.to_string())).into_iter().collect();
         about.push(format!("{count} {}", if podcast { plural(count, ["выпуск", "выпуска", "выпусков"]) } else { plural(count, ["глава", "главы", "глав"]) }));
         if podcast && album.volumes.len() > 1 {
             about.push(format!("{} {}", album.volumes.len(), plural(album.volumes.len(), ["сезон", "сезона", "сезонов"])));
@@ -14447,9 +14664,6 @@ impl App {
         }
         if let Some(album) = self.album.as_ref().filter(|_| section == Section::Playlists && !self.filtering()) {
             let mut facts = column![].spacing(2);
-            if let Some(released) = &album.released {
-                facts = facts.push(text(format!("Дата выхода: {released}")).size(13).color(ui::c().muted));
-            }
             let music = album.kind == AlbumKind::Music;
             if !album.labels.is_empty() {
                 // Лейбл с номером ведёт на свою страницу: его альбомы и исполнители.
@@ -14528,14 +14742,17 @@ impl App {
 
     /// Строка трека. В альбоме вместо одинаковых обложек стоят номера, как в оригинале.
     fn view_numbered_row<'a>(&'a self, play: Message, track: &'a Track, number: Option<usize>, grip: Option<Element<'a, Message>>) -> Element<'a, Message> {
-        let current = self.current_track().is_some_and(|t| t.id == track.id);
+        let current = self.current_track().is_some_and(|t| t.id == track.id && (number.is_none() || t.album == track.album));
+        let current_album = current && number.is_some() && (self.active || self.starting);
         let cover: Element<'_, Message> = if let Some(number) = number {
             let mark: Element<'_, Message> = if current {
                 ui::icon(if self.is_playing() { ui::PAUSE } else { ui::PLAY }, 22.0, ui::c().accent)
             } else {
                 text(number.to_string()).color(if track.unavailable { ui::c().faint } else { ui::c().muted }).into()
             };
-            container(mark).center(COVER).into()
+            if current_album {
+                button(container(mark).center(COVER)).style(ui::ghost).padding(0).on_press(Message::Toggle).into()
+            } else { container(mark).center(COVER).into() }
         } else if current {
             let icon = if self.is_playing() { ui::PAUSE } else { ui::PLAY };
             stack![self.cover(track, COVER), container(ui::icon(icon, 22.0, iced::Color::WHITE)).center(COVER).style(ui::overlay)].into()
@@ -14551,7 +14768,7 @@ impl App {
             artist_links(&track.artist_list, 16.0, ui::font(), names_color)
         };
         let names = self.download_mark(track, names);
-        let play = if track.unavailable { Message::Unavailable } else { play };
+        let play = if current_album { Message::FullToggle } else if track.unavailable { Message::Unavailable } else { play };
         let line = row![cover, column![track_title(track, self.actual_replacement(track), 16.0, ui::font_medium(), title_color, false), names].width(Length::Fill).clip(true)].spacing(12).align_y(Alignment::Center);
         let mut line = self.ugc_mark(track, line).push(self.like_button(track, 20.0));
         // У недоступных треков Яндекс длительности не присылает: вместо «00:00» пустое место той же ширины.
@@ -15018,6 +15235,7 @@ fn page_section(page: &str) -> Section {
     }
 }
 
+#[cfg(windows)]
 fn trim_working_set() {
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     extern "system" {
@@ -15027,11 +15245,13 @@ fn trim_working_set() {
     unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
 }
 
+#[cfg(windows)]
 fn hide_window(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
     // SAFETY: своё окно; вернёт его клик по значку в трее.
     unsafe { ShowWindow(hwnd as windows_sys::Win32::Foundation::HWND, SW_HIDE) };
     caption::set_visible(false);
+    #[cfg(windows)]
     trim_working_set();
 }
 
@@ -15042,6 +15262,7 @@ const RESTART_FLAG: &str = "--asis-restart=";
 const AUTOSTART_NAME: &str = "ASIS";
 
 /// Автозапуск с Windows, как у Tune Client: значение в HKCU\…\Run.
+#[cfg(windows)]
 fn set_autostart(on: bool) -> Result<(), String> {
     use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
@@ -15087,6 +15308,7 @@ fn restart() {
 }
 
 /// Ждёт, пока закроется прежняя копия, — иначе новая отдала бы запуск ей.
+#[cfg(windows)]
 fn wait_for_exit(pid: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
@@ -15101,6 +15323,7 @@ fn wait_for_exit(pid: u32) {
 }
 
 /// Окно выходит вперёд, даже если было свёрнуто или спрятано в трей.
+#[cfg(windows)]
 fn show_window(hwnd: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE};
     let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
@@ -15192,6 +15415,7 @@ fn history_range(rows: &[HistoryLine], offset: f32, height: f32) -> (Range<usize
 }
 
 /// Сегодняшняя дата на компьютере: год, месяц, день.
+#[cfg(windows)]
 fn local_today() -> (i32, u32, u32) {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     // SAFETY: функция только заполняет переданную структуру.
@@ -15509,6 +15733,7 @@ fn parse_number(value: &str) -> Option<f32> {
 }
 
 /// Тёмная или светлая системная рамка и меню окна под тему Tune. Сам заголовок свой (`caption`).
+#[cfg(windows)]
 fn paint_caption(hwnd: isize) {
     use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
     // Цвет для Windows: 0x00BBGGRR.
@@ -15526,6 +15751,7 @@ fn paint_caption(hwnd: isize) {
 }
 
 /// Светлая ли тема Windows для приложений. Не прочиталась — тёмная.
+#[cfg(windows)]
 fn system_light() -> bool {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
@@ -15544,6 +15770,19 @@ fn look_light(look: Look) -> bool {
     }
 }
 
+fn motion_allowed()->bool{
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW,SPI_GETCLIENTAREAANIMATION};
+        let mut enabled=1i32;
+        // Query the accessibility preference. This operation never changes system settings.
+        unsafe {SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,(&mut enabled as *mut i32).cast(),0);}
+        enabled!=0
+    }
+    #[cfg(not(windows))]
+    { std::env::var("GTK_ENABLE_ANIMATIONS").as_deref()!=Ok("0") }
+}
+
 trait PipeMedia {
     fn pipe_media(self) -> Self;
 }
@@ -15558,6 +15797,8 @@ impl PipeMedia for Subscription<Message> {
                 *CURSOR.lock().unwrap() = (position.x, position.y);
                 None
             }
+            Event::Window(window::Event::Focused) => Some(Message::WindowFocus(true)),
+            Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(false)),
             Event::Window(window::Event::Resized(size)) => Some(Message::WindowSize(size)),
             Event::Window(window::Event::CloseRequested) => Some(Message::CloseWindow),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) => Some(Message::MenuClose),
@@ -15779,6 +16020,9 @@ fn view_switch<'a>(state: Option<bool>) -> Element<'a, Message> {
 }
 
 /// Запускает окно входа отдельным процессом и ждёт, пока его закроют.
+#[cfg(target_os="linux")]
+fn login_window()->bool { login::child() }
+#[cfg(windows)]
 fn login_window() -> bool {
     std::env::current_exe()
         .and_then(|exe| std::process::Command::new(exe).arg("--login").status())
@@ -15918,12 +16162,15 @@ fn wave_art_accounts_for_notes_and_preserves_readable_minimum() {
 static PRESENTATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn main() -> iced::Result {
+    #[cfg(target_os="linux")]
+    if linux::startup() { return Ok(()); }
     let mut args: Vec<String> = std::env::args().collect();
     PRESENTATION.store(args.get(1).is_some_and(|s| s == "--presentation"), Ordering::Relaxed);
     if args.iter().skip(1).any(|s| s.starts_with("--smoke") || s == "--api") { return Ok(()); }
     if let [_, flag, pid_str] = args.as_slice() {
         if flag == "--keyboard-watchdog" {
             if let Ok(pid) = pid_str.parse::<u32>() {
+                #[cfg(windows)]
                 keylight::run_watchdog(pid);
             }
             return Ok(());
@@ -15968,11 +16215,18 @@ fn main() -> iced::Result {
     // перейдёт на отрисовку процессором. На некоторых видеокартах DirectX 12 рябит или
     // рисует полосы — тогда в настройках выбирают Vulkan или процессор.
     let render = settings::load().window.render;
+    #[cfg(windows)]
+    let render = match args.get(1).map(String::as_str) {
+        Some("--render=cpu") => settings::Render::Cpu,
+        Some("--render=vulkan") => settings::Render::Vulkan,
+        Some("--render=dx12") => settings::Render::Auto,
+        _ => render,
+    };
     RENDER_STARTED.store(render as u8, Ordering::Relaxed);
     match render {
         settings::Render::Auto => {
             if std::env::var_os("WGPU_BACKEND").is_none() {
-                std::env::set_var("WGPU_BACKEND", "dx12");
+                std::env::set_var("WGPU_BACKEND", if cfg!(windows) { "dx12" } else { "vulkan" });
             }
         }
         settings::Render::Vulkan => {
@@ -16075,8 +16329,10 @@ fn main() -> iced::Result {
         _ => None,
     };
     // Своё имя и значок в медиапанели и на панели задач — до первого окна.
+    #[cfg(windows)]
     shell::identify();
     if preview.is_none() {
+        #[cfg(windows)]
         shell::register();
     }
     // Bundled open fonts and local vector paths work without a second desktop client.
@@ -16095,7 +16351,10 @@ fn main() -> iced::Result {
     }
     let visible = start_link.is_some() || preview.is_some() || !(minimized || prefs.start_minimized);
     // С сохранённым местом окно создаётся скрытым и показывается уже на нём, без прыжка.
+    #[cfg(target_os="linux")]
+    let (placed,visible) = (false,true);
     START_VISIBLE.store(visible, Ordering::Relaxed);
+    #[cfg(windows)]
     let placed = preview.is_none() && placement::load().is_some();
     if preview.is_none() {
         protocol::register_own();
@@ -16486,6 +16745,7 @@ fn upload_all(uid: &str, kind: &str, paths: &[std::path::PathBuf], token: &str, 
 
 /// Открывает ссылку в браузере по умолчанию. Через explorer.exe ссылка с `?` и `&`
 /// открывала Проводник вместо браузера.
+#[cfg(windows)]
 fn open_in_browser(url: &str) -> Result<(), String> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;

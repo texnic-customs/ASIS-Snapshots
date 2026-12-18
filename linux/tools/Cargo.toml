@@ -1,0 +1,9 @@
+[package]
+name = "asis-pack"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+backhand = {version = "=0.25.5", default-features = false, features = ["gzip"]}
+rpm = {version = "=0.30.2", default-features = false, features = ["gzip-compression","payload"]}

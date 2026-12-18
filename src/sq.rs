@@ -69,90 +69,8 @@ impl Adjustment {
         }
     }
 }
-#[derive(Default)]
-struct Route {
-    user: Option<String>,
-    output: Option<String>,
-    epoch: u64,
-    saved: Adjustment,
-    #[cfg(test)]
-    test_root: Option<std::path::PathBuf>,
-}
-impl Route {
-    fn file(&self) -> Option<std::path::PathBuf> {
-        let uid = self.user.as_deref()?;
-        let id = self.output.as_deref()?;
-        let hash = crate::library::checksum(format!("sq1\0{uid}\0{id}").as_bytes());
-        #[cfg(test)]
-        if let Some(root) = &self.test_root {
-            return Some(root.join(format!("sq-{hash}.bin")));
-        }
-        Some(crate::api::data_dir().join(format!("sq-{hash}.bin")))
-    }
-}
-#[derive(Default)]
-pub struct SceneControl {
-    current: AtomicU64,
-    route: Mutex<Route>,
-}
-impl SceneControl {
-    pub fn get(&self) -> Adjustment {
-        Adjustment::unpack(self.current.load(Ordering::Acquire))
-    }
-    fn load(&self, route: &mut Route) {
-        self.current.store(0, Ordering::Release);
-        route.epoch = route.epoch.wrapping_add(1);
-        route.saved = route
-            .file()
-            .and_then(|path| {
-                let mut buf = [0; 8];
-                let mut f = File::open(path).ok()?;
-                let len = usize::try_from(f.metadata().ok()?.len()).ok()?;
-                let data = buf.get_mut(..len)?;
-                f.read_exact(data).ok()?;
-                Adjustment::from_record(data)
-            })
-            .unwrap_or_default();
-        self.current.store(route.saved.packed(), Ordering::Release);
-    }
-    pub fn bind(&self, user: Option<&str>) {
-        let mut r = self.route.lock().unwrap();
-        if r.user.as_deref() != user {
-            r.user = user.map(str::to_owned);
-            self.load(&mut r);
-        }
-    }
-    pub fn output(&self, id: &str) {
-        let mut r = self.route.lock().unwrap();
-        if r.output.as_deref() != Some(id) {
-            r.output = Some(id.to_owned());
-            self.load(&mut r);
-        }
-    }
-    pub fn status(&self) -> (u64, Adjustment, Adjustment) {
-        let r = self.route.lock().unwrap();
-        (r.epoch, self.get(), r.saved)
-    }
-    pub fn adjust(&self, epoch: u64, next: Adjustment, save: bool) -> bool {
-        let mut r = self.route.lock().unwrap();
-        if epoch != r.epoch || r.user.is_none() || next != Adjustment::unpack(next.packed()) {
-            return false;
-        }
-        if save {
-            let Some(path) = r.file() else { return false };
-            let temp = path.with_extension("tmp");
-            if std::fs::write(&temp, next.record())
-                .and_then(|_| std::fs::rename(temp, path))
-                .is_err()
-            {
-                return false;
-            }
-            r.saved = next;
-        }
-        self.current.store(next.packed(), Ordering::Release);
-        true
-    }
-}
+mod profiles;
+pub use profiles::{Command, SceneControl};
 const QUIET: f32 = 0.405041;
 pub fn matrix(position: u16) -> [f32; 4] {
     if !(1..=2001).contains(&position) {
@@ -616,7 +534,7 @@ mod tests {
             control
         };
         let scene = Adjustment {
-            position: 1002,
+            position: 0,
             delay: -1,
             trim: [1, 63],
         };
@@ -635,7 +553,7 @@ mod tests {
         assert_eq!(b.get(), scene);
         assert!(b.adjust(b.status().0, Adjustment::default(), true));
         assert_eq!(create().get(), Adjustment::default());
-        let path = b.route.lock().unwrap().file().unwrap();
+        let path = b.route.lock().unwrap().bank_file().unwrap();
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(root).unwrap();
     }

@@ -482,7 +482,7 @@ impl Render {
 
     pub fn label(self) -> &'static str {
         match self {
-            Render::Auto => "DirectX 12",
+            Render::Auto => if cfg!(windows) { "DirectX 12" } else { "Авто" },
             Render::Vulkan => "Vulkan",
             Render::Cpu => "Процессор",
         }
@@ -660,14 +660,14 @@ fn parse_eight_d(v: &Value) -> EightDSettings {
 }
 
 pub fn load() -> Settings {
-    let text = fs::read(api::data_dir().join("settings.json")).unwrap_or_default();
+    let text = fs::read(api::config_dir().join("settings.json")).unwrap_or_default();
     parse(&serde_json::from_slice(&text).unwrap_or(Value::Null))
 }
 
 /// Настройка не стоит того, чтобы мешать музыке: ошибку записи не показываем.
 pub fn save(settings: Settings) {
     let value = as_json(settings);
-    let dir = api::data_dir();
+    let dir = api::config_dir();
     if fs::create_dir_all(&dir).is_ok() {
         let _ = fs::write(dir.join("settings.json"), value.to_string());
     }

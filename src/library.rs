@@ -7,6 +7,16 @@ use std::{
     sync::{LazyLock, RwLock},
     time::Duration,
 };
+pub const PREFIX:&str="https://github.com/texnic-customs/ASIS-Library/releases/download/audio-";
+fn asset_name(url:&str)->Option<&str>{
+    let (n,name)=url.strip_prefix(PREFIX)?.split_once('/')?;
+    if !number(n,6){return None}
+    Some(name)
+}
+fn part(row:&serde_json::Value,key:&str)->Option<u64>{
+    if row[key].is_null(){Some(1)} else {row[key].as_u64().filter(|n|(1..=999999).contains(n))}
+}
+#[cfg(test)]
 pub const BASE: &str = "https://github.com/texnic-customs/ASIS-Library/releases/download/audio-1/";
 const FEED: &str = "https://asis-music.pages.dev/api/library";
 const RAW: &str = "https://raw.githubusercontent.com/texnic-customs/ASIS-Library/main/index.json";
@@ -14,6 +24,8 @@ const RAW: &str = "https://raw.githubusercontent.com/texnic-customs/ASIS-Library
 pub struct Item {
     pub album: String,
     pub artist: String,
+    pub artist_id:String,
+    pub position:usize,
     pub title: String,
     pub release: String,
     pub cover: Option<String>,
@@ -89,8 +101,7 @@ pub(crate) fn album_cover(album: &str, raw: &str) -> Option<String> {
     .then(|| s.to_owned())
 }
 pub(crate) fn picture_hash(url: &str) -> Option<&str> {
-    let hash = url
-        .strip_prefix(BASE)?
+    let hash = asset_name(url)?
         .strip_prefix("cover-")?
         .strip_suffix(".jpg")?;
     digest(hash).then_some(hash)
@@ -154,16 +165,20 @@ fn contents(data: &Value) -> Option<Library> {
         {
             return None;
         }
+        let audio_part=part(row,"part")?;
+        let picture_part=part(row,"picturePart")?;
         let picture = row["picture"]
             .as_str()
             .filter(|h| digest(h))
-            .map(|h| format!("{BASE}cover-{h}.jpg"));
+            .map(|h| format!("{PREFIX}{picture_part}/cover-{h}.jpg"));
         let (artist, song) = row["title"]
             .as_str()
             .unwrap_or_default()
             .split_once(" · ")
             .unwrap_or_default();
         let entry = Item {
+            artist_id:row["artistId"].as_str().filter(|s|number(s,10)).unwrap_or_default().into(),
+            position:row["position"].as_u64().filter(|v|*v<=999).unwrap_or_default() as usize,
             album: album.into(),
             ms,
             artist: clean(
@@ -184,7 +199,7 @@ fn contents(data: &Value) -> Option<Library> {
             cover: picture
                 .or_else(|| row["cover"].as_str().and_then(|s| album_cover(album, s)))
                 .or_else(|| legacy_cover(album)),
-            url: format!("{BASE}{id}-{hash}.{ext}"),
+            url: format!("{PREFIX}{audio_part}/{id}-{hash}.{ext}"),
             pin: Pin {
                 id: id.into(),
                 hash: hash.into(),
@@ -209,7 +224,7 @@ pub fn item(id: &str) -> Option<Item> {
     LIB.read().ok()?.tracks.get(id).cloned()
 }
 pub fn pin(url: &str) -> Option<Pin> {
-    let id = url.strip_prefix(BASE)?.split_once('-')?.0;
+    let id = asset_name(url)?.split_once('-')?.0;
     item(id).filter(|i| i.url == url).map(|i| i.pin)
 }
 fn accept(raw: &str) -> bool {
@@ -339,6 +354,7 @@ impl Item {
             }
             v
         };
+        if !self.artist_id.is_empty() && v["artists"][0].is_object() {v["artists"][0]["id"]=self.artist_id.clone().into();}
         if !self.release.is_empty() && self.album != "0" {
             v["albums"][0]["title"] = self.release.clone().into()
         }
@@ -387,6 +403,15 @@ fn ids_where(mut keep: impl FnMut(&Item) -> bool) -> Vec<String> {
         .cloned()
         .collect()
 }
+pub(crate) fn for_artist(id:&str) -> (Vec<String>,Vec<String>) {
+    if id.is_empty(){return (vec![],vec![])}
+    let ids=ids_where(|t|t.artist_id==id).into_iter().filter(|k|song(k).is_some()).collect::<Vec<_>>();
+    let mut albums=Vec::new();
+    for k in &ids {
+        if let Some(t)=item(k) { if t.album!="0" && !albums.contains(&t.album){albums.push(t.album)} }
+    }
+    (ids,albums)
+}
 fn same(a: &crate::api::Track, b: &crate::api::Track) -> bool {
     a.id == b.id
         || (key(&a.title) == key(&b.title)
@@ -430,7 +455,8 @@ pub(crate) fn complete_album(album: &mut crate::api::Album, tracks: &mut Vec<cra
         if hit.cover.as_deref().and_then(picture_hash).is_none() {
             hit.cover = album.cover.clone().or(hit.cover);
         }
-        tracks.push(hit);
+        let pos=item(&id).map(|t|t.position).unwrap_or_default();
+        if pos>0 && album.volumes.len()<=1 {tracks.insert((pos-1).min(tracks.len()),hit)} else {tracks.push(hit)}
     }
     let added = tracks.len() - before;
     if added > 0 {
@@ -465,6 +491,7 @@ fn search_ids(query: &str) -> Vec<String> {
         let title = key(&i.title);
         let artist = key(&i.artist);
         q == i.pin.id
+            || crate::song_match::matches(query,&i.title,&i.artist)
             || q == title
             || q == artist
             || q == format!("{artist}{title}")

@@ -251,6 +251,7 @@ pub struct Report {
     duration: Duration,
     pub timestamp: String,
     pub problem: Problem,
+    pub comment: String,
 }
 
 impl Report {
@@ -268,6 +269,7 @@ impl Report {
             duration: track.duration,
             timestamp: format!("{:02}:{:02}", at.as_secs() / 60, at.as_secs() % 60),
             problem: Problem::Muted,
+            comment: String::new(),
         }
     }
 
@@ -285,7 +287,7 @@ impl Report {
         self.link.as_deref()
     }
 
-    pub fn url(&self, timestamp: &str) -> Option<String> {
+    pub fn preview(&self, timestamp: &str) -> Option<String> {
         let (min, sec) = timestamp.trim().split_once(':')?;
         if !(1..=4).contains(&min.len()) || sec.len() != 2
             || !min.bytes().chain(sec.bytes()).all(|b| b.is_ascii_digit()) {
@@ -295,7 +297,6 @@ impl Report {
         if sec > 59 || (!self.duration.is_zero() && min * 60 + sec > self.duration.as_secs()) {
             return None;
         }
-        let template = if Problem::LYRICS.contains(&self.problem) { "lyrics.md" } else { "censorship.md" };
         // Indent metadata so Markdown in tags cannot embed links or images.
         let mut body = format!("    Исполнитель: {}\n    Трек: {}\n", self.artist, self.title);
         if let Some((track, album)) = &self.ids {
@@ -305,9 +306,16 @@ impl Report {
             }
         }
         body.push_str(&format!("    Момент: {min:02}:{sec:02}\n    Проблема: {}", self.problem.label()));
+        let note:String=self.comment.chars().filter(|c|!c.is_control()).take(180).collect();
+        if !note.trim().is_empty(){body.push_str(&format!("\n    Комментарий: {}",note.trim()));}
         if let Some(link) = self.link() {
             body.push_str(&format!("\n\n{link}"));
         }
+        Some(body)
+    }
+    pub fn url(&self,timestamp:&str)->Option<String>{
+        let body=self.preview(timestamp)?;
+        let template = if Problem::LYRICS.contains(&self.problem) { "lyrics.md" } else { "censorship.md" };
         Some(format!("{NEW_ISSUE}?template={template}&title={}&body={}", encode(&self.heading()), encode(&body)))
     }
 }

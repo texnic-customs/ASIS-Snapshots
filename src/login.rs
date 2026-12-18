@@ -99,7 +99,7 @@ pub fn run() -> ! {
         .build(&event_loop)
         .expect("окно входа");
     let mut context = WebContext::new(Some(api::login_data_dir()));
-    let _webview = WebViewBuilder::new_with_web_context(&mut context)
+    let builder = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(authorize_url(&state))
         .with_incognito(true)
         .with_devtools(false)
@@ -108,11 +108,24 @@ pub fn run() -> ! {
             if !url.starts_with("music-application:") {
                 return login_navigation(&url);
             }
-            let saved = parse_token(&url, &state).is_some_and(|token| api::save_token(&token).is_ok());
+            let saved = parse_token(&url, &state).is_some_and(|token| {
+                #[cfg(windows)]
+                { api::save_token(&token).is_ok() }
+                #[cfg(target_os="linux")]
+                { deliver(&token) }
+            });
             std::process::exit(if saved { 0 } else { 1 });
-        })
-        .build(&window)
-        .expect("WebView2 для входа");
+        });
+    #[cfg(windows)]
+    let _webview = builder.build(&window).expect("WebView2 для входа");
+    #[cfg(target_os="linux")]
+    let _webview = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let Some(vbox)=window.default_vbox() else { std::process::exit(1) };
+        let Ok(view)=builder.build_gtk(vbox) else { std::process::exit(1) };
+        view
+    };
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
@@ -178,4 +191,35 @@ mod tests {
     fn url_encodes_redirect() {
         assert!(authorize_url("s").contains("redirect_uri=music-application%3A%2F%2Fdesktop%2Foauth&"));
     }
+}
+
+// The login subprocess returns its result only over an anonymous socket pair
+// to the same executable. No token in arguments, environment, disk or logs.
+#[cfg(target_os="linux")]
+fn deliver(token:&str)->bool{
+    use std::{io::Write,os::{unix::net::UnixStream,fd::FromRawFd}};
+    let parent=unsafe{libc::getppid()};
+    let Ok(owner)=std::fs::read_link(format!("/proc/{parent}/exe")) else{return false};
+    if std::env::current_exe().ok().as_ref()!=Some(&owner){return false}
+    let mut credentials:libc::ucred=unsafe{std::mem::zeroed()};
+    let mut len=std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let status=unsafe{libc::getsockopt(0,libc::SOL_SOCKET,libc::SO_PEERCRED,std::ptr::addr_of_mut!(credentials).cast(),&mut len)};
+    if status!=0 || credentials.pid!=parent {return false}
+    let fd=unsafe{libc::dup(0)};
+    if fd<0{return false}
+    unsafe{UnixStream::from_raw_fd(fd)}.write_all(token.as_bytes()).is_ok()
+}
+
+#[cfg(target_os="linux")]
+pub fn child()->bool{
+    use std::{io::Read,os::{unix::net::UnixStream,fd::OwnedFd},process::{Command,Stdio}};
+    let Ok((child,reader))=UnixStream::pair() else{return false};
+    let Ok(exe)=std::env::current_exe() else{return false};
+    let run=Command::new(exe).arg("--login").stdin(OwnedFd::from(child)).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    if !run.is_ok_and(|s|s.success()){return false}
+    let mut token=String::new();
+    let _=reader.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    if reader.take(8193).read_to_string(&mut token).is_err() || !api::valid_token(&token){return false}
+    if api::save_token(&token).is_err(){api::remember(token)}
+    true
 }

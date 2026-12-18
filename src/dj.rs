@@ -836,3 +836,30 @@ mod tests {
         assert_eq!(next.collect::<Vec<_>>(), vec![0.4,0.5]);
     }
 }
+
+// Manual Next uses the next queue item, never a new candidate or an intro trim.
+// The cue is armed only when the incoming PCM queue is primed.
+pub fn quick(current:&Track,next:&Track,position:f32)->Option<FadeWindow>{
+    if current.remember || current.smart_preview || next.remember || next.smart_preview {return None}
+    let (a,b,_)=context(current,next);
+    let span=quick_length(a,b).min(current.duration.as_secs_f32()-position-0.09)
+        .min(next.duration.as_secs_f32()/3.);
+    if span<0.5{return None}
+    let wait=edges(&current.id).tail.and_then(|e|e.grid)
+        .filter(|grid|grid.period>0. && grid.period.is_finite())
+        .map_or(0.,|grid|(grid.phase-position).rem_euclid(grid.period))
+        .min(0.13);
+    Some(FadeWindow{out:(position+wait,position+wait+span),fade_in:(0.,span)})
+}
+fn quick_length(a:Option<f32>,b:Option<f32>)->f32{
+    match (a,b){
+        (Some(a),Some(b)) if (60.0..=210.0).contains(&a) && (a-b).abs()<a*0.08=>(120./a).clamp(0.60,1.45),
+        _=>0.75
+    }
+}
+#[test]
+fn manual_fade_is_short_and_preserves_a_vocal_intro(){
+    assert_eq!(quick_length(None,None),0.75);
+    assert_eq!(quick_length(Some(120.),Some(121.)),1.);
+    assert_eq!(quick_length(Some(120.),Some(174.)),0.75);
+}

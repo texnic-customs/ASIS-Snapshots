@@ -309,7 +309,8 @@ impl Widget<Message, Theme, Renderer> for Pane<'_> {
                 }
                 let dots = state.active.and_then(|i| state.rows.get(i)).is_some_and(|r| r.paragraph.is_none());
                 if state.scroll.tween.is_some() || state.changed.is_some() || (dots && self.app.is_playing()) {
-                    shell.request_redraw();
+                    if crate::frame_budget::focused() { shell.request_redraw(); }
+                    else { shell.request_redraw_at(now + crate::frame_budget::delay(16)); }
                 }
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {

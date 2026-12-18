@@ -71,7 +71,9 @@ pub struct Shared {
 
 impl Shared {
     pub fn set(&self, settings: EqSettings) {
-        *self.settings.lock().unwrap() = settings;
+        let mut slot=self.settings.lock().unwrap();
+        if *slot==settings {return}
+        *slot=settings;
         self.version.fetch_add(1, Ordering::Release);
     }
 }

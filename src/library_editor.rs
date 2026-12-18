@@ -9,6 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 #[derive(Clone)]
 pub(super) enum Action {
     Open(Option<Track>),
+    Create(Option<api::Card>,String,String),
+    NewField(usize,String),
+    Lookup(bool),
+    Attach(bool,Option<api::Card>),
+    BackToSearch,
     Query(String),
     Search,
     Select(Track),
@@ -32,6 +37,7 @@ pub(super) enum Action {
 #[derive(Clone)]
 pub(super) enum Outcome {
     Found(Vec<Track>),
+    Cards(bool,Vec<api::Card>),
     File(Option<Arc<Checked>>),
     Audio(rodio::buffer::SamplesBuffer),
     Remote(Reply, Option<api::Card>, Option<Result<manual_lyrics::Publication, String>>),
@@ -46,6 +52,10 @@ impl std::fmt::Debug for Action {
 }
 fn msg(a: Action) -> Message {
     Message::Library(Box::new(a))
+}
+pub(super) fn create(album:&api::Album)->Message {
+    let (name,id)=album.artists.first().cloned().unwrap_or_default();
+    msg(Action::Create(Some(api::Card{id:album.id.clone(),title:album.title.clone(),subtitle:name.clone(),cover:album.cover.clone()}),name,id))
 }
 pub(super) fn open(t: Option<Track>) -> Message {
     msg(Action::Open(t))
@@ -88,6 +98,12 @@ pub struct Editor {
     owner: String,
     grant: String,
     query: String,
+    creating: bool,
+    new_fields: [String;4],
+    new_album: Option<api::Card>,
+    artist_id:String,
+    cards:Vec<api::Card>,
+    cards_artist:bool,
     found: Vec<Track>,
     selected: Option<Track>,
     file: Option<Arc<Checked>>,
@@ -156,6 +172,7 @@ fn find(q: &str, token: &str) -> Result<Vec<Track>, String> {
     }
     .map_err(|_| "Не удалось загрузить треки. Проверьте соединение и аккаунт.")?;
     library::merge(q, &mut tracks);
+    crate::song_match::merge(q, &mut tracks,None);
     Ok(tracks
         .into_iter()
         .filter(|t| Edition::new(t).is_some())
@@ -266,6 +283,10 @@ impl Editor {
         let Some(mut edition) = self.selected.as_ref().and_then(Edition::new) else {
             return Task::none();
         };
+        if self.creating {
+            edition.position=self.new_fields[3].trim().to_owned();
+            edition.create=true;
+        }
         let command = match action {
             Busy::History => Command::History,
             Busy::Publish if self.can_publish() => {
@@ -358,10 +379,33 @@ impl App {
         self.dialog = None;
         Task::none()
     }
+    pub(super) fn open_issue_edition(&mut self, track: Track, moment: Duration) -> Task<Message> {
+        let task = self.library_action(Action::Open(Some(track)));
+        if let Some(editor) = self.studio.editor.as_mut() { editor.stamp=format!("{:.3}",moment.as_secs_f32()); }
+        task
+    }
+
     pub(super) fn library_action(&mut self, a: Action) -> Task<Message> {
         let (Some(uid), Some(grant)) = (self.uid.as_ref(), self.studio.admin_stamp()) else {
             return Task::none();
         };
+        if let Action::Create(album,name,id)=a {
+            if self.dialog.is_some() && self.dialog!=Some(Dialog::Library){return Task::none()}
+            if self.studio.editor.as_ref().is_some_and(|e|e.busy.is_some()){return Task::none()}
+            let mut editor=Editor::default();
+            editor.owner=uid.clone();
+            editor.grant=grant.to_owned();
+            editor.creating=true;
+            editor.new_fields[1]=name;
+            editor.new_fields[2]=album.as_ref().map(|a|a.title.clone()).unwrap_or_default();
+            editor.artist_id=id;
+            editor.new_album=album;
+            self.studio.editor=Some(editor);
+            self.menu=None;
+            self.page_menu=None;
+            self.dialog=Some(Dialog::Library);
+            return operation::focus(Id::new("new-song"));
+        }
         if let Action::Open(t) = a {
             if self.dialog.is_some() {
                 return Task::none();
@@ -421,6 +465,37 @@ impl App {
             e.preview = false;
         }
         match a {
+            Action::NewField(index,value) if index<4=>{
+                e.new_fields[index]=value.chars().take(160).collect();
+                if index==1 {e.artist_id.clear()}
+                if index==2 {e.new_album=None}
+                if index==1 || index==2 {e.cards.clear()}
+            }
+            Action::BackToSearch=>{e.creating=false;e.cards.clear();e.note.clear()}
+            Action::Attach(artist,item)=>{
+                if artist {
+                    if let Some(c)=item {e.new_fields[1]=c.title;e.artist_id=c.id;}
+                }else{
+                    e.new_fields[2]=item.as_ref().map(|c|c.title.clone()).unwrap_or_default();
+                    if item.is_none(){e.new_fields[3].clear()}
+                    e.new_album=item;
+                }
+                e.cards.clear();e.note.clear();
+            }
+            Action::Lookup(artist)=>{
+                let Some(token)=token else{return Task::none()};
+                let q=e.new_fields[if artist {1}else{2}].trim().to_owned();
+                if q.is_empty(){e.note="Введите имя или название".into();return Task::none()}
+                return e.work(Busy::Search,move||{
+                    let id=q.split("/album/").last().unwrap_or("").split(&['/','?','#'][..]).next().unwrap_or("");
+                    let cards=if artist {
+                        api::search_mixed(&q,"artist",None,24,&token)?.artists
+                    } else if !id.is_empty()&&id.bytes().all(|b|b.is_ascii_digit()){
+                        api::albums_by_ids(&[id.to_owned()],&token)?.into_iter().map(|x|x.0).collect()
+                    } else {api::search_albums(&q,&token)?.into_iter().map(|x|x.0).collect()};
+                    Ok(Outcome::Cards(artist,cards))
+                })
+            }
             Action::Query(s) => {
                 e.query = s.chars().take(400).collect();
                 e.found.clear();
@@ -474,7 +549,19 @@ impl App {
                 e.rights = false;
                 e.note.clear();
             }
-            Action::File if e.selected.is_some() => {
+            Action::File if e.selected.is_some() || e.creating => {
+                if e.creating && e.selected.is_none(){
+                    if e.new_fields[0].trim().is_empty() || e.new_fields[1].trim().is_empty() {
+                        e.note="Укажите название песни и исполнителя".into(); return Task::none()
+                    }
+                    if !e.new_fields[2].trim().is_empty() && e.new_album.is_none(){
+                        e.note="Выберите альбом из списка или нажмите «Без альбома»".into(); return Task::none()
+                    }
+                    if !e.new_fields[3].is_empty() && (e.new_album.is_none() ||
+                       !e.new_fields[3].parse::<usize>().is_ok_and(|n|(1..=999).contains(&n))){
+                        e.note="Проверьте номер песни в альбоме".into();return Task::none()
+                    }
+                }
                 let hwnd = self.hwnd;
                 e.rights = false;
                 return e.work(Busy::File, move || {
@@ -513,7 +600,7 @@ impl App {
                     Ok(Outcome::WordsFile(raw))
                 });
             }
-            Action::OnlyWords => return e.send_words(),
+            Action::OnlyWords if !e.creating => return e.send_words(),
             Action::Time(s) => {
                 e.stamp = s.chars().take(14).collect();
                 e.rights = false;
@@ -588,7 +675,31 @@ impl App {
                             e.rights = false;
                         }
                     }
+                    Ok(Outcome::Cards(artist,items))=>{
+                        e.cards_artist=artist;e.cards=items;
+                        e.note=if e.cards.is_empty(){"Ничего не найдено".into()}else{"Выберите из списка".into()};
+                    }
                     Ok(Outcome::File(Some(file))) => {
+                        if e.creating && e.selected.is_none() {
+                            let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+                            let key=library::checksum(format!("{}-{nonce}",file.hash).as_bytes());
+                            let id=(9700000000u64+u64::from_str_radix(&key[..8],16).unwrap_or_default()%100000000).to_string();
+                            let mut v=serde_json::json!({"id":id,"title":e.new_fields[0].trim(),"durationMs":file.ms,
+                              "artists":[{"name":e.new_fields[1].trim(),"id":e.artist_id}]});
+                            if let Some(c)=&e.new_album {
+                                v["albums"]=serde_json::json!([{"id":c.id.parse::<u64>().unwrap_or_default(),"title":c.title,"coverUri":c.cover}]);
+                                v["coverUri"]=serde_json::json!(c.cover);
+                            }
+                            if let Some(mut t)=api::parse_track(&v){
+                                t.album=e.new_album.as_ref().map(|c|c.id.clone());
+                                t.album_title=e.new_fields[2].clone();
+                                t.artist_list=vec![(e.new_fields[1].clone(),e.artist_id.clone())];
+                                e.select(t,Duration::ZERO);
+                                e.file=Some(file);
+                                return e.remote(Busy::History,token);
+                            }
+                            e.note="Не удалось проверить метаданные".into();return Task::none();
+                        }
                         e.file = Some(file);
                         e.rights = false;
                         if e.revision == 0 {
@@ -602,7 +713,7 @@ impl App {
                             return Task::none();
                         }
                         e.preview = true;
-                        self.studio.online.stop();
+
                         self.studio.playing = None;
                         if self.active && self.is_playing() {
                             let _ = self.handle(Message::Toggle);
@@ -1035,7 +1146,7 @@ impl App {
                     }
                     if has_text {
                         publish = publish.push(pill(if e.file.is_some() { "Только текст для всех" } else { "Сохранить у всех" },
-                            Action::OnlyWords, idle && e.rights, e.file.is_none()));
+                            Action::OnlyWords, !e.creating && idle && e.rights, e.file.is_none()));
                     }
                     body = body.push(publish.wrap().vertical_spacing(6));
                 }
@@ -1056,10 +1167,29 @@ impl App {
                     body = body.push(text(line).size(13).color(colors.muted))
                 }
             }
+        } else if e.creating {
+            body=body.push(text("Добавить запись").size(20).font(ui::font_medium()));
+            for (i,hint) in ["Название песни","Исполнитель","Альбом, ссылка или ID","Номер в альбоме (по желанию)"].iter().enumerate(){
+                let input=text_input(hint,&e.new_fields[i]).id(Id::new(if i==0{"new-song"}else if i==1{"new-artist"}else if i==2{"new-album"}else{"new-position"}))
+                    .on_input_maybe(idle.then_some(move |s|msg(Action::NewField(i,s)))).style(ui::input).size(15).padding(10);
+                let mut fields=row![input].spacing(8);
+                if i==1||i==2{fields=fields.push(pill("Найти",Action::Lookup(i==1),idle,false))}
+                if i==2{fields=fields.push(pill("Без альбома",Action::Attach(false,None),idle,false))}
+                body=body.push(fields);
+                if (i==1&&e.cards_artist)||(i==2&&!e.cards_artist){
+                    for c in e.cards.iter().take(24){
+                        body=body.push(button(text(format!("{} · {} · #{}",c.title,c.subtitle,c.id)).size(14))
+                            .style(ui::secondary).on_press(msg(Action::Attach(e.cards_artist,Some(c.clone())))));
+                    }
+                }
+            }
+            body=body.push(text(e.new_album.as_ref().map(|a|format!("Обложка альбома · #{}",a.id))
+                .unwrap_or_else(||"Без альбома · выберите свою обложку в редакторе".to_owned())).size(14).color(colors.muted))
+                .push(row![pill("Выбрать MP3",Action::File,idle,true),pill("К поиску",Action::BackToSearch,idle,false)].spacing(8));
         } else {
-            body = body
+            body = body.push(pill("Добавить запись",Action::Create(None,String::new(),String::new()),idle,true))
                 .push(
-                    text("Выберите песню для публикации записи или текста")
+                    text("Изменить существующую запись или текст")
                         .color(colors.muted)
                         .size(15),
                 )

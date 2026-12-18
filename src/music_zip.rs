@@ -131,6 +131,16 @@ impl Drop for Scratch {
     }
 }
 
+#[cfg(target_os="linux")]
+fn publish(from: &Path, to: &Path) -> io::Result<()> {
+    // Atomic no-clobber rename, including when a second writer picks the same name.
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    let status = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+    if status == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+#[cfg(windows)]
 fn publish(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;

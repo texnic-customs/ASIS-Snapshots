@@ -17,6 +17,9 @@ pub struct Edition {
     pub title: String,
     pub artist: String,
     pub song: String,
+    pub artist_id:String,
+    pub position:String,
+    pub create:bool,
     pub release: String,
     pub cover: Option<String>,
     pub duration: u64,
@@ -61,6 +64,8 @@ impl Edition {
             duration: t.duration.as_millis() as u64,
             title,
             song: label(&t.title, 160),
+            artist_id:t.artist_list.first().map(|a|a.1.clone()).filter(|id|number(id,10)).unwrap_or_default(),
+            position:String::new(),create:false,
             artist: label(&t.artists, 160),
             release: if album == "0" {
                 String::new()
@@ -193,6 +198,15 @@ fn history(v: Value, id: &str) -> Result<Reply, String> {
         .filter(|n| *n > 0)
         .ok_or(NETWORK)?;
     let mut lines = Vec::new();
+    if let Some(stats)=v["stats"].as_object(){
+        let n=|key:&str|stats.get(key).and_then(|v|v.as_u64()).unwrap_or_default();
+        lines.push(format!("Записей {} · текстов {} · с метками {}",n("tracks"),n("texts"),n("timed")));
+        if let Some(parts)=stats.get("parts").and_then(|p|p.as_array()){
+            for p in parts {
+                lines.push(format!("audio-{} · {} из 1000 · свободно {} · {} МБ",p["part"],p["count"],p["free"],p["bytes"].as_u64().unwrap_or_default()/1048576));
+            }
+        }
+    }
     for h in entries
         .iter()
         .filter(|h| h["track"].as_str() == Some(id))
@@ -233,6 +247,7 @@ pub fn checked_text(raw: &str) -> Result<String, String> {
     {
         return Err("Для публикации нужно от 3 до 48 000 знаков, до 800 строк по 600 знаков.".into());
     }
+    crate::manual_lyrics::validate_times(words)?;
     crate::manual_lyrics::parse(words)?;
     Ok(words.to_owned())
 }
@@ -251,32 +266,162 @@ fn lyrics_request(edition: &Edition, raw: &str) -> Result<String, String> {
 pub fn publish_lyrics(
     uid: &str, grant: &str, edition: &Edition, raw: &str, cancelled: &AtomicBool,
 ) -> Result<(), String> {
-    let body = lyrics_request(edition, raw)?;
-    if cancelled.load(Ordering::Acquire) { return Err("Отменено".into()); }
-    let session = Session::open(uid, grant)?;
-    if cancelled.load(Ordering::Acquire) || read_admin(uid,grant).is_none() {
-        return Err(failure(403));
-    }
-    let result = client()
-        .post(format!("{ORIGIN}/api/library-lyrics"))
-        .header(header::ORIGIN, ORIGIN)
-        .header(header::AUTHORIZATION, session.0.clone())
-        .header(header::CONTENT_TYPE, "application/json")
-        .send(body.as_str())
-        .map_err(|_| "Нет связи. Проверьте текст перед повторной отправкой.")?;
-    match result.status().as_u16() {
-        200 => {
-            let reply = json(Ok(result))?;
-            if reply["ok"] != true || reply["version"].as_u64().is_none() {
-                return Err("Сервер не подтвердил сохранение текста".into());
-            }
-            Ok(())
-        },
-        413 | 415 | 400 | 422 => Err("Проверьте строки, длительность и издание песни.".into()),
-        code => Err(failure(code)),
-    }
+    publish_revision(uid,grant,edition,raw,cancelled,None).map(|_| ())
 }
 
+#[derive(Clone)]
+pub struct Revision {
+    pub version: u64,
+    pub text: String,
+}
+
+fn public_version(edition:&Edition) -> Result<Revision,String> {
+    let url = format!("{ORIGIN}/api/lyrics?track={}&album={}&duration={}", edition.id,edition.album,edition.duration);
+    let response = client().get(url).header("Cache-Control", "no-cache").call().map_err(|_| UNVERIFIED)?;
+    if response.status().as_u16() == 404 { return Ok(Revision {version:0,text:String::new()}); }
+    let body = json(Ok(response)).map_err(|_| UNVERIFIED)?;
+    revision(&body).ok_or_else(|| UNVERIFIED.into())
+}
+
+fn revision(body:&Value) -> Option<Revision> {
+    let version = body["version"].as_u64().filter(|v| *v > 0)?;
+    let text = checked_text(body["text"].as_str()?).ok()?;
+    Some(Revision {version,text})
+}
+
+pub fn issue_marks(uid:&str,grant:&str,action:&str,ids:&[u32]) -> Result<std::collections::BTreeMap<u32,(u64,bool)>,String> {
+    let payload=match (action,ids) {
+        ("list",[])=>serde_json::json!({"action":"list"}),
+        ("done"|"undo",[n]) if *n>0=>serde_json::json!({"action":action,"number":n}),
+        ("clear",ids) if !ids.is_empty() && ids.iter().all(|n|*n>0)=>serde_json::json!({"action":"clear","numbers":ids}),
+        _=>return Err("Проверьте номера заявок".into()),
+    };
+    let session=Session::open(uid,grant)?;
+    if read_admin(uid,grant).is_none(){ return Err(failure(403)); }
+    let body=json(client().post(format!("{ORIGIN}/api/issue-status"))
+        .header(header::ORIGIN,ORIGIN).header(header::AUTHORIZATION,session.0.clone())
+        .header(header::CONTENT_TYPE,"application/json").send(payload.to_string().as_str()))?;
+    body["items"].as_array().ok_or(NETWORK)?.iter().map(|item|{
+        let n=item["number"].as_u64().and_then(|v|u32::try_from(v).ok()).filter(|n|*n>0).ok_or(NETWORK)?;
+        let at=item["doneAt"].as_u64().filter(|v|*v>0).ok_or(NETWORK)?;
+        Ok((n,(at,item["dueNow"].as_bool().unwrap_or(false))))
+    }).collect()
+}
+
+pub fn lyrics_history(uid:&str,grant:&str,edition:&Edition) -> Result<Vec<Revision>,String> {
+    let session = Session::open(uid,grant)?;
+    if read_admin(uid,grant).is_none() { return Err(failure(403)); }
+    let body = serde_json::json!({"track":edition.id,"album":edition.album,"duration":edition.duration}).to_string();
+    let mut response = client().post(format!("{ORIGIN}/api/library-lyrics-history"))
+        .header(header::ORIGIN,ORIGIN).header(header::AUTHORIZATION,session.0.clone())
+        .header(header::CONTENT_TYPE,"application/json").send(body.as_str()).map_err(|_| NETWORK)?;
+    if response.status().as_u16()!=200 { return Err(failure(response.status().as_u16())); }
+    let bytes = response.body_mut().with_config().limit(2*1024*1024).read_to_vec().map_err(|_| NETWORK)?;
+    let data:Value = serde_json::from_slice(&bytes).map_err(|_| NETWORK)?;
+    let mut records:Vec<_> = data["items"].as_array().ok_or(NETWORK)?.iter().take(10).filter_map(revision).collect();
+    records.sort_by_key(|r| std::cmp::Reverse(r.version));
+    Ok(records)
+}
+
+const UNVERIFIED:&str = "Не удалось проверить сохранение. Черновик остался на устройстве.";
+const CONFLICT:&str = "Текст изменился на другом устройстве. Сохраните свою копию и сравните редакции в истории.";
+static SAVING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn pending_path(uid:&str,edition:&Edition) -> PathBuf {
+    let key = format!("{}|{}|{}",edition.id,edition.album,edition.duration);
+    crate::manual_lyrics::storage(&api::data_dir(),uid,&key).with_extension("pending")
+}
+fn pending(path:&std::path::Path) -> Option<Value> {
+    let mut buf=Vec::new();
+    fs::File::open(path).ok()?.take(160_001).read_to_end(&mut buf).ok()?;
+    (buf.len()<=160_000).then(|| serde_json::from_slice(&buf).ok()).flatten()
+}
+
+#[derive(Clone)]
+pub struct Status {
+    pub base: u64,
+    pub draft: Option<String>,
+    pub current: Revision,
+    pub note: String,
+}
+
+pub fn reconcile(uid:&str,edition:&Edition) -> Result<Status,String> {
+    let file=pending_path(uid,edition);
+    let stored=pending(&file);
+    let draft=stored.as_ref().and_then(|v| v["text"].as_str()).map(str::to_owned);
+    let before=stored.as_ref().and_then(|v| v["baseVersion"].as_u64());
+    let current=match public_version(edition) {
+        Ok(v)=>v,
+        Err(_) if draft.is_some()=>return Ok(Status {base:before.unwrap_or_default(),draft,current:Revision{version:0,text:String::new()},note:UNVERIFIED.to_owned()}),
+        Err(e)=>return Err(e),
+    };
+    let confirmed = draft.as_deref()==Some(&current.text) && current.version>0;
+    let base=if confirmed { current.version } else { before.unwrap_or(current.version) };
+    let note=if confirmed { format!("Сохранено для всех · №{}",current.version) }
+        else if draft.is_some() && base!=current.version { CONFLICT.into() }
+        else if draft.is_some() {"Черновик не опубликован. Можно повторить.".into()}
+        else if current.version==0 {"Общей версии пока нет".into()}
+        else {format!("ASIS · Редакция №{}",current.version)};
+    Ok(Status {base, draft:draft.filter(|_| !confirmed), current, note})
+}
+
+fn operation(uid:&str,version:u64,words:&str) -> String {
+    use sha2::{Digest,Sha256};
+    Sha256::digest(format!("{uid}|{version}|{words}").as_bytes()).iter().map(|b|format!("{b:02x}")).collect()
+}
+
+pub fn publish_revision(uid:&str,grant:&str,edition:&Edition,raw:&str,cancelled:&AtomicBool,
+                        base:Option<u64>) -> Result<u64,String> {
+    let _guard=SAVING.try_lock().map_err(|_| "Уже сохраняем текст. Дождитесь результата.")?;
+    if cancelled.load(Ordering::Acquire) { return Err("Отменено".into()); }
+    if read_admin(uid,grant).is_none() { return Err(failure(403)); }
+    let request=lyrics_request(edition,raw)?;
+    let mut body:Value=serde_json::from_str(&request).map_err(|_| NETWORK)?;
+    let path=pending_path(uid,edition);
+    let old=pending(&path);
+    let same=old.as_ref().filter(|v| v["text"]==body["text"]);
+    // A deliberate selection in the history takes priority over an old retry.
+    let known=base.or_else(||same.and_then(|v| v["baseVersion"].as_u64()));
+    let save=|text:&str| crate::manual_lyrics::write(&path,text).map_err(|_| "Не удалось сохранить черновик");
+    if old.is_none() {
+        body["baseVersion"]=known.into();
+        save(&body.to_string())?;
+    }
+    let initial=public_version(edition)?;
+    let expected=known.unwrap_or(initial.version);
+    if initial.version>0 && initial.version >=expected && initial.text.trim()==raw.trim() {
+        let _=crate::manual_lyrics::remove(&path);
+        return Ok(initial.version);
+    }
+    if initial.version!=expected {return Err(CONFLICT.into());}
+    body["baseVersion"]=expected.into();
+    body["operationId"]=operation(uid,expected,&request).into();
+    let payload=body.to_string();
+    if payload.len()>160_000 { return Err("Сократите текст для публикации".into()); }
+    save(&payload)?;
+    let session=Session::open(uid,grant)?;
+    if cancelled.load(Ordering::Acquire) || read_admin(uid,grant).is_none() { return Err(failure(403)); }
+    let result=client().post(format!("{ORIGIN}/api/library-lyrics"))
+        .header(header::ORIGIN,ORIGIN).header(header::AUTHORIZATION,session.0.clone())
+        .header(header::CONTENT_TYPE,"application/json").send(payload.as_str());
+    match result.as_ref().ok().map(|r|r.status().as_u16()) {
+        Some(409)=>return Err(CONFLICT.into()),
+        Some(413|415|400|422)=>return Err("Проверьте строки, длительность и издание песни.".into()),
+        Some(code @ 400..=499)=>return Err(failure(code)),
+        _=>{}
+    }
+    let version=match json(result).ok().filter(|reply|reply["ok"]==true)
+        .and_then(|reply|reply["version"].as_u64()).filter(|v|*v>0 && *v>=expected) {
+        Some(v)=>v,
+        None=>{
+            let check=public_version(edition)?;
+            if check.version<=expected || check.text.trim()!=raw.trim() { return Err(UNVERIFIED.into()); }
+            check.version
+        }
+    };
+    let _=crate::manual_lyrics::remove(&path);
+    Ok(version)
+}
 fn upload_fields(job: &Job) -> Vec<(&'static str, &str)> {
     let e = &job.edition;
     let mut fields = vec![
@@ -285,6 +430,9 @@ fn upload_fields(job: &Job) -> Vec<(&'static str, &str)> {
         ("artist", e.artist.as_str()),
         ("release", e.release.as_str()),
     ];
+    if e.create { fields.push(("create","1")); }
+    fields.push(("artistId",e.artist_id.as_str()));
+    fields.push(("position",e.position.as_str()));
     fields.retain(|(_, s)| !s.is_empty());
     if let Some(cover) = e.cover.as_deref().filter(|_| job.picture.is_none()) {
         fields.push(("cover", cover))
@@ -416,6 +564,30 @@ fn execute(session: &Session, job: Job) -> Result<Reply, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lyric_publication_id_follows_account_base_and_exact_payload() {
+        let id=operation("admin",4,"payload");
+        assert_eq!(id.len(),64);
+        assert_eq!(id,operation("admin",4,"payload"));
+        assert_ne!(id,operation("admin",5,"payload"));
+        assert_ne!(id,operation("other",4,"payload"));
+        assert_ne!(id,operation("admin",4,"changed"));
+    }
+
+    #[test]
+    fn standalone_library_song_keeps_exact_lyrics_and_unbound_album() {
+        let single = api::Track { id: "9700000012".into(), duration: Duration::from_secs(123), ..Default::default() };
+        let edition = Edition::new(&single).unwrap();
+        let raw = "[00:02.500]Рассвет\n[00:04.625]Утро";
+        let data: Value = serde_json::from_str(&lyrics_request(&edition, raw).unwrap()).unwrap();
+        assert_eq!(data["track"], "9700000012");
+        assert_eq!(data["album"], "0");
+        assert_eq!(data["duration"], 123000);
+        assert!(crate::lyrics::community(&single).unwrap().ends_with("?track=9700000012&album=0&duration=123000"));
+        let lines = crate::manual_lyrics::parse(data["text"].as_str().unwrap()).unwrap().lines;
+        assert_eq!(lines[0].0, Some(2.5));
+        assert_eq!(lines[1].0, Some(4.625));
+    }
     #[test]
     fn lyrics_are_bound_to_edition_and_do_not_leak_private_fields() {
         let single = api::Track { id: "123".into(), duration: Duration::from_secs(60), ..Default::default() };

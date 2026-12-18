@@ -15,6 +15,9 @@ use iced::widget::shader::{self, Viewport};
 use iced::{mouse, wgpu, Rectangle};
 
 /// Имя библиотеки mpv: сборка shinchiro для Windows.
+#[cfg(target_os="linux")]
+pub const LIBRARY: &str = "libmpv.so.2";
+#[cfg(windows)]
 pub const LIBRARY: &str = "libmpv-2.dll";
 
 /// Шире кадр не рисуем: 4K в клипах нет, а больший кадр только грузит процессор.
@@ -88,6 +91,8 @@ pub fn available() -> bool {
 }
 
 unsafe fn open_library() -> Result<Lib, String> {
+    #[cfg(windows)]
+    let module = {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS};
     // Только из папки программы: чужая библиотека с тем же именем из PATH не подхватится.
     let dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(LIBRARY))).ok_or("Не найдена папка программы")?;
@@ -96,10 +101,28 @@ unsafe fn open_library() -> Result<Lib, String> {
     if module.is_null() {
         return Err(format!("Нет видеоплеера: рядом с Tune не найден {LIBRARY}"));
     }
+    module
+    };
+    #[cfg(windows)]
     macro_rules! get {
         ($name:literal) => {{
-            let f = GetProcAddress(module, concat!($name, "\0").as_ptr()).ok_or(concat!("В видеоплеере нет ", $name))?;
+            let f = windows_sys::Win32::System::LibraryLoader::GetProcAddress(module, concat!($name, "\0").as_ptr()).ok_or(concat!("В видеоплеере нет ", $name))?;
             std::mem::transmute::<unsafe extern "system" fn() -> isize, _>(f)
+        }};
+    }
+    #[cfg(target_os="linux")]
+    let module = {
+        static MODULE: OnceLock<libloading::Library> = OnceLock::new();
+        if MODULE.get().is_none() {
+            let lib = libloading::Library::new(LIBRARY).map_err(|_| format!("Установите {LIBRARY}"))?;
+            let _ = MODULE.set(lib);
+        }
+        MODULE.get().ok_or("Ошибка загрузки libmpv")?
+    };
+    #[cfg(target_os="linux")]
+    macro_rules! get {
+        ($name:literal) => {{
+            *module.get(concat!($name, "\0").as_bytes()).map_err(|_| concat!("Нет функции ", $name))?
         }};
     }
     Ok(Lib {
@@ -120,10 +143,12 @@ unsafe fn open_library() -> Result<Lib, String> {
     })
 }
 
+#[cfg(windows)]
 trait WideNull {
     fn encode_wide_null(&self) -> Vec<u16>;
 }
 
+#[cfg(windows)]
 impl WideNull for std::ffi::OsStr {
     fn encode_wide_null(&self) -> Vec<u16> {
         use std::os::windows::ffi::OsStrExt;

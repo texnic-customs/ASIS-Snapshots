@@ -39,6 +39,10 @@ pub fn image(owner: Option<isize>, title: &str) -> Option<PathBuf> {
     single(owner, title, "Картинки JPEG и PNG\0*.jpg;*.jpeg;*.png\0")
 }
 
+pub fn sq_archive(owner: Option<isize>) -> Option<PathBuf> {
+    single(owner, "Выбрать ZIP", "ZIP\0*.zip\0")
+}
+
 pub fn library_mp3(owner: Option<isize>) -> Option<PathBuf> {
     single(owner, "Запись для библиотеки ASIS", "MP3\0*.mp3\0")
 }

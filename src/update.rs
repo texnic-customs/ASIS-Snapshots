@@ -13,8 +13,15 @@ const LATEST: &str = "https://api.github.com/repos/texnic-customs/ASIS/releases?
 /// Файлы берутся только из релизов самого ASIS.
 const DOWNLOADS: &str = "https://github.com/texnic-customs/ASIS/releases/download/";
 pub const RELEASES_PAGE: &str = "https://github.com/texnic-customs/ASIS/releases";
+#[cfg(target_os="linux")]
+pub use linux_update::linux_suffix;
+#[cfg(target_os="linux")]
+#[path="linux/update.rs"]
+mod linux_update;
+#[cfg(target_os="linux")]
+pub use linux_update::install;
 const SETUP_SUFFIX: &str = "-Windows-x64.exe";
-const USER_AGENT: &str = "ASIS-Windows";
+const USER_AGENT: &str = if cfg!(windows) { "ASIS-Windows" } else { "ASIS-Linux" };
 const CHANGES: &str = include_str!("../CHANGES.md");
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -65,7 +72,10 @@ pub fn check() -> Result<Option<Release>, String> {
     if let Ok(mut slot) = DOWNLOAD_COUNTS.lock() {
         *slot = counts;
     }
-    windows_release(&release, VERSION)
+    #[cfg(windows)]
+    { windows_release(&release, VERSION) }
+    #[cfg(target_os="linux")]
+    { desktop_release(&release,VERSION,linux_suffix()) }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -94,7 +104,7 @@ pub(crate) struct PlatformDownloads {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DownloadCounts {
     pub releases: usize,
-    pub platforms: [PlatformDownloads; 3],
+    pub platforms: [PlatformDownloads; 4],
     pub total: DownloadTotal,
 }
 
@@ -121,7 +131,7 @@ fn stable_version(tag: &str) -> Option<(&str, [u32; 3])> {
 
 fn count_downloads(feed: &Value) -> Option<DownloadCounts> {
     // No slot means no file for this platform. A slot with Null means an unknown count.
-    let mut releases = BTreeMap::<[u32; 3], [Option<&Value>; 3]>::new();
+    let mut releases = BTreeMap::<[u32; 3], [Option<&Value>; 11]>::new();
     for item in feed.as_array()? {
         if item["draft"] == true || item["prerelease"] == true { continue; }
         let Some((version, key)) = item["tag_name"].as_str().and_then(stable_version) else { continue };
@@ -130,6 +140,10 @@ fn count_downloads(feed: &Value) -> Option<DownloadCounts> {
             format!("ASIS-{version}.apk"),
             format!("ASIS-{version}{SETUP_SUFFIX}"),
             format!("ASIS-Watch-{version}.apk"),
+            format!("ASIS-{version}-Linux-x64.AppImage"), format!("ASIS-{version}-Linux-arm64.AppImage"),
+            format!("ASIS-{version}-Linux-x64.deb"), format!("ASIS-{version}-Linux-arm64.deb"),
+            format!("ASIS-{version}-Linux-x64.rpm"), format!("ASIS-{version}-Linux-arm64.rpm"),
+            format!("ASIS-{version}-Linux-x64.tar.gz"), format!("ASIS-{version}-Linux-arm64.tar.gz"),
         ];
         for asset in item["assets"].as_array().into_iter().flatten() {
             if asset["state"] != "uploaded" { continue; }
@@ -142,7 +156,19 @@ fn count_downloads(feed: &Value) -> Option<DownloadCounts> {
     let mut summary = DownloadCounts::default();
     for (version, counts) in releases.into_iter().rev().take(20) {
         summary.releases += 1;
-        for (platform, slot) in summary.platforms.iter_mut().zip(counts) {
+        let mut linux=DownloadTotal::default();
+        for count in counts[3..].iter().flatten() {
+            linux.add(count.as_u64())?;
+        }
+        if linux.known.is_some() || linux.partial {
+            let platform=&mut summary.platforms[3];
+            platform.latest.get_or_insert((version,linux.known));
+            platform.total.add(linux.known)?;
+            summary.total.add(linux.known)?;
+            platform.total.partial |= linux.partial;
+            summary.total.partial |= linux.partial;
+        }
+        for (platform, slot) in summary.platforms[..3].iter_mut().zip(counts) {
             let Some(value) = slot else { continue };
             let count = value.as_u64();
             platform.latest.get_or_insert((version, count));
@@ -153,14 +179,16 @@ fn count_downloads(feed: &Value) -> Option<DownloadCounts> {
     summary.total.known.map(|_| summary)
 }
 
-fn windows_release(feed: &Value, current: &str) -> Result<Option<Release>, String> {
+#[cfg(any(test,windows))]
+fn windows_release(feed:&Value,current:&str)->Result<Option<Release>,String>{ desktop_release(feed,current,SETUP_SUFFIX) }
+fn desktop_release(feed: &Value, current: &str, suffix:&str) -> Result<Option<Release>, String> {
     let list = feed.as_array().ok_or("Неверный список выпусков ASIS")?;
-    if !list.iter().any(|r|r["draft"]!=true && r["prerelease"]!=true && r["assets"].as_array().is_some_and(|a| a.iter().any(|x|x["name"].as_str().is_some_and(|n|n.ends_with(SETUP_SUFFIX))))) {
-        return Err("В списке выпусков нет сборки Windows. Повторите проверку позже.".into());
+    if !list.iter().any(|r|r["draft"]!=true && r["prerelease"]!=true && r["assets"].as_array().is_some_and(|a| a.iter().any(|x|x["name"].as_str().is_some_and(|n|n.ends_with(suffix))))) {
+        return Err("В списке выпусков нет сборки для вашей системы. Повторите проверку позже.".into());
     }
     let mut latest = None;
     for item in list {
-        if let Some(release) = parse_release(item, current)? {
+        if let Some(release) = parse_for(item, current, suffix)? {
             if latest.as_ref().is_none_or(|old: &Release| newer(&release.version, &old.version)) {
                 latest = Some(release);
             }
@@ -169,7 +197,9 @@ fn windows_release(feed: &Value, current: &str) -> Result<Option<Release>, Strin
     Ok(latest)
 }
 
-fn parse_release(release: &Value, current: &str) -> Result<Option<Release>, String> {
+#[cfg(test)]
+fn parse_release(release: &Value, current: &str) -> Result<Option<Release>, String> { parse_for(release,current,SETUP_SUFFIX) }
+fn parse_for(release:&Value,current:&str,suffix:&str)->Result<Option<Release>,String>{
     if release["draft"].as_bool() == Some(true) || release["prerelease"].as_bool() == Some(true) {
         return Ok(None);
     }
@@ -177,7 +207,7 @@ fn parse_release(release: &Value, current: &str) -> Result<Option<Release>, Stri
     if version.split('.').count() != 3 || !version.split('.').all(|s| !s.is_empty() && s.len() <= 6 && s.bytes().all(|b| b.is_ascii_digit())) || !newer(version, current) {
         return Ok(None);
     }
-    let name = format!("ASIS-{version}{SETUP_SUFFIX}");
+    let name = format!("ASIS-{version}{suffix}");
     let Some(asset) = release["assets"].as_array().into_iter().flatten().find(|asset| asset["name"] == name) else {
         return Ok(None); // Some releases are Android-only.
     };
@@ -244,6 +274,7 @@ fn fetch(release: &Release, dest: &Path, progress: &impl Fn(u64, u64)) -> Result
 }
 
 /// Save a separate verified EXE. The running file is never overwritten.
+#[cfg(windows)]
 pub fn install(release: &Release, progress: impl Fn(u64, u64)) -> Result<(), String> {
     let dir = std::env::current_exe().map_err(|e| e.to_string())?;
     let dest = dir.with_file_name(format!("ASIS-{}{SETUP_SUFFIX}", release.version));
@@ -262,8 +293,15 @@ pub fn install(release: &Release, progress: impl Fn(u64, u64)) -> Result<(), Str
 
 pub fn cleanup() {}
 
+#[cfg(target_os="linux")]
+pub fn stable_enabled()->bool {false}
+#[cfg(target_os="linux")]
+pub fn stable_copy()->std::io::Result<PathBuf>{std::env::current_exe()}
+#[cfg(windows)]
 fn stable_dir()->PathBuf {crate::api::data_dir().join("pinned")}
+#[cfg(windows)]
 pub fn stable_enabled()->bool {stable_dir().join("version").is_file()}
+#[cfg(windows)]
 pub fn stable_copy()->std::io::Result<PathBuf>{
     let dir=stable_dir();
     fs::create_dir_all(&dir)?;
@@ -362,7 +400,7 @@ mod tests {
             {"tag_name":"v2.0.10", "assets":[build("ASIS-2.0.10.apk",json!(0))]},
             {"tag_name":"v2.0.0", "assets":[build("ASIS-Watch-2.0.0.apk",json!(3))]}
         ])).unwrap();
-        let [android, windows, watch] = stats.platforms;
+        let [android, windows, watch,_linux] = stats.platforms;
         assert_eq!(android.latest, Some(([2, 0, 10], Some(0))));
         assert_eq!(android.total.known, Some(5));
         assert_eq!(windows.latest, Some(([2, 0, 9], Some(11))));
@@ -424,6 +462,15 @@ mod tests {
         assert_eq!(stats.platforms[0].latest, Some(([2, 0, 21], Some(21))));
     }
 
+    #[test]
+    fn separated_linux_assets_share_a_single_platform_counter(){
+        let stats=count_downloads(&json!([{"tag_name":"v2.2.0","assets":[
+            build("ASIS-2.2.0-Linux-x64.deb",json!(6)), build("ASIS-2.2.0-Linux-x64.deb",json!(6)),
+            build("ASIS-2.2.0-Linux-arm64.rpm",json!(9)),build("ASIS-2.2.0-Linux.json",json!(90)),
+            build("ASIS-2.2.0-Linux-x64.AppImage",json!(4)),build("ASIS-2.2.0-Linux-riscv64.deb",json!(200))]}])).unwrap();
+        assert_eq!(stats.platforms[3].total.known,Some(19));
+        assert_eq!(stats.total.known,Some(19));
+    }
     #[test]
     fn compares_versions() {
         assert!(newer("0.2.0", "0.1.0"));

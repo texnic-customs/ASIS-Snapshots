@@ -396,7 +396,7 @@ impl iced::widget::canvas::Program<crate::Message> for CoverLight {
         if let Some(previous) = state.last.replace(*now) {
             state.phase += now.saturating_duration_since(previous).as_secs_f32().min(0.08);
         }
-        Some(Action::request_redraw_at(*now + Duration::from_millis(32)))
+        Some(Action::request_redraw_at(*now + crate::frame_budget::delay(32)))
     }
 
     fn draw(&self, state: &Self::State, renderer: &iced::Renderer, _: &Theme,

@@ -117,7 +117,7 @@ fn load_from(dir: &Path) -> Option<Saved> {
 }
 
 pub fn load() -> Option<Saved> {
-    load_from(&api::data_dir())
+    load_from(&api::state_dir())
 }
 
 /// Запись идёт в фоне, чтобы диск не задерживал музыку. При выходе её надо дождаться.
@@ -156,12 +156,12 @@ pub fn save_queue(tracks: Vec<Track>, title: String, wave: Option<(Vec<String>, 
     QUEUE_WRITER.schedule(wait, move || {
         let tracks: Vec<Value> = tracks.iter().map(track_value).collect();
         let (wave, session) = wave.map_or((None, None), |(seeds, session)| (Some(seeds), session));
-        write(&api::data_dir(), QUEUE_FILE, &json!({ "title": title, "wave": wave, "waveSession": session, "from": from, "tracks": tracks }));
+        write(&api::state_dir(), QUEUE_FILE, &json!({ "title": title, "wave": wave, "waveSession": session, "from": from, "tracks": tracks }));
     });
 }
 
 pub fn last_played_ms()->u64 {
-    let dir=api::data_dir();
+    let dir=api::state_dir();
     read(&dir,PLACE_FILE).and_then(|v|v["playedMs"].as_u64()).unwrap_or_else(||
         fs::metadata(dir.join(PLACE_FILE)).and_then(|m|m.modified()).ok()
         .and_then(|t|t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0,|t|t.as_millis() as u64))
@@ -171,16 +171,16 @@ pub fn save_place(current: usize, position: Duration, next_count: usize, wait: b
     let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     PLACE_WRITER.schedule(wait, move || {
         let stamp=if active {now} else {last_played_ms()};
-        write(&api::data_dir(), PLACE_FILE, &json!({ "current": current, "seconds": position.as_secs_f64(), "nextCount": next_count, "playedMs":stamp }));
+        write(&api::state_dir(), PLACE_FILE, &json!({ "current": current, "seconds": position.as_secs_f64(), "nextCount": next_count, "playedMs":stamp }));
     });
 }
 
 pub fn searches() -> Vec<String> {
-    read(&api::data_dir(), SEARCH_FILE).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+    read(&api::state_dir(), SEARCH_FILE).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
 }
 
 pub fn save_searches(list: Vec<String>) {
-    run(false, move || write(&api::data_dir(), SEARCH_FILE, &json!(list)));
+    run(false, move || write(&api::state_dir(), SEARCH_FILE, &json!(list)));
 }
 
 /// Запрос встаёт первым; тот же запрос в другом регистре не повторяется.
@@ -192,8 +192,8 @@ pub fn remember_search(list: &[String], query: &str) -> Vec<String> {
 }
 
 pub fn clear() {
-    QUEUE_WRITER.schedule(true, || { let _ = fs::remove_file(api::data_dir().join(QUEUE_FILE)); });
-    PLACE_WRITER.schedule(true, || { let _ = fs::remove_file(api::data_dir().join(PLACE_FILE)); });
+    QUEUE_WRITER.schedule(true, || { let _ = fs::remove_file(api::state_dir().join(QUEUE_FILE)); });
+    PLACE_WRITER.schedule(true, || { let _ = fs::remove_file(api::state_dir().join(PLACE_FILE)); });
 }
 
 #[cfg(test)]

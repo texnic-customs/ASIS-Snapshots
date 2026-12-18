@@ -509,9 +509,13 @@ pub fn artist_inserts(id: &str) -> (Vec<String>, Vec<String>) {
     if let Some(insert) = own(Kind::Artist, id).get("insert") {
         return (id_list(&insert["tracks"]), id_list(&insert["albums"]));
     }
-    auto(Kind::Artist, id)
+    let mut items=auto(Kind::Artist, id)
         .and_then(|list| list.inserts.get(id).cloned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let (tracks,albums)=crate::library::for_artist(id);
+    for t in tracks {if !items.0.contains(&t){items.0.push(t)}}
+    for a in albums {if !items.1.contains(&a){items.1.push(a)}}
+    items
 }
 
 /// Вставки исполнителя из списка FckCensor, без своих правок.

@@ -124,13 +124,6 @@ fn parse_ticket(body:&[u8]) -> Option<Ticket> {
     (text.len()==64 && text.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f')))
         .then_some(Ticket(text))
 }
-impl Ticket {
-    pub fn open(self,uid:&str,expected:&str) -> bool {
-        if read_admin(uid,expected).is_none() {return false;}
-        let url=Zeroizing::new(format!("{ORIGIN}/community/#start={}",self.0.as_str()));
-        crate::open_in_browser(&url).is_ok()
-    }
-}
 fn auth_header(secret:&[u8]) -> Option<HeaderValue> {
     if secret.len()!=32 {return None;}
     let code=Zeroizing::new(hex(secret));
@@ -209,8 +202,8 @@ mod tests {
         assert!(parse_ticket(b"{}").is_none());
         assert!(parse_ticket(b"[]").is_none());
         assert!(parse_ticket(br#"{"ticket":null}"#).is_none());
-        let ticket=parse(&sample).unwrap();
-        let action=crate::studio::Action::Moderated(std::time::Instant::now(),"alice".into(),"epoch".into(),Some(ticket));
+        assert!(parse(&sample).is_some());
+        let action=crate::studio::Action::Code(sample);
         assert_eq!(format!("{action:?}"),"AudioSettings");
     }
 }
