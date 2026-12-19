@@ -92,6 +92,17 @@ internal class PlayerPanel(
     val lyricsVisible get() = showingLyrics || restoreLyrics
     private val store = activity.store
     private val player get() = activity.controller
+    private val pc get() = activity.displayedPc
+    private fun seekDisplayed(position: Long) {
+        val remote = pc
+        if (remote != null) {
+            if (remote.trackId == currentId) activity.pcCommand("seek", position.coerceIn(0L, remote.duration))
+        } else player?.seekTo(position)
+    }
+    private fun previousDisplayed() {
+        if (pc != null) activity.pcCommand("previous") else activity.previous()
+    }
+    private fun nextDisplayed() = activity.skipDisplayed(true)
     private val source = ui.line("", 14, bold = true).apply { gravity = Gravity.CENTER }
     private val sourceKind = ui.line("", 10, subdued, bold = true).apply {
         gravity = Gravity.CENTER
@@ -108,7 +119,7 @@ internal class PlayerPanel(
         }
         isFocusable = true
         pressFeedback(.97f)
-        setOnClickListener { activity.currentTrack()?.let(activity::openTrackAlbum) }
+        setOnClickListener { activity.displayedTrack()?.let(activity::openTrackAlbum) }
     }
     private val artistLink = PlayerArtistLink(ui, geometry, subdued, activity::openTrackArtist)
     private var topTone = Palette.lifted
@@ -155,12 +166,12 @@ internal class PlayerPanel(
         iconSize = if (geometry.compact) 30 else 34
         pressFeedback(.91f)
     }
-    private val shuffle = ui.icon(Symbol.SHUFFLE, "Перемешать") { player?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled } }
+    private val shuffle = ui.icon(Symbol.SHUFFLE, "Перемешать") { if (pc != null) activity.pcCommand("shuffle") else player?.let { it.shuffleModeEnabled = !it.shuffleModeEnabled } }
     private val repeat = ui.icon(Symbol.REPEAT, "Повтор") {
-        player?.let { it.repeatMode = (it.repeatMode + 1) % 3 }
+        if (pc != null) activity.pcCommand("repeat") else player?.let { it.repeatMode = (it.repeatMode + 1) % 3 }
     }
-    private val like = ui.icon(Symbol.HEART, "Мне нравится") { activity.currentTrack()?.let { activity.rate(it) } }.apply { iconSize = 28 }
-    private val dislike = ui.icon(Symbol.THUMB_DOWN, "Не нравится") { activity.currentTrack()?.let { activity.rate(it, true) } }
+    private val like = ui.icon(Symbol.HEART, "Мне нравится") { if (pc != null) activity.pcCommand("like") else activity.displayedTrack()?.let { activity.rate(it) } }.apply { iconSize = 28 }
+    private val dislike = ui.icon(Symbol.THUMB_DOWN, "Не нравится") { if (pc != null) activity.pcCommand("dislike") else activity.displayedTrack()?.let { activity.rate(it, true) } }
     private val lyricButton = IconView(activity, Symbol.LYRICS, Palette.text).apply { iconSize = 19 }
     private val lyricLabel = ui.line("Текст", 13, bold = true)
     private val lyricSwitch = ui.row().apply {
@@ -205,7 +216,7 @@ internal class PlayerPanel(
     private var lyrics: List<LyricsLine> = emptyList()
     private var lyricRows: List<TextView> = emptyList()
     private var timedLyrics = false
-    val followingWords get() = showingLyrics && listening && player?.isPlaying == true
+    val followingWords get() = showingLyrics && listening && (pc?.playing ?: (player?.isPlaying == true))
     private var lyricBinding: LyricsRecording? = null
     private var lyricEdition: Triple<String?,String?,Long>? = null
     private var lyricOffline = false
@@ -263,7 +274,7 @@ internal class PlayerPanel(
         if (carMode && geometry.widthDp >= 526) addView(sleepButton)
         if (carMode && geometry.widthDp < 526) addView(soundButton)
         if (!carMode || geometry.widthDp >= 450) addView(ui.icon(Symbol.SHARE, "Отправить трек") {
-            activity.currentTrack()?.let(activity::shareTrack)
+            activity.displayedTrack()?.let(activity::shareTrack)
         }.apply { iconSize = 21 })
         addView(ui.icon(Symbol.MORE, "Ещё") { showTrackActions() })
     }
@@ -274,7 +285,7 @@ internal class PlayerPanel(
         addView(ui.space(2))
         addView(source)
         pressFeedback(.97f)
-        setOnClickListener { activity.waveSettings() }
+        setOnClickListener { if (pc != null) activity.pcRemotePanel() else activity.waveSettings() }
         isClickable = false
     }
 
@@ -367,13 +378,13 @@ internal class PlayerPanel(
                     addView(icon, LinearLayout.LayoutParams(0, ui.dp(54), 1f))
                 }
                 action(shuffle, 21)
-                action(skip(Symbol.PREVIOUS, "Предыдущий", -5_000, activity::previous), if (compact) 32 else 36)
+                action(skip(Symbol.PREVIOUS, "Предыдущий", -5_000, ::previousDisplayed), if (compact) 32 else 36)
                 addView(FrameLayout(activity).apply {
                     clipChildren = false
                     addView(bufferRing, FrameLayout.LayoutParams(-1, -1))
                     addView(toggle, FrameLayout.LayoutParams(ui.dp(play), ui.dp(play), Gravity.CENTER))
                 }, LinearLayout.LayoutParams(ui.dp(wheel), ui.dp(wheel)))
-                action(skip(Symbol.NEXT, "Следующий", 5_000, activity::next), if (compact) 32 else 36)
+                action(skip(Symbol.NEXT, "Следующий", 5_000, ::nextDisplayed), if (compact) 32 else 36)
                 action(repeat, 21)
             }, ui.full(wheel))
             controls.addView(ui.space(if (short) 4 else if (geometry.tallPhone) 22 else 16))
@@ -432,13 +443,13 @@ internal class PlayerPanel(
             }
             key(lyricSwitch, weight = if (wide) 1.4f else 1f)
             if (wide) key(soundButton)
-            key(skip(Symbol.PREVIOUS, "Предыдущий", -5_000, activity::previous), 39, 1.3f)
+            key(skip(Symbol.PREVIOUS, "Предыдущий", -5_000, ::previousDisplayed), 39, 1.3f)
             addView(FrameLayout(activity).apply {
                 clipChildren = false
                 addView(bufferRing, FrameLayout.LayoutParams(-1, -1))
                 addView(toggle, FrameLayout.LayoutParams(ui.dp(diameter), ui.dp(diameter), Gravity.CENTER))
             }, LinearLayout.LayoutParams(ui.dp(wheel), ui.dp(wheel)))
-            key(skip(Symbol.NEXT, "Следующий", 5_000, activity::next), 39, 1.3f)
+            key(skip(Symbol.NEXT, "Следующий", 5_000, ::nextDisplayed), 39, 1.3f)
             if (wide) key(downloadSlot)
             key(ui.icon(Symbol.QUEUE, "Очередь", click = ::showQueue), weight = if (wide) 1.4f else 1f)
         }, ui.full(wheel))
@@ -562,29 +573,29 @@ internal class PlayerPanel(
                 seek.emphasize(true)
             }
             override fun onStopTrackingTouch(bar: SeekBar) {
-                val length = player?.duration ?: 0
-                if (length > 0) player?.seekTo(length * bar.progress / 1000)
+                val length = pc?.duration ?: player?.duration ?: 0
+                if (length > 0) seekDisplayed(length * bar.progress / 1000)
                 dragging = false
                 seek.emphasize(false)
             }
             override fun onProgressChanged(bar: SeekBar, progress: Int, fromUser: Boolean) {
                 bar.invalidate()
                 if (!fromUser) return
-                val length = player?.duration ?: 0
+                val length = pc?.duration ?: player?.duration ?: 0
                 if (length > 0) {
                     val position = length * progress / 1000
                     elapsed.text = timeLabel(position)
                     if (showRemaining) {
                         duration.text = "-${timeLabel((length - position).coerceAtLeast(0))}"
                     }
-                    if (!dragging) player?.seekTo(position)
+                    if (!dragging) seekDisplayed(position)
                 }
             }
         })
     }
 
     fun update() {
-        val track = activity.currentTrack() ?: return
+        val track = activity.displayedTrack() ?: return
         val player = player ?: return
         val changedTrack = currentId != track.id
         if (changedTrack || (showingLyrics && (lyricOffline != store.offline ||
@@ -596,22 +607,23 @@ internal class PlayerPanel(
                 toggleLyrics()
             }
         }
+        val remote = pc
         val context = QueueItems.context(player.currentMediaItem)
-        sourceKind.text = when (context.kind) {
+        sourceKind.text = if (remote != null) "СЕЙЧАС ИГРАЕТ" else when (context.kind) {
             "radio" -> "РЕКОМЕНДАЦИИ"
             "album" -> if (track.isPodcastEpisode) "ПОДКАСТ" else "АЛЬБОМ"
             "playlist" -> "ПЛЕЙЛИСТ"
             "artist" -> "ИСПОЛНИТЕЛЬ"
             else -> "СЕЙЧАС ИГРАЕТ"
         }
-        val shortcut = context.homeStation().settingsShortcut
-        source.text = if (shortcut) HOME_LABEL else context.name
+        val shortcut = remote != null || context.homeStation().settingsShortcut
+        source.text = if (remote != null) "На компьютере" else if (shortcut) HOME_LABEL else context.name
         source.visibility = if (source.text.isBlank()) View.GONE else View.VISIBLE
         val outlined = shortcut && store.waveTitleOutline
         if (heading.isClickable != shortcut || (heading.background != null) != outlined) {
             heading.isClickable = shortcut
             heading.isFocusable = shortcut
-            heading.tooltipText = if (shortcut) "Настроить Мою волну" else null
+            heading.tooltipText = if (remote != null) "Пульт компьютера" else if (shortcut) "Настроить Мою волну" else null
             heading.background = if (outlined) ui.waveTitleButton(3) else null
             heading.setPadding(0, 0, 0, 0)
             heading.requestLayout()
@@ -630,21 +642,30 @@ internal class PlayerPanel(
         }
         fun neighbor(index: Int) = if (index in 0 until player.mediaItemCount && index != player.currentMediaItemIndex)
             QueueItems.track(player.getMediaItemAt(index)) else null
-        val playing = player.isPlaying || player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
-        bufferRing.buffering = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
-        art.bind(neighbor(player.previousMediaItemIndex), track, neighbor(player.nextMediaItemIndex), playing)
+        val playing = remote?.playing ?: (player.isPlaying || player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
+        bufferRing.buffering = remote == null && player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
+        if (remote == null) art.bind(neighbor(player.previousMediaItemIndex), track, neighbor(player.nextMediaItemIndex), playing)
+        else art.bind(null, track, remote.upcoming.firstOrNull(), playing)
+        like.visibility = if (remote?.canLike == false) View.INVISIBLE else View.VISIBLE
+        dislike.visibility = if (remote?.canLike == false || remote?.supportsSelection == false) View.INVISIBLE else View.VISIBLE
+        sleepButton.visibility = if (remote == null) View.VISIBLE else View.INVISIBLE
+        downloadSlot.visibility = if (remote == null) View.VISIBLE else View.INVISIBLE
+        statusRow.visibility = if (remote == null) View.VISIBLE else View.GONE
         activity.setIcon(toggle, if (playing) Symbol.PAUSE else Symbol.PLAY, if (playing) "Пауза" else "Воспроизвести", Palette.background)
-        val liked = track.id in store.likes.value
+        val liked = remote?.liked ?: (track.id in store.likes.value)
         activity.setIcon(like, if (liked) Symbol.HEART_FILLED else Symbol.HEART,
             if (liked) "Убрать из «Мне нравится»" else "Мне нравится", if (liked) Palette.accent else Palette.text)
-        val disliked = track.id in store.dislikes.value
+        val disliked = remote?.disliked ?: (track.id in store.dislikes.value)
         activity.setIcon(dislike, if (disliked) Symbol.THUMB_DOWN_FILLED else Symbol.THUMB_DOWN,
             if (disliked) "Снять дизлайк" else "Не нравится", if (disliked) Palette.accent else Palette.text)
-        shuffle.isEnabled = context.wave == null
+        val shuffled = remote?.shuffle ?: player.shuffleModeEnabled
+        repeat.isEnabled = remote?.supportsSelection != false
+        repeat.alpha = if (repeat.isEnabled) 1f else .35f
+        shuffle.isEnabled = remote?.supportsSelection ?: (context.wave == null)
         shuffle.alpha = if (shuffle.isEnabled) 1f else .35f
-        activity.setIcon(shuffle, Symbol.SHUFFLE, if (player.shuffleModeEnabled) "Выключить перемешивание" else "Перемешать",
-            if (player.shuffleModeEnabled) Palette.accent else Palette.muted)
-        val mode = player.repeatMode
+        activity.setIcon(shuffle, Symbol.SHUFFLE, if (shuffled) "Выключить перемешивание" else "Перемешать",
+            if (shuffled) Palette.accent else Palette.muted)
+        val mode = remote?.repeat ?: player.repeatMode
         activity.setIcon(repeat, if (mode == Player.REPEAT_MODE_ONE) Symbol.REPEAT_ONE else Symbol.REPEAT,
             when (mode) { Player.REPEAT_MODE_ONE -> "Повтор трека"; Player.REPEAT_MODE_ALL -> "Повтор очереди"; else -> "Повтор выключен" },
             if (mode == Player.REPEAT_MODE_OFF) Palette.muted else Palette.accent)
@@ -653,12 +674,13 @@ internal class PlayerPanel(
         updateSleepButton()
         updateStatusIcons()
         queueAdapter?.notifyDataSetChanged()
-        side?.update(player)
+        if (remote == null) side?.update(player) else side?.updateRemote(remote)
         progress()
     }
 
     fun updateDownload() {
-        val track = activity.currentTrack() ?: return
+        if (pc != null) return
+        val track = activity.displayedTrack() ?: return
         val saved = store.files.has(track)
         val loading = store.files.status.value[track.id]
         val percent = loading?.percent
@@ -682,6 +704,7 @@ internal class PlayerPanel(
     }
 
     fun updateSleepButton() {
+        if (pc != null) return
         val active = store.sleepTimer.value.active
         activity.setIcon(sleepButton, Symbol.MOON,
             if (active) "Таймер сна включён" else "Таймер сна",
@@ -691,7 +714,8 @@ internal class PlayerPanel(
     }
 
     private fun updateStatusIcons() {
-        val track = activity.currentTrack() ?: return
+        if (pc != null) return
+        val track = activity.displayedTrack() ?: return
         val uid = store.profile.value?.uid
         val isCatalog = uid != null && store.allowsCatalog(uid, track.id) && store.versions.isCatalogTrack(track.id)
         val isFck = uid != null && !isCatalog && store.allowsAlternate(uid, track.id) && store.versions.hasFckAudio(track.id)
@@ -809,17 +833,21 @@ internal class PlayerPanel(
 
     fun progress() {
         val player = player ?: return
-        val length = player.duration.takeIf { it > 0 } ?: activity.currentTrack()?.duration ?: 0
-        val currentPos = player.currentPosition.coerceIn(0, length.coerceAtLeast(0))
+        val remote = pc
+        val clockPosition = remote?.estimatedPosition(SystemClock.elapsedRealtime()) ?: player.currentPosition
+        val running = remote?.playing ?: player.isPlaying
+        val speed = if (remote != null) 1f else player.playbackParameters.speed
+        val length = remote?.duration ?: player.duration.takeIf { it > 0 } ?: activity.displayedTrack()?.duration ?: 0
+        val currentPos = clockPosition.coerceIn(0, length.coerceAtLeast(0))
         val total = if (showRemaining && length > 0) "-${timeLabel((length - currentPos).coerceAtLeast(0))}" else timeLabel(length)
         if (!dragging && duration.text != total) duration.text = total
-        seek.isEnabled = length > 0 && player.isCurrentMediaItemSeekable
-        seek.setPlaying(length > 0 && player.isPlaying)
+        seek.isEnabled = length > 0 && (remote != null || player.isCurrentMediaItemSeekable)
+        seek.setPlaying(length > 0 && running)
         if (!dragging) {
-            val position = timeLabel(player.currentPosition)
+            val position = timeLabel(clockPosition)
             if (elapsed.text != position) elapsed.text = position
-            seek.progress = if (length > 0) (player.currentPosition * 1000 / length).toInt().coerceIn(0, 1000) else 0
-            val buffered = if (length > 0) (player.bufferedPosition * 1000 / length).toInt().coerceIn(0, 1000) else 0
+            seek.progress = if (length > 0) (clockPosition * 1000 / length).toInt().coerceIn(0, 1000) else 0
+            val buffered = if (remote != null) 0 else if (length > 0) (player.bufferedPosition * 1000 / length).toInt().coerceIn(0, 1000) else 0
             if (seek.secondaryProgress != buffered) {
                 seek.secondaryProgress = buffered
                 seek.invalidate()
@@ -834,34 +862,34 @@ internal class PlayerPanel(
         val id = currentId ?: return
         val uid = store.profile.value?.uid ?: return
         val binding = store.files.playingLyricsRecording(uid, id)
-        val actualLength = player.duration
+        val actualLength = remote?.duration ?: player.duration
         if ((binding != null && lyricBinding != binding) ||
             (actualLength > 0 && (lyricMediaLength == 0L || lyricsDurationChanged(actualLength, lyricMediaLength)))) {
-            activity.currentTrack()?.takeIf { it.id == id }?.let(::loadLyrics)
+            activity.displayedTrack()?.takeIf { it.id == id }?.let(::loadLyrics)
             return
         }
         if (!timedLyrics) return
-        val now = player.currentPosition - rhythmShift
+        val now = clockPosition - rhythmShift
         rhythm?.let { plan ->
-            if (rhythmBpm == 0 && player.isPlaying) {
+            if (remote == null && rhythmBpm == 0 && running) {
                 val bpm = BeatClock.bpm()
                 val ago = BeatClock.lastBeatAgoMs()
                 if (bpm in 65..180 && ago != null) {
                     // Lock one grid per song so small BPM variations cannot make words jump.
                     rhythmBpm = bpm
-                    rhythmBeatAt = player.currentPosition - (ago * player.playbackParameters.speed).toLong()
+                    rhythmBeatAt = clockPosition - (ago * speed).toLong()
                     lyrics = plan.timeline(bpm, rhythmBeatAt, includeWords = false)
                     updateRhythmLabel()
                 }
             }
         }
         val rawIndex = lyrics.lineAt(now)
-        val index = if (player.isPlaying && rhythm == null)
-            lyrics.visualLine(now, rawIndex, player.playbackParameters.speed) else rawIndex
+        val index = if (running && rhythm == null)
+            lyrics.visualLine(now, rawIndex, speed) else rawIndex
         rhythm?.let { plan ->
             // Recognition, seeking and long presses always use the precise source row.
             activeLine = index
-            followPhrase(plan, if (listening) plan.liveLine(lyrics, index, now, player.isPlaying) else index)
+            followPhrase(plan, if (listening) plan.liveLine(lyrics, index, now, running) else index)
             return
         }
         if (index != activeLine) {
@@ -1060,7 +1088,7 @@ internal class PlayerPanel(
             return
         }
         exitReading()
-        val track = activity.currentTrack() ?: return
+        val track = activity.displayedTrack() ?: return
         showingLyrics = !showingLyrics
         view.keepScreenOn = showingLyrics
         lyricMotion?.let { motion -> lyricMotion = null; motion.cancel() }
@@ -1152,7 +1180,7 @@ internal class PlayerPanel(
     }
 
     fun refreshLyrics(track: Track) {
-        if (showingLyrics) activity.currentTrack()?.takeIf {
+        if (showingLyrics) activity.displayedTrack()?.takeIf {
             it.id == track.id && it.album?.id == track.album?.id && it.duration == track.duration
         }?.let(::loadLyrics)
     }
@@ -1168,7 +1196,7 @@ internal class PlayerPanel(
     fun checkedLrc(track: Track, text: String): String? {
         val plan = rhythm ?: return null
         val uid = store.profile.value?.uid ?: return null
-        if (!showingLyrics || currentId != track.id || track.id != activity.currentTrack()?.id ||
+        if (!showingLyrics || currentId != track.id || track.id != activity.displayedTrack()?.id ||
             store.files.playingLyricsRecording(uid, track.id) != lyricBinding ||
             lyricBinding?.edition == AudioEdition.LOCAL || abs(plan.duration - track.duration) > 2500) return null
         return SharedLyricDraft.checkedLrc(text, plan, lyrics, 0L)
@@ -1191,7 +1219,7 @@ internal class PlayerPanel(
         val bar = ui.row()
         reviewBar = bar
         fun valid() = showingLyrics && reviewBar === bar && bar.isAttachedToWindow && currentId == track.id &&
-            store.profile.value?.uid == uid && activity.currentTrack()?.id == track.id
+            store.profile.value?.uid == uid && activity.displayedTrack()?.id == track.id
         fun finish() {
             previewFor = null
             clearReview()
@@ -1234,7 +1262,7 @@ internal class PlayerPanel(
     private fun loadLyrics(track: Track) = requestLyrics(track, retry = false)
 
     private fun retryLyrics(track: Track) {
-        val current = activity.currentTrack()?.takeIf { it.id == track.id } ?: return
+        val current = activity.displayedTrack()?.takeIf { it.id == track.id } ?: return
         if (showingLyrics) requestLyrics(current, retry = true)
     }
 
@@ -1244,14 +1272,14 @@ internal class PlayerPanel(
         lyricBinding = store.files.playingLyricsRecording(uid, track.id)
         lyricEdition = Triple(uid, track.album?.id, track.duration)
         lyricOffline = store.offline
-        lyricMediaLength = player?.duration?.takeIf { it > 0 } ?: 0L
+        lyricMediaLength = pc?.duration ?: player?.duration?.takeIf { it > 0 } ?: 0L
         lyricStatus.addView(ProgressBar(activity).apply {
             contentDescription = "Загружается текст песни"
             indeterminateTintList = ColorStateList.valueOf(Palette.accent)
         }, FrameLayout.LayoutParams(ui.dp(27), ui.dp(27), Gravity.CENTER))
         var previous = LyricsText()
         fun current() = showingLyrics && currentId == track.id && uid == store.profile.value?.uid &&
-            lyricOffline == store.offline && activity.currentTrack()?.let {
+            lyricOffline == store.offline && activity.displayedTrack()?.let {
                 it.id == track.id && it.album?.id == track.album?.id && it.duration == track.duration
             } == true
         fun editing() = syncDialog?.isShowing == true || (rhythm?.anchorCount ?: 0) > 0
@@ -1315,7 +1343,7 @@ internal class PlayerPanel(
                         setOnClickListener {
                             exitReading()
                             lyricScroll.resetManualScroll()
-                            player?.seekTo(time)
+                            seekDisplayed(time)
                             progress()
                         }
                     }
@@ -1443,14 +1471,14 @@ internal class PlayerPanel(
                 updateRhythmLabel()
                 activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     VocalSync.listen(store, id, lyricBinding, plan, { activeLine }, {
-                        if (showingLyrics && rhythm === plan && activity.currentTrack()?.id == id) applyMarks()
+                        if (showingLyrics && rhythm === plan && activity.displayedTrack()?.id == id) applyMarks()
                     }, { savedMarks = it }, preview = { line, block ->
-                        if (showingLyrics && rhythm === plan && activity.currentTrack()?.id == id) {
+                        if (showingLyrics && rhythm === plan && activity.displayedTrack()?.id == id) {
                             plan.preview(line, block)
                             progress()
                         }
                     }) { line, time ->
-                        if (showingLyrics && rhythm === plan && activity.currentTrack()?.id == id &&
+                        if (showingLyrics && rhythm === plan && activity.displayedTrack()?.id == id &&
                             plan.detected(line, time)) {
                             lyrics = plan.timeline(rhythmBpm, rhythmBeatAt, includeWords = false)
                             updateRhythmLabel()
@@ -1490,8 +1518,9 @@ internal class PlayerPanel(
             row.scaleY = .97f
             if (plan.canAnchor(index)) row.setOnLongClickListener {
                 val current = player
-                if (current != null && rhythm === plan && showingLyrics && activity.currentTrack()?.id == id) {
-                    if (plan.anchor(index, current.currentPosition - rhythmShift)) {
+                if (current != null && rhythm === plan && showingLyrics && activity.displayedTrack()?.id == id) {
+                    val position = pc?.estimatedPosition(SystemClock.elapsedRealtime()) ?: current.currentPosition
+                    if (plan.anchor(index, position - rhythmShift)) {
                         applyMarks()
                     } else {
                         activity.toast("Время не подходит для этой строки. Проверьте сдвиг и соседние метки.")
@@ -1504,7 +1533,7 @@ internal class PlayerPanel(
                 plan.clearPreview()
                 exitReading()
                 lyricScroll.resetManualScroll()
-                player?.seekTo((at + rhythmShift).coerceIn(0L, plan.duration))
+                seekDisplayed((at + rhythmShift).coerceIn(0L, plan.duration))
                 progress()
             }
         }
@@ -1580,7 +1609,7 @@ internal class PlayerPanel(
                     return@setOnClickListener
                 }
                 activity.confirmSharedLyrics(track,checked,null,
-                    active = { sheet.isShowing && rhythm === plan && activity.currentTrack()?.id == track.id },
+                    active = { sheet.isShowing && rhythm === plan && activity.displayedTrack()?.id == track.id },
                     busy = { done.isEnabled = !it; if (!it) done.text = "Готово" },
                     base = sharedVersion, status = { done.text = it }) {
                     sheet.dismiss()
@@ -1673,7 +1702,7 @@ internal class PlayerPanel(
         }, ui.full())
         val label = if (sync) "Искать синхронизацию в LRCLIB" else "Включить LRCLIB и найти текст"
         addView(ui.button(label, primary = !sync) {
-            if (showingLyrics && activity.currentTrack()?.id == track.id) {
+            if (showingLyrics && activity.displayedTrack()?.id == track.id) {
                 store.externalLyrics.enableAutomatic(track)
                 retryLyrics(track)
             }
@@ -1681,7 +1710,7 @@ internal class PlayerPanel(
     }
 
     private fun emptyLyrics(track: Track, failed: Boolean = false) {
-        if (!showingLyrics || activity.currentTrack()?.id != track.id) return
+        if (!showingLyrics || activity.displayedTrack()?.id != track.id) return
         lyricStatus.removeAllViews()
         if (carMode) {
             lyricBody.removeAllViews()
@@ -1789,7 +1818,7 @@ internal class PlayerPanel(
         }
     }
     private fun toggleDownload() {
-        val track = activity.currentTrack() ?: return
+        val track = activity.displayedTrack() ?: return
         activity.action {
             if (store.files.has(track)) {
                 store.files.remove(track)
@@ -1803,11 +1832,13 @@ internal class PlayerPanel(
     }
 
     private fun showTrackActions() {
-        val track = activity.currentTrack() ?: return
+        if (pc != null) return activity.pcRemotePanel()
+        val track = activity.displayedTrack() ?: return
         activity.trackMenu(track, onScene = ::showScene)
     }
 
     private fun showSound() {
+        if (pc != null) return activity.pcRemotePanel()
         dialog?.dismiss()
         dialog = SoundSheet(activity).show {
             dialog = null
@@ -1816,6 +1847,10 @@ internal class PlayerPanel(
     }
 
     private fun updateSoundButton() {
+        if (pc != null) {
+            activity.setIcon(soundButton, Symbol.OUTPUT, "Пульт компьютера", Palette.accent)
+            return
+        }
         val active = soundIsAdjusted(store.preferences)
         activity.setIcon(soundButton, Symbol.SETTINGS, "Настройки звука",
             if (active) Palette.accent else 0xd9ffffff.toInt())
@@ -1828,8 +1863,9 @@ internal class PlayerPanel(
         val seekMore = object : Runnable {
             override fun run() {
                 val player = player ?: return
-                if (player.duration > 0 && player.isCurrentMediaItemSeekable) {
-                    player.seekTo((player.currentPosition + step).coerceIn(0L, player.duration))
+                val remote = pc
+                if (remote != null || player.duration > 0 && player.isCurrentMediaItemSeekable) {
+                    seekDisplayed(((remote?.position ?: player.currentPosition) + step).coerceIn(0L, remote?.duration ?: player.duration))
                 }
                 if (isPressed) postDelayed(this, 230)
             }
@@ -1998,7 +2034,7 @@ internal class PlayerPanel(
                     if (art.isShown) art.settle()
                     return
                 }
-                val change = if (direction > 0) activity::next else activity::previousTrack
+                val change = { activity.skipDisplayed(direction > 0) }
                 if (art.isShown) art.finishDrag(direction, change) else change()
             }
         }
@@ -2015,6 +2051,27 @@ internal class PlayerPanel(
 
     @android.annotation.SuppressLint("ClickableViewAccessibility")
     private fun showQueue() {
+        pc?.let { remote ->
+            dialog?.dismiss()
+            val body = ui.column().apply { setPadding(ui.dp(18), ui.dp(16), ui.dp(18), ui.dp(22)) }
+            val sheet = activity.bottomSheet(body, dark = true)
+            body.addView(ui.text("Далее на ПК", 21, bold = true))
+            if (remote.upcoming.isEmpty()) body.addView(ui.text("Нет следующих треков", 15))
+            remote.upcoming.forEachIndexed { index, track ->
+                body.addView(ui.column().apply {
+                    setPadding(0, ui.dp(12), 0, ui.dp(12))
+                    addView(ui.line(track.title, 16, bold = true))
+                    addView(ui.line(track.artistText, 14, subdued))
+                    setOnClickListener {
+                        if (!store.pcRemote.jump(remote.trackId, index + 1, track.id)) activity.toast("Очередь на ПК изменилась")
+                        sheet.dismiss()
+                    }
+                })
+            }
+            dialog = sheet
+            sheet.show()
+            return
+        }
         val player = player ?: return
         dialog?.dismiss()
         val body = ui.column()

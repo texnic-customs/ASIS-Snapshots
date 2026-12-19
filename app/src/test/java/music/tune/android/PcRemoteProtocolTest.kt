@@ -34,6 +34,29 @@ class PcRemoteProtocolTest {
         assertEquals(true, PcRemoteState().mirror)
     }
 
+    @Test fun remoteCatalogSelectionPreservesTargetAndRejectsUnsupportedEntries() {
+        val ids = (1..200).map { it.toString() }
+        for (i in ids.indices) {
+            val payload = PcRemoteProtocol.select(ids,i)!!
+            val queue = payload.getJSONArray("ids")
+            assertEquals(64,queue.length())
+            assertEquals(ids[i],queue.getString(payload.getInt("index")))
+        }
+        val q = PcRemoteProtocol.select(listOf("file:abc","123","456"),1)!!
+        assertEquals(0,q.getInt("index"))
+        assertNull(PcRemoteProtocol.select(listOf("https://a"),0))
+        assertNull(PcRemoteProtocol.select(listOf("1"),1))
+        assertNull(PcRemoteProtocol.wave(listOf("file:///a")))
+        assertEquals("user:onyourwave",PcRemoteProtocol.wave(listOf(HOME_SEED))!!.getJSONArray("seeds").getString(0))
+    }
+
+    @Test fun remoteClockStopsWhenPausedAndNeverRunsPastTrack() {
+        val pc = PcRemoteState(playing=true,receivedAt=500,position=12000,duration=13000)
+        assertEquals(12400L,pc.estimatedPosition(900))
+        assertEquals(12000L,pc.copy(playing=false).estimatedPosition(900))
+        assertEquals(13000L,pc.estimatedPosition(9000))
+    }
+
     private val pw = "23456789ABCDEFGH"
 
     private fun cmd(cmd: String, value: Long = 0L, trackId: String = "t1"): JSONObject? =

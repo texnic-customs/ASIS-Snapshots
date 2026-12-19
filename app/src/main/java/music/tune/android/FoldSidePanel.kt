@@ -114,6 +114,16 @@ internal class FoldSidePanel(
     private var previousShuffle = false
     private var previousRepeat = Player.REPEAT_MODE_OFF
 
+    fun updateRemote(remote: PcRemoteState) {
+        val rows = remote.upcoming.mapIndexed { i, t -> (i + 1) to t }
+        if (adapter.rows == rows && previousTimeline == null) return
+        previousTimeline = null
+        adapter.rows = rows
+        empty.text = "На ПК пока нет следующих треков"
+        adapter.notifyDataSetChanged()
+        queue.setSelection(0)
+    }
+
     fun update(player: Player) {
         val timeline = player.currentTimeline
         val index = player.currentMediaItemIndex
@@ -164,6 +174,10 @@ internal class FoldSidePanel(
                 item?.let { activity.trackMenu(it) }
             }.apply { iconSize = 18 })
             setOnClickListener {
+                activity.displayedPc?.let { pc ->
+                    if (!activity.store.pcRemote.jump(pc.trackId, position, item?.id.orEmpty())) activity.toast("Очередь на ПК изменилась")
+                    return@setOnClickListener
+                }
                 val controller = activity.controller ?: return@setOnClickListener
                 if (position in 0 until controller.mediaItemCount && controller.getMediaItemAt(position).mediaId == item?.id) {
                     controller.seekToDefaultPosition(position)

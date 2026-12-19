@@ -311,14 +311,28 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var firstHomeLoad = true
     private var homeHeader: LinearLayout? = null
     private var pcShortcut: IconView? = null
-    private var displayedPc: PcRemoteState? = null
+    internal var displayedPc: PcRemoteState? = null
+        private set
+    private val controlsPc get() = store.pcRemote.state.value.controlsPc
+    internal fun displayedTrack() = if (controlsPc) displayedPc?.displayTrack() else currentTrack()
+    private fun displayedPlaying() = if (controlsPc) displayedPc?.playing == true else controller?.isPlaying == true
+
+    internal fun pcCommand(cmd: String, value: Long = 0L) {
+        val pc = displayedPc ?: return
+        if (!store.pcRemote.send(cmd, value, pc.trackId)) toast("Не удалось выполнить команду на ПК")
+    }
+
+    private fun playOnComputer(request: org.json.JSONObject?) {
+        val message = store.pcRemote.select(request)
+        toast(message)
+    }
 
     private fun openDisplayedPlayer() {
-        if (displayedPc != null) pcRemotePanel() else showPlayer()
+        showPlayer()
     }
 
     private fun displayedAction(command: String, local: () -> Unit) {
-        val pc = displayedPc ?: return local()
+        val pc = displayedPc ?: return if (controlsPc) pcRemotePanel() else local()
         if (!store.pcRemote.send(command, expected = pc.trackId)) updatePlaying()
     }
 
@@ -874,6 +888,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
             root.post { if (!isFinishing && !isDestroyed) pcRemotePanel() }
         }
         lifecycleScope.launch {
+            var previousSelection = ""
+            var remoteMode = false
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 val resumedPage = displayedRoute
                 launch { store.profile.collect { user -> showAccount(user) } }
@@ -921,17 +937,32 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 } }
                 launch { store.waveExtras.cards.collect { updateWordCard() } }
                 launch { store.waveExtras.wheel.collect { waveHead?.bindWheel() } }
-                launch { store.pcRemote.state.collect { state ->
-                    pcShortcut?.visibility = if (state.connected || state.connecting) View.VISIBLE else View.INVISIBLE
-                    val pc = displayedPc
-                    if (state.onPhone && pc != null && state.sameDisplay(pc)) {
-                        if (::miniPager.isInitialized) miniPager.progress(state.position, state.duration)
-                    } else if (pc != null || state.onPhone) {
-                        if (pc == null) closePlayer()
-                        updatePlaying()
-                        updateWordCard()
+                launch {
+                    store.pcRemote.state.collect { state ->
+                        if (state.selection == "missing" && previousSelection != state.selection) toast("Трек недоступен на компьютере")
+                        previousSelection = state.selection
+                        pcShortcut?.visibility = if (state.connected || state.connecting) View.VISIBLE else View.INVISIBLE
+                        val modeChanged = remoteMode != state.controlsPc
+                        remoteMode = state.controlsPc
+                        if (modeChanged && remoteMode) {
+                            cancelWaveRequest()
+                            pendingPlayback = null
+                            controller?.pause()
+                        }
+                        val pc = displayedPc
+                        if (!modeChanged && state.onPhone && pc != null && state.sameDisplay(pc)) {
+                            displayedPc = state
+                            if (::miniPager.isInitialized) miniPager.progress(state.position, state.duration)
+                            playerPanel?.progress()
+                        } else if (modeChanged || pc != null || state.onPhone) {
+                            if (modeChanged || pc == null || !state.onPhone) closePlayer()
+                            updatePlaying()
+                            updateWordCard()
+                            if (route.screen != Screen.HOME) refreshRows()
+                            playbackBindings.toList().forEach { it() }
+                        }
                     }
-                } }
+                }
                 launch { store.files.revision.collect {
                     if (route.screen == Screen.DOWNLOADS && userId != null) downloads()
                     if (route.screen == Screen.SETTINGS && userId != null) refreshSettingsStorage()
@@ -1771,8 +1802,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 pressFeedback(.97f)
                 isFocusable = true
                 setOnClickListener {
-                    if (!trending && displayedPc != null) {
-                        pcRemotePanel()
+                    if (!trending && controlsPc) {
+                        startWave(listOf(MY_WAVE), HOME_LABEL)
                         return@setOnClickListener
                     }
                     if (isActivated) {
@@ -2392,7 +2423,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }, ui.weight())
                 if (track != null) {
                     val icon = ui.icon(Symbol.PLAY, "Воспроизвести", Color.BLACK) {
-                        if (currentTrack()?.id == track.id) toggle() else open()
+                        if (displayedTrack()?.id == track.id) toggle() else open()
                     }.apply { iconSize = 15 }
                     val bars = PlayingBars(this@MainActivity, Color.BLACK)
                     addView(FrameLayout(this@MainActivity).apply {
@@ -2401,9 +2432,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         isFocusable = true
                         addView(icon, FrameLayout.LayoutParams(-1, -1))
                         addView(bars, FrameLayout.LayoutParams(ui.dp(16), ui.dp(16), Gravity.CENTER))
-                        setOnClickListener { if (currentTrack()?.id == track.id) toggle() else open() }
+                        setOnClickListener { if (displayedTrack()?.id == track.id) toggle() else open() }
                         observePlayback {
-                            val active = currentTrack()?.id == track.id && controller?.isPlaying == true
+                            val active = displayedTrack()?.id == track.id && displayedPlaying()
                             icon.visibility = if (active) View.GONE else View.VISIBLE
                             bars.visibility = if (active) View.VISIBLE else View.GONE
                             bars.running = active
@@ -2521,8 +2552,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (homeHeader == null) return
         val item = controller?.currentMediaItem
         val station = QueueItems.context(item).homeStation(hasTrack = QueueItems.track(item) != null)
-        val local = !trending && displayedPc == null
-        val title = if (trending) "Тренды" else if (!local) "На компьютере" else station.title
+        val local = !trending && !controlsPc
+        val title = if (trending) "Тренды" else if (!local) "Моя волна · ПК" else station.title
         val custom = local && station.canReturn
         val shortcut = local && station.settingsShortcut
         toolbarTitle?.let {
@@ -2650,7 +2681,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun openRecent(tracks: List<Track>, index: Int, source: PlayContext) = withPlayer {
-        openRecentTrack(tracks[index], currentTrack(), ::showPlayer) { playTracks(tracks, index, source) }
+        openRecentTrack(tracks[index], displayedTrack(), ::showPlayer) { playTracks(tracks, index, source) }
     }
 
     private fun chartRows(entries: List<ChartEntry>, preview: Boolean = false): List<Row> = buildList {
@@ -2713,7 +2744,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun updateWordCard() {
-        val track = if (displayedPc == null) currentTrack() else null
+        val track = if (!controlsPc) currentTrack() else null
         val card = if (store.preferences.getBoolean("waveWords", false)) store.waveExtras.cards.value[track?.id] else null
         waveHead?.words?.bind(track, card)
     }
@@ -2941,7 +2972,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val pc = displayedPc
             val player = controller
             val item = player?.currentMediaItem
-            val track = pc?.displayTrack() ?: QueueItems.track(item)
+            val track = if (controlsPc) pc?.displayTrack() else QueueItems.track(item)
             val context=QueueItems.context(item)
             val station = context.homeStation(hasTrack = track != null)
             val active = station.showsTrack
@@ -2994,7 +3025,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 isHomeReturn(item.title) || (card?.kind == Kind.WAVE && isHomeReturn(card.title)) -> returnToWave()
                 card == null -> waveSettings()
                 card.kind == Kind.ALBUM -> openCard(card)
-                card.matchesStation(current) -> {
+                !controlsPc && card.matchesStation(current) -> {
                     cancelWaveRequest()
                     toggle()
                 }
@@ -3122,7 +3153,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val uid = userId ?: return
             val ctx = PlayContext("playlist", "$uid:3", "Мне нравится")
             val currentCtx = QueueItems.context(controller?.currentMediaItem)
-            if (!shuffled && currentTrack() != null && currentCtx.kind == "playlist" && currentCtx.item == ctx.item) {
+            if (!controlsPc && !shuffled && currentTrack() != null && currentCtx.kind == "playlist" && currentCtx.item == ctx.item) {
                 toggle()
                 return
             }
@@ -3576,7 +3607,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                             val index = start + number
                             val track = page.tracks[index]
                             add(Row.Music(track, {
-                                if (currentTrack()?.id == track.id && currentTrack()?.album?.id == track.album?.id) toggle()
+                                if (displayedTrack()?.id == track.id && (controlsPc || currentTrack()?.album?.id == track.album?.id)) toggle()
                                 else playTracks(page.tracks, index, context)
                             }, { trackMenu(track, anchor = it) }, number + 1))
                         }
@@ -4662,7 +4693,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
             }
             setOnClickListener {
-                if (isActive()) toggle() else {
+                if (!controlsPc && isActive()) toggle() else {
                     val current = tracks()
                     val start = current.indexOfFirst { store.canPlay(it) }
                     if (start >= 0) playTracks(current, start, context, shuffle = false) else toast("Нет доступных треков")
@@ -4869,7 +4900,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             addView(label)
             setOnClickListener {
                 val now = QueueItems.context(controller?.currentMediaItem)
-                if (station.matchesStation(now)) { cancelWaveRequest(); toggle() } else openCard(station)
+                if (!controlsPc && station.matchesStation(now)) { cancelWaveRequest(); toggle() } else openCard(station)
             }
         }
         var lastActive: Boolean? = null
@@ -4982,7 +5013,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         setOnClickListener {
                             val now = QueueItems.context(controller?.currentMediaItem)
                             if (route.screen == Screen.STATIONS) hideKeyboard()
-                            if (card.matchesStation(now)) { cancelWaveRequest(); toggle() } else openCard(card)
+                            if (!controlsPc && card.matchesStation(now)) { cancelWaveRequest(); toggle() } else openCard(card)
                         }
                     }
                     var lastActive: Boolean? = null
@@ -5819,7 +5850,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         } else {
             item("Волна по треку", Symbol.WAVE) {
                 val player = controller
-                if (player != null && player.currentMediaItem?.mediaId == track.id &&
+                if (!controlsPc && player != null && player.currentMediaItem?.mediaId == track.id &&
                     player.playbackState != Player.STATE_ENDED) {
                     cancelWaveRequest()
                     player.sendCustomCommand(androidx.media3.session.SessionCommand(QueueItems.AFTER_TRACK, Bundle.EMPTY),
@@ -7010,6 +7041,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun startWave(seeds: List<String>, name: String, color: String? = null, lookupArtist: Boolean = false,
                           resumeHome: Boolean = false, applied:String?=null) {
         cancelWaveRequest()
+        if (controlsPc) {
+            playOnComputer(PcRemoteProtocol.wave(seeds))
+            return
+        }
         val request = playRequest
         val account = userId ?: return
         val artist = lookupArtist || ArtistStation.artistId(seeds) != null
@@ -7097,6 +7132,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
                                homeKey: WaveReturn.Key? = null, resumed: Boolean = false, confirmed:String?=null) {
         if (request != playRequest) return
         val track = tracks.getOrNull(index) ?: return
+        if (controlsPc) {
+            val start = (index - 16).coerceIn(0, (tracks.size - 64).coerceAtLeast(0))
+            val window = tracks.subList(start, minOf(start + 64, tracks.size))
+            val selection = PcRemoteProtocol.select(window.map { it.id }, index - start)
+            if (shuffle != null) selection?.put("shuffle", shuffle)
+            playOnComputer(selection)
+            return
+        }
         if (!store.canPlay(track)) {
             if (track.isPodcastEpisode) toast("Выпуск недоступен")
             else findRecording(track, { attachRecording(track) }) { replacement ->
@@ -7165,6 +7208,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun enqueue(track: Track, next: Boolean) = enqueue(listOf(track), next)
 
     private fun enqueue(tracks: List<Track>, next: Boolean) {
+        if (controlsPc) {
+            playOnComputer(PcRemoteProtocol.select(tracks.take(64).map { it.id }, 0)?.put("insert", next))
+            return
+        }
         val available = tracks.filter { store.canPlay(it) }
         if (available.isEmpty()) { toast("Нет доступных треков"); return }
         val beforeConnect = if (controller == null) pendingPlayback else null
@@ -7195,6 +7242,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     internal fun toggle() {
+        if (controlsPc) {
+            pcCommand(if (displayedPc?.playing == true) "pause" else "play")
+            return
+        }
         if(requestedFilters!=null)cancelWaveRequest()
         controller?.let {
             if (it.isPlaying || it.playWhenReady && it.playbackState == Player.STATE_BUFFERING) it.pause()
@@ -7260,7 +7311,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private fun showPlayer() = presentPlayer(!openPlayerOnConnect)
 
     private fun presentPlayer(animate: Boolean) {
-        if (currentTrack() == null || userId == null || playerPanel != null || videoPanel != null) return
+        if (displayedTrack() == null || userId == null || playerPanel != null || videoPanel != null) return
         hideKeyboard()
         openPlayerOnConnect = false
         closingPlayer?.let { view -> view.animate().cancel(); root.removeView(view) }
@@ -7269,7 +7320,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (::miniPager.isInitialized) miniPager.covered = true
         scene?.covered = true
         shakeGesture.listen(false)
-        val tune = restoreSqScene && store.localRole() != null
+        val tune = displayedPc == null && restoreSqScene && store.localRole() != null
         restoreSqScene = false
         mountPlayer(animate, restoreLyrics, tune)
         restoreLyrics = false
@@ -7460,7 +7511,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         displayedPc = pc
         miniPager.computer = pc != null
         miniPager.canLike = pc?.canLike ?: true
-        val track = pc?.displayTrack() ?: currentTrack()
+        val track = displayedTrack()
         hasMiniTrack = track != null
         if (route.screen == Screen.HOME && !trending) {
             syncHomeTitle()
@@ -7471,6 +7522,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             miniPager.bind(null, track, null, playing = pc.playing,
                 likes = if (pc.liked) setOf(pc.trackId) else emptySet())
             miniPager.progress(pc.position, pc.duration)
+            playerPanel?.update()
             return
         }
         if (track != null) {
@@ -7496,7 +7548,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val player = controller ?: return
         val position = player.currentPosition
         val length = player.duration
-        if (displayedPc == null && ::miniPager.isInitialized && mini.isShown) miniPager.progress(position, length)
+        val pc = displayedPc
+        if (::miniPager.isInitialized && mini.isShown) {
+            if (pc == null) miniPager.progress(position, length)
+            else miniPager.progress(pc.estimatedPosition(SystemClock.elapsedRealtime()), pc.duration)
+        }
         playerPanel?.progress()
     }
 
@@ -7616,7 +7672,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             addView(state)
             if (track) addView(more, LinearLayout.LayoutParams(ui.dp(36), ui.dp(44)))
             isFocusable = true
-            if (track) observePlayback { playback.running = boundId == currentTrack()?.id && controller?.isPlaying == true }
+            if (track) observePlayback { playback.running = boundId == displayedTrack()?.id && displayedPlaying() }
         }
         @android.annotation.SuppressLint("ClickableViewAccessibility")
         private fun bindReorderHandle(index: Int?) {
@@ -7674,7 +7730,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             boundId = track.id
             art.bind(track.cover, 200)
             title.bind(track)
-            val playing = currentTrack()?.id == track.id
+            val playing = displayedTrack()?.id == track.id
             val checked = selecting && track.id in selectedTracks
             number.text = row.number?.toString().orEmpty()
             number.visibility = if (row.number != null && !selecting && !playing) View.VISIBLE else View.GONE
@@ -7684,15 +7740,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
             art.visibility = if (row.number != null || selecting) View.GONE else View.VISIBLE
             overlay.visibility = if (playing && !selecting) View.VISIBLE else View.GONE
             overlay.background = if (row.number == null) ui.shape(0x99000000.toInt(), 8) else null
-            playback.running = playing && controller?.isPlaying == true
+            playback.running = playing && displayedPlaying()
             // The numbered album row owns a transport button, independent of the title.
             val albumControl = row.number != null && route.card?.kind == Kind.ALBUM && !selecting && playing &&
-                currentTrack()?.album?.id == track.album?.id
+                (controlsPc || currentTrack()?.album?.id == track.album?.id)
             leading.setOnClickListener(null)
             leading.isClickable = albumControl
             leading.contentDescription = if (albumControl) "Пауза или продолжить" else null
             if (albumControl) leading.setOnClickListener {
-                if (currentTrack()?.id == track.id && currentTrack()?.album?.id == track.album?.id) toggle()
+                if (displayedTrack()?.id == track.id && (controlsPc || currentTrack()?.album?.id == track.album?.id)) toggle()
             }
             leading.layoutParams = LinearLayout.LayoutParams(ui.dp(if (row.number == null || selecting) 50 else 30), ui.dp(50))
             val saved = store.files.has(track)

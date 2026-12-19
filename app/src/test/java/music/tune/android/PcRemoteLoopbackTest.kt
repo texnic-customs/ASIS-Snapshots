@@ -35,8 +35,14 @@ class PcRemoteLoopbackTest {
                 assertEquals("Тест",state.title)
                 assertEquals(24000L,state.position)
                 assertTrue(state.connected)
+                assertTrue(state.supportsSelection)
+                assertEquals("22",state.upcoming.single().id)
             }
             runCommand(JSONObject().put("cmd","poll"))
+            runCommand(PcRemoteProtocol.select(listOf("11","22"),1)!!)
+            runCommand(PcRemoteProtocol.wave(listOf("user:onyourwave"))!!)
+            runCommand(JSONObject().put("cmd","jump").put("trackId","track").put("target","22").put("value",1))
+            runCommand(PcRemoteProtocol.select(listOf("22"),0)!!.put("insert",true))
             open().use { file ->
                 val data = ByteArray(417*1300)
                 for (i in 0 until 1300) byteArrayOf(-1,-5,-112,4).copyInto(data,417*i)
