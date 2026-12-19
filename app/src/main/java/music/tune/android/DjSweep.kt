@@ -12,6 +12,8 @@ import kotlin.math.roundToInt
 
 /** Each deck owns a DSP chain and a clock. Only the foreground deck publishes measurements. */
 internal class DjBus {
+    val live = DjLiveGrid()
+    @Volatile var followBeats = false
     @Volatile var window: FadeWindow? = null
     @Volatile var incoming = true
     @Volatile var foreground = false
@@ -72,34 +74,67 @@ internal class DjTail(rate: Int, private val channels: Int, beatMs: Double, span
 /** State is kept separately for each channel. Only the fading portion is wet. */
 internal class DjSweep(private val rate: Int, channels: Int, private val incoming: Boolean) {
     private val low = FloatArray(channels)
+    private val bass = FloatArray(channels)
+    private val bassAlpha = (1 - exp(-2 * PI * 165 / rate)).toFloat()
+    private var cut = 0f
     private var amount = 0f
     private var alpha = 1f
     private var active = false
 
     fun reset() {
         low.fill(0f)
+        bass.fill(0f)
+        cut = 0f
         active = false
         amount = 0f
     }
 
     // Incoming highs open up while the outgoing bass is removed. Limit coefficient
     // calculation to once per 32 frames with a smoothstep wet envelope.
-    fun tune(phase: Float) {
+    fun tune(phase: Float, bassTransfer: Float? = null) {
         val x = phase.coerceIn(0f,1f)
         val wet = if (incoming) 1f - x else x
         amount = wet * wet * (3f - 2f * wet)
         val hz = if (incoming) 420.0 * exp(3.55 * x) else 32.0 * exp(3.8 * x)
         alpha = (1 - exp(-2 * PI * minOf(rate * .44, hz) / rate)).toFloat()
+        cut = 0f
+        if (bassTransfer != null) {
+            val p = bassTransfer.coerceIn(0f,1f)
+            val handoff = p * p * (3f - 2f * p)
+            cut = if (incoming) 1f - handoff else handoff
+            // Leave the outgoing midrange intact, open the new highs gradually.
+            if (!incoming) amount = 0f
+        }
         active = amount > .0001f
     }
 
     fun sample(channel: Int, x: Float): Float {
         val filtered = low[channel] + alpha * (x - low[channel])
         low[channel] = filtered
-        if (!active) return x
         val wet = if (incoming) filtered else x - filtered
-        return x + (wet - x) * amount
+        val value = if (active) x + (wet - x) * amount else x
+        if (cut <= 0f) return value
+        bass[channel] += bassAlpha * (value - bass[channel])
+        return value - cut * bass[channel]
     }
+}
+
+// Use the very same incoming beat on both decks. Spread the bass change
+// over part of a beat, including when a short manual fade starts off-grid.
+internal data class BassTransfer(val centre: Float, val width: Float) {
+    fun at(phase: Float) = ((phase - centre) / width + .5f).coerceIn(0f,1f)
+}
+
+internal fun FadeWindow.bassTransfer(): BassTransfer? {
+    if (effect != DjEffect.BASS_SWAP) return null
+    val plan = mixPlan ?: return null
+    val span = (incomingEnd - incomingStart).toDouble()
+    if (span < 500 || plan.targetBeat !in 200.0..1200.0) return null
+    val first = plan.targetPhase - incomingStart
+    val nearest = first + kotlin.math.round((span * .5 - first) / plan.targetBeat) * plan.targetBeat
+    val fraction = nearest / span
+    if (fraction !in .22.. .78) return null
+    return BassTransfer(fraction.toFloat(), (.48 * plan.targetBeat / span).toFloat().coerceIn(.005f,.36f))
 }
 
 @OptIn(UnstableApi::class)
@@ -110,6 +145,7 @@ internal class DjTransitionProcessor(
     private var filter: DjSweep? = null
     private var tail: DjTail? = null
     private var last: FadeWindow? = null
+    private var transfer: BassTransfer? = null
     private var positionUs = -1L
     private var hint = -1L
     private var seam: DjSeam? = null
@@ -120,6 +156,7 @@ internal class DjTransitionProcessor(
         else AudioFormat.NOT_SET
 
     override fun onFlush() {
+        bus.live.reset()
         // A gapless renderer may flush between two compatible input streams.
         // Keep only a pending spill for the same authored transition.
         if (last?.join == true && last === bus.window &&
@@ -142,6 +179,9 @@ internal class DjTransitionProcessor(
     override fun queueInput(inputBuffer: ByteBuffer) {
         if (!inputBuffer.hasRemaining()) return
         val output = replaceOutputBuffer(inputBuffer.remaining())
+        if (bus.foreground && bus.followBeats) {
+            bus.live.consume(inputBuffer,inputAudioFormat.sampleRate,inputAudioFormat.channelCount,clockUs())
+        }
         val window = bus.window
         val incoming = bus.incoming
         if (window == null) {
@@ -156,6 +196,7 @@ internal class DjTransitionProcessor(
         if (last !== window) {
             seam = if (window.join) DjSeam(rate, channels, window.end) else null
             filter = DjSweep(rate, channels, incoming)
+            transfer = window.bassTransfer()
             tail = window.mixPlan?.takeIf { !incoming && window.effect in TAIL_EFFECTS }?.let {
                 DjTail(rate,channels,it.sourceBeat,window.end-window.start,window.effect)
             }
@@ -192,7 +233,7 @@ internal class DjTransitionProcessor(
                 DjEffect.CLEAN -> if (incoming) 1f else 0f
                 DjEffect.DROP -> ((phase - .52f) / .32f).coerceIn(0f,1f)
                 else -> phase
-            })
+            }, transfer?.at(phase))
             val exit = tail
             exit?.tune(phase)
             repeat(count) {

@@ -266,7 +266,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             }
             key == "backgroundWords" || key == "syncWords" -> prepareVocals()
             key == "pitchWithSpeed" || key == "speed" -> speed()
-            key == "crossfade" || key == "smartDj" || key == "autoBlend" -> crossfade?.settingsChanged()
+            key == MANUAL_BLEND || key == "crossfade" || key == "smartDj" || key == "autoBlend" -> crossfade?.settingsChanged()
             key?.startsWith("tuning:") == true && !store.learningEnabled() -> listen?.progress?.invalidate()
             key == "offline" && !store.offline -> restoreOnlineWave()
         }
@@ -289,6 +289,12 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         override fun isCommandAvailable(command: Int): Boolean = super.isCommandAvailable(command) ||
             (command == Player.COMMAND_SEEK_TO_NEXT || command == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM) &&
             albumSeed(manual = true) != null
+        override fun seekToPreviousMediaItem() {
+            if (crossfade?.skip(backward = true) != true) super.seekToPreviousMediaItem()
+        }
+        override fun seekToPrevious() {
+            if (player.hasPreviousMediaItem()) seekToPreviousMediaItem() else super.seekToPrevious()
+        }
         override fun seekToNextMediaItem() = skipForward(mediaItem = true)
         override fun seekToNext() = skipForward(mediaItem = false)
     }
@@ -391,15 +397,24 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             gain = { SoundSettings.gain(it.takeIf(::canNormalize)) },
             currentTrackGain = { trackGain },
             masterGain = { masterGain },
-            manualFallback = { index -> forwardCommand(nextTap()) { player.seekToDefaultPosition(index) } },
-            manualCues = { from,to,cursor ->
+            allowEarlyIntro = { !localDjOnly() },
+            manualEnabled = { !pureAudio && manualBlendEnabled(store.preferences) },
+            manualFallback = { index, backward ->
+                if (backward) player.seekToDefaultPosition(index)
+                else forwardCommand(nextTap()) { player.seekToDefaultPosition(index) }
+            },
+            manualCues = { from,to,cursor,live ->
                 withContext(Dispatchers.IO) {
                     val edge = when {
                         cursor <= DJ_SCAN_SECONDS * 1000 -> store.djEdge(from.id,true)
                         from.duration - cursor in 1L..DJ_SCAN_SECONDS * 1000 -> store.djEdge(from.id,false)
                         else -> null
                     }
-                    quickDjCues(from,to,cursor,edge,store.djEdge(to.id,true))
+                    val head = store.djEdge(to.id,true)
+                    val recent = if (head?.grid != null) live.grid(cursor) else null
+                    quickDjCues(from,to,cursor,edge,head,recent,
+                        edge?.profile ?: store.audioProfiles.get(from.id),
+                        head?.profile ?: store.audioProfiles.get(to.id))
                 }
             },
             restoreGain = { volume(QueueItems.track(player.currentMediaItem)) },
@@ -906,7 +921,9 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         val automatic = !manualFade && (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
             reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT ||
             crossfade?.transitioning == true)
-        val manual = if (manualFade) nextTap() else nextCommand?.takeIf {
+        val manual = if (manualFade) {
+            if (crossfade?.backwardTransition == true) null else nextTap()
+        } else nextCommand?.takeIf {
             reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK && mediaItem != null &&
                 mediaItem.mediaId != listen?.track?.id && QueueItems.context(mediaItem) == listen?.source
         }
@@ -1264,7 +1281,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
 
     private fun skipForward(mediaItem: Boolean) {
         if (!player.hasNextMediaItem() && continueAlbum(manual = true)) return
-        if (crossfade?.next()==true) return
+        if (crossfade?.skip()==true) return
         forwardCommand(nextTap()) {
             if (mediaItem) player.seekToNextMediaItem() else player.seekToNext()
         }
@@ -1380,7 +1397,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                     }
                     if (!current()) return@launch
                     if (request.playNext || player.playbackState == Player.STATE_ENDED && player.playWhenReady) {
-                        forwardCommand(request.manual) { player.seekToNextMediaItem() }
+                        if (!request.playNext || crossfade?.skip() != true)
+                            forwardCommand(request.manual) { player.seekToNextMediaItem() }
                         if (current() && player.playbackState == Player.STATE_IDLE) player.prepare()
                         if (current()) player.play()
                     }

@@ -58,6 +58,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private var seekAfter = 0L
     private var hz = 1000
     private var source = SqSignal.TONE
+    private var imageSource = SqSignal.IMAGES
     private var device = host.store.sqDevice()
     private val originalOutput = device?.key
     private var bank = device?.bank ?: SqBank()
@@ -518,10 +519,31 @@ private class SqStudio(private val host: MainActivity, private val references: B
         }
     }
     private val frequency = ui.text("1 000 Гц", 15, Palette.accent, true)
-    private val frequencyBar = slider(1000, (ln(50.0)/ln(1000.0)*1000).roundToInt()) {
+    private fun toneBar() = slider(1000, (ln(50.0)/ln(1000.0)*1000).roundToInt()) {
         hz = (20 * 1000.0.pow(it / 1000.0)).roundToInt()
-        frequency.text = "$hz Гц"
+        imageSource = SqSignal.TONE
+        source = SqSignal.TONE
+        setFrequency(it)
+    }.apply { contentDescription = "Частота тона" }
+    private val frequencyBar = toneBar()
+    private val imageFrequency = toneBar()
+    private val imageSounds = listOf("Тон", "Розовый шум", "Белый шум", "20 Гц → 20 кГц", "Эталон · 480 Гц")
+    private val imageChoice = button("") {
+        signal.stop()
+        host.tuneChoices("Звук проверки LC и RC", imageSounds, imageSource.ordinal, true) { index ->
+            imageSource = SqSignal.entries[index]
+            if (imageSource != SqSignal.IMAGES) source = imageSource
+            updateSignal()
+        }
     }
+
+    private fun setFrequency(value: Int) {
+        frequencyBar.progress = value
+        imageFrequency.progress = value
+        frequency.text = "$hz Гц"
+        imageChoice.text = "Тон · $hz Гц  ▾"
+    }
+
     private val imageTest = button(SqSignal.IMAGES.label) {
         if (signal.active && signal.playing != SqSignal.IMAGES) signal.stop()
         toggleSignal(SqSignal.IMAGES)
@@ -530,6 +552,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
         button(signalType.label) {
             signal.stop()
             source = signalType
+            imageSource = signalType
             updateSignal()
         }
     }
@@ -616,13 +639,17 @@ private class SqStudio(private val host: MainActivity, private val references: B
         if (test == SqSignal.IMAGES && automatic) setMix(mix)
         player?.pause()
         endAt = SystemClock.elapsedRealtime() + test.seconds * 1000L
-        signal.play(test, hz)
+        signal.play(test, hz, imageSource)
         updateSignal()
     }
 
     private fun updateSignal() {
         val active = signal.active
         val checking = signal.playing == SqSignal.IMAGES
+        imageChoice.text = if (imageSource == SqSignal.TONE) "Тон · $hz Гц  ▾"
+            else imageSounds[imageSource.ordinal] + "  ▾"
+        imageFrequency.visibility = if (imageSource == SqSignal.TONE) View.VISIBLE else View.GONE
+        imageFrequency.isEnabled = !active
         mark(imageTest,checking)
         imageTest.text = if (checking) "Остановить проверку" else SqSignal.IMAGES.label
         imageTest.isEnabled = !pure
@@ -847,8 +874,10 @@ private class SqStudio(private val host: MainActivity, private val references: B
             addView(View(host).apply { setBackgroundColor(0x1fffffff) },ui.full(1).apply { topMargin=ui.dp(8) })
             rightImage.attach()
             note("Метки ±100% · предел ±300% · шаг 1%")
+            group(imageChoice)
+            addView(imageFrequency,ui.full(50))
             group(imageTest)
-            note("Убавьте громкость. Проверка пройдёт от L до R за 10 секунд и поставит музыку на паузу.")
+            note("Убавьте громкость. Музыка на паузе, проверка от L до R за 10 с.")
         }
         page(profileHome,images)
         stage.apply {
@@ -911,10 +940,9 @@ private class SqStudio(private val host: MainActivity, private val references: B
             group(signals[0],signals[1])
             group(signals[2],signals[3])
             addView(frequency,ui.full().apply { topMargin=ui.dp(12) })
-            frequencyBar.contentDescription = "Частота тона"
             addView(frequencyBar,ui.full(50))
             group(generate)
-            note("Сигнал идёт в оба канала. Проверка на вкладке «Образы» использует отдельный фиксированный звук.")
+            note("Здесь сигнал идёт в оба канала. На вкладке «Образы» выбранный звук пройдёт по пяти точкам сцены.")
         }
         val loop = card().apply {
             heading("Повтор отрезка")

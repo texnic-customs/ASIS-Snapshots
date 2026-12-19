@@ -220,7 +220,8 @@ internal enum class SqSignal(val label: String) {
     }
 }
 
-internal class SqGenerator(val type: SqSignal, hz: Int, private val random: Random = Random.Default) {
+internal class SqGenerator(val type: SqSignal, hz: Int, private val random: Random = Random.Default,
+                           imageSource: SqSignal = SqSignal.IMAGES) {
     companion object {
         const val RATE = 48000
         private const val STEP = 2.0 * PI / RATE
@@ -242,13 +243,19 @@ internal class SqGenerator(val type: SqSignal, hz: Int, private val random: Rand
     }
 
     val frames = RATE * type.seconds
-    private val sweep = 1000.0.pow(1.0 / (frames - 1))
-    private var frequency = if (type == SqSignal.SWEEP) 20.0 else hz.coerceIn(20, 20000).toDouble()
+    private val source = if (type == SqSignal.IMAGES) imageSource else type
+    private val sweep = 1000.0.pow(1.0 / ((if (type == SqSignal.IMAGES) SOUND else frames) - 1))
+    private var frequency = if (source == SqSignal.SWEEP) 20.0 else hz.coerceIn(20, 20000).toDouble()
     private var phase = 0.0
     private var frame = 0
     private var a = 0f
     private var b = 0f
     private var c = 0f
+
+    // Built on the SQ worker before playback. Replay the very same noise or
+    // chirp at each position so changes in texture cannot mimic a shift.
+    private val testCycle = if (type == SqSignal.IMAGES && source != SqSignal.IMAGES)
+        FloatArray(SOUND) { sample() } else reference
 
     /** The stereo reference is panned *before* the same live corrections used for music. */
     fun nextStereo(output: FloatArray) {
@@ -272,26 +279,27 @@ internal class SqGenerator(val type: SqSignal, hz: Int, private val random: Rand
             if (local >= SOUND) return 0f
             val t = minOf(local,SOUND - 1 - local,FADE).toFloat() / FADE
             val envelope = t*t*(3f - 2f*t)
-            return reference[local % reference.size] * .05f * envelope
+            return testCycle[local % testCycle.size] * .05f * envelope
         }
         val level = minOf(frame, frames - frame - 1, RAMP).toFloat() / RAMP
         frame++
-        val sample = when (type) {
-            SqSignal.WHITE -> random.nextFloat() * 2f - 1f
-            SqSignal.PINK -> {
-                val white = random.nextFloat() * 2f - 1f
-                a = .99765f * a + .099046f * white
-                b = .963f * b + .2965164f * white
-                c = .57f * c + 1.0526913f * white
-                (a + b + c + .1848f * white) * .14f
-            }
-            else -> {
-                val value = sin(phase).toFloat()
-                phase += STEP * frequency
-                if (type == SqSignal.SWEEP) frequency *= sweep
-                value
-            }
-        }
-        return sample.coerceIn(-1f,1f) * .05f * level
+        return sample() * .05f * level
     }
+
+    private fun sample(): Float = when (source) {
+        SqSignal.WHITE -> random.nextFloat() * 2f - 1f
+        SqSignal.PINK -> {
+            val white = random.nextFloat() * 2f - 1f
+            a = .99765f * a + .099046f * white
+            b = .963f * b + .2965164f * white
+            c = .57f * c + 1.0526913f * white
+            (a + b + c + .1848f * white) * .14f
+        }
+        else -> {
+            val value = sin(phase).toFloat()
+            phase += STEP * frequency
+            if (source == SqSignal.SWEEP) frequency *= sweep
+            value
+        }
+    }.coerceIn(-1f,1f)
 }

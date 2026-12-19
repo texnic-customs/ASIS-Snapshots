@@ -135,8 +135,10 @@ internal class Crossfade(
     private val restoreGain: () -> Unit,
     private val currentTrackGain: () -> Float = { deck.player.volume },
     private val masterGain: () -> Float = { 1f },
-    private val manualCues: suspend (Track, Track, Long) -> QuickDj = { a,b,pos -> quickDjCues(a,b,pos,null,null) },
-    private val manualFallback: (Int) -> Unit = {},
+    private val allowEarlyIntro: () -> Boolean = { false },
+    private val manualEnabled: () -> Boolean = { false },
+    private val manualCues: suspend (Track, Track, Long, DjLiveGrid) -> QuickDj = { a,b,pos,_ -> quickDjCues(a,b,pos,null,null) },
+    private val manualFallback: (Int, Boolean) -> Unit = { _,_ -> },
     private val warm: suspend (MediaItem, Boolean?, Boolean, () -> Boolean) -> Unit = { _,_,_,_ -> },
     private val analyzeEdges: (Track, Track) -> Boolean = { _, _ -> false },
     private val sleepAtEnd: () -> Boolean = { false },
@@ -156,26 +158,44 @@ internal class Crossfade(
     var transitioning: Boolean = false
         private set
 
-    init { main.addListener(this) }
+    private fun trackRhythm() {
+        deck.signals.followBeats = manualEnabled() && setting() == DJ_AUTO_SECONDS
+    }
+
+    init {
+        trackRhythm()
+        main.addListener(this)
+    }
 
     private var requestedIndex: Int? = null
     var manualTransition: Boolean = false
         private set
 
+    var backwardTransition: Boolean = false
+        private set
+
     // All controllers enter here. Keep the audible deck until the new PCM is ready.
-    fun next(): Boolean {
-        if (released || !main.isPlaying || setting()!=DJ_AUTO_SECONDS || sleepAtEnd() ||
+    fun skip(backward: Boolean = false): Boolean {
+        if (released || !main.isPlaying || !manualEnabled() || sleepAtEnd() ||
             main.repeatMode==Player.REPEAT_MODE_ONE) return false
         val from = main.currentMediaItem ?: return false
         val old = requestedIndex
-        val target = if (old == null) main.nextMediaItemIndex else main.currentTimeline.getNextWindowIndex(
-            old,main.repeatMode,main.shuffleModeEnabled)
-        if (target !in 0 until main.mediaItemCount || target==main.currentMediaItemIndex) return false
+        val origin = old ?: main.currentMediaItemIndex
+        if (origin !in 0 until main.mediaItemCount) return false
+        val timeline = main.currentTimeline
+        val target = if (backward) timeline.getPreviousWindowIndex(origin,main.repeatMode,main.shuffleModeEnabled)
+            else timeline.getNextWindowIndex(origin,main.repeatMode,main.shuffleModeEnabled)
+        if (target !in 0 until main.mediaItemCount) return false
+        if (target == main.currentMediaItemIndex) {
+            if (old == null) return false
+            cancel()
+            return true
+        }
         val current = QueueItems.track(from) ?: return false
         val to = QueueItems.track(main.getMediaItemAt(target)) ?: return false
         val duration = main.duration.takeIf { it > 0 } ?: current.duration
         if (current.id == to.id || duration-main.currentPosition<650L ||
-            fadeWindow(current,to,duration,setting(),false)==null) return false
+            fadeWindow(current,to,duration,DJ_AUTO_SECONDS,false)==null) return false
         requestedIndex=target
         val request=++revision
         val last=running
@@ -185,16 +205,16 @@ internal class Crossfade(
             if (request!=revision || released) return@launch
             attempted=null
             if (running===last) running=null
-            if (main.isPlaying && main.currentMediaItem==from) schedule(target)
+            if (main.isPlaying && main.currentMediaItem==from) schedule(target,backward)
             if (running==null && request==revision) requestedIndex=null
         }
         return true
     }
 
-    fun schedule(manualIndex: Int? = null) {
+    fun schedule(manualIndex: Int? = null, backward: Boolean = false) {
         val manual = manualIndex!=null
         if (!manual && requestedIndex!=null) return
-        if (released || !main.isPlaying || setting() == 0 || running != null || main.repeatMode == Player.REPEAT_MODE_ONE) return
+        if (released || !main.isPlaying || (!manual && setting() == 0) || running != null || main.repeatMode == Player.REPEAT_MODE_ONE) return
         val from = main.currentMediaItem ?: return
         val nextIndex = manualIndex ?: main.nextMediaItemIndex.takeIf { it != C.INDEX_UNSET && it != main.currentMediaItemIndex } ?: return
         val to = main.getMediaItemAt(nextIndex)
@@ -203,11 +223,12 @@ internal class Crossfade(
         val next = QueueItems.track(to) ?: return
         val context = QueueItems.context(from)
         val mix = context.kind == "radio" && context.item?.split(',')?.any { it.startsWith("mix-") } == true
-        val mode = setting()
+        val mode = if (manual) DJ_AUTO_SECONDS else setting()
         val duration = main.duration.takeIf { it > 0L } ?: current.duration
         val suggested = fadeWindow(current, next, duration, mode, mix) ?: return
         var window = if (mode == DJ_AUTO_SECONDS) suggested else ordinaryWindow(suggested, duration, next.duration, mode)
-        if (manual) window=FadeWindow(main.currentPosition, duration, 0, 750L, dj=true)
+        val smartSkip = manual && setting() == DJ_AUTO_SECONDS
+        if (manual) window=FadeWindow(main.currentPosition, duration, 0, 750L, dj=smartSkip)
         if (main.currentPosition > window.end - 500) return
         // Publish the job before the first callback on Dispatchers.Main.immediate.
         val task = scope.launch(start = CoroutineStart.LAZY) {
@@ -215,11 +236,10 @@ internal class Crossfade(
             var reschedule = false
             var warmFrom: Job? = null
             var warmTo: Job? = null
-            var fallback = false
             try {
-                val quick = if (manual) {
+                val quick = if (manual && !smartSkip) QuickDj(0L,750L,null,DjEffect.CLEAN) else if (manual) {
                     val cursor = main.currentPosition
-                    withTimeoutOrNull(80L) { manualCues(current,next,cursor) }
+                    withTimeoutOrNull(80L) { manualCues(current,next,cursor,deck.signals.live) }
                         ?: quickDjCues(current,next,cursor,null,null)
                 } else null
                 if (quick != null) {
@@ -232,18 +252,26 @@ internal class Crossfade(
                 // Album analysis reuses the next item resolved by Media3's
                 // 50-second buffer. Never ask it to open the next file early.
                 val scanAt = if (album) duration - 48_000L else window.start - if (analyze) 32_000L else 12_000L
+                fun prepare(item: MediaItem, head: Boolean?) = scope.launch(Dispatchers.IO) {
+                    optional { warm(item, head, album) { isActive } }
+                }
+                // Move the existing intro scan earlier for manual DJ, once
+                // the listener has settled on this song. Never open an album
+                // neighbour early. Reuse this job for the automatic handoff.
+                val earlyHead = analyze && !album && manualEnabled() && scanAt > 35_000L && allowEarlyIntro()
+                val introAt = 18_000L
                 while (isActive && stillOn(from, to, nextIndex) && main.currentPosition < scanAt) {
-                    val waitMs = ((scanAt - main.currentPosition) / main.playbackParameters.speed)
+                    if (earlyHead && warmTo == null && main.currentPosition >= introAt && !sleepAtEnd())
+                        warmTo = prepare(to,true)
+                    val at = if (earlyHead && warmTo == null && main.currentPosition < introAt) introAt else scanAt
+                    val waitMs = ((at - main.currentPosition) / main.playbackParameters.speed)
                         .toLong().coerceIn(60L, 1_000L)
                     delay(waitMs)
                 }
                 if (!stillOn(from, to, nextIndex) || sleepAtEnd()) return@launch
-                fun prepare(item: MediaItem, head: Boolean?) = scope.launch(Dispatchers.IO) {
-                    optional { warm(item, head, album) { isActive } }
-                }
                 if (analyze) {
                     val tail = prepare(from,false)
-                    val head = prepare(to,true)
+                    val head = warmTo ?: prepare(to,true)
                     warmFrom = tail
                     warmTo = head
                     // They are independent workers. Never hold the playback thread or
@@ -308,7 +336,6 @@ internal class Crossfade(
                     val remaining = window.end - position
                     val speed = outgoing.playbackParameters.speed
                     if (manual && (SystemClock.elapsedRealtime() >= deadline || incoming.playerError != null)) {
-                        fallback = true
                         return@launch
                     }
                     if (incoming.playerError != null || remaining < maxOf(250L, (300 * speed).toLong())) return@launch
@@ -346,11 +373,16 @@ internal class Crossfade(
                     previous.signals.window = if (manual) window.copy(start = outBase, end = outBase + fadeSpan) else window
                 }
                 deck = prepared
+                trackRhythm()
                 auxiliary = outgoing
                 incoming.addListener(this@Crossfade)
                 if (manual) requestedIndex=null
                 manualTransition=manual
-                try { promote(previous, prepared) } finally { manualTransition=false }
+                backwardTransition=backward
+                try { promote(previous, prepared) } finally {
+                    manualTransition=false
+                    backwardTransition=false
+                }
                 handingOff = false
                 transitioning = false
                 var nextAdjustment = 0L
@@ -379,10 +411,10 @@ internal class Crossfade(
                         djTailDrained(remaining, now - movedAt) || outgoing.playbackState == Player.STATE_ENDED ||
                         outgoing.playerError != null
                     val inPos = (main.currentPosition - inBase).coerceAtLeast(0L)
-                    if (timing != null && !done && main.isPlaying && inPos >= nextAdjustment && inPos > 200L) {
+                    if (timing != null && !done && main.isPlaying && inPos >= nextAdjustment && inPos > 40L) {
                         val target = timing.rateAt(outgoing.currentPosition, main.currentPosition, lastProgress)
                         setRate(slewDjRate(lastRatio, target))
-                        nextAdjustment = inPos + 600L
+                        nextAdjustment = inPos + if (manual) 95L else if (inPos < 1_200L) 180L else 600L
                     }
                     val progress = if (done) 1f else mixProgress(inPos, remaining, inSpan,
                         lastRatio, lastProgress, main.isPlaying, window.dj)
@@ -426,12 +458,12 @@ internal class Crossfade(
                 transitioning = false
                 activeTarget = null
                 if (manual && isActive && requestedIndex == manualIndex) {
-                    val advance = fallback && stillOn(from,to,nextIndex) && !sleepAtEnd()
+                    val advance = stillOn(from,to,nextIndex) && !sleepAtEnd()
                     requestedIndex = null
                     attempted = null
                     // Hand off a failed preroll once through the same command path
                     // as a plain skip. A pause, queue edit or newer request wins.
-                    if (advance) manualFallback(nextIndex)
+                    if (advance) manualFallback(nextIndex,backward)
                     reschedule = main.isPlaying
                 }
                 if (running === job) running = null
@@ -552,7 +584,10 @@ internal class Crossfade(
         }
     }
 
-    fun settingsChanged() = cancel()
+    fun settingsChanged() {
+        trackRhythm()
+        cancel()
+    }
 
     fun release() {
         released = true

@@ -8,7 +8,7 @@ import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
-internal enum class DjEffect { CLEAN, FILTER, ECHO, TAPE, ROOM, DROP }
+internal enum class DjEffect { CLEAN, FILTER, BASS_SWAP, ECHO, TAPE, ROOM, DROP }
 internal val TAIL_EFFECTS = setOf(DjEffect.ECHO, DjEffect.TAPE, DjEffect.ROOM, DjEffect.DROP)
 
 /** A 24-bin streaming pitch-class histogram. Runs only during the background
@@ -224,6 +224,8 @@ internal fun phraseMix(raw: FadeWindow, tail: DjEdge?, head: DjEdge?, automatic:
             val effect = when {
                 drop -> DjEffect.DROP
                 clash > .6f || dissonant -> DjEffect.CLEAN
+                w.mixPlan != null && clash < .25f && (tail.profile?.bass ?: 0f) > .35f &&
+                    (head.profile?.bass ?: 0f) > .35f -> DjEffect.BASS_SWAP
                 w.mixPlan?.tailEffect == true -> DjEffect.TAPE
                 else -> DjEffect.FILTER
             }

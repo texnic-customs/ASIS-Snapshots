@@ -10,6 +10,11 @@ import kotlin.math.roundToInt
 internal fun djEnabled(prefs: SharedPreferences) = !BuildConfig.IS_WATCH &&
     prefs.getBoolean("smartDj", !prefs.contains("crossfade") && !prefs.getBoolean("gaplessAlbums", false))
 
+internal const val MANUAL_BLEND = "manualBlend"
+
+internal fun manualBlendEnabled(prefs: SharedPreferences) = !BuildConfig.IS_WATCH &&
+    prefs.getBoolean(MANUAL_BLEND, djEnabled(prefs))
+
 internal fun ordinaryBlendSeconds(prefs: SharedPreferences): Int {
     val seconds = prefs.getInt("crossfade", -1)
     if (!prefs.getBoolean("autoBlend", seconds != 0)) return 0
@@ -91,7 +96,7 @@ internal fun MusicStore.adaptiveFade(a: Track, b: Track, base: FadeWindow, album
     return (if (learned == raw) planned else phraseMix(learned,tail,head,automatic)).copy(djGroup = group)
 }
 
-/** Never move a cue outside the selected fade or stretch either recording. */
+/** Bound the cue points before the DJ plans its transient and tempo alignment. */
 internal fun smartDjWindow(a: Track, b: Track, base: FadeWindow, from: AudioProfile?, to: AudioProfile?): FadeWindow {
     val limit = minOf(base.end - base.start, base.incomingEnd - base.incomingStart)
     if (limit < 800L) return base
@@ -128,10 +133,21 @@ internal fun SettingsGroup.mixOptions(prefs: SharedPreferences, activity: MainAc
                                       dark: Boolean = false, refresh: () -> Unit) {
     val smart = djEnabled(prefs)
     val pure = prefs.getBoolean("pureAudio",false)
+    val manual = manualBlendEnabled(prefs)
     toggle("Умный DJ", smart && !pure,
-        if (pure) "Недоступен в Pure Audio" else "Сведение по ритму. Дополнительный трафик",
+        if (pure) "Недоступен в Pure Audio" else "Ритм, темп и фильтры. Возможен дополнительный трафик",
         enabled = !pure, keywords = "диджей диджэй сведение микс ритм плавный переход автосведение") {
-        prefs.edit().putBoolean("smartDj", it).apply()
+        prefs.edit().putBoolean(MANUAL_BLEND, manual).putBoolean("smartDj", it).apply()
+        refresh()
+    }
+    if (!BuildConfig.IS_WATCH) toggle("Плавно при переключении", manual && !pure,
+        when {
+            pure -> "Недоступно в Pure Audio"
+            !manual -> "Назад и вперёд без перехода"
+            smart -> "Назад и вперёд с коротким DJ-переходом"
+            else -> "Назад и вперёд с плавной сменой громкости"
+        }, enabled = !pure, keywords = "плавный переход вручную далее назад вперед вперёд переключение трека") {
+        prefs.edit().putBoolean(MANUAL_BLEND, it).apply()
         refresh()
     }
     if (smart || pure) return

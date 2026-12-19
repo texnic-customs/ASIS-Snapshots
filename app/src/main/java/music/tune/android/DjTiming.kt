@@ -145,6 +145,9 @@ internal fun detectDjGrid(rms: FloatArray, bass: FloatArray?, stepMs: Double, or
     return DjGrid(bestPeriod, bestPhase, bestScore)
 }
 
+internal fun closestDjPeriod(source: Double, target: Double) =
+    listOf(target, target * .5, target * 2).minBy { abs(it - source) }
+
 internal data class DjPlan(
     val sourceBeat: Double,
     val targetBeat: Double,
@@ -215,10 +218,11 @@ private fun alignShortMix(base: FadeWindow, tail: DjEdge?, head: DjEdge?): FadeW
     if (minOf(a.confidence,b.confidence) < .26 ||
         minOf(tail.activeRatio,head.activeRatio) < .6f) return base
     val vocal = maxOf(tail.profile?.vocal ?: 0f,head.profile?.vocal ?: 0f) > .70f
-    val period = listOf(.5,1.0,2.0).map { b.beatMs * it }.minBy { abs(it - a.beatMs) }
+    val period = closestDjPeriod(a.beatMs,b.beatMs)
     val drift = abs(a.beatMs / period - 1.0)
     if (drift > .105 || minOf(tail.audibleMs,head.audibleMs) < base.end - base.start) return base
-    if (vocal || drift > .012 || minOf(a.confidence,b.confidence) < .30) return alignCrossover(base,a,b)
+    val tolerance = if (minOf(a.confidence,b.confidence) >= .42 && !vocal) .022 else .012
+    if (vocal || drift > tolerance || minOf(a.confidence,b.confidence) < .30) return alignCrossover(base,a,b)
     val plan = DjPlan(a.beatMs,period,a.phaseMs,b.phaseMs,tail.peak,head.peak,false)
     val start = maxOf(base.start,base.end - ((base.incomingEnd-base.incomingStart)*plan.speed).toLong())
     val error = plan.phaseError(start,base.incomingStart)
@@ -244,15 +248,17 @@ internal fun timeDjMix(base: FadeWindow, tail: DjEdge?, head: DjEdge?, automatic
     }
     val usable = minOf(limit, tail.audibleMs, head.audibleMs)
     if (a == null || b == null) return base.limitMix(minOf(usable, if (voice < .5f) 18_000L else 10_000L))
-    val targetBeat = listOf(.5, 1.0, 2.0).map { it * b.beatMs }.minBy { abs(it - a.beatMs) }
+    val targetBeat = closestDjPeriod(a.beatMs,b.beatMs)
     val drift = abs(a.beatMs / targetBeat - 1)
     if (drift > .02) {
         val short = base.limitMix(if (drift > .06) 6_000 else 9_000)
         return if (automatic) alignShortMix(short,tail,head) else short
     }
     val confidence = minOf(a.confidence,b.confidence)
+    if (confidence < .24 || minOf(tail.activeRatio,head.activeRatio) < .55f)
+        return base.limitMix(minOf(usable,9_000L))
     val maxSpan = minOf(usable, when {
-        confidence < .24 || voice >= .75f -> 16_000L
+        voice >= .75f -> 16_000L
         confidence < .30 || voice >= .52f || abs(tail.rmsDb-head.rmsDb) > 6f -> 24_000L
         else -> DJ_AUTO_SECONDS * 1000L
     })

@@ -61,7 +61,7 @@ internal class SqOutput(context: Context, private val onEnd: (Boolean) -> Unit) 
     @Volatile var playedFrames = 0
         private set
 
-    fun play(signal: SqSignal, hz: Int) {
+    fun play(signal: SqSignal, hz: Int, imageSource: SqSignal = SqSignal.IMAGES) {
         if (active) return
         val id = ++generation
         val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
@@ -80,7 +80,7 @@ internal class SqOutput(context: Context, private val onEnd: (Boolean) -> Unit) 
                 ContextCompat.RECEIVER_NOT_EXPORTED)
             registered = true
             thread(name = "ASIS SQ", isDaemon = true) {
-                val failed = try { render(id, SqGenerator(signal, hz)); false }
+                val failed = try { render(id, SqGenerator(signal, hz, imageSource = imageSource)); false }
                     catch (_: Exception) { true }
                 main.post { if (generation == id) stop(failed) }
             }
