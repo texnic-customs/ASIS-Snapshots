@@ -90,7 +90,8 @@ class WatchTouchRingTest {
         assertNull(ring.role)
         begin(90)
         assertEquals(0,ring.move(-.61,.61,770))
-        assertNull(ring.role)
+        assertEquals(BezelRole.SEEK, ring.role)
+        assertEquals(1, ring.move(-.78,.4,820))
     }
 
     @Test fun ambiguousStartNeverStealsButtonOrScroll() {
@@ -105,7 +106,7 @@ class WatchTouchRingTest {
             begin(start)
             val ticks=(1..115).sumOf { drag(start+it*sign) }
             assertEquals(if(start<0) BezelRole.VOLUME else BezelRole.SEEK,ring.role)
-            assertEquals(sign * (if(start<0) 5 else 7), ticks)
+            assertEquals(sign * (if(start<0) 6 else 8), ticks)
             ring.reset()
         }
     }

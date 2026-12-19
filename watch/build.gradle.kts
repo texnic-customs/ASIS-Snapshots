@@ -15,8 +15,8 @@ android {
         targetSdk = 35
         buildConfigField("boolean", "IS_WATCH", "true")
         buildConfigField("String", "ASIS_PAGES_HOST", "\"\"")
-        versionCode = 146
-        versionName = "2.2.1"
+        versionCode = 147
+        versionName = "2.2.2"
         buildConfigField("String", "ASIS_ADMIN_VERIFIER", "\"\"")
         buildConfigField("String", "ASIS_HQ_VERIFIER", "\"\"")
         buildConfigField("String", "UPDATE_FEED_URL", "\"https://api.github.com/repos/texnic-customs/ASIS/releases/latest\"")
@@ -66,7 +66,7 @@ dependencies {
 }
 
 // Fail a release build if the current version lacks an in-app summary.
-val summariesFile = rootProject.file("app/src/main/java/music/tune/android/ReleaseSummary.kt")
+val summariesFile = file("src/main/java/music/tune/android/WatchReleaseNotes.kt")
 val releaseVersion = requireNotNull(android.defaultConfig.versionName)
 val checkReleaseSummary by tasks.registering {
     inputs.file(summariesFile)

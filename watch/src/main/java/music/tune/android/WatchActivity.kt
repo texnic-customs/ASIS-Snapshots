@@ -74,6 +74,12 @@ class WatchActivity : ComponentActivity() {
     private var volumeUntil = 0L
     private val touchRing = WatchTouchRing()
     private var ringEnabled = false
+    private val ringHint by lazy { WatchRingHint(this) }
+    private var initialTouch: MotionEvent? = null
+    private var ringSpace: RingSpace? = null
+    private val ringOrigin = IntArray(2)
+    private var queuedVolume = 0
+    private var volumeJob: Job? = null
     private var activeRing: BezelRole? = null
     private var ringUntil = 0L
     private var skin = WatchSkin.RIBBON
@@ -101,6 +107,7 @@ class WatchActivity : ComponentActivity() {
         engine = WatchEngine(this, ::render, ::message)
         phone = WatchTile.phoneMode(store) && link.paired() && intent.action != MainActivity.OPEN_PLAYER
         ringEnabled = store.preferences.getBoolean(WatchTouchRing.KEY,false)
+        touchRing.sensitivity = RingSensitivity.read(store.preferences.getString(RingSensitivity.KEY,null))
         WatchTile.setMode(store, phone)
         onBackPressedDispatcher.addCallback(this) {
             val previous = back
@@ -197,6 +204,7 @@ class WatchActivity : ComponentActivity() {
         back = goBack
         root.removeAllViews()
         root.addView(content,FrameLayout.LayoutParams(-1,-1))
+        if (ringEnabled && ringPage()) root.addView(ringHint,FrameLayout.LayoutParams(-1,-1))
         if (content !is WatchFace) {
             content.requestFocus()
             if (ValueAnimator.areAnimatorsEnabled()) {
@@ -293,6 +301,10 @@ class WatchActivity : ComponentActivity() {
                 if (!isActive || !phone) return@launch
                 lastPhoneAt = SystemClock.elapsedRealtime()
                 lastPhone = result
+                if (action.startsWith("volume") && activeRing == BezelRole.VOLUME &&
+                    lastPhoneAt < ringUntil && ringEnabled && ringPage()) {
+                    result.volumePercent?.let { ringHint.show(BezelRole.VOLUME, "$it%", Palette.accent) }
+                }
                 remoteHint = "Пульт телефона"
                 pollAt = lastPhoneAt + if (interactive || result.previewPending) 1200L else if (result.playing) 6000L else 10000L
             } catch (e: CancellationException) {
@@ -440,7 +452,7 @@ class WatchActivity : ComponentActivity() {
             row("Правовая информация", Symbol.LIBRARY) { showAsisLegal() }
             row("Что нового", Symbol.LIBRARY, BuildConfig.VERSION_NAME) {
                 screen("Что нового", ::options) {
-                    for (release in releaseHistory) {
+                    for (release in watchReleaseHistory) {
                         if (release.watch.isEmpty()) continue
                         note("ASIS ${release.version}", 15, Palette.accent)
                         release.watch.forEach { note(it, 13, Color.WHITE) }
@@ -898,7 +910,15 @@ class WatchActivity : ComponentActivity() {
                 store.preferences.edit().putBoolean(WatchTouchRing.KEY,ringEnabled).apply()
                 bezelSettings()
             }
-            note("В плеере или открытой карточке ведите пальцем по краю. Начните сверху для громкости, снизу для перемотки. По часовой стрелке громче или вперёд, против тише или назад.")
+            if (ringEnabled) {
+                row("Чувствительность",Symbol.CLOCK,touchRing.sensitivity.title) {
+                    val choices = RingSensitivity.entries
+                    touchRing.sensitivity = choices[(touchRing.sensitivity.ordinal + 1) % choices.size]
+                    store.preferences.edit().putString(RingSensitivity.KEY,touchRing.sensitivity.name).apply()
+                    bezelSettings()
+                }
+            }
+            note("В плеере, тексте или открытой карточке ведите пальцем по краю. Начните сверху для громкости, снизу для перемотки. По часовой стрелке громче или вперёд, против тише или назад.")
             note("В ленте нажмите на обложку или название для управления безелем.")
         }
     }
@@ -992,6 +1012,14 @@ class WatchActivity : ComponentActivity() {
 
     private fun clearRing() {
         touchRing.reset()
+        initialTouch?.recycle()
+        initialTouch = null
+        ringSpace = null
+        queuedVolume = 0
+        volumeJob?.cancel()
+        volumeJob = null
+        ringHint.clear()
+        ignoreRotaryUntil = 0L
         activeRing = null
         ringUntil = 0L
         volumeUntil = 0L
@@ -1007,58 +1035,120 @@ class WatchActivity : ComponentActivity() {
         }
     }
 
-    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        if (!ringEnabled || !::root.isInitialized || !ringPage())
-            return super.dispatchTouchEvent(event)
-        val radius = minOf(root.width,root.height)/2.0
-        if (radius<=0) return super.dispatchTouchEvent(event)
-        val origin = IntArray(2)
-        root.getLocationOnScreen(origin)
-        val x = (event.rawX-origin[0]-root.width/2.0)/radius
-        val y = (event.rawY-origin[1]-root.height/2.0)/radius
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) touchRing.begin(x,y,event.eventTime)
-        if (!touchRing.contentGesture) return super.dispatchTouchEvent(event)
-        // Wear's window starts swipe-to-dismiss before the first ring tick.
-        // On the ring only, route taps directly to our content from DOWN.
-        // The centre and left edge still go through normal window dispatch.
-        fun content(action:Int = event.action) {
-            val local = MotionEvent.obtain(event)
-            try {
-                local.setLocation(event.rawX - origin[0], event.rawY - origin[1])
-                local.action = action
-                root.dispatchTouchEvent(local)
-            } finally { local.recycle() }
-        }
-        val claimed = touchRing.captured
-        when(event.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                onUserInteraction()
-                content()
-                return true
+    // Rate-limit requests rather than discarding every second volume detent.
+    // Never keep turning the volume up after a reversal, pause or track change.
+    private fun ringVolume(ticks: Int) {
+        if (queuedVolume * ticks < 0) queuedVolume = 0
+        queuedVolume = (queuedVolume + ticks).coerceIn(-3, 3)
+        if (volumeJob?.isActive == true) return
+        volumeJob = lifecycleScope.launch {
+            while (queuedVolume != 0 && activeRing == BezelRole.VOLUME &&
+                lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                val now = SystemClock.elapsedRealtime()
+                if (now >= ringUntil) break
+                val wait = lastStep + (if (phone) 200L else 75L) - now
+                if (wait > 0 || scrub != null || sending || (phone && remoteJob?.isActive == true)) {
+                    delay(wait.coerceIn(25L,200L))
+                    continue
+                }
+                val up = queuedVolume > 0
+                queuedVolume += if (up) -1 else 1
+                lastStep = now
+                adjustVolume(up)
+                val level = if (phone) lastPhone?.volumePercent else volumeLevel()
+                ringHint.show(BezelRole.VOLUME, level?.let { "$it%" } ?: if (up) "+" else "−", Palette.accent)
             }
-            MotionEvent.ACTION_MOVE -> if (event.pointerCount==1) {
-                val ticks = touchRing.move(x,y,event.eventTime)
-                if (touchRing.captured) ignoreRotaryUntil = SystemClock.elapsedRealtime() + 120L
-                if (ticks!=0) {
-                    if (!claimed) content(MotionEvent.ACTION_CANCEL)
-                    val mode = touchRing.role ?: return true
-                    activeRing = mode
-                    ringUntil = SystemClock.elapsedRealtime()+1450L
-                    rotate(mode,ticks.toFloat())
+            queuedVolume = 0
+        }
+    }
+
+    private fun ringTicks(ticks:Int) {
+        if (ticks == 0) return
+        val mode = touchRing.role ?: return
+        initialTouch?.recycle()
+        initialTouch = null
+        activeRing = mode
+        ringUntil = SystemClock.elapsedRealtime() + 1450L
+        if (mode == BezelRole.VOLUME) {
+            ringVolume(ticks)
+        } else {
+            queuedVolume = 0
+            turnBezel(ticks.toFloat())
+            scrub?.let {
+                val sec = it.positionMs / 1000
+                ringHint.show(mode, "%d:%02d".format(java.util.Locale.ROOT,sec / 60,sec % 60),Palette.accent)
+            }
+        }
+    }
+
+    private fun forwardTouch(event: MotionEvent) {
+        val copy = MotionEvent.obtain(event)
+        try {
+            copy.setLocation(event.rawX - ringOrigin[0], event.rawY - ringOrigin[1])
+            root.dispatchTouchEvent(copy)
+        } finally { copy.recycle() }
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            touchRing.reset()
+            initialTouch?.recycle()
+            initialTouch = null
+            if (ringEnabled && ::root.isInitialized && ringPage() && minOf(root.width,root.height) > 0) {
+                root.getLocationOnScreen(ringOrigin)
+                val space = RingSpace(root.width, root.height)
+                ringSpace = space
+                touchRing.begin(space.x(event.rawX-ringOrigin[0]),space.y(event.rawY-ringOrigin[1]),event.eventTime)
+                if (touchRing.contentGesture) {
+                    // Do not start an underlying swipe, button or lyrics scroll until
+                    // the gesture is classified. Replay a tap once, with its own DOWN.
+                    onUserInteraction()
+                    initialTouch = MotionEvent.obtain(event)
                     return true
                 }
             }
-            MotionEvent.ACTION_POINTER_DOWN -> {
-                if (!claimed) content(MotionEvent.ACTION_CANCEL)
-                touchRing.cancelSelection()
-                return true
-            }
-            MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_UP -> {
-                if (claimed) ignoreRotaryUntil = SystemClock.elapsedRealtime() + 120L
-                touchRing.reset()
-            }
         }
-        if (!claimed) content()
+        if (!touchRing.contentGesture) return super.dispatchTouchEvent(event)
+        val space = ringSpace ?: return true
+        val end = event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL
+        if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN && (initialTouch != null || touchRing.captured)) {
+            initialTouch?.recycle()
+            initialTouch = null
+            touchRing.cancelSelection()
+            return true
+        }
+        if ((event.actionMasked == MotionEvent.ACTION_MOVE || event.actionMasked == MotionEvent.ACTION_UP)
+            && event.pointerCount == 1 && touchRing.role != null) {
+            val ox = event.rawX - event.x - ringOrigin[0]
+            val oy = event.rawY - event.y - ringOrigin[1]
+            var ticks = 0
+            for (i in 0 until event.historySize) {
+                ticks += touchRing.move(space.x(event.getHistoricalX(i) + ox),
+                    space.y(event.getHistoricalY(i) + oy), event.getHistoricalEventTime(i))
+            }
+            ticks += touchRing.move(space.x(event.rawX-ringOrigin[0]),space.y(event.rawY-ringOrigin[1]),event.eventTime)
+            ringTicks(ticks.coerceIn(-4,4))
+        }
+        if (touchRing.captured) {
+            ignoreRotaryUntil = SystemClock.elapsedRealtime() + 120L
+        } else if (touchRing.role == null || end) {
+            val down = initialTouch
+            initialTouch = null
+            if (down != null) {
+                try {
+                    if (event.actionMasked != MotionEvent.ACTION_CANCEL) {
+                        forwardTouch(down)
+                        forwardTouch(event)
+                    }
+                } finally { down.recycle() }
+            } else forwardTouch(event)
+        }
+        if (end) {
+            initialTouch?.recycle()
+            initialTouch = null
+            touchRing.reset()
+            ringSpace = null
+        }
         return true
     }
 
@@ -1066,7 +1156,13 @@ class WatchActivity : ComponentActivity() {
         if (event.action == MotionEvent.ACTION_SCROLL && event.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)) {
             val delta = -event.getAxisValue(MotionEvent.AXIS_SCROLL)
             if (!delta.isFinite() || abs(delta) < .001f) return true
-            if (ringEnabled && ringPage() && (touchRing.role!=null || touchRing.captured || SystemClock.elapsedRealtime() < ignoreRotaryUntil)) return true
+            if (ringEnabled && ringPage()) {
+                if (touchRing.claimRotary()) {
+                    ringTicks((if (delta > 0) 1 else -1) * abs(delta).roundToInt().coerceIn(1,4))
+                    return true
+                }
+                if (touchRing.captured || SystemClock.elapsedRealtime() < ignoreRotaryUntil) return true
+            }
             activeRing = null
             when (val panel = page) {
                 is WatchPage -> panel.smoothScrollBy(0,(delta.coerceIn(-3f,3f) * ui.dp(40)).roundToInt())
