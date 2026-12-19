@@ -29,6 +29,7 @@ private class ComputerPanel(private val host: MainActivity, private val uid: Str
     private val consent = ui.column()
     private val controls = ui.column()
     private val linkActions = ui.column()
+    private val mirror = ui.button("Показать плеер телефона") { remote.toggleMirror() }
     private val status = ui.text("", 14, colors.muted)
     private val address = ui.text("", 15, colors.accentText, true)
     private val sync = ui.button("Подключить и сверить библиотеку", true) { connect(true) }
@@ -39,6 +40,8 @@ private class ComputerPanel(private val host: MainActivity, private val uid: Str
     private var pairing: Pair<String, String>? = null
     private var shown = remote.state.value
     private var transferSeen = false
+    private var boundCover: String? = null
+    private val art = ui.art(null, 240, corner = 10)
     private val title = ui.text("", 22, bold = true).apply {
         maxLines = 2
         ellipsize = TextUtils.TruncateAt.END
@@ -164,7 +167,13 @@ private class ComputerPanel(private val host: MainActivity, private val uid: Str
         status.label(state.message)
         status.showIf(state.message.isNotBlank())
         if (!state.connected) return
-        val hasSong = state.trackId.isNotBlank()
+        mirror.label(if (state.mirror) "Показать плеер телефона" else "Показать плеер ПК")
+        val hasSong = state.hasTrack
+        art.showIf(hasSong && state.cover != null)
+        if (boundCover != state.cover) {
+            art.bind(state.cover, 240)
+            boundCover = state.cover
+        }
         title.label(if (hasSong) state.title.ifBlank { "Без названия" } else "Выберите трек на ПК")
         artist.label(state.artist)
         artist.showIf(hasSong && state.artist.isNotBlank())
@@ -217,6 +226,7 @@ private class ComputerPanel(private val host: MainActivity, private val uid: Str
         consent.item(ui.button("Только пульт") { connect(false) })
         content.item(controls, 0)
         controls.item(ui.row().apply {
+            addView(art, LinearLayout.LayoutParams(ui.dp(62), ui.dp(62)).apply { marginEnd = ui.dp(12) })
             addView(ui.column().apply {
                 item(title, 0)
                 item(artist, 3)
@@ -243,6 +253,7 @@ private class ComputerPanel(private val host: MainActivity, private val uid: Str
             addView(percent)
         }, 16)
         controls.addView(volume, ui.full(44))
+        controls.item(mirror)
         content.item(transfer)
         content.item(stopTransfer)
         content.item(linkActions, 0)

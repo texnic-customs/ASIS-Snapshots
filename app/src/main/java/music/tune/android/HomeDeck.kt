@@ -245,7 +245,7 @@ internal class HomeDeck(
                     MiniSwipe.direction(delta,velocity,width.toFloat(),slop,resources.displayMetrics.density)
                 else 0
                 settle()
-                if(go>0) activity.next() else if(go<0) activity.previousTrack()
+                if (go != 0) activity.skipDisplayed(go > 0)
             }
         }
         return true

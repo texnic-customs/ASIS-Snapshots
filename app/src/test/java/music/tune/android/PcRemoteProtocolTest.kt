@@ -8,6 +8,32 @@ import org.junit.Test
 
 class PcRemoteProtocolTest {
 
+    @Test fun mirrorOnlyLiveComputerTrack() {
+        val pc = PcRemoteState(connected = true, trackId = "42", title = "Song", artist = "Artist", duration = 5000, cover = "art")
+        assertNull(pc.copy(connected = false).displayTrack())
+        assertNull(pc.copy(trackId = "").displayTrack())
+        val track = pc.displayTrack()!!
+        assertEquals("Artist", track.artistText)
+        assertEquals("Song", track.title)
+        assertEquals("art", track.cover)
+        assertEquals(5000L, track.duration)
+        assertEquals(true, pc.sameDisplay(pc.copy(position = 1000, volume = 60)))
+        for (next in listOf(pc.copy(trackId = "43"), pc.copy(playing = true), pc.copy(liked = true),
+            pc.copy(cover = null), pc.copy(connected = false))) assertEquals(false, pc.sameDisplay(next))
+    }
+
+    @Test fun keepLocalChoiceAndDiscardOldArtworkWhenComputerSkips() {
+        val pc = PcRemoteState(connected = true, trackId = "42", cover = "art", mirror = false)
+        val paused = pc.withSnapshot(PcRemoteState(connected = true, trackId = "42"))
+        assertNull(paused.displayTrack())
+        assertEquals("art", paused.cover)
+        val next = paused.withSnapshot(PcRemoteState(connected = true, trackId = "43", playing = true))
+        assertNull(next.cover)
+        assertNull(next.displayTrack())
+        assertEquals("43", next.copy(mirror = true).displayTrack()?.id)
+        assertEquals(true, PcRemoteState().mirror)
+    }
+
     private val pw = "23456789ABCDEFGH"
 
     private fun cmd(cmd: String, value: Long = 0L, trackId: String = "t1"): JSONObject? =

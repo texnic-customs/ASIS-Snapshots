@@ -193,12 +193,15 @@ internal class MiniTrackPager(
                 target.isEnabled = enabled
             }
             title.bind(item)
-            if (artist.text != item?.artistText.orEmpty()) artist.text = item?.artistText.orEmpty()
+            heart.visibility = if (canLike) VISIBLE else INVISIBLE
+            val subtitle = if (computer) listOf("ПК", item?.artistText.orEmpty()).filter { it.isNotBlank() }.joinToString(" · ")
+                else item?.artistText.orEmpty()
+            if (artist.text != subtitle) artist.text = subtitle
             selectLabel(enabled && !covered)
             artist.visibility = if (artist.text.isBlank()) GONE else VISIBLE
             art.bind(item?.cover, 200)
             body.contentDescription = item?.let {
-                listOfNotNull("Открыть плеер", it.title, it.artistText.takeIf(String::isNotBlank),
+                listOfNotNull(if (computer) "Пульт компьютера" else "Открыть плеер", it.title, it.artistText.takeIf(String::isNotBlank),
                     "Ненормативная лексика".takeIf { _ -> it.explicit },
                     "Личный трек".takeIf { _ -> PersonalSongs.personalId(it.id) },
                     "Без цензуры".takeIf { _ -> it.alternate && !PersonalSongs.personalId(it.id) },
@@ -213,6 +216,8 @@ internal class MiniTrackPager(
         }
     }
 
+    var computer = false
+    var canLike = true
     private val inset = ui.dp(16)
     private val gutter = ui.dp(8)
     private val slop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()

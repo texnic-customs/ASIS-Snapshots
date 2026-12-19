@@ -12,8 +12,26 @@ internal data class PcRemoteState(
     val connected: Boolean = false, val connecting: Boolean = false, val message: String = "",
     val trackId: String = "", val title: String = "", val artist: String = "",
     val playing: Boolean = false, val liked: Boolean = false, val canLike: Boolean = false,
-    val position: Long = 0L, val duration: Long = 0L, val volume: Int = 0
-)
+    val position: Long = 0L, val duration: Long = 0L, val volume: Int = 0,
+    val cover: String? = null, val mirror: Boolean = true
+) {
+    val hasTrack get() = connected && trackId.isNotBlank()
+    val onPhone get() = mirror && hasTrack
+
+    fun withSnapshot(next: PcRemoteState) = next.copy(
+        mirror = mirror, cover = cover.takeIf { trackId == next.trackId }
+    )
+
+    fun displayTrack(): Track? {
+        if (!onPhone) return null
+        val names = if (artist.isBlank()) emptyList() else listOf(Card(Kind.ARTIST, "", artist))
+        return Track(trackId, title.ifBlank { "Без названия" }, names, cover, duration)
+    }
+
+    fun sameDisplay(other: PcRemoteState) = mirror == other.mirror && trackId == other.trackId && title == other.title &&
+        artist == other.artist && connected == other.connected && cover == other.cover &&
+        playing == other.playing && liked == other.liked && canLike == other.canLike && duration == other.duration
+}
 
 internal object PcRemoteProtocol {
     fun command(cmd: String, value: Long, trackId: String): JSONObject? {
@@ -64,6 +82,7 @@ internal class PcRemote(private val store: MusicStore) {
         val link = Socket()
         val commands = Channel<JSONObject>(8)
         var job: Job? = null
+        var art: Job? = null
     }
     private var current: Session? = null
 
@@ -71,6 +90,7 @@ internal class PcRemote(private val store: MusicStore) {
     fun disconnect() {
         val old = current
         current = null
+        old?.art?.cancel()
         old?.job?.cancel()
         old?.commands?.close()
         runCatching { old?.link?.close() }
@@ -78,9 +98,16 @@ internal class PcRemote(private val store: MusicStore) {
     }
 
     @Synchronized
-    fun send(cmd: String, value: Long = 0L): Boolean {
+    fun toggleMirror() {
+        val now = status.value
+        if (now.connected) status.value = now.copy(mirror = !now.mirror)
+    }
+
+    @Synchronized
+    fun send(cmd: String, value: Long = 0L, expected: String? = null): Boolean {
         val session = current ?: return false
         val now = status.value
+        if (expected != null && now.trackId != expected) return false
         if (!now.connected || store.profile.value?.uid != session.uid) return false
         if (cmd == "like" && !now.canLike) return false
         if (cmd == "seek" && value > now.duration) return false
@@ -124,7 +151,25 @@ internal class PcRemote(private val store: MusicStore) {
                         val snapshot = PcRemoteProtocol.state(PcRemoteProtocol.read(pipe))
                         synchronized(this@PcRemote) {
                             if (current !== session || store.profile.value?.uid != uid) return@launch
-                            status.value = snapshot
+                            val previous = status.value
+                            status.value = previous.withSnapshot(snapshot)
+                            if (previous.trackId != snapshot.trackId) {
+                                session.art?.cancel()
+                                if (snapshot.hasTrack) session.art = store.scope.launch(Dispatchers.IO) {
+                                    val id = snapshot.trackId
+                                    val cover = optional {
+                                        when {
+                                            PersonalSongs.personalId(id) -> store.personal.all().find { it.id == id }
+                                            store.offline || id.toLongOrNull() == null -> null
+                                            else -> store.online { tracks(listOf(id)).find { it.id == id } }
+                                        }?.cover
+                                    }
+                                    synchronized(this@PcRemote) {
+                                        if (isActive && current === session && status.value.trackId == id)
+                                            status.value = status.value.copy(cover = cover)
+                                    }
+                                }
+                            }
                         }
                         next = withTimeoutOrNull(if (snapshot.playing) 800L else 1800L) {
                             session.commands.receive()
@@ -136,6 +181,7 @@ internal class PcRemote(private val store: MusicStore) {
             } catch (_: Exception) {
                 // Credentials and protocol details never go to logs or the UI.
             } finally {
+                session.art?.cancel()
                 session.commands.close()
                 synchronized(this@PcRemote) {
                     if (current === session) {

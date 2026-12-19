@@ -311,6 +311,21 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var firstHomeLoad = true
     private var homeHeader: LinearLayout? = null
     private var pcShortcut: IconView? = null
+    private var displayedPc: PcRemoteState? = null
+
+    private fun openDisplayedPlayer() {
+        if (displayedPc != null) pcRemotePanel() else showPlayer()
+    }
+
+    private fun displayedAction(command: String, local: () -> Unit) {
+        val pc = displayedPc ?: return local()
+        if (!store.pcRemote.send(command, expected = pc.trackId)) updatePlaying()
+    }
+
+    internal fun skipDisplayed(forward: Boolean) {
+        if (forward) displayedAction("next", ::next) else displayedAction("previous", ::previousTrack)
+    }
+
     internal var pcRemoteSheet: android.app.Dialog? = null
     private var hasMiniTrack = false
     private var libraryPlaylistFilter = 0
@@ -908,6 +923,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 launch { store.waveExtras.wheel.collect { waveHead?.bindWheel() } }
                 launch { store.pcRemote.state.collect { state ->
                     pcShortcut?.visibility = if (state.connected || state.connecting) View.VISIBLE else View.INVISIBLE
+                    val pc = displayedPc
+                    if (state.onPhone && pc != null && state.sameDisplay(pc)) {
+                        if (::miniPager.isInitialized) miniPager.progress(state.position, state.duration)
+                    } else if (pc != null || state.onPhone) {
+                        if (pc == null) closePlayer()
+                        updatePlaying()
+                        updateWordCard()
+                    }
                 } }
                 launch { store.files.revision.collect {
                     if (route.screen == Screen.DOWNLOADS && userId != null) downloads()
@@ -1748,6 +1771,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 pressFeedback(.97f)
                 isFocusable = true
                 setOnClickListener {
+                    if (!trending && displayedPc != null) {
+                        pcRemotePanel()
+                        return@setOnClickListener
+                    }
                     if (isActivated) {
                         waveSettings()
                         return@setOnClickListener
@@ -1910,8 +1937,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun addMini() {
         val miniUi = TuneUi(this, TuneColors(false))
-        miniPager = MiniTrackPager(miniUi, openPlayer = ::showPlayer, previous = ::previousTrack, next = ::next,
-            like = { currentTrack()?.let { rate(it) } }, toggle = ::toggle).apply { visibility = View.GONE }
+        miniPager = MiniTrackPager(miniUi, openPlayer = ::openDisplayedPlayer, previous = { skipDisplayed(false) }, next = { skipDisplayed(true) },
+            like = { displayedAction("like") { currentTrack()?.let { rate(it) } } },
+            toggle = { displayedAction(if (displayedPc?.playing == true) "pause" else "play", ::toggle) }).apply { visibility = View.GONE }
         mini = miniPager
         bottomDock!!.addView(miniPager, miniUi.full(if (carMode) 66 else 58).apply { bottomMargin = miniUi.dp(8) })
     }
@@ -2493,9 +2521,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (homeHeader == null) return
         val item = controller?.currentMediaItem
         val station = QueueItems.context(item).homeStation(hasTrack = QueueItems.track(item) != null)
-        val title = if (trending) "Тренды" else station.title
-        val custom = !trending && station.canReturn
-        val shortcut = !trending && station.settingsShortcut
+        val local = !trending && displayedPc == null
+        val title = if (trending) "Тренды" else if (!local) "На компьютере" else station.title
+        val custom = local && station.canReturn
+        val shortcut = local && station.settingsShortcut
         toolbarTitle?.let {
             val label = stationHeading(title, custom && resources.configuration.screenWidthDp < 540)
             val lines = if (custom && title.length > 10) 2 else 1
@@ -2684,7 +2713,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun updateWordCard() {
-        val track = currentTrack()
+        val track = if (displayedPc == null) currentTrack() else null
         val card = if (store.preferences.getBoolean("waveWords", false)) store.waveExtras.cards.value[track?.id] else null
         waveHead?.words?.bind(track, card)
     }
@@ -2778,7 +2807,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             clipToPadding = false
         }
         private val deck = HomeDeck(this@MainActivity,geometry,
-            { startWave(listOf(MY_WAVE), "Моя волна", resumeHome = true) }, ::showPlayer)
+            { startWave(listOf(MY_WAVE), "Моя волна", resumeHome = true) }, ::openDisplayedPlayer)
         private val signal get() = deck.signal
         private val side = if (geometry.split) FoldWaveRail(ui, ::openMix,
             { store.waveExtras.wheelEvent(it,"VIEW") }) else null
@@ -2909,26 +2938,27 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
 
         fun bindHero() {
+            val pc = displayedPc
             val player = controller
             val item = player?.currentMediaItem
-            val track = QueueItems.track(item)
+            val track = pc?.displayTrack() ?: QueueItems.track(item)
             val context=QueueItems.context(item)
             val station = context.homeStation(hasTrack = track != null)
             val active = station.showsTrack
-            val playingWave = active && player?.isPlaying == true
-            val notice=HomeWaveFilters.notice(requestedFilters,filterProblem,
+            val playingWave = pc?.playing ?: (active && player?.isPlaying == true)
+            val notice=if (pc != null) null else HomeWaveFilters.notice(requestedFilters,filterProblem,
                 activeFilters?.takeIf { context.kind=="radio" && context.item==MY_WAVE && it.first==context.wave }?.second)
             if(filterInfo.text.toString()!=notice.orEmpty())filterInfo.text=notice.orEmpty()
             val noticeColor=if(filterProblem==null)ui.palette.accentText else ui.palette.text
             if(filterInfo.currentTextColor!=noticeColor)filterInfo.setTextColor(noticeColor)
             filterInfo.visibility=if(notice==null)View.GONE else View.VISIBLE
-            val settings = if (station.canReturn || notice!=null) emptyList() else buildList {
+            val settings = if (pc != null || station.canReturn || notice!=null) emptyList() else buildList {
                 val saved=store.preferences.getStringSet("waveSettings",emptySet()).orEmpty()
                 WAVE_SETTING_ORDER.filterTo(this) { it in saved }
                 HomeWaveFilters.selectedGenre(saved)?.let { add(it) }
                 if (WaveMoodPrefs.get(store.preferences) != null) add(WaveMoodPrefs.CHIP)
             }
-            currentActive = active && !station.canReturn
+            currentActive = pc == null && active && !station.canReturn
 
             signal.covered = playerPanel != null || videoPanel != null
             signal.hasTrack = track != null
@@ -7426,13 +7456,23 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun updatePlaying() {
         if (!::mini.isInitialized || userId == null) return
-        val track = currentTrack()
+        val pc = store.pcRemote.state.value.takeIf { it.onPhone }
+        displayedPc = pc
+        miniPager.computer = pc != null
+        miniPager.canLike = pc?.canLike ?: true
+        val track = pc?.displayTrack() ?: currentTrack()
         hasMiniTrack = track != null
         if (route.screen == Screen.HOME && !trending) {
             syncHomeTitle()
             waveHead?.bindHero()
         }
         syncDock()
+        if (pc != null) {
+            miniPager.bind(null, track, null, playing = pc.playing,
+                likes = if (pc.liked) setOf(pc.trackId) else emptySet())
+            miniPager.progress(pc.position, pc.duration)
+            return
+        }
         if (track != null) {
             val player = controller
             fun adjacent(index: Int?): Track? =
@@ -7456,7 +7496,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val player = controller ?: return
         val position = player.currentPosition
         val length = player.duration
-        if (::miniPager.isInitialized && mini.isShown) miniPager.progress(position, length)
+        if (displayedPc == null && ::miniPager.isInitialized && mini.isShown) miniPager.progress(position, length)
         playerPanel?.progress()
     }
 
