@@ -1727,6 +1727,8 @@ struct App {
     clip: Option<clips::Watch>,
     clip_ticket: u64,
     account_tries: u32,
+    #[cfg(target_os="linux")]
+    session_health: SessionHealth,
     /// Связь с Ynison, последнее общее состояние и что мы отправили последним.
     ynison: Option<ynison::Ynison>,
     ynison_state: ynison::Shared,
@@ -1814,6 +1816,26 @@ struct App {
     preview: Option<Preview>,
 }
 
+#[cfg(target_os="linux")]
+#[derive(Default)]
+struct SessionHealth {
+    generation: u64,
+    reading: bool,
+    temporary: bool,
+    saving: bool,
+    checking: bool,
+    checked: Option<Instant>,
+}
+
+// Messages may be logged by the UI runtime. Never format a bearer token.
+#[cfg(target_os="linux")]
+#[derive(Clone)]
+struct RestoredLogin(Option<String>);
+#[cfg(target_os="linux")]
+impl std::fmt::Debug for RestoredLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("RestoredLogin") }
+}
+
 #[derive(Clone, Debug)]
 enum Message {
     PortraitOpen,
@@ -1834,7 +1856,17 @@ enum Message {
     SaveFlac(Track),
     Legal(Option<usize>),
     LoginOpen,
-    LoginFinished,
+    LoginFinished(bool),
+    #[cfg(target_os="linux")]
+    RestoreLogin,
+    #[cfg(target_os="linux")]
+    LoginRead(u64, RestoredLogin),
+    #[cfg(target_os="linux")]
+    KeepLogin(u64),
+    #[cfg(target_os="linux")]
+    LoginSaved(u64, bool),
+    #[cfg(target_os="linux")]
+    LoginChecked(u64, bool),
     Logout,
     Account(Result<(Profile, Vec<String>, Vec<String>), String>),
     AccountRetry,
@@ -2354,10 +2386,15 @@ impl App {
         ui::set_light(look_light(saved.look) && !saved.skin.has_backdrop());
         ui::set_skin(saved.skin);
         let downloads = offline::load();
+        #[cfg(windows)]
         let token = api::load_token();
+        #[cfg(target_os="linux")]
+        let token: Option<String> = None;
         let token_known = token.is_some();
         let task = match &token {
             Some(token) => load_account(token.clone()),
+            #[cfg(target_os="linux")]
+            None if api::has_session_file() => Task::done(Message::RestoreLogin),
             None => Task::done(Message::LoginOpen),
         };
         // Проверка запуска: коллекцию открыли раньше, чем пришёл аккаунт.
@@ -2662,6 +2699,8 @@ impl App {
             clip: None,
             clip_ticket: 0,
             account_tries: 0,
+            #[cfg(target_os="linux")]
+            session_health: SessionHealth::default(),
             ynison: None,
             ynison_state: ynison::Shared::default(),
             ynison_sent: None,
@@ -3204,9 +3243,27 @@ impl App {
         api::log(&format!("ошибка: {error}"));
         self.retry = None;
         if error == NEED_LOGIN {
-            self.reset();
-            self.error = Some("Вход устарел, войдите ещё раз".into());
-            return Task::done(Message::LoginOpen);
+            #[cfg(target_os="linux")]
+            {
+                // A 401 from a secondary API (lyrics, likes, etc.) says nothing
+                // definitive about the account. Only a fresh status can end it.
+                let Some(token) = self.token() else { return Task::none() };
+                self.error = Some("Запрос отклонён. Повторите попытку.".into());
+                let state = &mut self.session_health;
+                if state.checking || state.checked.is_some_and(|t| t.elapsed() < Duration::from_secs(15)) {
+                    return Task::none();
+                }
+                state.checking = true;
+                let generation = state.generation;
+                return Task::perform(background(move || api::session_rejected(&token)),
+                    move |invalid| Message::LoginChecked(generation,invalid));
+            }
+            #[cfg(windows)]
+            {
+                self.reset();
+                self.error = Some("Вход устарел, войдите ещё раз".into());
+                return Task::done(Message::LoginOpen);
+            }
         }
         if api::network_error(&error) {
             self.offline = true;
@@ -3236,6 +3293,8 @@ impl App {
             self.play_id = p.stop();
         }
         self.seeks = crossfade::Seeks::default();
+        #[cfg(target_os="linux")]
+        { self.session_health = SessionHealth { generation: self.session_health.generation.wrapping_add(1), ..Default::default() }; }
         api::logout();
         api::clear_sync_session();
         self.screen = Screen::Login(false);
@@ -6153,19 +6212,87 @@ impl App {
                     return operation::scroll_to(Id::new(legal::SCROLLER),scrollable::AbsoluteOffset{x:0.,y:0.});
                 }
             }
+            #[cfg(target_os="linux")]
+            Message::RestoreLogin => {
+                if !matches!(self.screen,Screen::Login(false)) || self.session_health.reading { return Task::none(); }
+                self.session_health.reading = true;
+                self.error = None;
+                let generation = self.session_health.generation;
+                return Task::perform(background(|| {
+                    // Desktop services can be a little later than the UI on autostart.
+                    let start = Instant::now();
+                    let token = api::load_token().or_else(|| {
+                        if start.elapsed() >= Duration::from_secs(1) { return None; }
+                        std::thread::sleep(Duration::from_millis(900));
+                        api::load_token()
+                    });
+                    RestoredLogin(token)
+                }), move |result| Message::LoginRead(generation,result));
+            }
+            #[cfg(target_os="linux")]
+            Message::LoginRead(gen, result) => {
+                if gen != self.session_health.generation || !self.session_health.reading { return Task::none(); }
+                self.session_health.reading = false;
+                if let Some(token) = result.0 {
+                    self.screen = Screen::Main(token.clone());
+                    self.splash = Some((Instant::now(), None));
+                    return load_account(token);
+                }
+                self.error = Some("Вход сохранён, но прочитать его не удалось. Разблокируйте связку ключей и повторите попытку.".into());
+            }
+            #[cfg(target_os="linux")]
+            Message::LoginChecked(gen, invalid) => {
+                if gen != self.session_health.generation || !self.session_health.checking { return Task::none(); }
+                self.session_health.checking = false;
+                self.session_health.checked = Some(Instant::now());
+                if invalid {
+                    self.reset();
+                    self.error = Some("Яндекс отклонил сохранённый вход. Войдите ещё раз.".into());
+                    return Task::done(Message::LoginOpen);
+                }
+            }
+            #[cfg(target_os="linux")]
+            Message::KeepLogin(gen) => {
+                let state = &mut self.session_health;
+                if state.generation != gen || !state.temporary || state.saving { return Task::none(); }
+                state.saving = true;
+                return Task::perform(background(api::persist_session),move |ok| Message::LoginSaved(gen,ok));
+            }
+            #[cfg(target_os="linux")]
+            Message::LoginSaved(gen, ok) => {
+                if gen != self.session_health.generation { return Task::none(); }
+                self.session_health.saving = false;
+                self.session_health.temporary = !ok;
+                self.error = if ok { None } else { Some("Не удалось сохранить вход. Проверьте Secret Service и secret-tool.".into()) };
+            }
             Message::LoginOpen => {
+                #[cfg(target_os="linux")]
+                if self.session_health.reading || !matches!(self.screen, Screen::Login(false)) { return Task::none(); }
                 if matches!(self.screen, Screen::Login(true)) {
                     return Task::none();
                 }
                 self.screen = Screen::Login(true);
-                return Task::perform(background(login_window), |_| Message::LoginFinished);
+                return Task::perform(background(login_window), Message::LoginFinished);
             }
-            Message::LoginFinished => {
+            Message::LoginFinished(ok) => {
+                #[cfg(windows)]
+                let _ = ok;
+                #[cfg(target_os="linux")]
+                if !ok {
+                    self.screen = Screen::Login(false);
+                    return Task::none();
+                }
                 if let Some(token) = api::load_token() {
                     self.error = None;
-                    #[cfg(target_os="linux")]
-                    if api::session_only(){ self.error = Some("Связка ключей закрыта. Вход сохранён только до выхода из ASIS.".into()); }
                     self.screen = Screen::Main(token.clone());
+                    #[cfg(target_os="linux")]
+                    if api::session_only() {
+                        self.session_health.temporary = true;
+                        let generation = self.session_health.generation;
+                        let retry = Task::perform(background(|| std::thread::sleep(Duration::from_secs(6))),
+                            move |()| Message::KeepLogin(generation));
+                        return Task::batch([load_account(token), retry]);
+                    }
                     return load_account(token);
                 }
                 self.screen = Screen::Login(false);
@@ -10618,6 +10745,17 @@ impl App {
             Screen::Main(_) => match self.splash_level() {
                 Some(level) if level >= 1.0 => self.view_splash(1.0),
                 Some(level) if level > 0.0 => stack![self.view_main(), self.view_splash(level)].into(),
+                #[cfg(target_os="linux")]
+                _ if self.session_health.temporary => {
+                    let state = &self.session_health;
+                    let save = button(text(if state.saving { "Сохранение…" } else { "Сохранить вход" }).size(14))
+                        .style(ui::accent).padding([6,12]).on_press_maybe((!state.saving).then_some(Message::KeepLogin(state.generation)));
+                    column![
+                        container(row![text("Вход только до закрытия ASIS. Разблокируйте связку ключей Linux.")
+                            .size(14).width(Length::Fill),save].spacing(10).align_y(Alignment::Center))
+                            .padding([8,14]).style(ui::root),self.view_main()
+                    ].into()
+                }
                 _ => self.view_main(),
             },
         }
@@ -10732,6 +10870,15 @@ impl App {
     fn view_login(&self, opened: bool) -> Element<'_, Message> {
         let mut content = column![ui::brand(76.0), text("ASIS").size(36).font(ui::font_headline()).color(ui::c().strong)]
             .spacing(14).align_x(Alignment::Center);
+        #[cfg(target_os="linux")]
+        if self.session_health.reading {
+            return container(content.push(text("Восстанавливаем вход…").color(ui::c().muted))).center(Length::Fill).style(ui::root).into();
+        }
+        #[cfg(target_os="linux")]
+        if !opened && api::has_session_file() {
+            content = content.push(button(text("Восстановить вход")).padding([10,20]).style(ui::accent).on_press(Message::RestoreLogin))
+                .push(text("Для восстановления нужна разблокированная связка ключей Linux и secret-tool.").size(14).color(ui::c().muted));
+        }
         if opened {
             content = content.push(text("Войдите в аккаунт Яндекса в открывшемся окне").color(ui::c().muted));
         } else {
@@ -13282,6 +13429,18 @@ impl App {
                 ].spacing(8).wrap().vertical_spacing(8)].spacing(12),
                 self.mark("Обновления",self.view_updates()),
             ]
+            .extend({
+                #[cfg(target_os="linux")]
+                { let state = &self.session_health;
+                    Some(if state.temporary {
+                        link(if state.saving { "Сохранение…" } else { "Сохранить вход" }, Message::KeepLogin(state.generation))
+                    } else {
+                        text("Вход сохранён в защищённом хранилище Linux").size(14).color(ui::c().muted).into()
+                    })
+                }
+                #[cfg(windows)]
+                { None::<Element<'_,Message>> }
+            })
             .spacing(28)
             .into(),
         }};

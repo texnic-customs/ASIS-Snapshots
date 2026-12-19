@@ -338,6 +338,19 @@ pub fn load_token() -> Option<String> {
 
 #[cfg(target_os="linux")]
 pub(crate) use account::{session_only, remember};
+#[cfg(target_os="linux")]
+pub(crate) fn has_session_file() -> bool {
+    token_path().try_exists().unwrap_or(true)
+}
+#[cfg(target_os="linux")]
+pub(crate) fn persist_session() -> bool {
+    account::persist_pending(&token_path())
+}
+#[cfg(target_os="linux")]
+pub(crate) fn session_rejected(token: &str) -> bool {
+    matches!(get_fresh("account/status", &[], token), Err(e) if e == NEED_LOGIN)
+}
+
 pub fn save_token(token: &str) -> std::io::Result<()> {
     account::save(&token_path(), token)
 }

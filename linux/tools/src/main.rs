@@ -72,6 +72,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "webkit2gtk4.1",
         "libmpv",
         "libsecret",
+        "/usr/bin/secret-tool",
         "pulseaudio-utils",
         "xdg-utils",
         "xdg-user-dirs",

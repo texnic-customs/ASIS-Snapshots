@@ -10,7 +10,7 @@ case "$(uname -m)" in
 esac
 test "$(id -u)" != 0
 [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
-[[ "${candidate##*/}" == "ASIS-2.2.1-Linux-$arch.deb" ]]
+[[ "${candidate##*/}" == "ASIS-2.2.2-Linux-$arch.deb" ]]
 printf '%s  %s\n' "$digest" "$candidate" | sha256sum --check
 root=$(mktemp -d)
 export HOME="$root/home" XDG_DATA_HOME="$root/data" XDG_CONFIG_HOME="$root/config"
@@ -27,6 +27,6 @@ else
 fi
 ldd "$binary" > "$root/libraries"
 if grep 'not found' "$root/libraries"; then exit 1; fi
-"$binary" --version | grep -Fx "ASIS 2.2.1 Linux $(uname -m)"
+"$binary" --version | grep -Fx "ASIS 2.2.2 Linux $(uname -m)"
 dbus-run-session -- xvfb-run -a bash linux/test-window.sh "$binary"
 printf 'Window test passed (%s, Xvfb).\n' "$arch"

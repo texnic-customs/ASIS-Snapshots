@@ -10,7 +10,8 @@ use std::{
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
-    process::{Command, Stdio},
+    process::{Child, Command, Output, Stdio},
+    time::{Duration, Instant},
     sync::Mutex,
 };
 use zeroize::Zeroizing;
@@ -48,12 +49,32 @@ pub(super) fn forget() {
     TEMP.lock().unwrap().take();
     KEY.lock().unwrap().take();
 }
+// Give an unlocked desktop time to advertise the service. A broken prompt must
+// not hold startup or a sign-out operation indefinitely.
+fn tool() -> Command {
+    let program = ["/usr/bin/secret-tool", "/run/current-system/sw/bin/secret-tool"]
+        .into_iter().find(|p| Path::new(p).is_file()).unwrap_or("/usr/bin/secret-tool");
+    Command::new(program)
+}
+fn finish(mut child: Child) -> io::Result<Output> {
+    let limit = Instant::now() + Duration::from_secs(20);
+    loop {
+        if child.try_wait()?.is_some() { return child.wait_with_output(); }
+        if Instant::now() >= limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
 fn lookup(id: &str) -> io::Result<Zeroizing<[u8; 32]>> {
-    let out = Command::new("/usr/bin/secret-tool")
+    let out = finish(tool()
         .args(["lookup", "application", "asis-music", "id", id])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()?;
+        .stdout(Stdio::piped())
+        .spawn()?)?;
     if !out.status.success() {
         return Err(error());
     }
@@ -89,7 +110,7 @@ fn key(create: bool) -> io::Result<Zeroizing<[u8; 32]>> {
             fs::create_dir_all(&dir)?;
             let id = nonce()?;
             let key = Zeroizing::new(random::<32>()?);
-            let mut child = Command::new("/usr/bin/secret-tool")
+            let mut child = tool()
                 .args([
                     "store",
                     "--label=ASIS Music",
@@ -107,15 +128,18 @@ fn key(create: bool) -> io::Result<Zeroizing<[u8; 32]>> {
                 .take()
                 .ok_or_else(error)?
                 .write_all(Zeroizing::new(B64.encode(*key)).as_bytes());
-            if !child.wait()?.success() || sent.is_err() || lookup(&id)? != key {
+            if !finish(child)?.status.success() || sent.is_err() || lookup(&id)? != key {
                 return Err(error());
             }
-            fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(marker)?
-                .write_all(id.as_bytes())?;
+            // Do not expose a partially written marker after a crash or
+            // overwrite a key created by a second instance.
+            let stage = marker.with_extension(nonce()?);
+            let mut f = fs::OpenOptions::new().write(true).create_new(true)
+                .mode(0o600).open(&stage)?;
+            let stored = f.write_all(id.as_bytes()).and_then(|_| f.sync_all())
+                .and_then(|_| fs::hard_link(&stage, &marker));
+            let _ = fs::remove_file(stage);
+            stored?;
             key
         }
         _ => return Err(error()),
@@ -153,6 +177,9 @@ pub(super) fn load(path: &Path) -> Option<String> {
     if let Some(token) = TEMP.lock().ok()?.as_ref() {
         return Some(token.to_string());
     }
+    read_saved(path)
+}
+fn read_saved(path: &Path) -> Option<String> {
     if fs::metadata(path).ok()?.len() > 65536 {
         return None;
     }
@@ -161,10 +188,34 @@ pub(super) fn load(path: &Path) -> Option<String> {
     valid_token(&value).then_some(value)
 }
 pub(super) fn save(path: &Path, token: &str) -> io::Result<()> {
+    let mut pending = TEMP.lock().map_err(|_| error())?;
+    write_saved(path, token)?;
+    pending.take();
+    Ok(())
+}
+
+// Serialize retry with logout. A delayed retry cannot resurrect a signed-out session.
+pub(super) fn persist_pending(path: &Path) -> bool {
+    let Ok(mut pending) = TEMP.lock() else { return false };
+    let Some(token) = pending.as_ref() else { return false };
+    if write_saved(path, token).is_err() { return false; }
+    pending.take();
+    true
+}
+
+fn write_saved(path: &Path, token: &str) -> io::Result<()> {
     if !valid_token(token) {
         return Err(error());
     }
-    let data = protected_bytes(token.as_bytes(), true, PURPOSE)?;
+    // Check persistence using a fresh lookup, not the in-process key cache.
+    let dir = super::data_dir();
+    let marker = dir.join("secret-service-id");
+    if path.try_exists()? && !marker.try_exists()? { return Err(error()); }
+    let k = key(true)?;
+    let id = fs::read_to_string(marker)?;
+    if id.len() != 43 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        || lookup(&id)? != k { return Err(error()); }
+    let data = transform(token.as_bytes(), true, PURPOSE, &k[..])?;
     let temp = path.with_extension(nonce()?);
     let mut stream = fs::OpenOptions::new()
         .write(true)
@@ -174,9 +225,15 @@ pub(super) fn save(path: &Path, token: &str) -> io::Result<()> {
     let result = stream
         .write_all(&data)
         .and_then(|_| stream.sync_all())
-        .and_then(|_| fs::rename(&temp, path));
+        .and_then(|_| {
+            if read_saved(&temp).as_deref() != Some(token) { return Err(error()); }
+            fs::rename(&temp, path)
+        });
     if result.is_err() {
         let _ = fs::remove_file(temp);
+    }
+    if result.is_ok() {
+        if let Ok(directory) = fs::File::open(&dir) { let _ = directory.sync_all(); }
     }
     result
 }
