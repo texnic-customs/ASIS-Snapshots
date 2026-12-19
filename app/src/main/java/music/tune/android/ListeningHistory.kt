@@ -298,6 +298,18 @@ internal class ListeningHistory(context: Context) : SQLiteOpenHelper(context, "l
         out
     }
 
+    suspend fun recentTracks(uid: String): List<Track> = withContext(Dispatchers.IO) {
+        val out = linkedMapOf<String, Track>()
+        readableDatabase.rawQuery("SELECT track FROM listens WHERE account = ? ORDER BY timestamp DESC, id DESC LIMIT 300",
+            arrayOf(digest(uid))).use { cursor ->
+            while (out.size < 60 && cursor.moveToNext()) {
+                val track = optional { Track.parse(JSONObject(cursor.getString(0))) } ?: continue
+                if (!OpenAudio.temporary(track.id)) out.putIfAbsent(track.id, track)
+            }
+        }
+        out.values.toList()
+    }
+
     suspend fun recentWave(uid: String, artist: Card, fromCatalog: Set<String>): List<Track> = withContext(Dispatchers.IO) {
         val out = linkedMapOf<String, Track>()
         readableDatabase.rawQuery("SELECT track FROM listens WHERE account = ? AND wave = 1 ORDER BY timestamp DESC",

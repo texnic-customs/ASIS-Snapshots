@@ -153,6 +153,10 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     private lateinit var player: ExoPlayer
     private var session: MediaLibrarySession? = null
     private var activeUser: String? = null
+    private var autoSession: AutoLibrary? = null
+    private val car get() = autoSession ?: AutoLibrary(store, activeUser) {
+        QueueItems.track(player.currentMediaItem)
+    }.also { autoSession = it }
     private class WaveExtension(val session: String, var playNext: Boolean, var manual: WaveProgress.Next?) {
         lateinit var job: Job
     }
@@ -480,7 +484,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 cancelAlbumRequest()
                 resumeWave?.cancel()
                 clearSleep()
-                lastLibrarySearch = null
+                autoSession = null
+                AutoArt.reset(user?.uid)
                 snapshot?.cancel()
                 activeUser = null
                 synchronized(openedAudio) { openedAudio.clear() }
@@ -491,7 +496,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 user?.uid?.let { restore(it) }
                 user?.uid?.let { uid -> scope.launch(Dispatchers.IO) { store.waveLearning(uid) } }
                 session?.notifyChildrenChanged("tune:root", 4, null)
-                session?.notifyChildrenChanged("tune:home", 4, null)
+                refreshCar(*AutoMenu.entries.keys.toTypedArray())
                 store.ynison.bind(player, user?.uid)
             }
         }
@@ -503,16 +508,28 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         }
         scope.launch { store.likes.collect {
             updateMediaButtons()
-            session?.notifyChildrenChanged("tune:likes", it.size, null)
+            refreshCar(AutoMenu.LIKES, AutoMenu.HOME)
         } }
         scope.launch { store.dislikes.collect { updateMediaButtons() } }
+        scope.launch { store.files.revision.collect {
+            autoSession?.invalidateSearch()
+            refreshCar(AutoMenu.HOME, AutoMenu.FILES, AutoMenu.DOWNLOADS, AutoMenu.PERSONAL)
+        } }
+        scope.launch { store.savedCards.collect { refreshCar(AutoMenu.ALBUMS, AutoMenu.ARTISTS) } }
+        scope.launch { store.offlineMode.collect {
+            autoSession?.invalidateSearch()
+            refreshCar(*AutoMenu.entries.keys.toTypedArray())
+        } }
         scope.launch { store.ownPlaylists.collect { notifyPlaylists() } }
         scope.launch { store.savedPlaylists.collect { notifyPlaylists() } }
     }
 
-    private fun notifyPlaylists() {
-        session?.notifyChildrenChanged("tune:playlists", store.ownPlaylists.value.size + store.savedPlaylists.value.size, null)
+    private fun refreshCar(vararg ids: String) {
+        ids.forEach { session?.notifyChildrenChanged(it, Int.MAX_VALUE, null) }
+        if (AutoMenu.HOME in ids) session?.notifyChildrenChanged(AutoMenu.COMPACT_HOME, Int.MAX_VALUE, null)
     }
+
+    private fun notifyPlaylists() = refreshCar(AutoMenu.PLAYLISTS)
 
     private fun reloadSource() {
         val position = player.currentPosition
@@ -578,30 +595,20 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             session: MediaLibrarySession, browser: MediaSession.ControllerInfo, params: LibraryParams?
         ): ListenableFuture<LibraryResult<MediaItem>> {
             val requested = params?.extras?.getInt(MediaConstants.EXTRAS_KEY_ROOT_CHILDREN_LIMIT, 4) ?: 4
-            val root = if (requested in 1..3) "tune:compact" else "tune:root"
+            val root = AutoMenu.root(requested)
             val response = LibraryParams.Builder().setExtras(Bundle().apply {
                 putBoolean("android.media.browse.SEARCH_SUPPORTED", true)
                 putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
                 putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM)
             }).build()
-            return Futures.immediateFuture(LibraryResult.ofItem(libraryItem(root, getString(R.string.app_name), folder = true), response))
+            return Futures.immediateFuture(LibraryResult.ofItem(car.root(root), response))
         }
 
         override fun onGetItem(
             session: MediaLibrarySession, browser: MediaSession.ControllerInfo, mediaId: String
         ): ListenableFuture<LibraryResult<MediaItem>> = mediaResult({ LibraryResult.ofError(SessionError.ERROR_IO) }) {
             val uid = activeUser
-            val item = when (mediaId) {
-                "tune:root", "tune:compact" -> libraryItem(mediaId, getString(R.string.app_name), true)
-                "tune:wave" -> waveButton()
-                else -> rootTabs().firstOrNull { it.mediaId == mediaId }
-                    ?: playlistTabs().firstOrNull { it.mediaId == mediaId }
-                    ?: if (uid != null && '/' in mediaId) {
-                        val parent = mediaId.substringBeforeLast('/')
-                        libraryTracks(parent).first.firstOrNull { it.id == mediaId.substringAfterLast('/') }
-                            ?.let { carSong(parent, it) }
-                    } else null
-            }
+            val item = car.find(mediaId)
             if (item == null || uid != activeUser) LibraryResult.ofError(SessionError.ERROR_BAD_VALUE)
             else LibraryResult.ofItem(item, null)
         }
@@ -627,20 +634,9 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             if (uid == null && parentId != "tune:root" && parentId != "tune:compact") {
                 return@mediaResult LibraryResult.ofError(SessionError.ERROR_SESSION_AUTHENTICATION_EXPIRED)
             }
-            val items = when (parentId) {
-                // Android Auto expects up to four browsable (never playable) root tabs.
-                "tune:root" -> rootTabs()
-                "tune:compact" -> rootTabs().take(1)
-                "tune:home" -> listOf(waveButton()) + rootTabs().drop(1)
-                "tune:playlists" -> playlistTabs()
-                else -> {
-                    val (tracks, _) = libraryTracks(parentId)
-                    tracks.filter(store::canPlay).mediaPage(page, pageSize).map { carSong(parentId, it) }
-                }
-            }
+            val items = car.children(parentId, page, pageSize)
             if (uid != activeUser) return@mediaResult LibraryResult.ofError(SessionError.ERROR_SESSION_AUTHENTICATION_EXPIRED)
-            val folder = parentId in setOf("tune:root", "tune:compact", "tune:home", "tune:playlists")
-            LibraryResult.ofItemList(if (folder) items.mediaPage(page, pageSize) else items, params)
+            LibraryResult.ofItemList(items, params)
         }
 
         override fun onSetMediaItems(
@@ -650,23 +646,34 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             val id = request?.mediaId.orEmpty()
             if (inApp(controller) && !id.startsWith("tune:") && request?.requestMetadata?.searchQuery == null)
                 return super.onSetMediaItems(session, controller, mediaItems, startIndex, startPositionMs)
+            val query = request?.requestMetadata?.searchQuery
+            val action = if (query != null) AutoMenu.voice(query).orEmpty() else id.substringBefore('/')
+            if (action == AutoMenu.RESUME) return onPlaybackResumption(session, controller)
             return mediaResult<MediaSession.MediaItemsWithStartPosition>({
                 store.message("Не удалось найти доступные треки")
                 null
             }) {
                 val uid = activeUser ?: throw MusicError("Войдите через Яндекс")
-                val query = request?.requestMetadata?.searchQuery
-                val (tracks, context) = when {
-                    id == "tune:wave" || query != null && mediaWaveRequest(query) -> startLibraryWave()
-                    query != null -> store.mediaSearch(query) to PlayContext("search", null, "Поиск")
-                    else -> libraryTracks(id.substringBeforeLast('/'))
+                val (playable, context) = when {
+                    action == AutoMenu.WAVE -> startLibraryWave().let { (list, source) -> list.filter(store::canPlay) to source }
+                    query != null && action.isEmpty() -> store.mediaSearch(query) to PlayContext("search", null, "Поиск")
+                    else -> car.tracks(action)
                 }
-                val target = id.substringAfterLast('/', "")
-                val playable = tracks.filter { store.canPlay(it) }
+                val target = if (query == null) id.substringAfter('/', "") else ""
                 if (activeUser != uid || playable.isEmpty()) throw MusicError("Нет доступных треков")
                 val position = if (target.isEmpty()) 0 else playable.indexOfFirst { it.id == target }
                 if (position < 0) throw MusicError("Трек больше недоступен")
-                MediaSession.MediaItemsWithStartPosition(playable.map { QueueItems.make(it, context, uid) }, position, 0)
+                val queue = withContext(Dispatchers.Default) {
+                    playable.map { track ->
+                        val item = QueueItems.make(track, context, uid)
+                        if (item.mediaMetadata.artworkUri != null) item else {
+                            val art = AutoArt.uri(uid, watchLocalArtwork(track), "auto_album")
+                            item.buildUpon().setMediaMetadata(item.mediaMetadata.buildUpon().setArtworkUri(art).build()).build()
+                        }
+                    }
+                }
+                if (activeUser != uid) throw MusicError("Аккаунт сменился")
+                MediaSession.MediaItemsWithStartPosition(queue, position, 0)
             }
         }
 
@@ -747,50 +754,10 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         }
     }
 
-    private fun rootTabs() = listOf(
-        libraryItem("tune:home", "Главная", true, icon = "media_home"),
-        libraryItem("tune:likes", "Мне нравится", true, icon = "media_liked"),
-        libraryItem("tune:playlists", "Плейлисты", true, icon = "media_lists"),
-        libraryItem("tune:files", "На устройстве", true, icon = "media_files")
-    )
-
-    private fun playlistTabs() = (store.ownPlaylists.value + store.savedPlaylists.value)
-        .distinctBy { it.key }.map { card ->
-            libraryItem("tune:playlist:${card.owner}:${card.id}", card.title, folder = true, cover = card.cover)
-        }
-
-    private fun waveButton() = libraryItem("tune:wave", "Моя волна", icon = "asis_mark")
-    private fun carSong(parent: String, track: Track) = libraryItem("$parent/${track.id}", track.title,
-        subtitle = track.artistText, cover = track.cover, explicit = track.explicit)
-
-    private fun libraryItem(id: String, title: String, folder: Boolean = false, subtitle: String? = null, cover: String? = null,
-                            icon: String? = null, explicit: Boolean = false) =
-        MediaItem.Builder().setMediaId(id).setMediaMetadata(MediaMetadata.Builder().setTitle(title).setArtist(subtitle)
-            .setIsBrowsable(folder).setIsPlayable(!folder)
-            .setMediaType(when {
-                folder -> MediaMetadata.MEDIA_TYPE_FOLDER_MIXED
-                id == "tune:wave" -> MediaMetadata.MEDIA_TYPE_RADIO_STATION
-                else -> MediaMetadata.MEDIA_TYPE_MUSIC
-            })
-            .setExtras(if (explicit) Bundle().apply {
-                putLong(MediaConstants.EXTRAS_KEY_IS_EXPLICIT, MediaConstants.EXTRAS_VALUE_ATTRIBUTE_PRESENT)
-            } else null)
-            // Auto accepts local artwork only. Don't expose remote URLs to a car's browser.
-            .setArtworkUri(icon?.let(::mediaIcon)
-                ?: cover?.takeIf { it.startsWith("tune-cover:") }?.let { mediaArtwork(it, 300) }
-                ?: mediaIcon("asis_mark")).build()).build()
-
-    private var lastLibrarySearch: Triple<String, String, List<Track>>? = null
-
     private suspend fun searchLibrary(query: String): List<MediaItem> {
-        val uid = activeUser ?: return emptyList()
-        if (mediaWaveRequest(query)) return listOf(waveButton())
-        val tracks = lastLibrarySearch?.takeIf { it.first == uid && it.second == query }?.third
-            ?: store.mediaSearch(query).also {
-                if (uid == activeUser) lastLibrarySearch = Triple(uid, query, it)
-            }
-        if (uid != activeUser) return emptyList()
-        return tracks.map { carSong("tune:search", it) }
+        val session = car
+        val items = session.search(query)
+        return if (autoSession === session) items else emptyList()
     }
 
     private fun <T> mediaResult(fallback: () -> T?, action: suspend () -> T): ListenableFuture<T> {
@@ -805,26 +772,6 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         }
         result.addListener({ if (result.isCancelled) job.cancel() }, ContextCompat.getMainExecutor(this))
         return result
-    }
-
-    private suspend fun libraryTracks(id: String): Pair<List<Track>, PlayContext> {
-        val uid = activeUser ?: throw MusicError("Войдите через Яндекс")
-        return when {
-            id == "tune:likes" -> store.likedTracks() to
-                PlayContext("playlist", "$uid:3", "Мне нравится")
-            id == "tune:downloads" -> withContext(Dispatchers.IO) { store.files.downloaded() } to PlayContext(name = "Скачанные треки")
-            id == "tune:files" -> withContext(Dispatchers.IO) {
-                (store.files.downloaded() + store.personal.all()).distinctBy { it.id }
-            } to PlayContext(name = "На устройстве")
-            id == "tune:search" -> lastLibrarySearch?.takeIf { it.first == uid }?.third.orEmpty() to PlayContext("search", null, "Поиск")
-            id.startsWith("tune:playlist:") -> {
-                val card = (store.ownPlaylists.value + store.savedPlaylists.value).firstOrNull { "tune:playlist:${it.owner}:${it.id}" == id }
-                    ?: throw MusicError("Плейлист недоступен")
-                val page = store.details(card)
-                page.tracks to PlayContext("playlist", "${card.owner}:${card.id}", page.card.title)
-            }
-            else -> emptyList<Track>() to PlayContext()
-        }
     }
 
     private suspend fun startLibraryWave(): Pair<List<Track>, PlayContext> {
@@ -934,6 +881,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         volume(QueueItems.track(mediaItem))
         updateMediaButtons()
         updateWidget()
+        refreshCar(AutoMenu.HOME, AutoMenu.RECENT)
         persist()
         if (mediaItem != null && player.mediaItemCount - player.currentMediaItemIndex <= 3) extendWave()
         if (player.isPlaying) beginListen()
@@ -1571,6 +1519,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         scope.cancel()
         player.removeListener(this)
         session?.release()
+        AutoArt.reset(null)
         player.release()
         super.onDestroy()
     }
