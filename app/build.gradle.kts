@@ -19,8 +19,8 @@ android {
         minSdk = 26
         targetSdk = 35
         buildConfigField("boolean", "IS_WATCH", "false")
-        versionCode = 146
-        versionName = "2.2.1"
+        versionCode = 148
+        versionName = "2.3.0"
         for (field in listOf("ASIS_ADMIN_VERIFIER", "ASIS_HQ_VERIFIER")) {
             val verifier = providers.environmentVariable(field).orElse("").get()
             require(verifier.isEmpty() || verifier.matches(Regex("[a-f0-9]{32}:[a-f0-9]{64}")))
@@ -77,6 +77,8 @@ dependencies {
     implementation("androidx.media3:media3-ui:1.5.1")
     implementation("io.coil-kt:coil:2.7.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
+    implementation("com.google.zxing:core:3.5.3")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

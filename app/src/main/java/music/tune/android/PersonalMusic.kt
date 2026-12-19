@@ -50,12 +50,14 @@ internal object PersonalSongs {
             val album = entry.album.takeUnless { it=="0" }?.let {
                 Card(Kind.ALBUM,it,entry.release.ifBlank { entry.title },cover=entry.cover)
             }
-            return Track(id,entry.title,listOf(Card(Kind.ARTIST,entry.artistId,entry.artist)),entry.cover,
+            return Track(id,entry.title,entry.artists.ifEmpty { listOf(Card(Kind.ARTIST,entry.artistId,entry.artist)) },entry.cover,
                 entry.duration,album,originalAvailable=false,alternate=true)
         }
         if (entry.album != song.album?.id) return null
         val cover = entry.cover ?: song.cover
-        return song.copy(duration = entry.duration,cover=cover,album=song.album?.copy(cover=cover))
+        return song.copy(duration = entry.duration,cover=cover,album=song.album?.copy(cover=cover),
+            title=entry.title.takeIf { entry.artists.isNotEmpty() && it.isNotBlank() } ?: song.title,
+            artists=entry.artists.ifEmpty { song.artists })
     }
     fun sharedSearch(text: String, local: List<Track>, lookup: (String) -> SharedAudio.Entry?): List<Track> =
         search(published, text).mapNotNull { candidate ->

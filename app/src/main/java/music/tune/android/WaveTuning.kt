@@ -51,10 +51,11 @@ internal suspend fun MusicStore.tuneWave(batch: List<Track>, recent: List<Track>
     val uid = profile.value?.uid ?: return batch
     val settings = wavePrefs()
     val diversity = preferences.getStringSet("waveSettings",emptySet()).orEmpty()
+    val filters=WaveFilterBias(diversity)
     val tuned = withContext(Dispatchers.IO) {
         val mood = wavePageMood.forSession(session, WaveMoodPrefs.get(preferences),audioProfiles::get)
         if (!settings.enabled) return@withContext WaveTuning.rank(batch,recent,settings,likes.value,dislikes.value,
-            discover = "settingDiversity:discover" in diversity, familiar = "settingDiversity:favorite" in diversity, mood = mood)
+            discover=filters.discover, familiar=filters.favorite, mood=mood, filters=filters)
         val played = if (settings.spacing) {
             val twoDays = System.currentTimeMillis()/1000L - 48*3600
             optional { listening.recentTrackTimestamps(uid,120).filterValues { it >= twoDays }.keys }.orEmpty()
@@ -74,7 +75,7 @@ internal suspend fun MusicStore.tuneWave(batch: List<Track>, recent: List<Track>
         }
         WaveTuning.rank(batch,recent,settings,likes.value,dislikes.value,played,favorites,avoid,avoidGenres,
             diversity.contains("settingDiversity:discover"),diversity.contains("settingDiversity:favorite"),learning.skipped,learning::score,
-            acoustic = { (adaptive?.score(it) ?: 0.0) + deviceScore(it) }, transition = mix, mood = mood)
+            acoustic = { (adaptive?.score(it) ?: 0.0) + deviceScore(it) }, transition = mix, mood = mood,filters=filters)
     }
     if (uid != profile.value?.uid) throw MusicError("Аккаунт сменился")
     return tuned
@@ -108,6 +109,7 @@ internal object WaveTuning {
         transition: ((Track, Track) -> Double?)? = null,
         year: Int = java.util.Calendar.getInstance().get(java.util.Calendar.YEAR),
         mood: WaveMoodRank? = null,
+        filters: WaveFilterBias? = null,
         acoustic: (Track) -> Double = { 0.0 },
     ): List<Track> {
         val eligible = batch.filterNot {
@@ -119,10 +121,10 @@ internal object WaveTuning {
             return eligible
         }
         if (!prefs.enabled) {
-            if (mood == null) return eligible
+            if (mood == null && filters?.active!=true) return eligible
             // The explicit mood control also works when personalization is turned off.
             return rank(eligible,recent,WavePreferences(spacing=false,learn=false,skipAi=prefs.skipAi),
-                likes=likes,discover=discover,familiar=familiar,mood=mood)
+                likes=likes,discover=discover,familiar=familiar,mood=mood,filters=filters)
         }
         val choices = eligible.distinctBy { it.id }
         val focus = prefs.examples.flatMap(::artistKeys).toSet()
@@ -139,6 +141,7 @@ internal object WaveTuning {
         val remaining = pool.subList(0, headSize).mapIndexedTo(ArrayList(headSize)) { index,t ->
             val artists = artistKeys(t)
             var score = -index * .42
+            if(filters?.active==true)score+=filters.score(t)
             if (prefs.learn) score += affinity(t).coerceIn(-6.0, 6.0)
             if (prefs.smart) score += acoustic(t).takeIf(Double::isFinite)?.coerceIn(-3.5, 3.5) ?: 0.0
             if (prefs.freshReleases && t.year != null && t.year in 1900..year) {

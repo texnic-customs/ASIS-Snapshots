@@ -9,18 +9,24 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+internal data class PlayingLyricsKey(val uid: String, val id: String, val album: String?, val duration: Long,
+    val recording: String?, val length: Long, val offline: Boolean, val sources: String, val external: Boolean) {
+    fun matches(next: PlayingLyricsKey?): Boolean = next != null &&
+        (length == next.length || (length > 0 && next.length > 0 && !lyricsDurationChanged(length, next.length))) &&
+        this == next.copy(length = length)
+}
+
 /** One request per playing edition. A detached view stops waiting, not the shared request. */
 internal class PlayingLyrics(private val store: MusicStore) {
-    private data class Key(val uid: String, val id: String, val album: String?, val duration: Long,
-        val recording: String?, val offline: Boolean, val sources: String, val external: Boolean)
-    private data class Pending(val key: Key, val task: Deferred<LyricsText>, val started: Long)
+    private data class Pending(val key: PlayingLyricsKey, val task: Deferred<LyricsText>, val started: Long)
     private var current: Pending? = null
     private var preparation: Job? = null
 
-    private fun key(track: Track): Key? {
+    private fun key(track: Track, duration: Long): PlayingLyricsKey? {
         val uid = store.profile.value?.uid ?: return null
-        return Key(uid, track.id, track.album?.id, track.duration,
-            store.files.playingLyricsRecording(uid, track.id)?.key, store.offline,
+        val recording = store.files.playingLyricsRecording(uid, track.id)
+        return PlayingLyricsKey(uid, track.id, track.album?.id, track.duration,
+            recording?.key, recording?.lookupDuration(duration,track.duration) ?: duration, store.offline,
             store.externalLyrics.cacheKey, store.externalLyrics.enabled)
     }
 
@@ -30,16 +36,17 @@ internal class PlayingLyrics(private val store: MusicStore) {
     }
 
     @Synchronized private fun request(track: Track, duration: Long, retry: Boolean): Deferred<LyricsText>? {
-        val k = key(track) ?: return null
+        val k = key(track, duration) ?: return null
         val now = SystemClock.elapsedRealtime()
         current?.let {
-            if (!retry && it.key == k && !it.task.isCancelled &&
+            if (!retry && it.key.matches(k) && !it.task.isCancelled &&
                 (!it.task.isCompleted || now - it.started < 12_000)) return it.task
             it.task.cancel()
         }
         val task = store.scope.async(Dispatchers.IO) {
-            if (key(track) != k) return@async LyricsText()
-            store.lyrics(track, inPlayer = true, playerMs = duration, retry = retry)
+            if (!k.matches(key(track,duration))) return@async LyricsText()
+            val result = store.lyrics(track, inPlayer = true, playerMs = duration, retry = retry)
+            if (k.matches(key(track,duration))) result else LyricsText()
         }
         current = Pending(k, task, now)
         return task
@@ -65,7 +72,7 @@ internal class PlayingLyrics(private val store: MusicStore) {
     fun playing(track: Track?, duration: Long, playing: Boolean) {
         preparation?.cancel()
         synchronized(this) {
-            if (current?.key?.let { it.id != track?.id || it.album != track.album?.id } == true) invalidate()
+            if (current?.key?.matches(track?.let { key(it,duration) }) == false) invalidate()
         }
         if (!playing || track == null) return
         val uid = store.profile.value?.uid ?: return

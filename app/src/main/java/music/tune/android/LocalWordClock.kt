@@ -229,16 +229,7 @@ private class PhraseIndex(lines: List<LyricsLine>) {
         for (i in (heard.size - 3) downTo 0) {
             // One swallowed opening syllable after a breath or a change of voice.
             // Accept only three exact, consecutive words in a single unique row.
-            if (heard[i] !in starts) {
-                val match = second[heard[i]]?.singleOrNull() ?: continue
-                val (line, start) = match
-                if (expected >= 0 && abs(line - expected) > 6) continue
-                if ((0..2).any { text[start + it] != heard[i + it] } || score(heard, i, start) < 12) continue
-                val step = (times[i + 2] - times[i]) / 2
-                if (step !in 80L..550L || times[i] <= step) continue
-                return line to times[i] - step
-            }
-            val candidates = starts.getValue(heard[i])
+              val candidates = starts[heard[i]].orEmpty()
             var best = -1
             var bestScore = 0
             var distance = Int.MAX_VALUE
@@ -258,7 +249,20 @@ private class PhraseIndex(lines: List<LyricsLine>) {
                     distance = delta
                 } else other = minOf(other, delta)
             }
-            if (best < 0) continue
+              if (best < 0) {
+                  // A second word can also begin an unrelated verse. Compare
+                  // the complete triple before rejecting or extrapolating it.
+                  val (line, _) = second[heard[i]]?.singleOrNull { (_, start) ->
+                      (0..2).all { text[start + it] == heard[i + it] } && score(heard, i, start) >= 12
+                  } ?: continue
+                  if (expected >= 0 && abs(line - expected) > 6) continue
+                  val first = times[i + 1] - times[i]
+                  val last = times[i + 2] - times[i + 1]
+                  if (first !in 80L..550L || last !in 80L..550L) continue
+                  val step = (first + last) / 2
+                  if (times[i] <= step) continue
+                  return line to times[i] - step
+              }
             // A repeated chorus needs context or a distinct, nearby timing estimate.
             if (other != Int.MAX_VALUE && (expected < 0 || distance > 4 || other <= distance)) continue
             return best to times[i]

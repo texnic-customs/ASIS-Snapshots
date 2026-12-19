@@ -13,6 +13,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
 import okhttp3.Response
 import org.json.JSONObject
@@ -310,7 +311,8 @@ internal class ModerationSession internal constructor(
         }
 
     fun library(action:String,params:Map<String,String> = emptyMap(),audio:java.io.File?=null,picture:ByteArray?=null,progress:(Int)->Unit={}):JSONObject {
-        require(action in listOf("history","upload","revoke"))
+        require(action in listOf("history","upload","revoke","edit"))
+        if(action=="edit") require(audio==null && picture==null)
         val origin="https://asis-music.pages.dev"
         val url="$origin/api/library-$action".toHttpUrl().newBuilder()
         params.forEach { (k,v)->url.addQueryParameter(k,v) }
@@ -318,7 +320,8 @@ internal class ModerationSession internal constructor(
             require(action=="upload" && audio!=null && picture.size in 128..2097152)
             url.addQueryParameter("pictureBytes",picture.size.toString())
         }
-        val payload=if(audio==null)ModerationBody(JSONObject()) else object:RequestBody(){
+        val payload=if(action=="edit")ByteArray(0).toRequestBody()
+        else if(audio==null)ModerationBody(JSONObject()) else object:RequestBody(){
             override fun contentType()="application/octet-stream".toMediaType()
             override fun contentLength()=audio.length()+(picture?.size ?: 0)
             override fun isOneShot()=true

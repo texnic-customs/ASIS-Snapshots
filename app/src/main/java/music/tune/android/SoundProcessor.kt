@@ -45,6 +45,22 @@ internal data class PcmTuning(
     val active = preamp != 1f || reverb > 0f || eightD || gains.any { it != 0f }
 }
 
+/** Local to each audio processor. Both inputs are immutable snapshots. */
+internal class ProfileTuning {
+    private var lastBase:PcmTuning?=null
+    private var lastEq:SqEqualizer?=null
+    private var combined:PcmTuning?=null
+    fun apply(base:PcmTuning,eq:SqEqualizer?):PcmTuning {
+        if(eq==null)return base
+        if(base===lastBase && eq===lastEq)combined?.let { return it }
+        val result=base.copy(gains=eq.gains,preamp=eq.preamp)
+        lastBase=base
+        lastEq=eq
+        combined=result
+        return result
+    }
+}
+
 internal object AudioMeter {
     @Volatile private var level = 0f
     @Volatile private var bass = 0f
@@ -115,6 +131,7 @@ internal class SoundProcessor(
     private var renderer: SoundDsp? = null
     private var stage: SqMixer? = null
     private val neutral = PcmTuning()
+    private val profileTuning=ProfileTuning()
     private var hapticAnalyzer: HapticBeatAnalyzer? = null
     private var frame = FloatArray(0)
     private var streamMediaUs: Long = C.TIME_UNSET
@@ -171,7 +188,7 @@ internal class SoundProcessor(
         // Keep the existing EQ and effects in stereo when only the L/R levels change.
         // Scene delay is a stereo edit, not a mono calibration. Use exactly one EQ.
         val base = if (target.position != null || target.invertRight) neutral else tuning()
-        val options = target.eq?.let { base.copy(gains = it.gains, preamp = it.preamp) } ?: base
+        val options = profileTuning.apply(base,target.eq)
         val dsp = renderer
         dsp?.update(options)
         if ((!mono && !options.active && !stageActive) || dsp == null) {

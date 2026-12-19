@@ -52,10 +52,10 @@ private fun MainActivity.waveSheet(
     return dialog
 }
 
-internal fun MainActivity.showWaveFilters(done: (Boolean) -> Unit) {
+internal fun MainActivity.showWaveFilters(done: (String) -> Unit) {
     val uid = store.profile.value?.uid ?: return
-    val pref = listOf("Любимое" to "settingDiversity:favorite", "Хиты" to "settingDiversity:popular", "Незнакомое" to "settingDiversity:discover")
-    val languages = listOf("Русский" to "settingLanguage:russian", "Иностранный" to "settingLanguage:not-russian", "Без слов" to "settingLanguage:without-words")
+    val pref=HomeWaveFilters.diversity
+    val languages=HomeWaveFilters.languages
     var genres = emptyList<Pair<String,String>>()
     var expanded = false
     var blend = WaveMoodPrefs.get(store.preferences)
@@ -63,18 +63,14 @@ internal fun MainActivity.showWaveFilters(done: (Boolean) -> Unit) {
     val body = ui.column().apply { setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(8)) }
     val footer = ui.row().apply { setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(12)) }
     val sheet = waveSheet("Моя волна", body, footer)
-    fun applyFilters(start: Boolean) {
+    fun applyFilters() {
+        if(!sheet.isShowing)return
         sheet.dismiss()
         if (store.profile.value?.uid != uid) return
         WaveMoodPrefs.save(store.preferences,selected,blend)
-        done(start)
+        done(HomeWaveFilters.summary(selected,blend,genres))
     }
-    footer.addView(ui.button("Сохранить") { applyFilters(false) }.apply {
-        background = ui.touch()
-        setPadding(ui.dp(9), 0, ui.dp(9), 0)
-    })
-    footer.addView(ui.button("Применить", true) { applyFilters(true) },
-        LinearLayout.LayoutParams(0, ui.dp(48), 1f).apply { marginStart = ui.dp(6) })
+    footer.addView(ui.button("Применить", true) { applyFilters() },ui.full(48))
     fun fill() {
         body.removeAllViews()
         val initialPoint = blend ?: WaveBlend.legacy(selected)
@@ -130,7 +126,7 @@ internal fun MainActivity.showWaveFilters(done: (Boolean) -> Unit) {
         }
         body.addView(ui.button("Сбросить фильтры") {
             blend = null
-            selected.removeAll { it.startsWith("genre:") || it.startsWith("settingMoodEnergy:") || it.startsWith("settingLanguage:") || it.startsWith("settingDiversity:") }
+            selected.clear()
             fill()
         }.apply {
             background = ui.touch()

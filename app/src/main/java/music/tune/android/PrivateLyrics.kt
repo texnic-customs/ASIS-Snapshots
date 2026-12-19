@@ -103,9 +103,11 @@ internal suspend fun MusicStore.offlineWave(): List<Track> {
     val result = withContext(Dispatchers.IO) {
         val learned = waveLearning(uid)
         val mood = WaveMoodPrefs.get(preferences)?.let { WaveMoodRank(it,audioProfiles::get) }
+        val filters=WaveFilterBias(preferences.getStringSet("waveSettings",emptySet()).orEmpty())
         val ranked = available.chunked(32).flatMap { block ->
             WaveTuning.rank(block,emptyList(),prefs,likes.value,dislikes.value,
-                skipped=learned.skipped, affinity=learned::score, mood=mood)
+                skipped=learned.skipped, affinity=learned::score, mood=mood, filters=filters,
+                familiar=filters.favorite,discover=filters.discover)
         }
         limitOfflinePersonal(uid, ranked)
     }

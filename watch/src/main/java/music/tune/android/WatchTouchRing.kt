@@ -63,10 +63,11 @@ internal class WatchTouchRing {
         lastTime = time
     }
 
-    // A device may send AXIS_SCROLL while a finger is on the rim. The first
-    // source to produce a step owns the gesture; never apply both streams.
-    fun claimRotary(): Boolean {
-        if (role == null || (captured && !native)) return false
+    // Galaxy Watch may stop emitting AXIS_SCROLL part way around the dial.
+    // Keep ownership while ticks arrive, then re-anchor the touch stream once.
+    fun claimRotary(time:Long=lastTime): Boolean {
+        if (role == null || (captured && !native) || time<lastTime) return false
+        lastTime=time
         captured = true
         native = true
         return true
@@ -74,9 +75,17 @@ internal class WatchTouchRing {
 
     fun move(x: Double, y: Double, time: Long): Int {
         val mode = role ?: return 0
-        if (native) return 0
+        if (native && time-lastTime<=220L) return 0
         val radius = hypot(x,y)
         val next = atan2(y,x)
+        if (native) {
+            native=false
+            lastTime=time
+            angle=next
+            remainder=0.0
+            if (!radius.isFinite() || radius !in .44..1.10) role=null
+            return 0
+        }
         val delta = Math.toDegrees(atan2(sin(next-angle),cos(next-angle)))
         if (!radius.isFinite() || radius !in .44..1.10 || abs(delta) > 95.0 || time < lastTime ||
             (!captured && abs(radius-startRadius) > .14 && abs(remainder+delta) < abs(radius-startRadius)*68.0)) {

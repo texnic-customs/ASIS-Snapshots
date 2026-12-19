@@ -167,6 +167,9 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     @Volatile private var effects = PcmTuning()
     private var levels: Job? = null
     private var normalizing = false
+    // Keep track loudness independent of the player's master, including at mute.
+    private var trackGain = 1f
+    private var masterGain = 1f
     private var crossfade: Crossfade? = null
     private var resumeWave: Job? = null
     private val connectivity get() = getSystemService(ConnectivityManager::class.java)
@@ -257,6 +260,10 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 musicHaptics.update(updated)
             }
             key == "normalize" -> volume(QueueItems.track(player.currentMediaItem))
+            key == AsisVolume.KEY -> {
+                masterGain = AsisVolume.gain(AsisVolume.step(store.preferences))
+                if (crossfade?.mixing != true) player.volume = trackGain * masterGain
+            }
             key == "backgroundWords" || key == "syncWords" -> prepareVocals()
             key == "pitchWithSpeed" || key == "speed" -> speed()
             key == "crossfade" || key == "smartDj" || key == "autoBlend" -> crossfade?.settingsChanged()
@@ -370,8 +377,10 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 .build()
             return PlaybackDeck(engine, signals)
         }
+        masterGain = AsisVolume.gain(AsisVolume.step(store.preferences))
         val initial = makeDeck(true)
         player = initial.player.also {
+            it.volume = masterGain
             it.repeatMode = store.preferences.getInt("repeat", Player.REPEAT_MODE_OFF)
             it.shuffleModeEnabled = store.preferences.getBoolean("shuffle", false)
             it.addListener(this)
@@ -380,6 +389,19 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             setting = { djFadeSetting(ordinaryBlendSeconds(store.preferences),
                 djEnabled(store.preferences), pureAudio) },
             gain = { SoundSettings.gain(it.takeIf(::canNormalize)) },
+            currentTrackGain = { trackGain },
+            masterGain = { masterGain },
+            manualFallback = { index -> forwardCommand(nextTap()) { player.seekToDefaultPosition(index) } },
+            manualCues = { from,to,cursor ->
+                withContext(Dispatchers.IO) {
+                    val edge = when {
+                        cursor <= DJ_SCAN_SECONDS * 1000 -> store.djEdge(from.id,true)
+                        from.duration - cursor in 1L..DJ_SCAN_SECONDS * 1000 -> store.djEdge(from.id,false)
+                        else -> null
+                    }
+                    quickDjCues(from,to,cursor,edge,store.djEdge(to.id,true))
+                }
+            },
             restoreGain = { volume(QueueItems.track(player.currentMediaItem)) },
             analyzeEdges = { _, _ -> !pureAudio && djEnabled(store.preferences) },
             warm = warm@{ item, head, album, keep ->
@@ -1218,13 +1240,15 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         if (crossfade?.mixing == true) return
         val original = track?.takeIf(::canNormalize)
         normalizing = original != null
-        player.volume = SoundSettings.gain(original)
+        trackGain = SoundSettings.gain(original)
+        player.volume = trackGain * masterGain
         if (original == null || original.loudness != null || store.offline || store.versions.isSyntheticTrackId(original.id)) return
         levels = scope.launch {
             val updated = optional { store.online { tracks(listOf(original.id)) } }?.firstOrNull { it.id == original.id }
                 ?: return@launch
             if (player.currentMediaItem?.mediaId == original.id && crossfade?.mixing != true && canNormalize(original)) {
-                player.volume = SoundSettings.gain(updated)
+                trackGain = SoundSettings.gain(updated)
+                player.volume = trackGain * masterGain
             }
         }
     }

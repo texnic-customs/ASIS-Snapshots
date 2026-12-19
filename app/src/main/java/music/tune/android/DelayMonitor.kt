@@ -25,10 +25,17 @@ internal data class SqDevice(val key:String,val name:String,val delay:Int?,val e
     }
 }
 internal object SqRouteDisplay { @Volatile var value:SqDevice? = null }
-internal fun MusicStore.sqDevice(): SqDevice? {
-    val uid=profile.value?.uid ?: return null
-    if (localRole()==null) return null
-    val (id,name)=runCatching {
+internal data class SqRoute(val id:String, val name:String, val manual:Boolean = false) {
+    fun key(uid:String) = "sq3."+digest(uid)+"."+digest(id)
+    companion object {
+        fun named(type:Int,raw:String): SqRoute? {
+            val label=raw.trim().take(80).takeIf{it.isNotBlank() && it.none(Char::isISOControl)} ?: return null
+            return SqRoute("named:$type:$label",label,true)
+        }
+    }
+}
+
+internal fun MusicStore.sqRoute(): SqRoute? = runCatching {
         if(Build.VERSION.SDK_INT>=30) {
             val r=MediaRouter2.getInstance(context).systemController.selectedRoutes.singleOrNull() ?: return null
             val rid=when(r.type) {
@@ -36,34 +43,78 @@ internal fun MusicStore.sqDevice(): SqDevice? {
                 MediaRoute2Info.TYPE_WIRED_HEADPHONES, MediaRoute2Info.TYPE_WIRED_HEADSET -> "wired:" + r.type
                 MediaRoute2Info.TYPE_BLUETOOTH_A2DP, MediaRoute2Info.TYPE_BLE_HEADSET, MediaRoute2Info.TYPE_USB_DEVICE,
                 MediaRoute2Info.TYPE_USB_HEADSET, MediaRoute2Info.TYPE_HEARING_AID -> {
-                    if (r.id.substringAfterLast(':') in listOf("DEFAULT_ROUTE","DEVICE_ROUTE","BLUETOOTH_ROUTE","")) return null
+                    if (r.id.substringAfterLast(':') in listOf("DEFAULT_ROUTE","DEVICE_ROUTE","BLUETOOTH_ROUTE",""))
+                        return SqRoute.named(r.type,r.name.toString())
                     "${r.type}:${r.id}:${r.name}"
                 }
-                else -> return null
+                else -> return SqRoute.named(r.type,r.name.toString())
             }
-            rid to r.name.toString()
+            SqRoute(rid,r.name.toString())
         } else {
             val outs=context.getSystemService(AudioManager::class.java)?.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: return null
             val external = outs.filter { it.type !in listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
                 AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,AudioDeviceInfo.TYPE_TELEPHONY) }
             when {
                 external.isEmpty() && outs.any { it.type==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ->
-                    "speaker" to "Встроенный выход"
+                    SqRoute("speaker","Встроенный выход")
                 external.size==1 && external[0].type in listOf(AudioDeviceInfo.TYPE_BUS,
                     AudioDeviceInfo.TYPE_LINE_ANALOG, AudioDeviceInfo.TYPE_LINE_DIGITAL,
                     AudioDeviceInfo.TYPE_WIRED_HEADPHONES,AudioDeviceInfo.TYPE_WIRED_HEADSET) ->
-                    "wired:" + external[0].type to "Проводной выход"
+                    SqRoute("wired:" + external[0].type,"Проводной выход")
+                external.size==1 -> SqRoute.named(external[0].type,external[0].productName.toString())
                 else -> return null
             }
         }
-    }.getOrNull() ?: return null
+    }.getOrNull()
+
+internal fun MusicStore.linkSqRoute(uid:String, route:SqRoute, enabled:Boolean):Boolean {
+    if (!route.manual || uid!=profile.value?.uid || localRole()==null || sqRoute()!=route) return false
+    val key=route.key(uid)
+    preferences.edit().putBoolean("$key.linked",enabled).putString("$key.name",route.name).apply()
+    val next=sqDevice()
+    SqScene.restore(next?.effective() ?: SqMix(),true)
+    SqRouteDisplay.value=next?.takeIf{it.effective().active}
+    return true
+}
+
+internal fun MusicStore.sqResetNames(device: SqDevice):List<String> {
+    val prefix=device.key.substringBeforeLast('.')+"."
+    val saved=preferences.all
+    val keys=saved.keys.filter { it.startsWith(prefix) && it.substringAfter(prefix).length ==
+        device.key.substringAfter(prefix).length && saved[it] is String }.toMutableSet()
+    keys.add(device.key)
+    return keys.sorted().mapIndexed { i,k ->
+        if (k==device.key) device.name+" (сейчас)"
+        else (saved["$k.name"] as? String)?.takeIf(String::isNotBlank) ?: "Ранее сохранённый выход ${i+1}"
+    }
+}
+
+// The service, Studio and the player query the same route. Do not decode three
+// profiles and their EQ arrays on every tick while the serialized bank is unchanged.
+private object SqBankReader {
+    private var last:String? = null
+    private var bank:SqBank? = null
+    @Synchronized fun read(value:String):SqBank? {
+        if (value != last) {
+            bank = SqBank.parse(value)
+            last = value
+        }
+        return bank
+    }
+}
+internal fun MusicStore.sqDevice(): SqDevice? {
+    val uid=profile.value?.uid ?: return null
+    if (localRole()==null) return null
+    val route=sqRoute() ?: return null
+    val (id,name)=route
     val old="delay2."+digest("$uid:$id")
     val prefix="sq3."+digest(uid)+"."
     val key=prefix+digest(id)
     val prefs=preferences
+    if(route.manual && !prefs.getBoolean("$key.linked",false)) return null
     val raw=prefs.getString(key,null)
     var legacyTest=false
-    val bank=if(raw!=null) SqBank.parse(raw) ?: return null else {
+    val bank=if(raw!=null) SqBankReader.read(raw) ?: return null else {
         val delay=prefs.getInt(old,2000).takeIf { it in -1000..1000 }
         val scene=SqMix.decode(prefs.getString("$old.scene",null))
         if (prefs.getBoolean(prefix+"reset",false) || (delay==null && scene==null)) SqBank()
@@ -71,7 +122,7 @@ internal fun MusicStore.sqDevice(): SqDevice? {
             legacyTest=scene?.position!=null || scene?.invertRight==true
             // Keep the old scene as a rollback copy. Reset masks even disconnected routes.
             SqBank.migrate(scene,delay,prefs.getBoolean("$old.on",true)).also {
-                prefs.edit().putString(key,it.encode()).putString("$key.old",old)
+                prefs.edit().putString(key,it.encode()).putString("$key.old",old).putString("$key.name",name)
                     .putBoolean("$key.notice",legacyTest).apply()
             }
         }
@@ -94,7 +145,7 @@ internal fun MusicStore.saveSqBank(device:SqDevice, bank:SqBank, all:Boolean=fal
             }
         }
         edit.putBoolean(prefix+"reset",true)
-    } else edit.putString(current.key,bank.encode())
+    } else edit.putString(current.key,bank.encode()).putString("${current.key}.name",current.name)
     edit.apply()
     val next=current.copy(bank=bank,scene=bank.selected.mix,delay=bank.selected.mix.delay,enabled=bank.selected.enabled)
     SqScene.restore(next.effective(),true)

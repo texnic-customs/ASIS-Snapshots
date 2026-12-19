@@ -56,6 +56,24 @@ class WatchRingSpaceTest {
         assertEquals(0,r.move(-.48,.72,200))
     }
 
+    @Test fun interruptedNativeStreamHandsOffOnceWithoutChangingUpperOrLowerRole() {
+        for(side in listOf(-1,1)) for(direction in listOf(-1,1)) {
+            val ring=WatchTouchRing()
+            ring.begin(0.0,side*.86,1)
+            assertTrue(ring.claimRotary(50))
+            assertTrue(ring.claimRotary(180))
+            assertEquals(0,ring.move(.86,0.0,330))
+            assertEquals(0,ring.move(.86,0.0,420))
+            val a=Math.toRadians(direction*23.0)
+            assertEquals(direction,ring.move(.86*cos(a),.86*sin(a),470))
+            assertEquals(if(side<0)BezelRole.VOLUME else BezelRole.SEEK,ring.role)
+            assertFalse(ring.claimRotary(475))
+            assertFalse(ring.claimRotary(50))
+            ring.reset()
+            assertFalse(ring.claimRotary(480))
+        }
+    }
+
     @Test fun movementOnTheLowerArcUpdatesTheRightTrackForWatchAndPhone() {
         val space = RingSpace(438,438)
         for (phone in listOf(false,true)) for (direction in listOf(1,-1)) {

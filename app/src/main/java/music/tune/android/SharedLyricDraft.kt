@@ -45,7 +45,7 @@ internal object SharedLyricDraft {
         if (editable.timing != LyricsTiming.PLAIN || editable.lines != plan.plain ||
             timeline.size != plan.plain.size || timeline.isEmpty()) return null
         val singable = plan.plain.indices.count(plan::canAnchor)
-        val marks = plan.detectedCount + plan.anchorCount
+        val marks = plan.checkedCount
         if (marks < minOf(2, singable) || marks * 2 < singable) return null
         val lines = mutableListOf<String>()
         var previous = -1L
@@ -77,8 +77,8 @@ internal suspend fun adoptPublishedLyrics(
     catch (_: Exception) { return false }
 }
 
-internal suspend fun MusicStore.adoptPublishedLyrics(track: Track, uid: String, text: String, original: String?): Boolean =
-    adoptPublishedLyrics(original, cache = { cacheSharedLyrics(track, uid, text) }, local = { lyricDraft(track, uid) }) {
+internal suspend fun MusicStore.adoptPublishedLyrics(track: Track, uid: String, text: String, original: String?, version: Long): Boolean =
+    adoptPublishedLyrics(original, cache = { cacheSharedLyrics(track, uid, text, version) }, local = { lyricDraft(track, uid) }) {
         check(profile.value?.uid == uid)
         deleteLyricDocument(track, uid)
         check(!hasOwnLyrics(track))
@@ -93,7 +93,7 @@ internal fun MainActivity.canPublishLyrics(track: Track): Boolean {
 /** Use the exact same admin grant as the audio editor. A private save never calls this function. */
 internal fun MainActivity.confirmSharedLyrics(
     track: Track, input: String, original: String?, active: () -> Boolean,
-    busy: (Boolean) -> Unit, base: Long? = null, status: (String) -> Unit = {}, onSuccess: () -> Unit,
+    busy: (Boolean) -> Unit, base: Long? = null, status: (String) -> Unit = {}, onSuccess: (Long) -> Unit,
 ) {
     val uid = store.profile.value?.uid ?: return
     val grant = LocalGrants(store.preferences).envelope(uid) ?: return
@@ -122,12 +122,12 @@ internal fun MainActivity.confirmSharedLyrics(
                 } finally { store.scope.launch(Dispatchers.IO) { runCatching { session.end() } } }
             }
             if (!ModerationAccess.current(store, uid, grant)) return@launch
-            val adopted = store.adoptPublishedLyrics(track, uid, text, original)
+            val adopted = store.adoptPublishedLyrics(track, uid, text, original, version)
             val time = android.text.format.DateFormat.getTimeFormat(this@confirmSharedLyrics).format(java.util.Date())
             val message = "Сохранено для всех · №$version · $time" + if (adopted) "" else "\nЛичная копия осталась на устройстве"
             if (current()) {
                 status(message)
-                onSuccess()
+                onSuccess(version)
             }
             store.message(message)
         } catch (cancel: CancellationException) { throw cancel }

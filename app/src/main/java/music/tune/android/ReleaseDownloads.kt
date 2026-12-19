@@ -29,6 +29,11 @@ internal object ReleaseDownloads {
     private class Release(val version: String) {
         // An absent platform and a published file without a counter are different states.
         val counts = mutableMapOf<Platform, Long?>()
+        val linuxFiles = mutableMapOf<String, Long?>()
+        fun published(platform: Platform) =
+            if (platform == Platform.LINUX) linuxFiles.isNotEmpty() else platform in counts
+        fun counters(platform: Platform): List<Long?> =
+            if (platform == Platform.LINUX) linuxFiles.values.toList() else listOf(counts[platform])
     }
 
     private fun summary(feed: JSONArray): String? {
@@ -41,7 +46,8 @@ internal object ReleaseDownloads {
             val version = tag.drop(1)
             // Each component fits six digits, so v2.0.10 sorts after v2.0.9.
             val order = version.split('.').fold(0L) { key, part -> key * 1_000_000 + part.toLong() }
-            val counts = versions.getOrPut(order) { Release(version) }.counts
+            val row = versions.getOrPut(order) { Release(version) }
+            val counts = row.counts
             val assets = release.optJSONArray("assets") ?: continue
             val names = mapOf(
                 "ASIS-$version.apk" to Platform.ANDROID,
@@ -68,8 +74,10 @@ internal object ReleaseDownloads {
                 val platform=names[name]
                 if(platform!=null&&counts[platform]==null)counts[platform]=count
             }
-            val linuxFiles=files.filterKeys { it in linux }.values
-            if(linuxFiles.isNotEmpty()) counts[Platform.LINUX]=linuxFiles.filterNotNull().takeIf { it.isNotEmpty() }?.fold(0L){total,n->Math.addExact(total,n)}
+            for ((name,count) in files) if (name in linux) {
+                val artifact=name.substringAfter("-Linux-")
+                if (row.linuxFiles[artifact] == null) row.linuxFiles[artifact] = count
+            }
         }
         val releases = versions.values.take(20)
         val format = NumberFormat.getIntegerInstance(Locale.forLanguageTag("ru"))
@@ -79,19 +87,25 @@ internal object ReleaseDownloads {
             val sum = available.fold(BigInteger.ZERO) { n, count -> n + count.toBigInteger() }
             return (if (available.size < values.size) "не менее " else "") + format.format(sum)
         }
-        val all = releases.flatMap { it.counts.values }
+        val all = releases.flatMap { it.counts.values + it.linuxFiles.values }
         if (all.none { it != null }) return null
         return buildString {
             append("Всего · ").append(total(all))
             for (platform in Platform.entries) {
-                val rows = releases.filter { platform in it.counts }
+                val rows = releases.filter { it.published(platform) }
                 if(platform==Platform.LINUX && rows.isEmpty()) continue
+                if (platform == Platform.LINUX) {
+                    for (artifact in rows.flatMap { it.linuxFiles.keys }.distinct().sorted()) {
+                        val values = rows.filter { artifact in it.linuxFiles }.map { it.linuxFiles[artifact] }
+                        append("\nLinux · ").append(artifact.substringBefore('.')).append(" · ")
+                            .append(artifact.substringAfter('.')).append(" · ").append(total(values))
+                    }
+                }
                 append("\n").append(platform.label).append(" · ")
-                append(total(rows.map { it.counts[platform] }))
+                append(total(rows.flatMap { it.counters(platform) }))
                 val latest = rows.firstOrNull() ?: continue
-                val count = latest.counts[platform]
                 append("  /  ").append(latest.version).append(" · ")
-                append(if (count == null) "нет данных" else format.format(count))
+                append(total(latest.counters(platform)))
             }
         }
     }

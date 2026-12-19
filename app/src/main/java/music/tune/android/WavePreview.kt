@@ -16,6 +16,10 @@ import kotlinx.coroutines.withContext
 
 internal data class PreviewSpan(val start: Long, val end: Long) {
     companion object {
+        fun at(ms:Long, moment:Long):PreviewSpan? {
+            if (ms<=0L || moment !in 0L until ms) return null
+            return PreviewSpan(moment,moment+minOf(ms-moment,15_000L))
+        }
         fun forDuration(ms: Long): PreviewSpan {
             if (ms <= 0) return PreviewSpan(0, 15_000)
             val length = minOf(ms, 15_000L)
@@ -50,37 +54,42 @@ internal class WavePreview(
 
     init { host.lifecycle.addObserver(this) }
 
-    fun toggle(song: Track) {
+    fun toggle(song: Track, moment: Long? = null, file: java.io.File? = null) {
         if (closed || host.store.profile.value?.uid != uid) return
-        if (id == song.id) return stop()
+        val source = if(file!=null) "preview-file" else song.id
+        if (id == source) return stop()
+        val span = if (moment==null) PreviewSpan.forDuration(song.duration)
+            else PreviewSpan.at(song.duration,moment) ?: return host.toast("Отметка за пределами записи")
         val controller = host.controller ?: return host.toast("Плеер ещё подключается")
         if (main == null) {
             main = controller
             controller.addListener(externalChanges)
         }
         releaseSample()
-        id = song.id
+        id = source
         preparing = true
         render(id, true)
         loading = host.lifecycleScope.launch {
             val uri = withContext(Dispatchers.IO) {
                 optional {
-                    if (OpenAudio.temporary(song.id)) Uri.fromFile(OpenAudio.file(host, uid, song.id))
+                    if (file!=null) Uri.fromFile(file)
+                    else if (OpenAudio.temporary(song.id)) Uri.fromFile(OpenAudio.file(host, uid, song.id))
                     else host.store.files.resolve(uid, song.id, forceFile = false, preview = true)
                 }
             }
             if (host.store.profile.value?.uid != uid || host.controller !== controller) return@launch stop(false)
             if (uri == null) return@launch fail()
-            prepare(uri, PreviewSpan.forDuration(song.duration))
+            try { prepare(uri, span, mayRestart = moment == null) } catch (_: RuntimeException) { fail() }
         }
     }
 
-    private fun prepare(uri: Uri, span: PreviewSpan) {
+    private fun prepare(uri: Uri, span: PreviewSpan, mayRestart:Boolean = false) {
         val sample = ExoPlayer.Builder(host.applicationContext)
             .setAudioAttributes(AudioAttributes.DEFAULT, true)
             .setHandleAudioBecomingNoisy(true)
             .build()
         player = sample
+        sample.volume = AsisVolume.gain(AsisVolume.step(host.store.preferences))
         sample.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 if (player !== sample) return
@@ -102,7 +111,7 @@ internal class WavePreview(
             }
             override fun onPlayerError(error: PlaybackException) {
                 if (player !== sample) return
-                if (preparing && span.start > 0 && (error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
+                if (mayRestart && preparing && span.start > 0 && (error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
                     error.cause is androidx.media3.exoplayer.source.ClippingMediaSource.IllegalClippingException)) {
                     player = null
                     sample.release()

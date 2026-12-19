@@ -1062,9 +1062,8 @@ class WatchActivity : ComponentActivity() {
         }
     }
 
-    private fun ringTicks(ticks:Int) {
-        if (ticks == 0) return
-        val mode = touchRing.role ?: return
+    private fun ringTicks(ticks:Int,mode:BezelRole?=touchRing.role) {
+        if (ticks == 0 || mode==null) return
         initialTouch?.recycle()
         initialTouch = null
         activeRing = mode
@@ -1121,13 +1120,14 @@ class WatchActivity : ComponentActivity() {
             && event.pointerCount == 1 && touchRing.role != null) {
             val ox = event.rawX - event.x - ringOrigin[0]
             val oy = event.rawY - event.y - ringOrigin[1]
+            val mode=touchRing.role
             var ticks = 0
             for (i in 0 until event.historySize) {
                 ticks += touchRing.move(space.x(event.getHistoricalX(i) + ox),
                     space.y(event.getHistoricalY(i) + oy), event.getHistoricalEventTime(i))
             }
             ticks += touchRing.move(space.x(event.rawX-ringOrigin[0]),space.y(event.rawY-ringOrigin[1]),event.eventTime)
-            ringTicks(ticks.coerceIn(-4,4))
+            ringTicks(ticks.coerceIn(-4,4),mode)
         }
         if (touchRing.captured) {
             ignoreRotaryUntil = SystemClock.elapsedRealtime() + 120L
@@ -1157,7 +1157,7 @@ class WatchActivity : ComponentActivity() {
             val delta = -event.getAxisValue(MotionEvent.AXIS_SCROLL)
             if (!delta.isFinite() || abs(delta) < .001f) return true
             if (ringEnabled && ringPage()) {
-                if (touchRing.claimRotary()) {
+                if (touchRing.claimRotary(event.eventTime)) {
                     ringTicks((if (delta > 0) 1 else -1) * abs(delta).roundToInt().coerceIn(1,4))
                     return true
                 }

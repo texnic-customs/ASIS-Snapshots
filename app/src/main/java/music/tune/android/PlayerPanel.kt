@@ -182,6 +182,7 @@ internal class PlayerPanel(
     private var lyricJob: Job? = null
     private var sharedJob: Job? = null
     private var previewFor: Pair<String, String>? = null
+    private var previewBase: Long? = null
     private var sharedVersion = 0L
     private var reviewBar: View? = null
     private var syncMenu: (() -> Unit)? = null
@@ -195,6 +196,8 @@ internal class PlayerPanel(
     private var timedLyrics = false
     val followingWords get() = showingLyrics && listening && player?.isPlaying == true
     private var lyricBinding: LyricsRecording? = null
+    private var lyricEdition: Triple<String?,String?,Long>? = null
+    private var lyricOffline = false
     private var lyricMediaLength = 0L
     private var rhythm: RhythmLyrics? = null
     private var phrases: List<IntRange>? = null
@@ -569,7 +572,8 @@ internal class PlayerPanel(
         val track = activity.currentTrack() ?: return
         val player = player ?: return
         val changedTrack = currentId != track.id
-        if (changedTrack) {
+        if (changedTrack || (showingLyrics && (lyricOffline != store.offline ||
+                lyricEdition != Triple(store.profile.value?.uid, track.album?.id, track.duration)))) {
             currentId = track.id
             if (showingLyrics) loadLyrics(track)
             else if (restoreLyrics) {
@@ -680,7 +684,8 @@ internal class PlayerPanel(
         val hasUncensor = isFck || isCatalog || (!store.versions.hasCatalogLoaded() && track.alternate) || hasLocal
         val uncensored = store.files.playingReplacement(track.id) && player?.playbackState == Player.STATE_READY
         val canSwitch = track.originalAvailable != false && !track.unavailable
-        val soundActive = soundIsAdjusted(store.preferences)
+        val volumeStep = AsisVolume.step(store.preferences)
+        val soundActive = soundIsAdjusted(store.preferences) || volumeStep < AsisVolume.MAX
         val speed = store.preferences.getFloat("speed", 1f).coerceIn(.5f, 2f)
         val speedChanged = abs(speed - 1f) > 0.001f
         val sleep = store.sleepTimer.value
@@ -689,7 +694,7 @@ internal class PlayerPanel(
         val details = report?.label
         val cap = activity.trafficLabel(track.id)
         val sq = SqRouteDisplay.value
-        val sig = "$sq:${track.id}:$hasUncensor:$uncensored:$canSwitch:$hasLocal:$soundActive:$speed:$sleepMinutes:${sleep.afterTrack}:$details:$cap"
+        val sig = "$sq:${track.id}:$hasUncensor:$uncensored:$canSwitch:$hasLocal:$soundActive:$volumeStep:$speed:$sleepMinutes:${sleep.afterTrack}:$details:$cap"
         if (sig == lastStatusSignature) return
         lastStatusSignature = sig
 
@@ -778,7 +783,9 @@ internal class PlayerPanel(
                     maximumFractionDigits = 2
                 }.format(speed) + "×"
             } else null
-            addPill(Symbol.SETTINGS, speedLabel, active = true, label = "Настройки звука", click = ::showSound)
+            val level = AsisVolume.text(volumeStep)
+            addPill(Symbol.SETTINGS, if (volumeStep < AsisVolume.MAX) level else speedLabel, active = true,
+                label = "Настройки звука. Громкость ASIS $level", click = ::showSound)
         }
         if (sleep.active) {
             val sleepLabel = if (sleepMinutes != null) "$sleepMinutes мин" else "До конца"
@@ -1107,6 +1114,7 @@ internal class PlayerPanel(
         lyricRows = emptyList()
         timedLyrics = false
         lyricBinding = null
+        lyricEdition = null
         lyricMediaLength = 0L
         activeLine = -1
         lastAnchor = -1
@@ -1123,12 +1131,17 @@ internal class PlayerPanel(
     }
 
     fun refreshLyrics(track: Track) {
-        if (showingLyrics && activity.currentTrack()?.id == track.id) loadLyrics(track)
+        if (showingLyrics) activity.currentTrack()?.takeIf {
+            it.id == track.id && it.album?.id == track.album?.id && it.duration == track.duration
+        }?.let(::loadLyrics)
     }
 
-    fun previewLyricDraft(track: Track) {
+    fun previewLyricDraft(track: Track, base: Long?) {
         val uid = store.profile.value?.uid ?: return
-        if (showingLyrics && currentId == track.id) previewFor = uid to track.id
+        if (showingLyrics && currentId == track.id) {
+            previewFor = uid to track.id
+            previewBase = base
+        }
     }
 
     fun checkedLrc(track: Track, text: String): String? {
@@ -1181,7 +1194,8 @@ internal class PlayerPanel(
                 val draft = store.lyricDraft(track, uid)
                 busy(false)
                 if (!valid() || draft == null) return@action
-                activity.confirmSharedLyrics(track, draft, draft, ::valid, ::busy, status = { publish.text = it }) {
+                activity.confirmSharedLyrics(track, draft, draft, ::valid, ::busy, base = previewBase ?: 0L,
+                    status = { publish.text = it }) {
                     finish()
                     refreshLyrics(track)
                 }
@@ -1207,40 +1221,47 @@ internal class PlayerPanel(
         clearLyrics()
         val uid = store.profile.value?.uid ?: return
         lyricBinding = store.files.playingLyricsRecording(uid, track.id)
+        lyricEdition = Triple(uid, track.album?.id, track.duration)
+        lyricOffline = store.offline
         lyricMediaLength = player?.duration?.takeIf { it > 0 } ?: 0L
         lyricStatus.addView(ProgressBar(activity).apply {
             contentDescription = "Загружается текст песни"
             indeterminateTintList = ColorStateList.valueOf(Palette.accent)
         }, FrameLayout.LayoutParams(ui.dp(27), ui.dp(27), Gravity.CENTER))
         var previous = LyricsText()
-        fun current() = showingLyrics && currentId == track.id && activity.currentTrack()?.id == track.id &&
-            uid == store.profile.value?.uid && view.isAttachedToWindow
+        fun current() = showingLyrics && currentId == track.id && uid == store.profile.value?.uid &&
+            lyricOffline == store.offline && activity.currentTrack()?.let {
+                it.id == track.id && it.album?.id == track.album?.id && it.duration == track.duration
+            } == true
+        fun editing() = syncDialog?.isShowing == true || (rhythm?.anchorCount ?: 0) > 0
         sharedJob = activity.lifecycleScope.launch {
             activity.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 while (true) {
-                    kotlinx.coroutines.delay(12_000L)
-                    if (!current()) return@repeatOnLifecycle
-                    if (store.offline || previous.source == LyricsSource.LOCAL || lyricJob?.isActive == true) continue
+                    kotlinx.coroutines.delay(10_000L)
+                    if (!current() || !view.isAttachedToWindow) return@repeatOnLifecycle
+                    if (store.offline || previous.source == LyricsSource.LOCAL || lyricJob?.isActive == true || editing()) continue
                     val fresh = try { store.refreshSharedLyrics(track, previous) }
                         catch (cancel: CancellationException) { throw cancel }
                         catch (_: Exception) { null }
-                    if (fresh != null && current() && !store.hasOwnLyrics(track)) {
+                    if (fresh != null && current() && !editing() && !store.hasOwnLyrics(track) &&
+                        store.files.playingLyricsRecording(uid, track.id) == lyricBinding) {
                         requestLyrics(track, retry = false, published = fresh.takeIf { it.lines.isNotEmpty() })
                         return@repeatOnLifecycle
                     }
                 }
             }
         }
-        lyricJob = activity.action(onError = { emptyLyrics(track, failed = true) }) {
+        lyricJob = activity.action(onError = { if (current()) emptyLyrics(track, failed = true) }) {
             val text = published ?: store.playingLyrics.load(track, lyricMediaLength, retry)
-            previous = text
-            sharedVersion = text.version
-            if (!showingLyrics || activity.currentTrack()?.id != track.id || uid != store.profile.value?.uid) return@action
+            if (!current()) return@action
             if (store.files.playingLyricsRecording(uid, track.id) != lyricBinding) {
                 if (retry) retryLyrics(track) else refreshLyrics(track)
                 return@action
             }
             val display = withContext(Dispatchers.Default) { text.displayLyrics() }
+            if (!current()) return@action
+            previous = text
+            sharedVersion = text.version
             val lines = display.lines
             if (lines.isEmpty()) {
                 emptyLyrics(track)
@@ -1250,6 +1271,7 @@ internal class PlayerPanel(
             val plan = if (display.timing == LyricsTiming.PLAIN) withContext(Dispatchers.Default) {
                 RhythmLyrics.create(lines, recordingMs, shared = text.source == LyricsSource.COMMUNITY)
             } else null
+            if (!current()) return@action
             lyricStatus.removeAllViews()
             timedLyrics = display.timing != LyricsTiming.PLAIN
             lyrics = lines
@@ -1522,7 +1544,7 @@ internal class PlayerPanel(
             } else null
             val done = ui.button("Готово", true) {}
             done.setOnClickListener {
-                if (scope?.isChecked != true || plan.anchorCount == 0) {
+                if (scope?.isChecked != true || plan.checkedCount == 0) {
                     sheet.dismiss()
                     return@setOnClickListener
                 }
@@ -1771,7 +1793,7 @@ internal class PlayerPanel(
     }
 
     private fun updateSoundButton() {
-        val active = soundIsAdjusted(store.preferences)
+        val active = soundIsAdjusted(store.preferences) || AsisVolume.step(store.preferences) < AsisVolume.MAX
         activity.setIcon(soundButton, Symbol.SETTINGS, "Настройки звука",
             if (active) Palette.accent else 0xd9ffffff.toInt())
         soundButton.background = if (active) ui.touch(0x24ffffff, 22) else ui.touch()

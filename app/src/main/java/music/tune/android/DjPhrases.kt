@@ -97,7 +97,7 @@ internal class DjPhrases(
     }
 
     /** Reject a skip even if a short vocal would disappear in an average. */
-    private fun safe(from: Long, until: Long): Boolean {
+    fun safe(from: Long, until: Long): Boolean {
         var t = from
         while (t < until) {
             if (voiced(t, minOf(until, t + 200)) > .47f) return false

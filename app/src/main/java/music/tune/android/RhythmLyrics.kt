@@ -16,6 +16,7 @@ internal class RhythmLyrics private constructor(
     private val anchors = java.util.TreeMap<Int, Long>()
     private val heard = java.util.TreeMap<Int, Long>()
     val detectedCount get() = heard.size
+    val checkedCount get() = heard.size + anchors.keys.count { it !in heard }
     internal fun confirmedVocals() = heard.entries.take(500).joinToString("\n") { it.key.toString() + " " + it.value }
     private val history = ArrayDeque<Pair<Int, Long?>>()
     val anchorCount get() = anchors.size

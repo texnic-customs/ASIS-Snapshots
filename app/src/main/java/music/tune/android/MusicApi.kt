@@ -105,6 +105,7 @@ internal class MusicApi(
         type: String = "application/x-www-form-urlencoded",
         method: String = if (body == null) "GET" else "POST",
         bytes: ByteArray? = null,
+        timeoutMs:Int? = null,
     ): Any {
         val uri = URI(path.trimStart('/'))
         if (uri.isAbsolute || uri.rawAuthority != null || uri.rawPath.isNullOrBlank()) throw MusicError("Неверный адрес запроса")
@@ -112,6 +113,10 @@ internal class MusicApi(
         val suffix = if (query.isEmpty()) "" else if (uri.rawQuery == null) "?$query" else "&$query"
         val connection = secureConnection("$BASE/$uri$suffix")
         try {
+            if(timeoutMs!=null) {
+                connection.connectTimeout=timeoutMs
+                connection.readTimeout=timeoutMs
+            }
             connection.instanceFollowRedirects = false
             connection.requestMethod = method
             connection.setRequestProperty("Authorization", "OAuth $token")
@@ -1135,9 +1140,11 @@ internal class MusicApi(
         if (bpm != null || energy != null) parsed.copy(waveBpm = bpm, waveEnergy = energy) else parsed
     }.filterNot { it.unavailable }
 
-    fun startWave(seeds: List<String>): Wave {
+    fun startWave(seeds: List<String>): Wave = startWave(seeds) { true }
+
+    fun startWave(seeds: List<String>,active:()->Boolean): Wave {
         val resolved = versions.resolveWaveSeeds(seeds)
-        fun fetch(asked: List<String>, includeQueue: Boolean): Wave {
+        fun fetch(asked: List<String>, includeQueue: Boolean, timeoutMs:Int?=null): Wave {
             val payload = JSONObject()
                 .put("seeds", JSONArray(asked))
                 .put("includeTracksInResponse", true)
@@ -1149,10 +1156,14 @@ internal class MusicApi(
                     if (recent.isNotEmpty()) payload.put("queue", JSONArray(recent))
                 }
             }
-            val value = json("rotor/session/new", payload).objectValue()
+            val value = request("rotor/session/new",body=payload.toString(),type="application/json",timeoutMs=timeoutMs).objectValue()
+            val partial=HomeWaveFilters.partial(value,asked)
+            if(partial && value.text("radioSessionId")==null)throw MusicError("Настройки доступны частично",422)
             val session = value.text("radioSessionId") ?: throw MusicError("Не удалось запустить волну")
-            return Wave(session, sequence(value))
+            return Wave(session, sequence(value),partial)
         }
+        if(!resolved.synthetic && HomeWaveFilters.filtered(seeds))
+            return HomeWaveFilters.load(seeds,active) { asked,timeout -> fetch(asked,false,timeout) }
         var wave = try {
             var res = fetch(resolved.yandexSeeds, includeQueue = resolved.synthetic)
             if (resolved.synthetic && res.tracks.isEmpty() && resolved.simpleSeeds != resolved.yandexSeeds) {

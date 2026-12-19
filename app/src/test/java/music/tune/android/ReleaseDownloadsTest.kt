@@ -25,7 +25,18 @@ class ReleaseDownloadsTest {
             file("ASIS-2.2.0-Linux-x64.deb",2),file("ASIS-2.2.0-Linux-x64.deb",2),
             file("ASIS-2.2.0-Linux-arm64.tar.gz",5),file("ASIS-2.2.0-Linux.json",999))))
         assertTrue(text.startsWith("Всего · 10"))
+        assertTrue(text.contains("Linux · x64 · deb · 2"))
+        assertTrue(text.contains("Linux · arm64 · tar.gz · 5"))
         assertTrue(text.endsWith("Linux · 7  /  2.2.0 · 7"))
+    }
+
+    @Test fun splitLinuxRowsAreMergedAndMissingCountersStayUnknown() {
+        val text=requireNotNull(summary(
+            release("2.2.0",file("ASIS-2.2.0-Linux-x64.deb",2)),
+            release("2.2.0",file("ASIS-2.2.0-Linux-x64.deb",2),file("ASIS-2.2.0-Linux-arm64.rpm",null))))
+        assertTrue(text.startsWith("Всего · не менее 2"))
+        assertTrue(text.contains("Linux · arm64 · rpm · нет данных"))
+        assertTrue(text.endsWith("Linux · не менее 2  /  2.2.0 · не менее 2"))
     }
 
     @Test fun cachedCountersAreRestrictedToAdmin() {
@@ -36,6 +47,22 @@ class ReleaseDownloadsTest {
         assertNull(ReleaseDownloads.forRole(null))
         assertNull(ReleaseDownloads.forRole(LocalRole.HQ))
         assertEquals(text, ReleaseDownloads.forRole(LocalRole.ADMIN)?.value)
+    }
+
+    @Test fun legacyAndCurrentLibraryUsageDistinguishUnknownAndMeasuredCounters() {
+        val part=JSONObject().put("part",2).put("count",997).put("free",3).put("bytes",1049088)
+        val stats=JSONObject().put("tracks",2).put("texts",1).put("timed",1).put("parts",JSONArray().put(part))
+        val legacy=libraryUsage(stats)
+        assertTrue(legacy.contains("свободно 3"))
+        assertFalse(legacy.contains("GitHub"))
+        assertFalse(legacy.contains("Резерв"))
+        part.put("pairs",1).put("audio",1048576).put("covers",512).put("older",4)
+        stats.put("versions",7).put("mirrored",6).put("indexBytes",512).put("shards",3).put("textBytes",2048)
+        val now=libraryUsage(stats)
+        for (expected in listOf("с копией на GitHub 6","дополнительных частей 3","отдельных мест 1",
+            "вне текущей версии 4","Звук 1.0 МиБ","обложки 512 Б","тексты 2.0 КиБ")) {
+            assertTrue(now,now.contains(expected))
+        }
     }
 
     @Test fun numericOrderAndSeparatePlatformReleases() {

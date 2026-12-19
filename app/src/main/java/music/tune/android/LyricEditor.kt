@@ -61,18 +61,21 @@ internal fun MainActivity.clipboardLyrics(): String? {
     }
 }
 
-internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, incoming: String? = null, applied: () -> Unit) {
+internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, incoming: String? = null,
+                                         incomingBase: Long? = null, applied: () -> Unit) {
     val uid = store.profile.value?.uid ?: return
     fun stillHere() = !isFinishing && !isDestroyed && store.profile.value?.uid == uid &&
-        (!fromPlayer || currentTrack()?.id == track.id)
+        (!fromPlayer || currentTrack()?.let {
+            it.id == track.id && it.album?.id == track.album?.id && it.duration == track.duration
+        } == true)
     if (!stillHere()) return
     action {
-        val original = store.lyricDraft(track, uid)
+        var original = store.lyricDraft(track, uid)
         val admin = canPublishLyrics(track)
         val target = if (admin) SharedLyricDraft.publicTrack(track) else null
         val pending = if (admin) withContext(Dispatchers.IO) { LyricJournal.draft(store,uid,track) } else null
         val pendingText = pending?.optString("text")
-        var base: Long? = pending?.optLong("baseVersion")?.takeIf { pending.has("baseVersion") }
+        var base: Long? = incomingBase ?: pending?.optLong("baseVersion")?.takeIf { pending.has("baseVersion") }
         val recording = withContext(Dispatchers.IO) { store.files.lyricsRecording(uid, track.id, fromPlayer) }
         if (!stillHere()) return@action
         val content = ui.column().apply { setPadding(ui.dp(18),ui.dp(16),ui.dp(18),ui.dp(16)) }
@@ -213,7 +216,7 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, inc
             addView(save,ui.weight())
         },ui.full().apply { topMargin=ui.dp(8) })
         fun enable(enabled: Boolean) {
-            input.isEnabled = enabled || sending || sending
+            input.isEnabled = enabled || sending
             pasteAgain.isEnabled = enabled
             importFile.isEnabled = enabled
             publish?.apply {
@@ -233,26 +236,36 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, inc
         enable(true)
         if (store.offline) metadata.text = "Нет сети · личный текст доступен"
         if (target != null && !store.offline) action refresh@ {
-            val fetched = withContext(Dispatchers.IO) { Community.revision(target) }
+            val fetched = withContext(Dispatchers.IO) {
+                Community.revision(target)?.also { if (pending != null) LyricJournal.reconcile(store, uid, target, it) }
+            }
             if (!stillHere() || sending || !dialog.isShowing) return@refresh
-            if (base == null) base = fetched?.version
             val ready = fetched != null && fetched.version > 0
+            val reconciled = ready && incoming == null && pendingText != null &&
+                LyricJournal.confirmed(fetched, pendingText, base ?: 0L) != null
+            if (base == null || reconciled) base = fetched?.version
             val status = when {
                 fetched == null -> "Не удалось проверить"
-                ready && fetched.raw == pendingText -> "Сохранено для всех · №" + fetched.version
+                reconciled -> "Сохранено для всех · №" + fetched.version
+                base != fetched.version -> "Версия изменилась · сравните в истории"
                 pending != null -> "Не опубликовано · черновик"
                 ready -> "ASIS · №" + fetched.version
                 else -> "Общий текст не найден"
             }
             val time = android.text.format.DateFormat.getTimeFormat(this@openLyricEditor).format(java.util.Date())
-            metadata.text = "$status · $time\n#${target.id} · альбом ${target.album?.id ?: "0"} · ${target.duration} мс"
-            if (ready && original == null && incoming == null && pending == null && input.text.isEmpty()) {
-                input.setText(fetched!!.raw)
+            val scope = if (original != null) "Для себя · есть личный текст" else if (ready) "Для всех" else "Для себя"
+            metadata.text = "$scope · $status · $time\n#${target.id} · альбом ${target.album?.id ?: "0"} · ${target.duration} мс"
+            if (ready && original == null && incoming == null && (pending == null || reconciled)) {
+                if (input.text.isEmpty()) input.setText(fetched!!.raw)
                 publish?.text = "Готово · Для всех"
                 info.text = "Для всех · «Готово» опубликует правку. Сохраните у себя для личной копии."
             }
         }
         publish?.setOnClickListener {
+            if (base == null) {
+                metadata.text = "Откройте редактор повторно для сверки версии. Можно сохранить у себя."
+                return@setOnClickListener
+            }
             if (!stillHere() || !canPublishLyrics(track)) {
                 toast("Проверьте выбранный трек и доступ администратора")
                 return@setOnClickListener
@@ -260,8 +273,11 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, inc
             val submitted = input.text.toString()
             confirmSharedLyrics(track, submitted, original,
                 active = { stillHere() && dialog.isShowing },
-                busy = { sending = it; enable(!it) }, base = base, status = { info.text = it }) {
+                busy = { sending = it; enable(!it) }, base = base, status = { info.text = it }) { version ->
+                base = version
+                if (!store.hasOwnLyrics(track)) original = null
                 if (submitted == input.text.toString()) dialog.dismiss()
+                else info.text = "Сохранено для всех · №$version. Остались новые правки."
                 applied()
             }
         }
@@ -286,7 +302,7 @@ internal fun MainActivity.openLyricEditor(track: Track, fromPlayer: Boolean, inc
                 store.savePrivateLyrics(track,uid,recording,draft)
                 dialog.dismiss()
                 if (stillHere()) {
-                    if (review && canPublishLyrics(track)) previewLyricDraft(track)
+                    if (review && canPublishLyrics(track)) previewLyricDraft(track, base)
                     applied()
                     toast(if (review) "Проверьте подсветку. Пока текст только у вас." else "Текст сохранён на устройстве")
                 }

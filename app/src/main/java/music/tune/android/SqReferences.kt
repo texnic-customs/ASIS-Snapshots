@@ -92,12 +92,22 @@ internal fun MainActivity.importSqZip(uri:Uri?) {
             }
             if (store.localRole()==null || store.profile.value?.uid != owner) return@action
             val old=currentReferences()
-            store.preferences.edit().putString("sq.pack",folder.name).apply()
-            complete=true
+            // Persist the pointer before retiring the previous folder. If the head
+            // unit loses power mid-import, the last committed set is still usable.
+            withContext(NonCancellable + Dispatchers.IO) {
+                if (!store.preferences.edit().putString("sq.pack",folder.name).commit()) {
+                    store.preferences.edit().putString("sq.pack",old.name).commit()
+                    throw java.io.IOException()
+                }
+                complete=true
+            }
             if(old.name!="builtin" && old!=folder) withContext(Dispatchers.IO) { old.deleteRecursively() }
             if(!isFinishing && !isDestroyed) showSqReferences()
         } catch (e:CancellationException) { throw e }
-        catch (_: Exception) { toast("Не удалось загрузить набор. Нужен ZIP с WAV или FLAC без повторяющихся имён и свободное место.") }
+        catch (_: Exception) {
+            toast("Не удалось загрузить набор. Нужен ZIP с WAV или FLAC без повторяющихся имён и свободное место.")
+            if(uri!=null && !isFinishing && !isDestroyed && owner==store.profile.value?.uid) showSqReferences()
+        }
         finally { if(!complete) withContext(NonCancellable+Dispatchers.IO) { folder.deleteRecursively() } }
     }
 }

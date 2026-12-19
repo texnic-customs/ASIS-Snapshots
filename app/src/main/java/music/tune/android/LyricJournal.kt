@@ -17,8 +17,23 @@ internal object LyricJournal {
         read(file(store, key(uid, SharedLyricDraft.publicTrack(track))))
 
     fun operation(key: String, base: Long, raw: String) = digest("$key|$base|" + digest(raw))
-    fun confirmed(remote: Community.Edition?, raw: String, base: Long): Long? =
-        remote?.takeIf { it.version > 0 && it.version >= base && it.raw.trim() == raw.trim() }?.version
+    fun confirmed(remote: Community.Edition?, raw: String, base: Long, acknowledged: Long? = null): Long? =
+        remote?.takeIf { it.version > 0 && it.version >= base &&
+            (acknowledged == null || acknowledged > 0 && it.version >= acknowledged) &&
+            it.raw.trim() == raw.trim() }?.version
+
+    /** A lost reply can outlive the editor process. Never discard newer unsent edits. */
+    fun reconcile(store: MusicStore, uid: String, track: Track, remote: Community.Edition): Boolean {
+        val id = key(uid, track)
+        if (!pending.add(id)) return false
+        try {
+            val target = file(store, id)
+            val old = read(target) ?: return false
+            if (confirmed(remote, old.optString("text"), old.optLong("baseVersion")) == null) return false
+            target.delete()
+            return true
+        } finally { pending.remove(id) }
+    }
 
     fun publish(store: MusicStore, uid: String, track: Track, body: JSONObject, base: Long?,
                 checking: () -> Unit, send: (JSONObject) -> Long): Long {
@@ -31,7 +46,7 @@ internal object LyricJournal {
             val retry = old?.takeIf { it.optString("text") == text && it.has("baseVersion") }
             // An explicit review in history can rebase an otherwise identical draft.
             val previous = base ?: retry?.optLong("baseVersion")
-            if (old == null) target.writeText(body.put("baseVersion", previous).toString())
+            if (retry == null) target.writeText(body.put("baseVersion", previous).toString())
             if (retry != null) checking()
             val now = Community.revision(track) ?: throw MusicError(UNKNOWN)
             val expected = previous ?: now.version
@@ -41,13 +56,17 @@ internal object LyricJournal {
             body.put("baseVersion", expected).put("operationId", operation)
             if (body.toString().toByteArray().size > 160_000) throw MusicError("Сократите текст для публикации")
             target.writeText(body.toString())
-            val version = try { send(body) } catch (e: ModerationFailure) {
+            val acknowledged = try { send(body) } catch (e: ModerationFailure) {
                 if (e.status in 400..499) throw e
-                checking()
-                // No replay on a lost response. Reconcile against the public read path.
-                confirmed(Community.revision(track), text, expected) ?: throw MusicError(UNKNOWN)
+                null
+            } catch (_: java.io.IOException) {
+                null
             }
-            if (version < expected) throw MusicError(UNKNOWN)
+            checking()
+            // A successful POST alone does not mean other installations see this edition.
+            val visible = Community.revision(track)
+            val version = confirmed(visible, text, expected, acknowledged)
+                ?: throw MusicError(if (visible != null && visible.version > (acknowledged ?: expected)) CONFLICT else UNKNOWN)
             target.delete()
             return version
         } finally { pending.remove(id) }

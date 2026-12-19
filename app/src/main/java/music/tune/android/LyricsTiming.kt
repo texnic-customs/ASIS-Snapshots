@@ -29,12 +29,16 @@ internal fun List<LyricsLine>.lineAt(positionMs: Long): Int {
 
 // Visual lead only. Neither seeking nor published timestamps inherit this value.
 internal fun List<LyricsLine>.visualLine(positionMs: Long, actual: Int, speed: Float = 1f): Int {
+    if (!speed.isFinite() || speed <= 0f) return actual
     val current = getOrNull(actual) ?: return actual
     val next = getOrNull(actual + 1) ?: return actual
     val at = next.position ?: return actual
     if (at - positionMs !in 1..200L || current.text.isBlank() || next.text.isBlank()) return actual
     val start = current.position ?: return actual
-    val end = current.words.lastOrNull()?.until
+    if (positionMs < start || (next.text.startsWith('[') && next.text.endsWith(']'))) return actual
+    val lastWord = current.words.lastOrNull()
+    val end = lastWord?.until
+    if (lastWord != null && (end == null || end <= lastWord.position)) return actual
     // A dense line without end tags may be sung right up to the next beat.
     val room = if (end != null) at - end else {
         val syllables = current.text.count { it.lowercaseChar() in "аеёиоуыэюяaeiouy" }

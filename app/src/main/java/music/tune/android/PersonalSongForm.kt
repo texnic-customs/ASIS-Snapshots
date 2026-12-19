@@ -47,6 +47,7 @@ internal class SongDraft(val uid: String, var artist: Card?) {
 // Survives a Fold resize and document picker without saving private lyrics into the activity bundle.
 internal class SongDraftState : ViewModel() {
     var draft: SongDraft? = null
+    var pickerDraft: SongDraft? = null
     var saving = false
     data class Saved(val draft: SongDraft, val track: Track?, val error: String?)
     val result = MutableStateFlow<Saved?>(null)
@@ -79,7 +80,8 @@ internal class PersonalSongForm(private val host: MainActivity) {
 
     private fun pick(block: suspend (SongDraft, Uri) -> Unit) =
         host.pickDocument { uri ->
-            val draft = state.draft
+            val draft = state.pickerDraft
+            state.pickerDraft = null
             if (uri != null && draft != null && uri.scheme == "content" && valid(draft)) {
                 work(draft) { block(draft, uri) }
             }
@@ -185,14 +187,14 @@ internal class PersonalSongForm(private val host: MainActivity) {
             clipToOutline = true
             scaleType = ImageView.ScaleType.CENTER_CROP
             contentDescription = "Выбрать обложку"
-            setOnClickListener { picture.launch(arrayOf("image/*")) }
+            setOnClickListener { state.pickerDraft = draft; picture.launch(arrayOf("image/*")) }
         }
-        val chooseImage = ui.button("Обложка") { picture.launch(arrayOf("image/*")) }
+        val chooseImage = ui.button("Обложка") { state.pickerDraft = draft; picture.launch(arrayOf("image/*")) }
         val placeholder = IconView(host, Symbol.PHOTO, ui.palette.accentText).apply {
             iconSize = 34
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        val chooseAudio = ui.button("Выбрать аудио") { audio.launch(arrayOf("audio/*")) }.apply {
+        val chooseAudio = ui.button("Выбрать аудио") { state.pickerDraft = draft; audio.launch(arrayOf("audio/*")) }.apply {
             maxLines = 1
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
@@ -206,6 +208,11 @@ internal class PersonalSongForm(private val host: MainActivity) {
                 addView(chooseImage, ui.full().apply { topMargin = ui.dp(8) })
             },ui.weight())
         })
+        val fromAndroid = ui.button("Из медиатеки Android") {
+            state.pickerDraft = draft
+            audio.localAudio()
+        }
+        add(fromAndroid,8)
         val name = field("Название песни")
         val singer = field("Исполнитель")
         val words = field("Вставьте слова или выберите файл",true)
@@ -261,7 +268,7 @@ internal class PersonalSongForm(private val host: MainActivity) {
             if (draft.text.isBlank()) block() else host.tuneConfirm("Заменить введённый текст?", "Заменить", action=block)
         }
         val chooseText = ui.button("TXT / LRC") {
-            replaceWords { document.launch(arrayOf("text/*","application/x-subrip","application/octet-stream","application/x-lrc","audio/x-lrc")) }
+            replaceWords { state.pickerDraft = draft; document.launch(arrayOf("text/*","application/x-subrip","application/octet-stream","application/x-lrc","audio/x-lrc")) }
         }
         val lookup = ui.button("Найти текст") {
             val query = personalTextQuery(draft.credit,draft.name)
@@ -310,7 +317,7 @@ internal class PersonalSongForm(private val host: MainActivity) {
         refresh = {
             val ready = !busy && !state.saving
             sheet.setCancelable(!state.saving)
-            listOf<View>(save,name,singer,words,chooseText,chooseAudio,chooseImage,lookup,cloud,cover,find).forEach { it.isEnabled = ready }
+            listOf<View>(save,name,singer,words,chooseText,chooseAudio,chooseImage,lookup,cloud,cover,find,fromAndroid).forEach { it.isEnabled = ready }
             save.text = when { state.saving -> "Сохраняю…"; busy -> "Подготовка…"; else -> "Добавить" }
             chooseAudio.text = draft.sample?.let { "Аудио · " + timeLabel(it.duration) } ?: "Выбрать аудио"
             if (draft.cover !== lastPicture) {

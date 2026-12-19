@@ -46,6 +46,18 @@ internal object BridgeWire {
     fun password(raw: String) = raw.uppercase(Locale.ROOT).replace(" ","").replace("-","").also {
         require(it.matches(Regex("[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{16}")))
     }
+    // Only canonical LAN IPv4 literals and the fixed ASIS alphabet. No DNS, URLs or custom port.
+    fun pairing(raw:String):Pair<String,String>? {
+        if(raw.length !in 32..39) return null
+        val parts=raw.split(':')
+        if(parts.size!=4 || parts[0]!="ASIS" || parts[1]!="1")return null
+        return runCatching {
+            val ip=host(parts[2]).hostAddress
+            val secret=password(parts[3])
+            require(ip!=null && ip==parts[2] && secret==parts[3])
+            parts[2] to secret
+        }.getOrNull()
+    }
     fun header(v: JSONObject) {
         require(v.getString("sha").matches(Regex("[a-f0-9]{64}")))
         require(v.getString("ext") in listOf("flac","mp3","aac","m4a"))
@@ -273,8 +285,37 @@ internal fun MainActivity.libraryExchange() {
         addView(ui.icon(Symbol.CLOSE,"Закрыть"){dialog.dismiss()})
     })
     add(ui.text("Подключите оба устройства к одной сети. В ASIS на ПК откройте настройки и выберите «Личная библиотека по Wi-Fi».",15))
-    add(host);add(code);add(status)
     var job:Job?=null
+    val scan=ui.button("Сканировать QR-код",false){
+        if(job?.isActive==true || bridgeScanResult!=null)return@button
+        bridgeScanResult={raw ->
+            if(dialog.isShowing && store.profile.value?.uid==uid){
+                val pair=raw?.let(BridgeWire::pairing)
+                if(pair!=null){
+                    host.setText(pair.first)
+                    code.setText(pair.second)
+                    status.text="ПК "+pair.first+". Сверьте адрес на экране компьютера и нажмите «Сверить библиотеку» для обмена файлами в обе стороны."
+                }else{
+                    status.text=if(raw==null)"Сканирование отменено или камера недоступна. Адрес и код можно ввести вручную."
+                        else "Не удалось прочитать код ASIS. Откройте свежий код в настройках ПК."
+                }
+            }
+        }
+        try {
+            // The shared source also builds for Wear. Only the phone APK packages this local Activity.
+            val intent=android.content.Intent("com.google.zxing.client.android.SCAN")
+                .setClassName(this@libraryExchange,"com.journeyapps.barcodescanner.CaptureActivity")
+                .putExtra("SCAN_FORMATS","QR_CODE").putExtra("SCAN_ORIENTATION_LOCKED",false)
+                .putExtra("PROMPT_MESSAGE","Наведите камеру на QR-код ASIS на экране ПК")
+                .putExtra("BEEP_ENABLED",false).putExtra("BARCODE_IMAGE_ENABLED",false)
+            scanLibraryQr.launch(intent)
+        } catch (_:Exception) {
+            bridgeScanResult=null
+            status.text="Камера недоступна. Введите адрес и код вручную."
+        }
+    }
+    add(scan)
+    add(host);add(code);add(status)
     var live:Socket?=null
     lateinit var start:android.widget.TextView
     start=ui.button("Сверить библиотеку",true) {
@@ -299,7 +340,7 @@ internal fun MainActivity.libraryExchange() {
             catch (e:Exception){
                 status.text=when(e){
                     is MusicError -> e.message
-                    is ConnectException,is SocketTimeoutException -> "Проверьте одну сеть Wi-Fi и разрешение ASIS на ПК для частных сетей"
+                    is ConnectException,is SocketTimeoutException -> "Проверьте адрес ПК, общую сеть и входящий TCP 46271 на ПК. Через 5 минут нужен новый код."
                     else -> "Обмен прерван. Сверьте аккаунт, код, формат записи и версию ASIS."
                 }
             } finally {socket.close();live=null;sharingLibrary.set(false);btn.text="Сверить библиотеку"}
@@ -307,7 +348,7 @@ internal fun MainActivity.libraryExchange() {
     }
     add(start)
     dialog=bottomSheet(body)
-    dialog.setOnDismissListener {job?.cancel();live?.close()}
+    dialog.setOnDismissListener {bridgeScanResult=null;code.text.clear();job?.cancel();live?.close()}
     dialog.show()
     dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     dialog.window?.setLayout(-1,-2)

@@ -8,7 +8,7 @@ import android.view.View
 
 internal class WaveMoodPad(private val ui: TuneUi, initial: WaveBlend?, val picked: (WaveBlend) -> Unit): View(ui.context) {
     private val ink = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val names = listOf("Энергично","Весело","Спокойно","Грустно")
+    private val names = HomeWaveFilters.moods
     private val side = ui.dp(22).toFloat()
     private val edge = ui.dp(47).toFloat()
     private var current = initial

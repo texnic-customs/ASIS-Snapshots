@@ -133,6 +133,10 @@ internal class Crossfade(
     private val setting: () -> Int,
     private val gain: (Track) -> Float,
     private val restoreGain: () -> Unit,
+    private val currentTrackGain: () -> Float = { deck.player.volume },
+    private val masterGain: () -> Float = { 1f },
+    private val manualCues: suspend (Track, Track, Long) -> QuickDj = { a,b,pos -> quickDjCues(a,b,pos,null,null) },
+    private val manualFallback: (Int) -> Unit = {},
     private val warm: suspend (MediaItem, Boolean?, Boolean, () -> Boolean) -> Unit = { _,_,_,_ -> },
     private val analyzeEdges: (Track, Track) -> Boolean = { _, _ -> false },
     private val sleepAtEnd: () -> Boolean = { false },
@@ -203,8 +207,7 @@ internal class Crossfade(
         val duration = main.duration.takeIf { it > 0L } ?: current.duration
         val suggested = fadeWindow(current, next, duration, mode, mix) ?: return
         var window = if (mode == DJ_AUTO_SECONDS) suggested else ordinaryWindow(suggested, duration, next.duration, mode)
-        val quick = quickDjSpan(current.waveBpm,next.waveBpm)
-        if (manual) window=FadeWindow(main.currentPosition, duration, 0, quick, dj=true)
+        if (manual) window=FadeWindow(main.currentPosition, duration, 0, 750L, dj=true)
         if (main.currentPosition > window.end - 500) return
         // Publish the job before the first callback on Dispatchers.Main.immediate.
         val task = scope.launch(start = CoroutineStart.LAZY) {
@@ -212,7 +215,17 @@ internal class Crossfade(
             var reschedule = false
             var warmFrom: Job? = null
             var warmTo: Job? = null
+            var fallback = false
             try {
+                val quick = if (manual) {
+                    val cursor = main.currentPosition
+                    withTimeoutOrNull(80L) { manualCues(current,next,cursor) }
+                        ?: quickDjCues(current,next,cursor,null,null)
+                } else null
+                if (quick != null) {
+                    window = window.copy(incomingStart=quick.entryMs, incomingEnd=quick.entryMs+quick.spanMs,
+                        effect=quick.effect, mixPlan=quick.timing)
+                }
                 val analyze = !manual && analyzeEdges(current,next)
                 val album = analyze && isDjAlbumPair(current, next, context, QueueItems.context(to),
                     !main.shuffleModeEnabled && nextIndex == main.currentMediaItemIndex + 1, mode)
@@ -252,7 +265,7 @@ internal class Crossfade(
                     return@launch
                 }
                 if (!manual) window = window.fitDjWindow(main.currentPosition, main.playbackParameters.speed) ?: return@launch
-                if (!manual) window = window.withVariation(previousEffect)
+                window = window.withVariation(previousEffect)
                 attempted = from to nextIndex
                 val prepareAt = window.start - if (window.dj) 12_000 else 6_000
                 while (isActive && stillOn(from, to, nextIndex) && main.currentPosition < prepareAt) {
@@ -289,12 +302,15 @@ internal class Crossfade(
                     incoming.setShuffleOrder(ShuffleOrder.DefaultShuffleOrder(order, System.nanoTime()))
                 }
                 incoming.prepare()
-                val deadline = SystemClock.elapsedRealtime() + 10_000L
+                val deadline = SystemClock.elapsedRealtime() + 2_500L
                 while (isActive && stillOn(from, to, nextIndex) && !sleepAtEnd()) {
                     val position = outgoing.currentPosition
                     val remaining = window.end - position
                     val speed = outgoing.playbackParameters.speed
-                    if (manual && SystemClock.elapsedRealtime() >= deadline) return@launch
+                    if (manual && (SystemClock.elapsedRealtime() >= deadline || incoming.playerError != null)) {
+                        fallback = true
+                        return@launch
+                    }
                     if (incoming.playerError != null || remaining < maxOf(250L, (300 * speed).toLong())) return@launch
                     if (position >= window.start && incoming.playbackState == Player.STATE_READY &&
                         incoming.currentMediaItemIndex == nextIndex && readyForMix(remaining,
@@ -302,16 +318,20 @@ internal class Crossfade(
                     delay(if (window.start - position > 200L) 40L else 10L)
                 }
                 if (overlap != null && !lockAlbumCue(from, to, nextIndex, incoming, window.start, overlap)) return@launch
+                if (quick != null) {
+                    val wait = quick.holdMs(outgoing.currentPosition, outgoing.playbackParameters.speed)
+                    if (wait > 0 && window.end-outgoing.currentPosition > 750L) delay(wait)
+                }
                 if (!isActive || !stillOn(from, to, nextIndex) || sleepAtEnd() ||
                     items.size != outgoing.mediaItemCount || incoming.currentMediaItem != to) return@launch
-                val outGain = outgoing.volume
+                val outGain = currentTrackGain()
                 val inGain = gain(next)
                 val outBase = outgoing.currentPosition
                 val timing = window.mixPlan
                 val master = outgoing.playbackParameters
                 // Leave a small guard before the old player's automatic advance.
                 val available = window.end - outBase - (75 * master.speed).toLong()
-                val runway = if (manual) minOf(available,(quick * master.speed).toLong()) else available
+                val runway = if (quick != null) minOf(available,(quick.spanMs * master.speed).toLong()) else available
                 val fadeSpan = if (overlap != null) minOf(runway, 120L) else runway.coerceAtLeast(1L)
                 if (fadeSpan <= 0L) return@launch
                 val inBase = if (overlap != null) incoming.currentPosition else window.incomingStart
@@ -323,7 +343,7 @@ internal class Crossfade(
                 outgoing.removeListener(this@Crossfade)
                 if (effects) {
                     previous.signals.incoming = false
-                    previous.signals.window = window
+                    previous.signals.window = if (manual) window.copy(start = outBase, end = outBase + fadeSpan) else window
                 }
                 deck = prepared
                 auxiliary = outgoing
@@ -375,8 +395,11 @@ internal class Crossfade(
                     val inVolume = inGain * if (power) sqrt(easeIn(phase)) else easeIn(phase)
                     val scale = balance?.scale(outVolume,inVolume) ?: timing?.mixScale(outVolume, inVolume)
                         ?: crossfadeScale(outVolume, inVolume)
-                    outgoing.volume = if (progress >= 1f) 0f else outVolume * scale
-                    main.volume = inVolume * scale
+                    // Master is applied after summing/headroom calculations so both decks
+                    // follow live adjustments immediately without pumping at low volume.
+                    val scaled = scale * masterGain()
+                    outgoing.volume = if (progress >= 1f) 0f else outVolume * scaled
+                    main.volume = inVolume * scaled
                     if (progress >= 1f) {
                         completed = true
                         break
@@ -403,9 +426,12 @@ internal class Crossfade(
                 transitioning = false
                 activeTarget = null
                 if (manual && isActive && requestedIndex == manualIndex) {
+                    val advance = fallback && stillOn(from,to,nextIndex) && !sleepAtEnd()
                     requestedIndex = null
-                    // A failed manual preroll must not turn down the old track.
                     attempted = null
+                    // Hand off a failed preroll once through the same command path
+                    // as a plain skip. A pause, queue edit or newer request wins.
+                    if (advance) manualFallback(nextIndex)
                     reschedule = main.isPlaying
                 }
                 if (running === job) running = null

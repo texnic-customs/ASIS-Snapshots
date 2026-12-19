@@ -81,6 +81,7 @@ internal class SoundSheet(private val activity: MainActivity, private val quickC
     private fun render() {
         val offset = scroll.scrollY
         rows.removeAllViews()
+        if (quickControls && !BuildConfig.IS_WATCH) addPlayerVolume()
         addEqualizer()
         if (quickControls) {
             addQuality()
@@ -94,6 +95,29 @@ internal class SoundSheet(private val activity: MainActivity, private val quickC
         rows.addView(ui.space(24))
         updateReset()
         scroll.post { scroll.scrollTo(0, offset) }
+    }
+
+    private fun addPlayerVolume() {
+        rows.addView(SettingsGroup(ui, "Громкость ASIS",
+            "Кнопки меняют уровень на 0,1%. Громкость устройства и настройки SQ сохраняются.").apply {
+            var control: SeekBar? = null
+            fun save(value: Int) {
+                val step = value.coerceIn(0, AsisVolume.MAX)
+                if (step != AsisVolume.step(prefs)) prefs.edit().putInt(AsisVolume.KEY, step).apply()
+            }
+            add(slider("Плеер", AsisVolume.step(prefs), 0, AsisVolume.MAX, AsisVolume::text, live = true,
+                onCreated = { bar, _ -> control = bar }, save = ::save))
+            fun adjust(amount: Int) {
+                val bar = control ?: return
+                bar.progress = (bar.progress + amount).coerceIn(0, bar.max)
+                save(bar.progress)
+            }
+            add(ui.row().apply {
+                setPadding(ui.dp(12), 0, ui.dp(12), ui.dp(8))
+                addView(ui.button("−0,1%") { adjust(-1) }, ui.weight())
+                addView(ui.button("+0,1%") { adjust(1) }, ui.weight().apply { marginStart = ui.dp(8) })
+            })
+        }.view, ui.full())
     }
 
     private fun addQuality() {
@@ -264,7 +288,12 @@ internal class SoundSheet(private val activity: MainActivity, private val quickC
     }
 
     private fun addEqualizer() {
-        rows.addView(SettingsGroup(ui, "", "").apply {
+        val profileEq=SqScene.mix.eq
+        val hint=if(profileEq==null)"" else {
+            val mode=if(profileEq.active)"У профиля SQ свой эквалайзер." else "В профиле SQ эквалайзер отключён."
+            "$mode Чтобы услышать изменения здесь, в студии SQ нажмите «Использовать общий эквалайзер ASIS» и сохраните профиль."
+        }
+        rows.addView(SettingsGroup(ui, "", hint).apply {
             val enabled = SoundSettings.enabled(prefs)
             toggle("Эквалайзер", enabled) {
                 prefs.edit().putBoolean("eqEnabled", it).apply()

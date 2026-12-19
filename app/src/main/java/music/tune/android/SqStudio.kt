@@ -32,6 +32,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private val ui = TuneUi(host)
     private val prefs = host.store.preferences
     private val owner = host.store.profile.value?.uid
+    private val originalRoute = host.store.sqRoute()
     private val originalOutput = host.store.sqDevice()?.key
     private var lastRouteCheck = 0L
     private val player get() = host.hqController()
@@ -251,12 +252,37 @@ private class SqStudio(private val host: MainActivity, private val references: B
         saveAnchor.alpha = if (valid) 1f else .45f
     }
 
-    private fun resetProfiles(all: Boolean) {
+    private fun toggleRouteLink(route: SqRoute) {
+        val uid = owner ?: return
+        val link = device == null
         android.app.AlertDialog.Builder(host)
-            .setMessage(if (all) "Сбросить все профили SQ и черновики для всех выходов этого аккаунта на устройстве?" else "Сбросить LC и RC, общую задержку, позиции, уровни, эквалайзер и название профиля «" + drafts[profile].name + "» на этом выходе?")
+            .setTitle(if (link) "Привязать SQ к «${route.name}»?" else "Отвязать SQ от «${route.name}»?")
+            .setMessage(if (link) "Android не даёт постоянный ID. ASIS узнает выход по названию и типу. Одинаково названные устройства этого типа получат те же три профиля. После привязки сохраните изменения в профиле."
+                else "Профили останутся на этом устройстве. Для повторного включения привяжите выход снова. Несохранённые правки будут отменены.")
+            .setNegativeButton("Отмена",null)
+            .setPositiveButton(if (link) "Привязать" else "Отвязать") { _,_ ->
+                if (!studio.isShowing || !host.store.linkSqRoute(uid,route,link)) {
+                    alert("Выход изменился. Откройте студию заново.")
+                    return@setPositiveButton
+                }
+                val keep = drafts[profile].mix.takeIf { link && it != SqMix() }
+                studio.dismiss()
+                host.showHqAudio(references,keep)
+            }.show()
+    }
+
+    private fun resetProfiles(all: Boolean) {
+        val outputs = if (all) device?.let { host.store.sqResetNames(it) }.orEmpty() else emptyList()
+        android.app.AlertDialog.Builder(host)
+            .setMessage(if (all) "Сбросить профили SQ, ручные привязки и черновики этого аккаунта на устройстве?\n\n"+outputs.joinToString("\n") { "• $it" } else "Сбросить LC и RC, общую задержку, позиции, уровни, эквалайзер и название профиля «" + drafts[profile].name + "» на этом выходе?")
             .setNegativeButton("Отмена", null).setPositiveButton("Сбросить") { _, _ ->
                 val data = if (all) SqBank() else bank.save(SqProfile.initial(profile))
                 if (persist(data, all)) {
+                    if (all && originalRoute?.manual == true) {
+                        studio.dismiss()
+                        host.showHqAudio(references)
+                        return@setPositiveButton
+                    }
                     if (all) drafts = data.slots.toMutableList() else drafts[profile] = data.selected
                     applyDraft()
                 }
@@ -559,7 +585,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
             val now = SystemClock.elapsedRealtime()
             if (now - lastRouteCheck >= 1200L) {
                 lastRouteCheck = now
-                if (host.store.sqDevice()?.key != originalOutput) {
+                if (host.store.sqDevice()?.key != originalOutput || (originalOutput==null && host.store.sqRoute()!=originalRoute)) {
                     studio.dismiss()
                     alert("Аудиовыход изменился. Откройте студию заново.")
                     return
@@ -769,7 +795,12 @@ private class SqStudio(private val host: MainActivity, private val references: B
                     applyDraft()
                 })
                 note("Выход · " + device?.name.orEmpty() + ". Звёздочка означает несохранённые изменения. Нажмите активный профиль для переименования.")
-            } else note("Сохранить профиль можно, когда Android сообщает постоянный идентификатор аудиовыхода.")
+            } else if (originalRoute?.manual != true) note("Выберите один аудиовыход в настройках Android, чтобы сохранить профиль.")
+            originalRoute?.takeIf { it.manual }?.let { route ->
+                group(button(if (device == null) "Привязать выход · " + route.name else "Отвязать выход SQ") {
+                    toggleRouteLink(route)
+                })
+            }
             heading("Повтор отрезка")
             group(start, finish, button("Сброс A-B") { clearLoop() })
             if (!references) group(button("Эталонные записи SQ") {

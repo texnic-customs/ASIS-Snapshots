@@ -179,8 +179,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if(uri!=null)handler?.invoke(uri)
     }
     internal val sqZip = pickDocument { uri ->
-        if (uri != null && store.localRole() != null) importSqZip(uri)
+        if (store.localRole() != null && !isDestroyed && !isFinishing) {
+            if (uri != null) importSqZip(uri) else showSqReferences()
+        }
     }
+    internal val deviceMusicPicker = DeviceMusicPicker(this)
     private var controllerFuture: com.google.common.util.concurrent.ListenableFuture<MediaController>? = null
     private var pendingPlayback: (() -> Unit)? = null
     private var tab = Tab.HOME
@@ -206,6 +209,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var pageJob: Job? = null
     private var waveJob: Job? = null
     private val waveReturn = WaveReturn()
+    private var requestedFilters:String?=null
+    private var filterProblem:String?=null
+    private var activeFilters:Pair<String?,String>?=null
     private var playRequest = 0L
     private var homeReturn: IconView? = null
     private var loginJob: Job? = null
@@ -359,6 +365,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var manualUpdatePending = false
     private var availableUpdate: AppUpdate? = null
     private val errorLog = ArrayDeque<String>()
+    internal fun recordPickerFailure(method: String, failure: RuntimeException) {
+        val kind = when (failure) {
+            is SecurityException -> "доступ запрещён"
+            is android.content.ActivityNotFoundException -> "нет обработчика"
+            else -> "ошибка файлового менеджера"
+        }
+        if (errorLog.size >= 50) errorLog.removeLast()
+        errorLog.addFirst("Выбор файлов ($method) · $kind")
+    }
     private var settingsStorage: Pair<Long, Long>? = null
     private var settingsStorageJob: Job? = null
     private lateinit var root: FrameLayout
@@ -390,6 +405,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var imeBottom = 0
     private var loginView: View? = null
 
+    internal var bridgeScanResult: ((String?) -> Unit)? = null
+    internal val scanLibraryQr = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val callback=bridgeScanResult
+        bridgeScanResult=null
+        callback?.invoke(if(result.resultCode==Activity.RESULT_OK) result.data?.getStringExtra("SCAN_RESULT") else null)
+    }
+
     private val login = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == Activity.RESULT_FIRST_USER && store.profile.value == null) {
             loginFailed = true
@@ -417,7 +439,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private val personalFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
         val owner=batch.pickerOwner ?: return@registerForActivityResult
         batch.pickerOwner=null
-        if(tree!=null && owner==userId) action {
+        if (tree != null && owner==userId && !runCatching {
+                tree.scheme=="content" && !tree.authority.isNullOrBlank() &&
+                    android.provider.DocumentsContract.isTreeUri(tree)
+            }.getOrDefault(false)) {
+            chooseFolderFallback(owner)
+            return@registerForActivityResult
+        }
+        if(tree!=null && owner==userId) action(onError = { if (owner==userId) chooseFolderFallback(owner) }) {
             val rows=contentResolver.songsUnder(tree)
             if(owner!=userId)return@action
             if(rows.isEmpty())return@action toast("В этой папке нет музыки")
@@ -440,6 +469,17 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (uri != null) action {
             val sample = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { store.personal.preview(uri) }
             if (owner == userId) personalForm.open(sample = sample, uri = uri)
+        }
+    }
+
+    private fun chooseFolderFallback(owner:String) {
+        if (owner != userId || isFinishing || isDestroyed) return
+        confirm("Устройство не поддерживает выбор папки", "Выбрать файлы",
+            "Можно выбрать несколько песен. Если файловый менеджер не открывается, используйте «Из медиатеки Android».") {
+            if (owner==userId && store.profile.value?.uid==owner && batch.pickerOwner==null) {
+                batch.pickerOwner = owner
+                importPersonal.launch(arrayOf("audio/*"))
+            }
         }
     }
 
@@ -526,7 +566,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     internal fun refreshSharedTrack(track: Track) { playerPanel?.refreshLyrics(track) }
     internal fun checkedLrc(track: Track, text: String): String? = playerPanel?.checkedLrc(track, text)
-    internal fun previewLyricDraft(track: Track) { playerPanel?.previewLyricDraft(track) }
+    internal fun previewLyricDraft(track: Track, base: Long?) { playerPanel?.previewLyricDraft(track, base) }
 
     private fun receiveLyrics(intent: Intent) {
         val source = geniusReturn
@@ -995,12 +1035,18 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 controllerFuture = null
                 incomingLyrics = null
                 pendingPlayback = null
+                if(requestedFilters!=null) {
+                    cancelWaveRequest()
+                    filterProblem="Не удалось подключить плеер. Нажмите и примените настройки ещё раз."
+                    waveHead?.bindHero()
+                }
                 toast("Не удалось подключить плеер")
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
     private fun showAccount(account: Profile?) {
+        androidx.lifecycle.ViewModelProvider(this)[ReportDrafts::class.java].useAccount(account?.uid)
         if (userId != null && userId != account?.uid) {
             incomingLyrics = null
             geniusReturn = null
@@ -1011,6 +1057,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             downloadsDiskJob = null
             cancelWaveRequest()
             waveReturn.clear()
+            activeFilters=null
             fileExportJob?.cancel()
             suggestionJob?.cancel()
             pendingPlayback = null
@@ -2660,6 +2707,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 if (bars == Insets.NONE) 24 else kotlin.math.ceil(bars.bottom / density).toInt())
         }
         private var currentActive = false
+        private val filterInfo=ui.text("",13,ui.palette.text).apply {
+            setPadding(ui.dp(14),ui.dp(8),ui.dp(14),ui.dp(8))
+            gravity=Gravity.CENTER
+            background=ui.glassTouch(14)
+            visibility=View.GONE
+            isFocusable=true
+            setOnClickListener { waveSettings() }
+        }
         private val filterRow = ui.row()
         private val filterSlot = HorizontalScrollView(this@MainActivity).apply {
             isHorizontalScrollBarEnabled = false
@@ -2697,6 +2752,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val left = ui.column().apply {
                 addView(deck,ui.full(geometry.stage))
                 if (!geometry.book || geometry.split) {
+                    addView(filterInfo,ui.full().apply { setMargins(ui.dp(16),ui.dp(6),ui.dp(16),0) })
                     addView(filterSlot,ui.full())
                     addView(words,ui.full())
                 }
@@ -2715,6 +2771,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             view.addView(first,ui.full())
             view.addView(rail,ui.full())
             if (geometry.book && !geometry.split) {
+                view.addView(filterInfo,ui.full().apply { setMargins(ui.dp(16),ui.dp(6),ui.dp(16),0) })
                 view.addView(filterSlot,ui.full())
                 view.addView(words,ui.full())
             }
@@ -2763,7 +2820,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         else store.preferences.edit().putStringSet("waveSettings", updated).apply()
                         waveReturn.clear()
                         bindHero()
-                        if (currentActive && seed != WaveMoodPrefs.CHIP) startWave(listOf(MY_WAVE), "Моя волна")
+                        if (currentActive)applyHomeFilters(HomeWaveFilters.summary(updated,WaveMoodPrefs.get(store.preferences),
+                            discovery.flatMap { it.cards }.mapNotNull { card ->
+                                card.stationSeeds().firstOrNull { it.startsWith("genre:") }?.let { card.title to it }
+                            }))
                     }
                 }
                 filterRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply {
@@ -2776,10 +2836,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val player = controller
             val item = player?.currentMediaItem
             val track = QueueItems.track(item)
-            val station = QueueItems.context(item).homeStation(hasTrack = track != null)
+            val context=QueueItems.context(item)
+            val station = context.homeStation(hasTrack = track != null)
             val active = station.showsTrack
             val playingWave = active && player?.isPlaying == true
-            val settings = if (station.canReturn) emptyList() else WAVE_SETTING_ORDER.filter {
+            val notice=requestedFilters?.let { "Подбираем треки · $it" } ?: filterProblem ?:
+                activeFilters?.takeIf { context.kind=="radio" && context.item==MY_WAVE && it.first==context.wave }?.second
+            if(filterInfo.text.toString()!=notice.orEmpty())filterInfo.text=notice.orEmpty()
+            filterInfo.visibility=if(notice==null)View.GONE else View.VISIBLE
+            val settings = if (station.canReturn || notice!=null) emptyList() else WAVE_SETTING_ORDER.filter {
                 it in store.preferences.getStringSet("waveSettings", emptySet()).orEmpty()
             } + if (WaveMoodPrefs.get(store.preferences) != null) listOf(WaveMoodPrefs.CHIP) else emptyList()
             currentActive = active && !station.canReturn
@@ -3389,6 +3454,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     val disks = page.disks.takeIf { it.sum() == page.tracks.size } ?: listOf(page.tracks.size)
                     var start = 0
                     disks.forEachIndexed { disk, count ->
+                        if(count==0)return@forEachIndexed
                         if (disks.size > 1) add(heading("Диск ${disk + 1}"))
                         repeat(count) { number ->
                             val index = start + number
@@ -6003,18 +6069,27 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 notice = "При загрузке из каталогов GitHub видит IP и путь к треку.") {
                 line("Добавить песню",icon = Symbol.ADD,chevron = true) { openPersonalEditor() }
                 line("Добавить из папки",icon = Symbol.FILE,chevron = true) {
-                    batch.pickerOwner=userId
+                    val owner = userId ?: return@line
+                    if (batch.pickerOwner != null) return@line
+                    batch.pickerOwner=owner
                     try {
                         personalFolder.launch(null)
-                    } catch (_: RuntimeException) {
-                        toast("Выбор папки недоступен. Выберите аудиофайлы.")
-                        importPersonal.launch(arrayOf("audio/*"))
+                    } catch (e: RuntimeException) {
+                        batch.pickerOwner=null
+                        recordPickerFailure("folder",e)
+                        chooseFolderFallback(owner)
                     }
                 }
                 line("Дубли песен",icon = Symbol.NOTE,chevron = true) { manageCopies() }
                 line("Добавить несколько файлов",icon = Symbol.FILE,chevron = true) {
+                    if (batch.pickerOwner != null) return@line
                     batch.pickerOwner = userId
                     importPersonal.launch(arrayOf("audio/*"))
+                }
+                line("Из медиатеки Android",icon = Symbol.NOTE,chevron = true,keywords = "файлы USB магнитола") {
+                    if (batch.pickerOwner != null) return@line
+                    batch.pickerOwner = userId
+                    importPersonal.localAudio()
                 }
                 toggle("Без цензуры", store.alternateEnabled, keywords = "замена оригинал github", change = ::setAlternateEnabled)
                 toggle("Каталог Tune", store.catalogEnabled, keywords = "дополнительный каталог github", change = ::setCatalogEnabled)
@@ -6758,16 +6833,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     internal fun waveSettings() {
-        showWaveFilters { launch ->
-            waveReturn.clear()
-            waveHead?.bindHero()
-            if (launch) {
-                val current = QueueItems.context(controller?.currentMediaItem)
-                if (current.kind == "radio" && current.item == MY_WAVE)
-                    toast("Настроение учтём в следующих рекомендациях. Все фильтры применятся при новом запуске волны")
-                else startWave(listOf(MY_WAVE), "Моя волна")
-            }
-        }
+        showWaveFilters(::applyHomeFilters)
+    }
+
+    private fun applyHomeFilters(summary:String) {
+        waveReturn.clear()
+        startWave(listOf(MY_WAVE),HOME_LABEL,applied=summary)
     }
 
     private fun waveCalibration() {
@@ -6804,17 +6875,31 @@ class MainActivity : ComponentActivity(), Player.Listener {
         playRequest++
         waveJob?.cancel()
         waveJob = null
+        if(requestedFilters!=null || filterProblem!=null) {
+            requestedFilters=null
+            filterProblem=null
+            waveHead?.bindHero()
+        }
     }
 
     private fun startWave(seeds: List<String>, name: String, color: String? = null, lookupArtist: Boolean = false,
-                          resumeHome: Boolean = false) {
+                          resumeHome: Boolean = false, applied:String?=null) {
         cancelWaveRequest()
         val request = playRequest
         val account = userId ?: return
         val artist = lookupArtist || ArtistStation.artistId(seeds) != null
+        if(applied!=null) {
+            requestedFilters=applied
+            waveHead?.bindHero()
+        }
         fun current() = request == playRequest && userId == account && store.profile.value?.uid == account
         waveJob = action(onError = { message ->
             if (current() && !isFinishing && !isDestroyed) {
+                if(applied!=null) {
+                    requestedFilters=null
+                    filterProblem="$message\nНажмите, чтобы повторить подбор · $applied"
+                    waveHead?.bindHero()
+                }
                 if (artist) confirm("Не удалось включить «$name»", "Повторить", message) {
                     if (current()) startWave(seeds, name, color, lookupArtist)
                 } else toast(message)
@@ -6844,30 +6929,34 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     return@action
                 }
             }
+            suspend fun playAvailable() {
+                if (seeds != listOf(MY_WAVE)) throw MusicError("Для этой подборки нужен интернет")
+                val saved=store.offlineWave()
+                if(!current())return
+                if(saved.isEmpty()) throw MusicError("Нет доступных записей. Проверьте сеть или скачайте музыку.")
+                commitPlayback(saved,0,PlayContext("radio",MY_WAVE,HOME_LABEL),false,request,
+                    confirmed=applied?.let { "Близкая подборка из загрузок · $it" })
+            }
             val wave = if (store.offline) null else try {
                 store.startWaveWithPreferences(account,seeds,homeKey)
             } catch (error: MusicError) {
-                if (error.cause !is java.io.IOException) throw error
+                if (error.status in listOf(401,403,429) ||
+                    (error.cause !is java.io.IOException && !(applied!=null && error.status in 500..599))) throw error
                 null
             }
-            if (request != playRequest) return@action
-            if (wave == null) {
-                if (seeds != listOf(MY_WAVE)) throw MusicError("Для этой подборки нужен интернет")
-                val saved = store.offlineWave()
-                if (request != playRequest) return@action
-                if (saved.isEmpty()) throw MusicError("Скачайте музыку, чтобы включать волну без сети")
-                commitPlayback(saved, 0, PlayContext("radio", MY_WAVE, HOME_LABEL), false, request)
-                return@action
-            }
+            if (!current()) return@action
+            if (wave == null || applied!=null && wave.tracks.isEmpty())return@action playAvailable()
             if (wave.tracks.isEmpty()) throw MusicError("Волна пока не предложила треков")
             val source = PlayContext("radio", seeds.joinToString(","), name, wave.session, color)
             var tuned = store.withPersonalWave(source, wave.tracks).filter(store::canPlay)
+            if(tuned.isEmpty() && applied!=null)return@action playAvailable()
             if (tuned.isEmpty()) {
                 val next = store.online { waveMore(wave.session,PersonalWave.remoteQueue(wave.tracks)) }
                 tuned = store.withPersonalWave(source,next).filter(store::canPlay)
             }
             if (tuned.isEmpty()) throw MusicError("В этом наборе нет подходящих треков. Попробуйте ещё раз")
-            if (current()) commitPlayback(tuned, 0, source, false, request, homeKey)
+            if (current()) commitPlayback(tuned, 0, source, false, request, homeKey,
+                confirmed=applied?.let { if(wave.approximate)"Близкая подборка · $it" else it })
         }
     }
 
@@ -6879,7 +6968,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun commitPlayback(tracks: List<Track>, index: Int, source: PlayContext, shuffle: Boolean?, request: Long,
-                               homeKey: WaveReturn.Key? = null, resumed: Boolean = false) {
+                               homeKey: WaveReturn.Key? = null, resumed: Boolean = false, confirmed:String?=null) {
         if (request != playRequest) return
         val track = tracks.getOrNull(index) ?: return
         if (!store.canPlay(track)) {
@@ -6916,6 +7005,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
             setMediaItems(items, start, 0)
             prepare()
             play()
+            if(confirmed!=null) {
+                requestedFilters=null
+                filterProblem=null
+                activeFilters=source.wave to confirmed
+                waveHead?.bindHero()
+            }
             if (source.kind == "search") {
                 // Keep search open. The next visit to Home starts at the current song.
                 roots.getValue(Tab.HOME).position = null
@@ -6974,6 +7069,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     internal fun toggle() {
+        if(requestedFilters!=null)cancelWaveRequest()
         controller?.let {
             if (it.isPlaying || it.playWhenReady && it.playbackState == Player.STATE_BUFFERING) it.pause()
             else {
@@ -6985,6 +7081,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     internal fun previous() {
+        if(requestedFilters!=null)cancelWaveRequest()
         controller?.let {
             root.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
             it.seekToPrevious()
@@ -6992,6 +7089,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     internal fun previousTrack() {
+        if(requestedFilters!=null)cancelWaveRequest()
         controller?.let { player ->
             root.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
             if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem()
@@ -6999,6 +7097,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
     internal fun next() {
+        if(requestedFilters!=null)cancelWaveRequest()
         controller?.let { player ->
             root.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
             if (player.hasNextMediaItem()) player.seekToNextMediaItem()

@@ -4,7 +4,6 @@ import android.app.AlertDialog
 import coil.load
 import androidx.core.widget.doAfterTextChanged
 import android.media.MediaMetadataRetriever
-import android.media.MediaPlayer
 import android.widget.*
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.*
@@ -19,12 +18,12 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
     if(!ModerationAccess.current(store,uid,grant))return
     val closed=AtomicBoolean()
     var file:File?=null
-    var playing:MediaPlayer?=null
+    var sample:WavePreview?=null
     var busy=false
     var publishing=false
     var revision=-1L
     var duration=0L
-    fun stop(){ playing?.release();playing=null }
+    fun stop(){ sample?.close();sample=null }
     val panel=ToolPanel(this,"Библиотека ASIS"){
         closed.set(true);stop();onLibraryFile=null
         if(!busy)file?.delete()
@@ -79,10 +78,17 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
         say("Выберите трек из каталога с ID и длительностью.");panel.show();return
     }
     val title=(target.artistText+" · "+target.title).take(240)
+    val catalog=SharedAudio.snapshot()
+    val existingEntry=catalog.tracks[target.id]?.takeIf { it.album==album }
+    val original=LibraryCredits(existingEntry?.title?.takeIf{it.isNotBlank()} ?: target.title,
+        existingEntry?.artists?.takeIf { it.isNotEmpty() } ?: target.artists,
+        existingEntry?.disc ?: 0,position ?: existingEntry?.position ?: 0)
+    var credits=original
+    val editVersion=catalog.version
     panel.section(title)
     panel.note("ID ${target.id} · ${target.duration} мс")
     val releaseLabel=panel.note(if(album=="0") "Без альбома" else "${target.album?.title} · #$album")
-    var release=target.album?.title.orEmpty()
+    var release=target.album?.title ?: existingEntry?.release.orEmpty()
     var art=SharedAudio.albumCover(album,target.album?.cover) ?: SharedAudio.albumCover(album,target.cover)
     var picture:ByteArray?=null
     val thumb=ImageView(this).apply {
@@ -124,6 +130,23 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
     fun pos()=((stamp.text.toString().replace(',','.').toDoubleOrNull()?:0.0)*1000).toLong().coerceIn(0L,target.duration)
     val metadata=panel.note("Выберите MP3 или FLAC до 48 МБ. Файл вместе с его тегами станет общедоступным.")
     val agree=CheckBox(this).apply{ text="Имею право опубликовать выбранные материалы";setTextColor(ui.palette.text) }
+    fun summary()=buildString {
+        append(credits.song)
+        credits.artists.forEach { append("\n"+it.title); if(it.id.isNotBlank())append(" · #"+it.id) }
+        if(album!="0") {
+            append("\nДиск "+credits.disc.takeIf { it>0 }.let { it ?: "авто" })
+            append(" · № "+credits.position.takeIf { it>0 }.let { it ?: "авто" })
+        }
+    }
+    val creditInfo=panel.note(summary())
+    panel.row("Название, исполнители и порядок", "До восьми артистов с ID, диск и номер в альбоме",Symbol.EDIT) {
+        if(!allowed() || busy)return@row
+        editLibraryCredits(credits,album,{allowed() && !busy}) {
+            credits=it
+            agree.isChecked=false
+            creditInfo.text=summary()
+        }
+    }
     panel.row("Выбрать обложку","С устройства · без данных камеры",icon=Symbol.FILE) {
         if(!allowed()||busy)return@row
         onLibraryFile={ uri ->
@@ -190,23 +213,22 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
     }
     lateinit var checkRevision: () -> Unit
     panel.row("Выбрать файл",icon=Symbol.FILE) { chooseAudio(checkRevision) }
-    if (!creating && store.canPlay(target)) panel.row("Слушать текущую запись","С выбранной отметки в плеере ASIS"){
-        stop()
-        if(currentTrack()?.id==target.id)hqController()?.apply { seekTo(pos());play() }
-        else {playTracks(listOf(target),0,PlayContext());say("После загрузки нажмите ещё раз для перехода к отметке.")}
+    val previewLabel=panel.note("До 15 секунд с выбранной отметки. Очередь останется на месте.")
+    fun preview() = sample ?: WavePreview(this,uid) { id,loading ->
+        previewLabel.text=when {
+            id==null -> "До 15 секунд с выбранной отметки. Очередь останется на месте."
+            loading -> "Загружаем фрагмент…"
+            id=="preview-file" -> "Слушаем выбранный файл. Ещё одно нажатие остановит фрагмент."
+            else -> "Слушаем текущую запись. Ещё одно нажатие остановит фрагмент."
+        }
+    }.also { sample=it }
+    if (!creating && store.canPlay(target)) panel.row("Слушать текущую запись / остановить"){
+        if (allowed()) preview().toggle(target,pos())
     }
     panel.row("Слушать файл / остановить"){
-        if(playing!=null){stop();return@row}
+        if(!allowed())return@row
         val f=file ?: return@row say("Сначала выберите файл")
-        hqController()?.pause()
-        runCatching{
-            playing=MediaPlayer().also { mp->
-                mp.setOnPreparedListener{it.seekTo(pos().toInt());it.start()}
-                mp.setOnCompletionListener{stop()}
-                mp.setOnErrorListener{_,_,_->stop();true}
-                mp.setDataSource(f.path);mp.prepareAsync()
-            }
-        }.onFailure { stop();say("Не удалось открыть файл") }
+        preview().toggle(target.copy(duration=duration),pos(),f)
     }
     panel.section("Текст песни")
     panel.note("Добавьте слова вместе с записью или сохраните их отдельно. Пустое поле оставит прежний текст.")
@@ -234,6 +256,35 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
         doAfterTextChanged { agree.isChecked = false }
     }
     panel.list.addView(words, ui.full(132))
+    var lyricBase: Long? = if (creating) 0L else null
+    val lyricInfo = panel.note(if (creating) "Текст для новой записи" else "Сверяем общую редакцию текста…")
+    fun inspectLyrics() {
+        if (creating || !allowed()) return
+        lifecycleScope.launch {
+            val saved = withContext(Dispatchers.IO) { Community.revision(target) }
+            if (!allowed() || publishing) return@launch
+            // Don't silently advance the base while an admin is already editing.
+            if (lyricBase == null || words.text.isBlank()) lyricBase = saved?.version
+            lyricInfo.text = when {
+                saved == null -> "Не удалось сверить редакцию. Откройте редактор текста для проверки."
+                saved.version == 0L -> "Общего текста ещё нет"
+                else -> "Общий текст · №" + saved.version + ". Откройте редактор для сравнения и восстановления."
+            }
+        }
+    }
+    if (!creating) {
+        inspectLyrics()
+        panel.row("Редактор текста и история") {
+            if (!allowed() || busy) return@row
+            stop()
+            val incoming = words.text.toString().takeIf { it.isNotBlank() }
+            openLyricEditor(target, fromPlayer = false, incoming = incoming,
+                incomingBase = lyricBase.takeIf { incoming != null }) {
+                refreshSharedTrack(target)
+                if (allowed()) inspectLyrics()
+            }
+        }
+    }
     panel.row("Вставить текст") {
         if (allowed() && !busy) clipboardLyrics()?.let { words.setText(it) }
     }
@@ -264,17 +315,26 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
     val history=ui.text("",13,ui.palette.muted)
     fun request(action:String, lyrics: String? = null, replacePrivate: Boolean = false){
         if(!allowed()||busy)return
-        val params=mapOf("track" to target.id,"album" to album,"title" to title,"duration" to target.duration.toString(),
-            "ms" to duration.toString(),"stamp" to pos().toString(),"version" to revision.toString(),"rights" to "1")
+        val editing=action=="edit"
+        val metadata=editing || action=="upload"
+        if(metadata)credits.check(album)?.let { return say(it) }
+        if(editing && existingEntry==null)return say("Запись не найдена в открытом каталоге")
+        if(metadata && existingEntry!=null && (revision!=editVersion || SharedAudio.revision!=editVersion))
+            return say("Каталог изменился. После обновления каталога откройте запись заново и проверьте сведения.")
+        val params=mapOf("track" to target.id,"album" to album,"title" to (if(metadata)credits.title else title),
+            "duration" to (if(editing)existingEntry!!.duration else target.duration).toString(),
+            "version" to (if(editing)editVersion else revision).toString(),"rights" to "1")
         val audio=if(action=="upload")file else null
-        val extra=if(audio==null) emptyMap() else buildMap {
-            if(creating)put("create","1")
-            position?.let { put("position",it.toString()) }
-            target.artists.firstOrNull()?.id?.takeIf{it.matches(Regex("[1-9][0-9]{0,9}"))}?.let { put("artistId",it) }
-            put("artist",target.artistText.take(160))
-            put("song",target.title.take(160))
-            put("release",release.take(180))
-            if(picture==null)art?.let { put("cover",it) }
+        val extra=buildMap {
+            if(!editing) {
+                put("ms",duration.toString())
+                put("stamp",pos().toString())
+            }
+            if(metadata)putAll(credits.params(album,release,editing))
+            if(audio!=null) {
+                if(creating)put("create","1")
+                if(picture==null)art?.let { put("cover",it) }
+            }
         }
         busy=true;publishing=action!="history";stop();say("Подключаемся…")
         if (publishing) {
@@ -302,17 +362,19 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
                 }
                 if (lyrics != null) {
                     say("Сохраняем текст для всех…")
-                    withContext(Dispatchers.IO) {
+                    val lyricVersion = withContext(Dispatchers.IO) {
                         val session = ModerationApi.open(store, uid, grant, true) { !closed.get() }
-                        try { session.publishLyrics(target, lyrics, rights = true) }
+                        try { session.publishLyrics(target, lyrics, rights = true, base = lyricBase) }
                         finally { runCatching { session.end() } }
                     }
                     if (!ModerationAccess.current(store, uid, grant)) return@launch
-                    val adopted = store.adoptPublishedLyrics(target, uid, lyrics, original)
+                    val adopted = store.adoptPublishedLyrics(target, uid, lyrics, original, lyricVersion)
                     if (!allowed()) return@launch
+                    lyricBase = lyricVersion
+                    lyricInfo.text = "Общий текст · №" + lyricVersion
                     agree.isChecked = false
                     words.setText("")
-                    val message = if (audioPublished) "Запись и текст сохранены для всех." else "Текст сохранён для всех."
+                    val message = if (audioPublished) "Запись и текст сохранены для всех · №$lyricVersion" else "Текст сохранён для всех · №$lyricVersion"
                     say(if (adopted) message else "$message Личная копия осталась на устройстве.")
                     refreshSharedTrack(target)
                     return@launch
@@ -322,17 +384,14 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
                     val list=result.getJSONArray("history")
                     revision=list.getJSONObject(0).getLong("version")
                     val stats=result.optJSONObject("stats")
-                    val summary=if(stats==null) "" else buildString {
-                        appendLine("Записей "+stats.optInt("tracks")+" · текстов "+stats.optInt("texts")+" · с метками "+stats.optInt("timed"))
-                        val parts=stats.optJSONArray("parts")
-                        for(i in 0 until (parts?.length()?:0)) {
-                            val part=parts!!.getJSONObject(i)
-                            appendLine("audio-"+part.optInt("part")+" · "+part.optInt("count")+" из 1000 · свободно "+part.optInt("free")+" · "+part.optLong("bytes")/1048576+" МБ")
-                        }
-                    }
+                    val summary=stats?.let(::libraryUsage).orEmpty()
                     history.text=summary+(0 until list.length()).map{list.getJSONObject(it)}.filter{it.getString("track")==target.id}.joinToString("\n"){
                         "#"+it.getLong("version")+" · "+it.getString("actor")+" · "+java.text.DateFormat.getDateTimeInstance().format(java.util.Date(it.getLong("at")*1000))+
-                            if(it.getString("action")=="publish")" · публикация" else " · отзыв"
+                            when(it.getString("action")) {
+                                "publish" -> " · публикация"
+                                "edit" -> " · исправлены сведения"
+                                else -> " · отзыв"
+                            }
                     }.ifEmpty{"Нет замен среди последних 50 изменений"}
                     status.text=if (file == null) "Каталог · версия $revision"
                         else "Файл проверен. Подтвердите права на запись и нажмите «Опубликовать для всех»."
@@ -340,6 +399,7 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
                     revision=result.getLong("version")
                     agree.isChecked=false
                     say(when {
+                        editing -> "Сведения сохранены в каталоге $revision. Аудио, текст и обложка не изменились."
                         result.optBoolean("duplicate") -> "Этот файл уже опубликован"
                         action == "upload" -> "Опубликовано в ASIS-Library на GitHub. Каталог обновится у слушателей автоматически."
                         else -> "Замена отозвана. Каталог $revision."
@@ -366,6 +426,7 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
         val onlyWords = add && (textOnly || file == null && words.text.isNotBlank())
         if (!onlyWords && revision < 1) return say("Обновите историю замен")
         if (add && !agree.isChecked) return say("Подтвердите право на публикацию")
+        if(add && !onlyWords)credits.check(album)?.let { return say(it) }
         if (add && !onlyWords && (file == null || kotlin.math.abs(duration - target.duration) > 2500))
             return say("Проверьте файл и длительность")
         if (add && !onlyWords && album == "0" && picture == null && SharedAudio.find(target.id)?.cover == null)
@@ -385,9 +446,13 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
             else -> "\n${artNote.text}"
         }
         val replacePrivate = lyrics != null && store.hasOwnLyrics(target)
+        if (lyrics != null && lyricBase == null) {
+            inspectLyrics()
+            return say("Сверяем редакцию текста. Повторите после проверки.")
+        }
         val replacement = if (replacePrivate) " Общий текст заменит вашу личную копию." else ""
         AlertDialog.Builder(this).setTitle(if (add) "Опубликовать для всех?" else "Вернуть предыдущую запись?")
-            .setMessage("$title · #${target.id}\n${releaseLabel.text}$notice$replacement")
+            .setMessage((if(add && !onlyWords)summary() else title)+" · #${target.id}\n${releaseLabel.text}$notice$replacement")
             .setNegativeButton("Отмена", null)
             .setPositiveButton("Подтвердить") { _, _ ->
                 if (!busy && allowed() && (!add || agree.isChecked))
@@ -395,6 +460,16 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
             }.show()
     }
     panel.row("Опубликовать для всех") { confirm(true) }
+    if(!creating && existingEntry!=null)panel.row("Изменить только сведения у всех","Без загрузки нового аудиофайла",Symbol.EDIT) {
+        if(!allowed() || busy)return@row
+        if(!agree.isChecked)return@row say("Подтвердите право на публикацию")
+        if(credits==original)return@row say("Сначала измените название, исполнителей или порядок")
+        credits.check(album)?.let { return@row say(it) }
+        AlertDialog.Builder(this).setTitle("Изменить сведения у всех?")
+            .setMessage(summary()+"\n"+releaseLabel.text+"\nАудио, обложка и текст останутся прежними.")
+            .setNegativeButton("Отмена",null)
+            .setPositiveButton("Подтвердить"){_,_->if(allowed() && agree.isChecked && !busy)request("edit")}.show()
+    }
     if(!creating)panel.row("Сохранить только текст у всех", "Аудио и обложка останутся прежними") { confirm(true, textOnly = true) }
     if(!creating)panel.row("Отозвать замену"){confirm(false)}
     panel.row("Обновить историю замен"){request("history")}
@@ -418,7 +493,8 @@ internal fun MainActivity.createSharedRecord(page:MusicPage?=null) {
         panel.list.addView(this,ui.full())
     }
     val title=field("Название песни")
-    val name=field("Исполнитель",artist?.title.orEmpty())
+    val name=field("Основной исполнитель",artist?.title.orEmpty())
+    panel.note("Дополнительных исполнителей, ID и номер диска можно указать в редакторе после выбора файла.")
     val albumText=field("Альбом, ссылка или ID",album?.title.orEmpty())
     val position=field("Номер в альбоме (по желанию)")
     val linked=panel.note("")
@@ -455,7 +531,7 @@ internal fun MainActivity.createSharedRecord(page:MusicPage?=null) {
         val order=position.text.toString().trim()
         when{
             !allowed()->return@row
-            song.isBlank()||by.isBlank()||song.length>160||by.length>160->{note.text="Укажите название и исполнителя, до 160 символов";return@row}
+            song.isBlank()||by.isBlank()||song.length>160||by.length>80->{note.text="Укажите название до 160 символов и имя исполнителя до 80";return@row}
             albumText.text.toString().trim()!=album?.title.orEmpty().trim()->{note.text="Выберите найденный альбом или нажмите «Без альбома»";return@row}
             order.isNotBlank()&&(album==null || order.toIntOrNull() !in 1..999)->{note.text="Проверьте номер песни в альбоме";return@row}
         }

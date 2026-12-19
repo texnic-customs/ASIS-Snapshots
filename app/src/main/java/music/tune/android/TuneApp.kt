@@ -1223,12 +1223,14 @@ internal class MusicStore(val context: Context) {
         optional { files.saveDownloadLyrics(uid, track.id, recording, raw) }
     }
 
-    suspend fun cacheSharedLyrics(track: Track, uid: String, text: String) = withContext(Dispatchers.IO) {
+    suspend fun cacheSharedLyrics(track: Track, uid: String, text: String, version: Long) = withContext(Dispatchers.IO) {
         check(profile.value?.uid == uid && Community.lyricsQuery(track) != null)
-        val result = Community.sharedText(text, track.duration)
+        check(version > 0)
+        val result = Community.sharedText(text, track.duration).copy(version = version)
         val recording = files.lyricsRecording(uid, track.id, true)
         synchronized(lyricsFiles) {
             check(profile.value?.uid == uid)
+            check(!result.olderThan(keepEdition(readLyrics(cacheLyricsFile(uid, track.id, recording), true, recording.key), track)?.text))
             publishedLyrics.incrementAndGet()
             playingLyrics.invalidate()
             // The caller can only remove the draft once the new cache has been read back.
@@ -1254,7 +1256,7 @@ internal class MusicStore(val context: Context) {
                 if (previous.source != LyricsSource.COMMUNITY) return@synchronized null
                 removeSharedCache(track, uid, recording)
             } else {
-                if (fresh == previous || fresh.displayLyrics() == previous) return@synchronized null
+                if (fresh.olderThan(previous) || fresh == previous || fresh.displayLyrics() == previous) return@synchronized null
                 rememberShared(track, uid, recording, candidate.duration, fresh, externalLyrics.cacheKey)
             }
             playingLyrics.invalidate()
@@ -1296,10 +1298,12 @@ internal class MusicStore(val context: Context) {
         // On a confirmed removal discard only that edition and try normal sources.
         val remote = if (!localOnly && sharedEnabled(inPlayer) && current())
             communityCandidate(track, recording, playerMs)?.let(Community::lyrics) else null
-        val cachedShared = listOfNotNull(cached?.text, saved?.text).firstOrNull { it.source == LyricsSource.COMMUNITY }
+        val cachedShared = listOfNotNull(cached?.text, saved?.text)
+            .filter { it.source == LyricsSource.COMMUNITY }.maxByOrNull { it.version }
         if (remote != null && current()) synchronized(lyricsFiles) {
             if (current()) {
                 if (remote.lines.isNotEmpty()) {
+                    if (remote.olderThan(cachedShared)) return@withContext requireNotNull(cachedShared)
                     if (remote != cachedShared) rememberShared(track, uid, recording, duration, remote, settings)
                     return@withContext remote
                 }

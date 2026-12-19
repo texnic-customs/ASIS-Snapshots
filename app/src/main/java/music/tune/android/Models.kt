@@ -308,7 +308,7 @@ internal data class SearchResults(
     val podcasts get() = cards.filter(Card::isPodcast)
 }
 internal data class Profile(val uid: String, val name: String, val plus: Boolean, val login: String = "")
-internal data class Wave(val session: String, val tracks: List<Track>)
+internal data class Wave(val session: String, val tracks: List<Track>, val approximate:Boolean=false)
 internal data class WaveRoom(val id: String, val name: String, val status: String, val people: List<String>, val seeds: List<String>) {
     val link get() = "https://music.yandex.ru/multivibe/$id"
     val canListen get() = status == "ENABLED" && seeds.isNotEmpty()

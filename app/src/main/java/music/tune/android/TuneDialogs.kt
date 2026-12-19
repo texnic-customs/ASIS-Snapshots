@@ -284,22 +284,31 @@ internal fun MainActivity.artistPicker(artists: List<Card>, dark: Boolean, selec
 internal fun MainActivity.reportTrack(track: Track, dark: Boolean, initial: String? = null) {
     val style = if (dark) TuneUi(this) else ui
     val dialog = tuneDialog(style)
+    val uid = store.profile.value?.uid
+    val drafts = androidx.lifecycle.ViewModelProvider(this)[ReportDrafts::class.java]
+    drafts.useAccount(uid)
+    val previous = drafts.get(uid,track)
     val current = if (currentTrack()?.id == track.id) controller?.currentPosition ?: 0L else 0L
     val sheet = style.dialogBody("Сообщить об ошибке")
     val form = style.column().apply { setPadding(style.dp(18), 0, style.dp(18), style.dp(12)) }
-    val time = style.dialogField(reportTimestamp(current), "м:с").apply {
+    val time = style.dialogField(previous?.moment ?: reportTimestamp(current), "м:с").apply {
+        isSaveEnabled=false
         contentDescription = "Момент, минуты и секунды"
         inputType = android.text.InputType.TYPE_CLASS_DATETIME or android.text.InputType.TYPE_DATETIME_VARIATION_TIME
         filters = arrayOf(android.text.InputFilter.LengthFilter(7))
     }
-    val note = style.dialogField("", "Подробности, если нужны", multiline = true).apply {
+    val note = style.dialogField(previous?.note.orEmpty(), "Подробности, если нужны", multiline = true).apply {
+        isSaveEnabled = false
+        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+        imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         contentDescription = "Комментарий, необязательно"
         filters = arrayOf(android.text.InputFilter.LengthFilter(180))
         minLines = 2
         maxLines = 4
     }
     val reasons = TrackReport.problems
-    var reason = initial?.takeIf { it in reasons } ?: reasons.first()
+    val defaultReason = initial?.takeIf { it in reasons } ?: reasons.first()
+    var reason = initial?.takeIf { it in reasons } ?: previous?.reason?.takeIf { it in reasons } ?: reasons.first()
     form.addView(style.text(track.shareCaption(), 16, bold = true), style.full())
     form.addView(style.space(12))
     form.addView(style.text("Момент в треке, мин:сек", 13, style.palette.muted))
@@ -307,7 +316,7 @@ internal fun MainActivity.reportTrack(track: Track, dark: Boolean, initial: Stri
     form.addView(time, style.full())
     form.addView(style.space(10))
     form.addView(style.text("Тип ошибки", 13, style.palette.muted))
-    form.addView(style.button("$reason  ▾") {}.apply {
+    val reasonButton = style.button("$reason  ▾") {}.apply {
         setOnClickListener {
             val label = this
             tuneChoices("Что случилось?", reasons, reasons.indexOf(reason), dark) {
@@ -315,13 +324,33 @@ internal fun MainActivity.reportTrack(track: Track, dark: Boolean, initial: Stri
                 label.text = "$reason  ▾"
             }
         }
-    }, style.full())
+    }
+    form.addView(reasonButton, style.full())
     form.addView(style.space(10))
     form.addView(note, style.full())
+    fun save() {
+        if (store.profile.value?.uid!=uid) return
+        val entry = ReportDrafts.Entry(time.text.toString(), reason, note.text.toString())
+        val empty = entry.note.isBlank() && entry.moment==reportTimestamp(current) && reason==defaultReason
+        drafts.set(uid,track,entry.takeUnless { empty })
+    }
+    if (previous != null) form.addView(style.button("Очистить черновик") {
+        note.setText("")
+        time.setText(reportTimestamp(current))
+        reason = defaultReason
+        reasonButton.text = "$reason  ▾"
+        drafts.set(uid,track,null)
+    },style.full())
+    // Rotation or a browser handoff can precede onDismiss. Keep in-memory edits current.
+    note.doAfterTextChanged { save() }
+    time.doAfterTextChanged { save() }
+    dialog.setOnDismissListener { save() }
     form.addView(style.space(10))
     form.addView(style.text("Заявка будет публичной. Не указывайте личные данные. На следующем экране можно проверить текст.", 13, style.palette.muted))
     sheet.addView(ScrollView(this).apply { addView(form) }, LinearLayout.LayoutParams(-1, -2, 1f))
+    var reviewing = false
     val next = style.dialogButton("Далее", accent = true) {
+        if (reviewing || store.profile.value?.uid!=uid) return@dialogButton
         val position = timestampMs(time.text.toString())
         if (position == null || (track.duration > 0 && position > track.duration)) {
             time.error = if (track.duration > 0) "Укажите время от 00:00 до " + reportTimestamp(track.duration)
@@ -330,7 +359,9 @@ internal fun MainActivity.reportTrack(track: Track, dark: Boolean, initial: Stri
         } else {
             time.error = null
             val draft = TrackReport(track, position, reason, note.text.toString())
-            previewReport(draft, style) { dialog.dismiss() }
+            save()
+            reviewing=true
+            previewReport(draft, style, { reviewing=false }) { dialog.dismiss() }
         }
     }
     sheet.addView(style.dialogButtons(style.dialogButton("Отмена") { dialog.dismiss() }, next), style.full())
@@ -340,7 +371,8 @@ internal fun MainActivity.reportTrack(track: Track, dark: Boolean, initial: Stri
     dialog.showSized(style)
 }
 
-private fun MainActivity.previewReport(draft: TrackReport, style: TuneUi, finish: () -> Unit) {
+private fun MainActivity.previewReport(draft: TrackReport, style: TuneUi, dismissed: () -> Unit, finish: () -> Unit) {
+    val uid=store.profile.value?.uid
     val dialog = tuneDialog(style)
     val sheet = style.dialogBody("Проверить заявку")
     val form = style.column().apply { setPadding(style.dp(18), 0, style.dp(18), style.dp(10)) }
@@ -354,7 +386,10 @@ private fun MainActivity.previewReport(draft: TrackReport, style: TuneUi, finish
     form.addView(status)
     sheet.addView(ScrollView(this).apply { addView(form) }, LinearLayout.LayoutParams(-1, -2, 1f))
     var request: kotlinx.coroutines.Job? = null
+    var opened=false
     fun open(url: String) {
+        if (opened || !dialog.isShowing || store.profile.value?.uid!=uid) return
+        opened=true
         dialog.dismiss()
         finish()
         browser(url)
@@ -383,7 +418,7 @@ private fun MainActivity.previewReport(draft: TrackReport, style: TuneUi, finish
         }
     }
     sheet.addView(style.dialogButtons(style.dialogButton("Назад") { dialog.dismiss() }, go), style.full())
-    dialog.setOnDismissListener { request?.cancel() }
+    dialog.setOnDismissListener { request?.cancel();dismissed() }
     dialog.setContentView(sheet)
     dialog.showSized(style)
 }

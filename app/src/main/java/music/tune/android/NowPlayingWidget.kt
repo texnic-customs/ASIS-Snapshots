@@ -178,7 +178,8 @@ internal enum class WidgetSize(val provider: Class<out NowPlayingWidget>, val wi
 /** Event driven. The launcher runs its own chronometer, no periodic alarm or playback polling. */
 private object Widgets {
     private var current: WidgetState? = null
-    private var installed: Boolean? = null
+    private var installed: List<Pair<Int,WidgetSize>>? = null
+    private var scannedAt=0L
     private var refreshJob: Job? = null
     private var accountChanges: Job? = null
     private var coverKey: WatchArtwork? = null
@@ -207,7 +208,10 @@ private object Widgets {
 
     fun refresh(context: Context, rescan: Boolean = false): Job? {
         val app = context.applicationContext as? TuneApp ?: return null
-        if (!rescan && installed == false) return null
+        // A launcher update can be coalesced with the next playback event.
+        // Invalidate before debouncing so a new widget never misses its first draw.
+        if(rescan || SystemClock.elapsedRealtime()-scannedAt>=120_000L)installed=null
+        if(installed?.isEmpty()==true)return null
         if (!app.packageManager.hasSystemFeature(PackageManager.FEATURE_APP_WIDGETS)) return null
         val manager = AppWidgetManager.getInstance(app) ?: return null
         val store = app.store
@@ -216,12 +220,14 @@ private object Widgets {
             // Media3 often emits a transition, a seek and play state in the same frame.
             delay(40)
             try {
-                val targets = withContext(Dispatchers.IO) {
+                val targets = installed ?: withContext(Dispatchers.IO) {
                     WidgetSize.values().flatMap { size ->
                         manager.getAppWidgetIds(ComponentName(app, size.provider)).map { id -> id to size }
                     }
+                }.also {
+                    installed=it
+                    scannedAt=SystemClock.elapsedRealtime()
                 }
-                installed = targets.isNotEmpty()
                 if (targets.isEmpty()) {
                     cover = null
                     coverKey = null
@@ -257,7 +263,7 @@ private object Widgets {
                     WidgetShelf.recents(store, uid) else emptyList()
                 val layouts = withContext(Dispatchers.IO) {
                     val rendered = mutableMapOf<Int, Int>()
-                    for ((id, preferred) in targets) {
+                    for ((id, preferred) in targets) try {
                         val options = manager.getAppWidgetOptions(id)
                         val landscape = app.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
                         val width = options.getInt(if (landscape) AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH
@@ -268,8 +274,15 @@ private object Widgets {
                         val views = render(app, size, state, liked, accent, thumbnail, width, recent)
                         WidgetArt.background(app, width, height)?.let { views.setImageViewBitmap(R.id.widget_background, it) }
                         currentCoroutineContext().ensureActive()
+                        if(store.profile.value?.uid!=uid)break
                         manager.updateAppWidget(id, views)
                         if (size.hasCover) rendered[id] = size.layout
+                    } catch(cancelled:CancellationException) {
+                        throw cancelled
+                    } catch(_:RuntimeException) {
+                        // A widget can disappear while Android is supplying its size.
+                        // Continue updating other widgets and rescan on the next change.
+                        installed=null
                     }
                     rendered
                 }

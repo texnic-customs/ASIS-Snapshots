@@ -25,7 +25,9 @@ internal object PublicIssues {
         private val marker=Regex("""\[T([1-9]\d{0,9})A(\d{1,9})\]""").find(title)?.groupValues
         val track=marker?.get(1) ?: Regex("""(?m)^\s*ID трека: *([1-9]\d{0,9})\s*$""").find(body)?.groupValues?.get(1)
         val album=marker?.get(2) ?: Regex("""(?m)^\s*ID альбома: *(\d{1,9})\s*$""").find(body)?.groupValues?.get(1)
-        val moment=Regex("""(?m)^\s*Момент: *(\d{1,4}:[0-5]\d)\s*$""").find(body)?.groupValues?.get(1)?.let(::timestampMs) ?: 0L
+        val cue=Regex("""(?m)^\s*Момент: *(\d{1,4}:[0-5]\d)\s*$""").find(body)?.groupValues?.get(1)?.let(::timestampMs)
+        val moment=cue ?: 0L
+        fun matches(song:Track) = song.id==track && (album==null || album=="0" || album==song.album?.id)
         val reason=Regex("""(?m)^\s*Проблема: *(.{1,80})$""").find(body)?.groupValues?.get(1) ?: "Обращение"
         val url get() = TrackReport.ISSUES + "/$number"
     }

@@ -96,17 +96,18 @@ internal object WaveMoodPrefs {
     }
 
     // Advance only after successful creation, never on a failed request, more tracks or a cache hit.
-    fun start(api: MusicApi, prefs: SharedPreferences, uid: String, station: List<String>, key: WaveReturn.Key?): Wave {
+    fun start(api: MusicApi, prefs: SharedPreferences, uid: String, station: List<String>, key: WaveReturn.Key?,
+              active:()->Boolean): Wave {
         if (station != listOf(HOME_SEED)) return api.startWave(station)
         val settings = key?.seeds ?: prefs.getStringSet("waveSettings",emptySet()).orEmpty()
         val blend = if (key == null) get(prefs) else key.blend
-        if (blend == null) return api.startWave(waveSessionSeeds(station,settings,null))
+        if (blend == null) return api.startWave(waveSessionSeeds(station,settings,null),active)
         val prefix = digest(uid) + ":"
         val previous = prefs.getString(CURSOR,null)
         val rotation = WaveMoodRotation(blend, previous?.removePrefix(prefix))
-        val wave = api.startWave(waveSessionSeeds(station,settings,rotation))
+        val wave = api.startWave(waveSessionSeeds(station,settings,rotation),active)
         synchronized(this) {
-            if (get(prefs) == blend && prefs.getString(CURSOR,null) == previous)
+            if (active() && wave.tracks.isNotEmpty() && get(prefs) == blend && prefs.getString(CURSOR,null) == previous)
                 prefs.edit().putString(CURSOR,prefix + rotation.encode()).apply()
         }
         return wave
@@ -115,7 +116,10 @@ internal object WaveMoodPrefs {
 
 internal suspend fun MusicStore.startWaveWithPreferences(uid: String, station: List<String>, key: WaveReturn.Key? = null): Wave {
     val prefs = preferences
-    return online { WaveMoodPrefs.start(this,prefs,uid,station,key) }
+    val context=kotlinx.coroutines.currentCoroutineContext()
+    return online { WaveMoodPrefs.start(this,prefs,uid,station,key) {
+        context[kotlinx.coroutines.Job]?.isActive!=false && this@startWaveWithPreferences.profile.value?.uid==uid
+    } }
 }
 
 /** Use existing DSP profiles or the weaker energy/tempo hints already included in the response. */

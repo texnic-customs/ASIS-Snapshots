@@ -19,15 +19,27 @@ internal fun MainActivity.showPublicIssues(account: String) {
     var loading: Job? = null
     var observer: Job? = null
     var selected: ToolPanel? = null
+    var sampleJob: Job? = null
+    var sample: WavePreview? = null
+    var listening: Int? = null
+    fun stopSample() {
+        sampleJob?.cancel()
+        sampleJob=null
+        listening=null
+        sample?.close()
+        sample=null
+    }
     val panel = ToolPanel(this,"Обращения на GitHub") {
         loading?.cancel()
         observer?.cancel()
+        stopSample()
         selected?.sheet?.dismiss()
     }
     fun allowed() = panel.sheet.isShowing && !isDestroyed && !isFinishing &&
         ModerationAccess.current(store,account,grant)
     fun github(url:String) {
         if (!allowed()) return
+        stopSample()
         val intent=android.content.Intent(android.content.Intent.ACTION_VIEW,android.net.Uri.parse(url)).setPackage("com.github.android")
         runCatching { startActivity(intent) }.onFailure { browser(url) }
     }
@@ -40,7 +52,42 @@ internal fun MainActivity.showPublicIssues(account: String) {
     val issues=linkedMapOf<Int,PublicIssues.Issue>()
     var page=1
     var more=true
+    var retryReset=true
     lateinit var draw: ()->Unit
+    fun listen(issue:PublicIssues.Issue) {
+        if(!allowed())return
+        val id=issue.track ?: return
+        val cue=issue.cue ?: return
+        val stopping=listening==issue.number
+        stopSample()
+        if(stopping) return draw()
+        listening=issue.number
+        draw()
+        sampleJob=lifecycleScope.launch {
+            val track=optional {
+                currentTrack()?.takeIf(issue::matches)
+                    ?: withContext(Dispatchers.IO) { store.versions.synthetic(id)?.takeIf(issue::matches) }
+                    ?: if(store.offline)null else store.online { tracks(listOf(id)).firstOrNull(issue::matches) }
+            }
+            if(!allowed() || listening!=issue.number)return@launch
+            if(!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                listening=null
+                return@launch draw()
+            }
+            if(track==null || !store.canPlay(track) || PreviewSpan.at(track.duration,cue)==null) {
+                listening=null
+                toast("Проверьте издание и время в библиотеке ASIS")
+                return@launch draw()
+            }
+            val player=WavePreview(this@showPublicIssues,account) { active,_ ->
+                if(active==null)listening=null
+                if(allowed())draw()
+            }
+            sample=player
+            player.toggle(track,cue)
+            if(player.id==null)stopSample()
+        }
+    }
     fun update(action:String, numbers:List<Int> = emptyList()) {
         if (!allowed() || numbers.any { it in changing }) return
         changing.addAll(numbers)
@@ -71,15 +118,20 @@ internal fun MainActivity.showPublicIssues(account: String) {
     }
     fun showDetails(issue: PublicIssues.Issue) {
         if (!allowed()) return
+        stopSample()
         var reading:Job?=null
-        val detail=ToolPanel(this,"Заявка #"+issue.number) { reading?.cancel() }
+        val detail=ToolPanel(this,"Заявка #"+issue.number) { reading?.cancel();stopSample() }
         selected=detail
         detail.section(issue.title)
         detail.note(issue.author+" · "+issue.created)
         detail.note(issue.body.ifBlank { "Без описания" })
         val id=issue.track
         if(id!=null) {
+            if(issue.cue!=null)detail.row("Слушать с "+reportTimestamp(issue.moment),"Ещё одно нажатие остановит фрагмент",Symbol.PLAY) {
+                listen(issue)
+            }
             detail.row("Проверить · "+reportTimestamp(issue.moment),"Открыть издание в библиотеке ASIS", Symbol.EDIT) {
+                stopSample()
                 if(allowed()) showLibraryEditor(null,id,issue.album,issue.moment)
             }
         } else detail.row("Найти запись вручную",icon=Symbol.SEARCH) { if(allowed())showLibraryEditor(null) }
@@ -116,6 +168,7 @@ internal fun MainActivity.showPublicIssues(account: String) {
             val result=PublicIssues.load(request)
             if(!allowed())return@launch
             if(result==null) {
+                retryReset=reset
                 error="Не удалось загрузить список. Проверьте сеть или повторите после сброса лимита GitHub."
             } else {
                 if(reset)issues.clear()
@@ -138,7 +191,7 @@ internal fun MainActivity.showPublicIssues(account: String) {
         if(error.isNotBlank())panel.note(error)
         if(statusError.isNotBlank())panel.note(statusError)
         if(loading!=null)panel.note("Загружаем обращения…")
-        else panel.row(if(error.isBlank())"Обновить список" else "Повторить",icon=Symbol.REPEAT){load(true)}
+        else panel.row(if(error.isBlank())"Обновить список" else "Повторить",icon=Symbol.REPEAT){load(error.isBlank() || retryReset)}
         if(issues.isEmpty() && !more)panel.note("Открытых обращений нет.")
         val now=System.currentTimeMillis()/1000
         val done=marks.orEmpty().filterValues { !it.pending(now) }.keys.toList()
@@ -159,11 +212,14 @@ internal fun MainActivity.showPublicIssues(account: String) {
                 else -> "Обработано · закрытие через "+((mark.at+86400-now+3599)/3600)+" ч"
             }
             panel.row("#$n · "+issue.title,issue.author+" · "+issue.created+"\n"+issue.reason+" · "+state){showDetails(issue)}
-            if(marks!=null && mark?.pending(now)!=true) panel.row(if(mark==null)"Обработано" else "Отменить обработку", icon=Symbol.CHECK) {
+            if(issue.track!=null && issue.cue!=null) panel.row(
+                if(listening==n)"Остановить фрагмент" else "Слушать с "+reportTimestamp(issue.moment),
+                icon=if(listening==n)Symbol.PAUSE else Symbol.PLAY) { listen(issue) }
+            if(marks!=null && n !in changing) panel.row(if(mark==null)"Обработано" else "Отменить обработку", icon=Symbol.CHECK) {
                 update(if(mark==null)"done" else "undo",listOf(n))
             }
         }
-        if(more && loading==null && page>1)panel.row("Загрузить ещё") { load(false) }
+        if(more && loading==null && page>1 && error.isBlank())panel.row("Загрузить ещё") { load(false) }
         panel.scroll.post {panel.scroll.scrollTo(0,top)}
     }
     panel.show()
