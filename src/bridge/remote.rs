@@ -10,6 +10,8 @@ const EXPIRED: &str = "Время подключения истекло. Пок�
 #[derive(Default)]
 pub(super) struct Session {
     generation: u64,
+    selection: u64,
+    selection_status: &'static str,
     stop: Option<Arc<AtomicBool>>,
     qr: Option<iced::widget::image::Handle>,
     status: String,
@@ -27,6 +29,7 @@ impl Session {
         self.generation = self.generation.wrapping_add(1);
         self.qr = None;
         self.status.clear();
+        self.selection_status = "";
         self.files.clear();
     }
 }
@@ -37,12 +40,16 @@ pub(crate) enum Event {
     Stop,
     Connected(u64, bool),
     Synced(u64, String),
+    Selected(u64, u64, String, Vec<Track>, usize, Option<bool>, Option<bool>),
     Query(u64, Request, SyncSender<Value>),
     Closed(u64, String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Request {
+    Select(Vec<String>, usize, Option<bool>, Option<bool>),
+    Wave(Vec<String>),
+    Jump(String, usize, String),
     Poll,
     Volume(u8),
     Track(String, Control),
@@ -54,6 +61,9 @@ pub(crate) enum Control {
     Next,
     Previous,
     Like,
+    Dislike,
+    Repeat,
+    Shuffle,
     Seek(u64),
 }
 
@@ -61,6 +71,38 @@ fn parse(data: &Value) -> Option<Request> {
     let cmd = data["cmd"].as_str()?;
     if cmd == "poll" {
         return Some(Request::Poll);
+    }
+    if cmd == "wave" {
+        let values = data["seeds"].as_array()?;
+        if values.is_empty() || values.len() > 12 { return None; }
+        let mut seeds = Vec::new();
+        for v in values {
+            let seed = v.as_str()?;
+            if seed.len() > 160 || !seed.contains(':') ||
+                !seed.bytes().all(|b| b.is_ascii_alphanumeric() || b":_-.".contains(&b)) { return None; }
+            seeds.push(seed.to_owned());
+        }
+        return Some(Request::Wave(seeds));
+    }
+    if cmd == "select" {
+        let ids = data["ids"].as_array()?;
+        let index = usize::try_from(data["index"].as_u64()?).ok()?;
+        if ids.len() > 64 || index >= ids.len() { return None; }
+        let mut keys = Vec::with_capacity(ids.len());
+        for v in ids {
+            let key = v.as_str()?;
+            if key.is_empty() || key.len() > 19 || !key.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            keys.push(key.to_owned());
+        }
+        let insert = match data.get("insert") {
+            None => None, Some(v) => Some(v.as_bool()?),
+        };
+        let shuffle = match data.get("shuffle") {
+            None => None, Some(v) => Some(v.as_bool()?),
+        };
+        return Some(Request::Select(keys, index, insert, shuffle));
     }
     let n = data["value"].as_u64()?;
     let id = data["trackId"].as_str()?;
@@ -70,16 +112,39 @@ fn parse(data: &Value) -> Option<Request> {
     if id.trim().is_empty() || id.encode_utf16().count() > 512 {
         return None;
     }
+    if cmd == "jump" {
+        let target = data["target"].as_str()?;
+        if !(1..=8).contains(&n) || target.is_empty() || target.len() > 96 { return None; }
+        return Some(Request::Jump(id.to_owned(), n as usize, target.to_owned()));
+    }
     let action = match (cmd, n) {
         ("play", 0) => Control::Play,
         ("pause", 0) => Control::Pause,
         ("next", 0) => Control::Next,
         ("previous", 0) => Control::Previous,
         ("like", 0) => Control::Like,
+        ("dislike", 0) => Control::Dislike,
+        ("repeat", 0) => Control::Repeat,
+        ("shuffle", 0) => Control::Shuffle,
         ("seek", 0..=86_400_000) => Control::Seek(n),
         _ => return None,
     };
     Some(Request::Track(id.to_owned(), action))
+}
+
+fn resolve_selection(ids: &[String], index: usize, saved: &[Track], catalog: &[Track]) -> (Vec<Track>, usize) {
+    let mut tracks = Vec::new();
+    let mut start = 0;
+    for (i, key) in ids.iter().enumerate() {
+        let item = saved.iter().chain(catalog).find(|t| &t.id == key && (!t.unavailable || uncensor::file(key).is_some()))
+            .cloned().or_else(|| api::catalog_track(key));
+        if i == index {
+            if item.is_none() { return (Vec::new(), 0); }
+            start = tracks.len();
+        }
+        if let Some(track) = item { tracks.push(track); }
+    }
+    (tracks, start)
 }
 
 fn receive_small(pipe: &mut Pipe) -> R<Value> {
@@ -137,6 +202,31 @@ type Sink = UnboundedSender<Message>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_neighbors_do_not_change_selected_track() {
+        let ids = vec!["11".to_string(),"22".to_string(),"33".to_string()];
+        let tracks = vec![Track { id: "22".into(), ..Default::default() }];
+        let (q, start) = resolve_selection(&ids,1,&tracks,&[]);
+        assert_eq!(q[start].id,"22");
+        assert!(resolve_selection(&ids,0,&tracks,&[]).0.is_empty());
+    }
+
+    #[test]
+    fn selection_is_bounded_and_never_accepts_paths() {
+        assert!(matches!(parse(&json!({"cmd":"jump","value":2,"trackId":"1","target":"3"})), Some(Request::Jump(_,2,_))));
+        assert_eq!(parse(&json!({"cmd":"jump","value":9,"trackId":"1","target":"3"})), None);
+        assert_eq!(parse(&json!({"cmd":"wave","seeds":["user:onyourwave"]})), Some(Request::Wave(vec!["user:onyourwave".into()])));
+        assert_eq!(parse(&json!({"cmd":"wave","seeds":["file:///tmp"]})), None);
+        let select = |ids: Vec<&str>, i: i32| parse(&json!({"cmd":"select","ids":ids,"index":i}));
+        assert_eq!(select(vec!["1","42"],1), Some(Request::Select(vec!["1".into(),"42".into()],1,None,None)));
+        for bad in ["", "file:///a", "../a", "1&2", "-1", "https://a"] {
+            assert_eq!(select(vec![bad],0),None);
+        }
+        assert_eq!(select(vec!["1";65],0),None);
+        assert_eq!(select(vec!["42"],1),None);
+        assert_eq!(select(vec!["42"],-1),None);
+    }
 
     #[test]
     fn commands_are_limited_to_player_actions() {
@@ -219,7 +309,7 @@ mod tests {
         let mut commands = Vec::new();
         let mut done = false;
         let mut connected = false;
-        while !done || commands.len() < 5 {
+        while !done || commands.len() < 9 {
             assert!(
                 start.elapsed() < Duration::from_secs(60),
                 "incomplete exchange"
@@ -236,7 +326,7 @@ mod tests {
                         assert!(!done)
                     }
                     commands.push(cmd);
-                    reply.send(json!({"trackId":"track","title":"Тест","artist":"ASIS","duration":90000,
+                    reply.send(json!({"select":true,"upcoming":[{"id":"22","title":"Next","artist":"ASIS"}],"trackId":"track","title":"Тест","artist":"ASIS","duration":90000,
                         "position":24000,"volume":12,"liked":false,"playing":false,"canLike":true})).unwrap();
                 }
                 Event::Synced(1, status) => {
@@ -250,6 +340,10 @@ mod tests {
             commands,
             vec![
                 Request::Poll,
+                Request::Select(vec!["11".into(),"22".into()], 1, None, None),
+                Request::Wave(vec!["user:onyourwave".into()]),
+                Request::Jump("track".into(), 1, "22".into()),
+                Request::Select(vec!["22".into()], 0, Some(true), None),
                 Request::Track("track".into(), Control::Pause),
                 Request::Track("track".into(), Control::Seek(24000)),
                 Request::Volume(12),
@@ -341,6 +435,9 @@ fn control_message(control: Control, current: &Track, can_like: bool) -> Option<
         Control::Next => Message::Next,
         Control::Previous => Message::Previous,
         Control::Like if can_like => Message::LikeCurrent,
+        Control::Dislike if can_like => Message::DislikeCurrent,
+        Control::Repeat => Message::RepeatNext,
+        Control::Shuffle => Message::ShuffleToggle,
         Control::Seek(ms) if !current.duration.is_zero() => Message::Media(media::Event::Seek(
             Duration::from_millis(ms).min(current.duration),
         )),
@@ -362,7 +459,14 @@ impl App {
         } else {
             volume_scale::position(self.volume)
         };
+        let upcoming: Vec<_> = self.current.into_iter().flat_map(|i| self.queue.iter().skip(i + 1))
+            .take(8).map(|t| json!({"id":t.id.chars().take(96).collect::<String>(),
+                "title":t.title.chars().take(64).collect::<String>(), "artist":t.artists.chars().take(48).collect::<String>()})).collect();
         json!({
+            "upcoming":upcoming,
+            "shuffle":self.shuffle,"repeat":match self.repeat { Repeat::Off => 0, Repeat::One => 1, _ => 2 },
+            "disliked":current.is_some_and(|t|self.disliked.contains(&t.id)),
+            "select":true,"selection":self.bridge.remote.selection_status,
             "trackId":current.map_or("",|t|t.id.as_str()),
             "title":current.map(|t|t.title.chars().take(512).collect::<String>()).unwrap_or_default(),
             "artist":current.map(|t|t.artists.chars().take(512).collect::<String>()).unwrap_or_default(),
@@ -435,9 +539,55 @@ impl App {
                 s.status = reason;
                 return self.load_songs(uid);
             }
+            Event::Selected(id, seq, owner, mut tracks, index, insert, shuffle)
+                if s.generation == id && s.selection == seq && s.active() && owner == uid => {
+                if !tracks.get(index).is_some_and(Self::is_track_playable) {
+                    s.selection_status = "missing";
+                    return Task::none();
+                }
+                s.selection_status = "";
+                if let Some(next) = insert.filter(|_| self.current.is_some()) {
+                    if next { tracks.reverse(); }
+                    let mut tasks = Vec::new();
+                    for t in tracks {
+                        tasks.push(self.update(if next { Message::PlayNext(t) } else { Message::PlayLast(t) }));
+                    }
+                    return Task::batch(tasks);
+                }
+                if let Some(enabled) = shuffle { self.shuffle = enabled; }
+                return self.play_list(tracks, "С телефона".into(), index);
+            }
+            Event::Query(id, Request::Wave(seeds), reply) if s.generation == id && s.active() => {
+                s.selection = s.selection.wrapping_add(1);
+                s.selection_status = "";
+                let task = self.update(Message::WaveStartSeeds(seeds, None));
+                let _ = reply.try_send(self.remote_snapshot(false));
+                return task;
+            }
+            Event::Query(id, Request::Select(ids, index, insert, shuffle), reply) if s.generation == id && s.active() => {
+                s.selection = s.selection.wrapping_add(1);
+                let seq = s.selection;
+                s.selection_status = "loading";
+                let _ = reply.try_send(self.remote_snapshot(false));
+                let owner = uid.clone();
+                let token = self.token().filter(|_| !self.offline);
+                let saved: Vec<_> = self.download_tracks.iter().chain(self.queue.iter())
+                    .filter(|t| ids.contains(&t.id)).cloned().collect();
+                return Task::perform(background(move || {
+                    let catalog = token.and_then(|key| api::tracks_by_ids(&ids, &key).ok()).unwrap_or_default();
+                    resolve_selection(&ids, index, &saved, &catalog)
+                }), move |(tracks, start)| event(Event::Selected(id, seq, owner.clone(), tracks, start, insert, shuffle)));
+            }
             Event::Query(id, cmd, reply) if s.generation == id && s.active() => {
+                if matches!(cmd, Request::Jump(..) | Request::Track(_, Control::Next | Control::Previous | Control::Pause | Control::Play)) {
+                    s.selection = s.selection.wrapping_add(1);
+                    s.selection_status = "";
+                }
                 let poll = cmd == Request::Poll;
                 let action = match cmd {
+                    Request::Jump(from, offset, target) => self.current.filter(|&i| self.queue.get(i).is_some_and(|t| t.id == from))
+                        .map(|i| i + offset).filter(|&i| self.queue.get(i).is_some_and(|t| t.id == target))
+                        .map(Message::QueuePlay),
                     Request::Volume(n) => {
                         Some(Message::Volume(volume_scale::gain(n as f32 / 100.)))
                     }
