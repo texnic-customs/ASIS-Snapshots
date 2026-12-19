@@ -230,6 +230,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var trending = false
     private var waveHead: HomeWaveHead? = null
     private var libraryTop: View? = null
+    private var themeDimSlider: View? = null
+    private val topLocation = IntArray(2)
     private var topAnimation: android.animation.ValueAnimator? = null
 
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
@@ -281,7 +283,24 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun updateTopButton(view: View) {
         if (view !== list && view !== settingsScroll) return
-        libraryTop?.visibility = if (view.canScrollVertically(-1) && !selecting) View.VISIBLE else View.GONE
+        val button = libraryTop ?: return
+        var show = view.canScrollVertically(-1) && !selecting
+        val target = when {
+            !show -> null
+            view === settingsScroll -> themeDimSlider
+            view is ListView && view.lastVisiblePosition == view.count - 1 ->
+                view.getChildAt(view.childCount - 1)?.takeIf { it.tag === WaveFooter }
+            else -> null
+        }
+        // Keep the link and dimming control tappable while they scroll through the button.
+        if (target?.isShown == true) {
+            button.getLocationInWindow(topLocation)
+            val y = topLocation[1]
+            target.getLocationInWindow(topLocation)
+            val bottom = topLocation[1] + target.height - if (target.tag === WaveFooter) target.paddingBottom else 0
+            show = y + button.height <= topLocation[1] || bottom <= y
+        }
+        button.visibility = if (show) View.VISIBLE else View.INVISIBLE
     }
     private var cachedHomeWaveHead: HomeWaveHead? = null
     private var cachedHomeKey: HomeRowsKey? = null
@@ -291,6 +310,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var loadingHome = false
     private var firstHomeLoad = true
     private var homeHeader: LinearLayout? = null
+    private var pcShortcut: IconView? = null
+    internal var pcRemoteSheet: android.app.Dialog? = null
     private var hasMiniTrack = false
     private var libraryPlaylistFilter = 0
     private var details: MusicPage? = null
@@ -834,6 +855,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (savedInstanceState == null) accept(intent)
         else pendingLink = savedInstanceState.getString("pendingMusicLink")?.let(Uri::parse)
         connectPlayer()
+        if (savedInstanceState?.getBoolean("pcRemoteOpen") == true && store.profile.value != null) {
+            root.post { if (!isFinishing && !isDestroyed) pcRemotePanel() }
+        }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 val resumedPage = displayedRoute
@@ -882,6 +906,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 } }
                 launch { store.waveExtras.cards.collect { updateWordCard() } }
                 launch { store.waveExtras.wheel.collect { waveHead?.bindWheel() } }
+                launch { store.pcRemote.state.collect { state ->
+                    pcShortcut?.visibility = if (state.connected || state.connecting) View.VISIBLE else View.INVISIBLE
+                } }
                 launch { store.files.revision.collect {
                     if (route.screen == Screen.DOWNLOADS && userId != null) downloads()
                     if (route.screen == Screen.SETTINGS && userId != null) refreshSettingsStorage()
@@ -967,6 +994,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         outState.putString("tab", tab.name)
         outState.putBoolean("returnToCarSettings", returnToCarSettings)
         outState.putBoolean("reopenSettings", reopenSettings)
+        outState.putBoolean("pcRemoteOpen", pcRemoteSheet?.isShowing == true)
         if (route.screen == Screen.SETTINGS) outState.putStringArrayList("settingsGroups", ArrayList(openSettingsGroups))
         outState.putString("search", searchField?.text?.toString() ?: searchDraft)
         outState.putInt("searchFilter", searchFilter)
@@ -1420,6 +1448,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         libraryTop = null
         detailToolbar = null
         homeHeader = null
+        pcShortcut = null
         homeReturn = null
         detailTone = null
         detailChrome = Color.TRANSPARENT
@@ -1431,6 +1460,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         settingsScroll = null
         settingsBody = null
+        themeDimSlider = null
         settingsDirectory = null
         lyricsMirrorField = null
         pendingSettingsRefresh = false
@@ -1537,6 +1567,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             adapter = null
             settingsScroll = scroll
             scroll.setOnScrollChangeListener { view, _, _, _, _ -> updateTopButton(view) }
+            body.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateTopButton(scroll) }
             settingsBody = body
             content.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
             settingsDirectory = SettingsDirectory(ui, openSettingsGroups, scroll, content,
@@ -1599,6 +1630,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     { !reordering && !selecting },
                     onPullOffset = null,
                     moveContent = current.screen !in TONE_CHROME_SCREENS,
+                    overlayHeader = homeHeader,
                     onRefresh = ::refreshCurrentPage,
                 ).apply {
                     if (current.screen == Screen.HOME) {
@@ -1646,9 +1678,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         bottomFade?.let { blur ->
             stage!!.addView(blur, FrameLayout.LayoutParams(-1, ui.dp(150), Gravity.BOTTOM))
         }
-        libraryTop = ui.glassCircleIcon(Symbol.ARROW_UP, "Наверх", 46, 21, click = ::returnToTop).apply {
-            visibility = View.GONE
-            stage!!.addView(this, FrameLayout.LayoutParams(ui.dp(46),ui.dp(46),Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+        libraryTop = ui.glassCircleIcon(Symbol.ARROW_UP, "Наверх", TOP_BUTTON_DP, 21, click = ::returnToTop).apply {
+            visibility = View.INVISIBLE
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> settingsScroll?.let(::updateTopButton) }
+            stage!!.addView(this, FrameLayout.LayoutParams(ui.dp(TOP_BUTTON_DP),ui.dp(TOP_BUTTON_DP),Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
             post { (list ?: settingsScroll)?.let(::updateTopButton) }
         }
         dockTabs?.let { nav ->
@@ -1677,7 +1710,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (current.screen == Screen.HOME) {
             homeHeader = this
             setPadding(ui.dp(8), systemInsets.top, ui.dp(8), 0)
-            setBackgroundColor(ui.palette.background)
+            if (AsisThemes.selected(store.preferences) == AsisThemes.STANDARD) {
+                setBackgroundColor(ui.palette.background)
+            } else {
+                // At rest this is transparent. Scrolling adds contrast behind the
+                // toolbar without cutting a solid strip out of the illustration.
+                background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(0xe7090912.toInt(), 0xee090912.toInt(), 0xf4090912.toInt(),
+                        0xf6090912.toInt(), 0xf6090912.toInt(), 0xec090912.toInt(), 0x00090912))
+            }
             background.alpha = 0
             val cell = if (resources.configuration.screenWidthDp < 360) 37 else 41
             fun action(icon: Symbol, label: String, run: () -> Unit): IconView =
@@ -1691,10 +1732,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 setOnLongClickListener { toast("ASIS made by texnic customs"); true }
                 scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
                 setPadding(ui.dp(4), 0, ui.dp(4), 0)
-            }, LinearLayout.LayoutParams(ui.dp(cell), ui.dp(34)).apply {
-                // Balance the two actions on the right without shifting the title.
-                marginEnd = ui.dp(cell)
-            })
+            }, LinearLayout.LayoutParams(ui.dp(cell), ui.dp(34)))
+            // Use the reserved space beside the logo, keeping the heading centred on a closed Fold.
+            pcShortcut = action(Symbol.OUTPUT, "Пульт компьютера") { pcRemotePanel() }.apply {
+                tint = ui.palette.accentText
+                val link = store.pcRemote.state.value
+                visibility = if (link.connected || link.connecting) View.VISIBLE else View.INVISIBLE
+            }
             val heading = ui.line(HOME_IDLE_TITLE, 23, ui.palette.text, true).apply {
                 gravity = Gravity.CENTER
                 typeface = ui.display
@@ -2691,6 +2735,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
     )
 
     private inner class HomeWaveHead {
+        private val themeId = AsisThemes.selected(store.preferences)
+        // A dark-to-dark theme switch keeps the activity alive. A recycled
+        // standard deck would draw its opaque animation over the new wallpaper.
+        fun matchesTheme() = themeId == AsisThemes.selected(store.preferences)
         val view = ui.column().apply {
             clipChildren = false
             clipToPadding = false
@@ -2704,13 +2752,19 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val safeWidth = (window.screenWidthDp - (bars.left + bars.right) / density).toInt()
             HomeGeometry(safeWidth, window.screenHeightDp, store.preferences.getBoolean("waveWheel",true),
                 if (bars == Insets.NONE) 24 else kotlin.math.ceil(bars.top / density).toInt(),
-                if (bars == Insets.NONE) 24 else kotlin.math.ceil(bars.bottom / density).toInt())
+                if (bars == Insets.NONE) 24 else kotlin.math.ceil(bars.bottom / density).toInt(),
+                themeId)
         }
         private var currentActive = false
-        private val filterInfo=ui.text("",13,ui.palette.text).apply {
+        private val filterInfo=ui.text("",13,ui.palette.accentText).apply {
             setPadding(ui.dp(14),ui.dp(8),ui.dp(14),ui.dp(8))
             gravity=Gravity.CENTER
-            background=ui.glassTouch(14)
+            background=ui.glassTouch(14).apply { if (geometry.illustrated) alpha=175 }
+            if (geometry.split) {
+                // Very long server notices must leave room for at least one shortcut.
+                maxLines = ((geometry.railHeight - 42 - 62 - 16) / 18).coerceIn(1, 3)
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }
             visibility=View.GONE
             isFocusable=true
             setOnClickListener { waveSettings() }
@@ -2728,7 +2782,25 @@ class MainActivity : ComponentActivity(), Player.Listener {
         private val signal get() = deck.signal
         private val side = if (geometry.split) FoldWaveRail(ui, ::openMix,
             { store.waveExtras.wheelEvent(it,"VIEW") }) else null
-        private val rail = ui.column().apply { visibility = View.GONE }
+        private val rail = object : LinearLayout(this@MainActivity) {
+            init {
+                orientation = VERTICAL
+                visibility = GONE
+            }
+
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                // In the single-column layout the deck and filter have already been measured.
+                val row = if (filterInfo.visibility == VISIBLE) filterInfo else filterSlot
+                val filterHeight = if (row.visibility == VISIBLE && !geometry.book && !geometry.split) {
+                    val params = row.layoutParams as LinearLayout.LayoutParams
+                    val pixels = row.measuredHeight + params.topMargin + params.bottomMargin
+                    kotlin.math.ceil(pixels / resources.displayMetrics.density).toInt()
+                } else 0
+                val reduction = geometry.mixTileReduction(filterHeight)
+                wheelTiles.forEach { it.fitFilter(reduction) }
+                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            }
+        }
         private var heroState: HeroState? = null
         private var lastSettings: List<String>? = null
         private var wheelState: List<WheelItem> = emptyList()
@@ -2751,16 +2823,19 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val first = FrameLayout(this@MainActivity)
             val left = ui.column().apply {
                 addView(deck,ui.full(geometry.stage))
-                if (!geometry.book || geometry.split) {
-                    addView(filterInfo,ui.full().apply { setMargins(ui.dp(16),ui.dp(6),ui.dp(16),0) })
+                if (!geometry.book && !geometry.split) {
+                    addView(filterInfo,ui.full().apply { setMargins(ui.dp(16),0,ui.dp(16),0) })
                     addView(filterSlot,ui.full())
-                    addView(words,ui.full())
                 }
+                if (!geometry.book || geometry.split) addView(words,ui.full())
             }
             first.addView(left,FrameLayout.LayoutParams(-1,-2).apply { marginEnd = ui.dp(geometry.rail) })
             if (side != null) {
                 val column = ui.column().apply {
                     setPadding(ui.dp(3),0,ui.dp(14),0)
+                    // On Fold the deck fills the left column down to the player.
+                    addView(filterInfo,ui.full())
+                    addView(filterSlot,ui.full())
                     addView(mixHeader(),ui.full(42))
                     addView(side,LinearLayout.LayoutParams(-1,0,1f))
                 }
@@ -2784,6 +2859,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         fun pauseArt() { signal.covered = true }
         fun refreshVolume() = signal.invalidate()
 
+        private fun filterGenres() = discovery.flatMap { it.cards }.mapNotNull { card ->
+            card.stationSeeds().firstOrNull { it.startsWith("genre:") }?.let { card.title to it }
+        }
+
         private fun syncFilterChips(settings: List<String>) {
             if (lastSettings == settings) return
             val animated = lastSettings != null && playbackMotion.enabled && filterSlot.isAttachedToWindow
@@ -2803,14 +2882,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
             filterSlot.visibility = View.VISIBLE
             settings.forEachIndexed { idx, seed ->
-                val title = WAVE_SETTING_LABELS[seed] ?: return@forEachIndexed
+                val title = WAVE_SETTING_LABELS[seed] ?: HomeWaveFilters.summary(setOf(seed),null,filterGenres())
                 val chip = ui.row().apply {
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(ui.dp(11), ui.dp(6), ui.dp(9), ui.dp(6))
-                    background = ui.glassTouch(16)
+                    background = ui.glassTouch(16).apply { if (geometry.illustrated) alpha=175 }
                     pressFeedback(.94f)
                     isFocusable = true
-                    addView(ui.line(title, 13, ui.palette.text, bold = true))
+                    addView(ui.line(title, 13, ui.palette.accentText, bold = true))
                     addView(IconView(this@MainActivity, Symbol.CLOSE, ui.palette.muted).apply { iconSize = 10 },
                         LinearLayout.LayoutParams(ui.dp(11), ui.dp(11)).apply { marginStart = ui.dp(5) })
                     setOnClickListener {
@@ -2820,10 +2899,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         else store.preferences.edit().putStringSet("waveSettings", updated).apply()
                         waveReturn.clear()
                         bindHero()
-                        if (currentActive)applyHomeFilters(HomeWaveFilters.summary(updated,WaveMoodPrefs.get(store.preferences),
-                            discovery.flatMap { it.cards }.mapNotNull { card ->
-                                card.stationSeeds().firstOrNull { it.startsWith("genre:") }?.let { card.title to it }
-                            }))
+                        if (currentActive)applyHomeFilters(HomeWaveFilters.summary(updated,WaveMoodPrefs.get(store.preferences),filterGenres()))
                     }
                 }
                 filterRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply {
@@ -2840,13 +2916,18 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val station = context.homeStation(hasTrack = track != null)
             val active = station.showsTrack
             val playingWave = active && player?.isPlaying == true
-            val notice=requestedFilters?.let { "Подбираем треки · $it" } ?: filterProblem ?:
-                activeFilters?.takeIf { context.kind=="radio" && context.item==MY_WAVE && it.first==context.wave }?.second
+            val notice=HomeWaveFilters.notice(requestedFilters,filterProblem,
+                activeFilters?.takeIf { context.kind=="radio" && context.item==MY_WAVE && it.first==context.wave }?.second)
             if(filterInfo.text.toString()!=notice.orEmpty())filterInfo.text=notice.orEmpty()
+            val noticeColor=if(filterProblem==null)ui.palette.accentText else ui.palette.text
+            if(filterInfo.currentTextColor!=noticeColor)filterInfo.setTextColor(noticeColor)
             filterInfo.visibility=if(notice==null)View.GONE else View.VISIBLE
-            val settings = if (station.canReturn || notice!=null) emptyList() else WAVE_SETTING_ORDER.filter {
-                it in store.preferences.getStringSet("waveSettings", emptySet()).orEmpty()
-            } + if (WaveMoodPrefs.get(store.preferences) != null) listOf(WaveMoodPrefs.CHIP) else emptyList()
+            val settings = if (station.canReturn || notice!=null) emptyList() else buildList {
+                val saved=store.preferences.getStringSet("waveSettings",emptySet()).orEmpty()
+                WAVE_SETTING_ORDER.filterTo(this) { it in saved }
+                HomeWaveFilters.selectedGenre(saved)?.let { add(it) }
+                if (WaveMoodPrefs.get(store.preferences) != null) add(WaveMoodPrefs.CHIP)
+            }
             currentActive = active && !station.canReturn
 
             signal.covered = playerPanel != null || videoPanel != null
@@ -2861,7 +2942,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
 
         private val shakeBounds = android.graphics.Rect()
-        fun shakeAvailable() = (side ?: rail).getGlobalVisibleRect(shakeBounds) &&
+        // A detached ListView header can still report its old visible rect.
+        fun shakeAvailable() = view.isAttachedToWindow && view.parent === list &&
+            (side ?: rail).visibility == View.VISIBLE && (side ?: rail).getGlobalVisibleRect(shakeBounds) &&
             store.preferences.getBoolean("waveWheel", true)
 
         fun shake() {
@@ -2947,9 +3030,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
         render()
     }
 
+    private object WaveFooter
+
     private fun waveCredits() = ui.column().apply {
+        tag = WaveFooter
         gravity = Gravity.CENTER_HORIZONTAL
-        setPadding(ui.dp(16),ui.dp(24),ui.dp(16),ui.dp(16))
+        setPadding(ui.dp(16),ui.dp(24),ui.dp(16),ui.dp(TOP_BUTTON_DP + 12))
         addView(ui.text("ASIS made by texnic customs",12,ui.palette.muted).apply {
             gravity = Gravity.CENTER
         },ui.full())
@@ -6102,7 +6188,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         reopenSettings = true
                         recreate()
                     }
-                }, "Темы", "фон анимация затемнение " + AsisThemes.all.joinToString(" ") { it.name })
+                }.also { themeDimSlider = it.dim }, "Темы", "фон анимация затемнение " + AsisThemes.all.joinToString(" ") { it.name })
                 line("Цвет приложения", AppAccents.current.name, icon = Symbol.CIRCLE,
                     color = ui.palette.accentText, chevron = true, keywords = "акцент неон розовый жёлтый") {
                     chooseAccent { color ->
@@ -6149,6 +6235,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
                 line("Часы Galaxy Watch", icon = Symbol.CLOCK, chevron = true, keywords = "wearplay wear os самсунг установка") { showWatchLink() }
                 line("Обмен с ПК", icon = Symbol.OUTPUT, chevron = true, keywords = "windows синхронизация компьютер wifi") { libraryExchange() }
+                line("Пульт компьютера", icon = Symbol.LINK, chevron = true, keywords = "управление с телефона windows linux ПК wifi wi-fi qr") { pcRemotePanel() }
             })
             val tuning = store.wavePrefs()
             add(directory.section("Моя волна", Symbol.WAVE, "Подбор, формат и калибровка",
@@ -6890,6 +6977,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val artist = lookupArtist || ArtistStation.artistId(seeds) != null
         if(applied!=null) {
             requestedFilters=applied
+            if(applied.isBlank())activeFilters=null
             waveHead?.bindHero()
         }
         fun current() = request == playRequest && userId == account && store.profile.value?.uid == account
@@ -6897,7 +6985,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             if (current() && !isFinishing && !isDestroyed) {
                 if(applied!=null) {
                     requestedFilters=null
-                    filterProblem="$message\nНажмите, чтобы повторить подбор · $applied"
+                    filterProblem=HomeWaveFilters.failure(message,applied)
                     waveHead?.bindHero()
                 }
                 if (artist) confirm("Не удалось включить «$name»", "Повторить", message) {
@@ -6935,7 +7023,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 if(!current())return
                 if(saved.isEmpty()) throw MusicError("Нет доступных записей. Проверьте сеть или скачайте музыку.")
                 commitPlayback(saved,0,PlayContext("radio",MY_WAVE,HOME_LABEL),false,request,
-                    confirmed=applied?.let { "Близкая подборка из загрузок · $it" })
+                    confirmed=applied?.let { HomeWaveFilters.confirmed(it,offline=true) })
             }
             val wave = if (store.offline) null else try {
                 store.startWaveWithPreferences(account,seeds,homeKey)
@@ -6956,7 +7044,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
             if (tuned.isEmpty()) throw MusicError("В этом наборе нет подходящих треков. Попробуйте ещё раз")
             if (current()) commitPlayback(tuned, 0, source, false, request, homeKey,
-                confirmed=applied?.let { if(wave.approximate)"Близкая подборка · $it" else it })
+                confirmed=applied?.let { HomeWaveFilters.confirmed(it,approximate=wave.approximate) })
         }
     }
 
@@ -7008,7 +7096,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             if(confirmed!=null) {
                 requestedFilters=null
                 filterProblem=null
-                activeFilters=source.wave to confirmed
+                activeFilters=confirmed.takeIf(String::isNotBlank)?.let { source.wave to it }
                 waveHead?.bindHero()
             }
             if (source.kind == "search") {
@@ -7366,6 +7454,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     override fun onDestroy() {
+        pcRemoteSheet?.dismiss()
+        bridgeScanResult = null
         personalForm.detach()
         store.preferences.unregisterOnSharedPreferenceChangeListener(widgetStyleObserver)
         if (explicitFlac && !isChangingConfigurations) store.files.cancelFlacExport()
@@ -7403,8 +7493,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
             is Row.Music -> ((convert?.tag as? ItemRow) ?: ItemRow(track = true)).apply { bind(row) }.view
             is Row.Entry -> ((convert?.tag as? ItemRow) ?: ItemRow(track = false)).apply { bind(row) }.view
             Row.WaveHead -> (
-                (convert?.tag as? HomeWaveHead)
-                    ?: cachedHomeWaveHead?.takeIf { it.view.parent !== parent }?.also {
+                (convert?.tag as? HomeWaveHead)?.takeIf { it.matchesTheme() }
+                    ?: cachedHomeWaveHead?.takeIf { it.view.parent !== parent && it.matchesTheme() }?.also {
                         (it.view.parent as? ViewGroup)?.removeView(it.view)
                     }
                     ?: HomeWaveHead().also {
@@ -7615,6 +7705,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     companion object {
+        private const val TOP_BUTTON_DP = 46
         private const val DOWNLOAD_PROGRESS = "download-progress"
         internal const val OPEN_PLAYER = "music.tune.android.OPEN_PLAYER"
         internal const val OPEN_DOWNLOADS = "music.tune.android.OPEN_DOWNLOADS"

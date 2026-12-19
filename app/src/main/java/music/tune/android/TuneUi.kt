@@ -32,6 +32,8 @@ import coil.dispose
 import coil.load
 import coil.request.CachePolicy
 import androidx.core.graphics.ColorUtils
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 
 internal class TuneColors(val light: Boolean) {
     val background = if (light) Color.WHITE else Color.BLACK
@@ -891,6 +893,7 @@ internal class TuneRefreshLayout(
     private val canRefresh: () -> Boolean = { true },
     private val onPullOffset: ((Float) -> Unit)? = null,
     private val moveContent: Boolean = true,
+    overlayHeader: View? = null,
     private val onRefresh: () -> Unit,
 ) : FrameLayout(ui.context) {
     private val slop = ViewConfiguration.get(ui.context).scaledTouchSlop.toFloat()
@@ -898,6 +901,9 @@ internal class TuneRefreshLayout(
     private val resting = ui.dp(56).toFloat()
     private val maxPull = ui.dp(108).toFloat()
     private val pillOffset = ui.dp(44).toFloat()
+    // The home list extends behind the fixed toolbar. Clip only the spinner,
+    // leaving the list, artwork and pull distance in their original coordinates.
+    private val indicatorLayer = if (overlayHeader != null) FrameLayout(ui.context) else this
     private val pill = FrameLayout(ui.context).apply {
         background = ui.shape(ui.palette.panel, 19)
         elevation = ui.dp(4).toFloat()
@@ -915,7 +921,29 @@ internal class TuneRefreshLayout(
 
     init {
         addView(list, LayoutParams(-1, -1))
-        addView(pill, LayoutParams(ui.dp(38), ui.dp(38), Gravity.CENTER_HORIZONTAL or Gravity.TOP))
+        if (overlayHeader != null) {
+            addView(indicatorLayer, LayoutParams(-1, -1))
+            val heading = ui.dp(HOME_HEADING_DP)
+            val gap = ui.dp(4)
+            var safeTop = maxOf(overlayHeader.paddingTop, ui.dp(24))
+            fun position(insets: WindowInsetsCompat?) {
+                if (insets != null) {
+                    safeTop = maxOf(insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.statusBars()).top,
+                        insets.displayCutout?.safeInsetTop ?: 0)
+                }
+                val origin = homeRefreshOrigin(safeTop, overlayHeader.bottom, heading, gap)
+                if (indicatorLayer.paddingTop != origin) indicatorLayer.setPadding(0, origin, 0, 0)
+            }
+            position(ViewCompat.getRootWindowInsets(overlayHeader))
+            overlayHeader.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                position(ViewCompat.getRootWindowInsets(overlayHeader))
+            }
+            ViewCompat.setOnApplyWindowInsetsListener(this) { _, insets ->
+                position(insets)
+                insets
+            }
+        }
+        indicatorLayer.addView(pill, LayoutParams(ui.dp(38), ui.dp(38), Gravity.CENTER_HORIZONTAL or Gravity.TOP))
     }
 
     fun setRefreshing(active: Boolean) {
@@ -958,7 +986,8 @@ internal class TuneRefreshLayout(
                 list.translationY = if (moveContent) pull else 0f
                 onPullOffset?.invoke(pull)
                 pill.visibility = if (pull > 2f) View.VISIBLE else View.GONE
-                pill.translationY = (pull - pillOffset).coerceAtLeast(0f)
+                pill.translationY = if (indicatorLayer === this) (pull - pillOffset).coerceAtLeast(0f)
+                    else pull - pillOffset
                 pill.alpha = progress
                 val scale = .75f + .25f * progress
                 pill.scaleX = scale

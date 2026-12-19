@@ -105,12 +105,17 @@ internal class MiniTrackPager(
             marqueeRepeatLimit = 3
             setAutoSizeTextTypeUniformWithConfiguration(11, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
         }
+        private val buttonWidth = ui.dp(if ((ui.context as? MainActivity)?.carMode == true) 68 else 48)
         private val body = ui.row().apply {
-            setPadding(ui.dp(8), 0, ui.dp(4), 0)
-            addView(art, LinearLayout.LayoutParams(ui.dp(42), ui.dp(42)))
+            val inset = ui.dp(8)
+            val artSize = ui.dp(42)
+            val gap = ui.dp(4)
+            setPaddingRelative(inset, 0, gap, 0)
+            addView(art, LinearLayout.LayoutParams(artSize, artSize))
             addView(ui.column().apply {
                 gravity = Gravity.CENTER
-                setPadding(ui.dp(6), 0, ui.dp(3), 0)
+                // Match both control slots on the opposite side, so both lines sit over Search.
+                setPaddingRelative(2 * buttonWidth + gap - inset - artSize, 0, 0, 0)
                 importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                 addView(title, LinearLayout.LayoutParams(-2,-2))
                 addView(ui.space(3))
@@ -137,16 +142,18 @@ internal class MiniTrackPager(
         }
         private val heart = ui.icon(Symbol.HEART, "Мне нравится") {
             if (current()) like()
-        }.apply { iconSize = 23 }
+        }.apply {
+            iconSize = 23
+            scrollX = -ui.dp(1) // Move just the glyph. Keep the full tap area.
+        }
         private val transport = ui.icon(Symbol.PLAY, "Воспроизвести") {
             if (current()) toggle()
         }.apply { iconSize = 23 }
 
         init {
             view.addView(body, LinearLayout.LayoutParams(0, -1, 1f))
-            val width = ui.dp(if ((ui.context as? MainActivity)?.carMode == true) 68 else 48)
-            view.addView(heart, LinearLayout.LayoutParams(width, -1))
-            view.addView(transport, LinearLayout.LayoutParams(width, -1))
+            view.addView(heart, LinearLayout.LayoutParams(buttonWidth, -1))
+            view.addView(transport, LinearLayout.LayoutParams(buttonWidth, -1))
             view.visibility = INVISIBLE
         }
 

@@ -4,6 +4,34 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HomeGeometryTest {
+    @Test fun pullIndicatorClearsCameraBeforeLayoutAndAfterUnfoldingWithoutDoubleInset() {
+        for (density in 1..4) {
+            val toolbar = HOME_HEADING_DP * density
+            val gap = 4 * density
+            val status = 24 * density
+            val camera = 42 * density
+            assertEquals(status + toolbar + gap, homeRefreshOrigin(status, 0, toolbar, gap))
+            assertEquals(camera + toolbar + gap, homeRefreshOrigin(camera, status + toolbar, toolbar, gap))
+            assertEquals(camera + toolbar + gap, homeRefreshOrigin(camera, camera + toolbar, toolbar, gap))
+            val tallHeader = camera + toolbar + 10 * density
+            assertEquals(tallHeader + gap, homeRefreshOrigin(camera, tallHeader, toolbar, gap))
+            assertEquals(toolbar + gap, homeRefreshOrigin(0, toolbar, toolbar, gap))
+        }
+    }
+
+    @Test fun compactFiltersOnlyUseTheMixRow() {
+        val g = HomeGeometry(405, 640, true)
+        val room = g.contentBottom - g.rowHeight - g.stage
+        assertTrue(room >= 0)
+        assertEquals(0, g.mixTileReduction(0))
+        assertEquals(0, g.mixTileReduction(room))
+        assertEquals(16, g.mixTileReduction(room + 16))
+        for (window in listOf(HomeGeometry(405, 640, false), HomeGeometry(345, 895, true),
+            HomeGeometry(658, 878, true), HomeGeometry(878, 658, true))) {
+            assertEquals(0, window.mixTileReduction(39))
+        }
+    }
+
     @Test fun foldedHeaderClearsArtworkWithTallSystemBar() {
         for (width in listOf(338, 360, 384, 412, 432)) {
             for (inset in listOf(24, 32, 44)) {

@@ -67,6 +67,8 @@ internal class MusicStore(val context: Context) {
     val preferences: SharedPreferences = context.getSharedPreferences("tune", Context.MODE_PRIVATE)
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val personal = PersonalMusic(this)
+    val pcTransfers by lazy { PcTransfers(this) }
+    val pcRemote by lazy { PcRemote(this) }
     val versions = AlternateVersions(context, { alternateEnabled }, { catalogEnabled })
     val catalogLibrary = CatalogLibraryStore(context.filesDir)
     val overrides = MetadataOverrides(context)
@@ -326,6 +328,8 @@ internal class MusicStore(val context: Context) {
     }
 
     fun logout() {
+        pcRemote.disconnect()
+        pcTransfers.stop()
         lockLocalAccess()
         val current = profile.value?.uid
         val watchBinding = WatchBinding(context)
@@ -435,6 +439,8 @@ internal class MusicStore(val context: Context) {
 
     private fun setProfile(account: Profile) {
         if (_profile.value?.uid != account.uid) {
+            pcRemote.disconnect()
+            pcTransfers.stop()
             loadUserBaseState(account.uid)
         }
         if (_profile.value?.uid != null && _profile.value?.uid != account.uid) {

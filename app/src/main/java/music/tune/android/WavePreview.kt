@@ -89,7 +89,7 @@ internal class WavePreview(
             .setHandleAudioBecomingNoisy(true)
             .build()
         player = sample
-        sample.volume = AsisVolume.gain(AsisVolume.step(host.store.preferences))
+        sample.volume = AsisVolume.playbackGain(host.store.preferences)
         sample.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 if (player !== sample) return

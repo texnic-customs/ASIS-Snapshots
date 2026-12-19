@@ -33,14 +33,16 @@ internal class HomeMixTile(private val ui: TuneUi, val item: WheelItem, index: I
         visibility = GONE
     }
 
+    private val regularHeight: Int
+
     init {
         val width = when {
             resources.configuration.screenWidthDp < 365 -> 158
             resources.configuration.screenWidthDp < 600 -> 164
             else -> 172
         }
-        val height = width / 2 + 15
-        layoutParams = LinearLayout.LayoutParams(ui.dp(width), ui.dp(height))
+        regularHeight = width / 2 + 15
+        layoutParams = LinearLayout.LayoutParams(ui.dp(width), ui.dp(regularHeight))
         clipToOutline = true
         val preset = inks[Math.floorMod(index, inks.size)]
         val source = parseHexColor(item.color ?: card?.color)
@@ -134,7 +136,8 @@ internal class HomeMixTile(private val ui: TuneUi, val item: WheelItem, index: I
             if (short) maxLines = 1
             setAutoSizeTextTypeUniformWithConfiguration(11, if (short) 19 else 17, 1, TypedValue.COMPLEX_UNIT_SP)
         }
-        addView(caption, LayoutParams(-1, ui.dp(47), Gravity.BOTTOM or Gravity.START).apply {
+        addView(caption, LayoutParams(-1, -1, Gravity.BOTTOM or Gravity.START).apply {
+            topMargin = ui.dp(32)
             marginStart = ui.dp(12)
             marginEnd = ui.dp(if (title.length < 11) 27 else 12)
             bottomMargin = ui.dp(10)
@@ -146,6 +149,15 @@ internal class HomeMixTile(private val ui: TuneUi, val item: WheelItem, index: I
         contentDescription = listOfNotNull(category, title).joinToString(", ")
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
         for (i in 0 until childCount) getChildAt(i).importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    }
+
+    fun fitFilter(reduction: Int) {
+        // Keep the category and up to two lines of title even at the smallest size.
+        val height = ui.dp((regularHeight - reduction).coerceAtLeast(72))
+        if (layoutParams.height != height) {
+            layoutParams.height = height
+            requestLayout()
+        }
     }
 
     fun active(on: Boolean) {

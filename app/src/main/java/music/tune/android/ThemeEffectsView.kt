@@ -19,7 +19,7 @@ import kotlin.random.Random
 /** Transparent layer between a theme's still image and the music controls. */
 internal class ThemeEffectsView(context: Context, themeId: String, private val motion: Boolean) : View(context) {
     private enum class Style(val count: Int) {
-        SNOW(46), PETALS(11), STARS(19), BUBBLES(10), ICE(15), LIGHTS(12), EMBERS(14), NONE(0)
+        SNOW(46), PETALS(11), STARS(19), BUBBLES(10), ICE(15), EMBERS(14), NONE(0)
     }
 
     private val style = when (themeId) {
@@ -28,7 +28,6 @@ internal class ThemeEffectsView(context: Context, themeId: String, private val m
         "eclipse", "orbit" -> Style.STARS
         "aquarium" -> Style.BUBBLES
         "freeze" -> Style.ICE
-        "aero", "lantern" -> Style.LIGHTS
         "kokou", "knights" -> Style.EMBERS
         else -> Style.NONE
     }
@@ -153,7 +152,7 @@ internal class ThemeEffectsView(context: Context, themeId: String, private val m
             Style.PETALS -> 18f + depth * 19f
             Style.ICE -> 9f + depth * 15f
             Style.BUBBLES -> -10f - depth * 20f
-            Style.EMBERS, Style.LIGHTS -> -5f - depth * 12f
+            Style.EMBERS -> -5f - depth * 12f
             else -> 0f
         }
         val span = h + 24f
@@ -204,8 +203,8 @@ internal class ThemeEffectsView(context: Context, themeId: String, private val m
                     c.drawLine(x, y - r * 3.7f, x, y + r * 3.7f, paint)
                 }
             }
-            Style.EMBERS, Style.LIGHTS -> {
-                paint.color = if (style == Style.EMBERS) 0xffffc485.toInt() else 0xffc7fff2.toInt()
+            Style.EMBERS -> {
+                paint.color = 0xffffc485.toInt()
                 paint.alpha = opacity / 6
                 c.drawCircle(x, y, radius * 3.5f, paint)
                 paint.alpha = opacity

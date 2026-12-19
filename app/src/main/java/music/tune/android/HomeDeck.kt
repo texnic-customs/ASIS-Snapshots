@@ -2,6 +2,7 @@ package music.tune.android
 
 import android.annotation.SuppressLint
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -9,6 +10,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
+import androidx.core.graphics.ColorUtils
 import kotlin.math.abs
 import kotlin.math.min
 
@@ -30,7 +32,33 @@ internal class HomeDeck(
     private val space = spec.space
     private val side = spec.side
     private val at = spec.coverTop
-    private val face = ui.art(null,600,corner=7,tone={ tone -> signal.coverTone(tone) }).apply {
+    private val halo = if (spec.illustrated) GradientDrawable().apply {
+        gradientType = GradientDrawable.RADIAL_GRADIENT
+    } else null
+
+    private fun placeHalo() {
+        val stage = spec.stage
+        val light = halo ?: return
+        val deckWidth = spec.width - spec.rail
+        val centerY = at + side / 2f
+        light.setGradientCenter(.5f, centerY / stage)
+        // The tint must fade out before either horizontal edge of the scrolling row.
+        light.gradientRadius = ui.dp(minOf(side, centerY.toInt(), stage - centerY.toInt(),
+            deckWidth / 2).coerceAtLeast(1)).toFloat()
+    }
+
+    private fun coverLight(tone: Int?) {
+        if (halo == null) {
+            signal.coverTone(tone)
+            return
+        }
+        val theme = AsisThemes.find(spec.themeId).accent
+        val color = if (tone == null) theme else ColorUtils.blendARGB(tone, theme, .36f)
+        halo.colors = intArrayOf(ColorUtils.setAlphaComponent(color, 96),
+            ColorUtils.setAlphaComponent(color, 64), ColorUtils.setAlphaComponent(color, 0))
+    }
+
+    private val face = ui.art(null,600,corner=7,tone=::coverLight).apply {
         background = ui.shape(ui.palette.lifted, if(compact) 10 else 14)
         clipToOutline = true
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
@@ -44,6 +72,7 @@ internal class HomeDeck(
         letterSpacing = -.014f
         gravity = Gravity.CENTER
         setPadding(ui.dp(5),0,ui.dp(5),0)
+        if (spec.illustrated) setShadowLayer(ui.dp(4).toFloat(), 0f, ui.dp(1).toFloat(), 0xbb000000.toInt())
         setAutoSizeTextTypeUniformWithConfiguration(11,if(compact) 27 else 36,1,TypedValue.COMPLEX_UNIT_SP)
         isFocusable = true
         setOnClickListener {
@@ -54,6 +83,10 @@ internal class HomeDeck(
     }
     private val title = ui.line("",16,ui.palette.muted,true).apply {
         gravity = Gravity.CENTER
+        if (spec.illustrated) {
+            setTextColor(0xe6ffffff.toInt())
+            setShadowLayer(ui.dp(4).toFloat(), 0f, ui.dp(1).toFloat(), 0xbb000000.toInt())
+        }
         setAutoSizeTextTypeUniformWithConfiguration(12,if(compact) 16 else 18,1,TypedValue.COMPLEX_UNIT_SP)
         setOnClickListener { open() }
         isFocusable = true
@@ -123,8 +156,12 @@ internal class HomeDeck(
     init {
         // The procedural canvas is opaque. Illustrated themes supply their own
         // motion underneath this deck, without a second continuous draw loop.
-        if (AsisThemes.selected(activity.store.preferences) == AsisThemes.STANDARD) {
+        if (halo == null) {
             addView(signal,LayoutParams(-1,-1))
+        } else {
+            placeHalo()
+            coverLight(null)
+            background = halo
         }
         addView(idle,LayoutParams(-1,-1).apply { topMargin=ui.dp(head-8) })
         addView(song,LayoutParams(-1,-1))
@@ -138,7 +175,7 @@ internal class HomeDeck(
         song.visibility = if(item!=null) VISIBLE else GONE
         if (item == null) {
             if (changed) face.bind(null,600)
-            signal.coverTone(null)
+            coverLight(null)
             return
         }
         val artists = item.artistText.ifBlank { item.album?.subtitle.orEmpty().ifBlank { "Исполнитель неизвестен" } }

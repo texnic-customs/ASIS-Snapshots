@@ -5,14 +5,16 @@ import android.widget.EditText
 import android.text.InputType
 import android.view.View
 import androidx.core.content.FileProvider
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import java.io.*
 import java.net.*
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -47,10 +49,12 @@ internal object BridgeWire {
         require(it.matches(Regex("[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{16}")))
     }
     // Only canonical LAN IPv4 literals and the fixed ASIS alphabet. No DNS, URLs or custom port.
-    fun pairing(raw:String):Pair<String,String>? {
+    fun pairing(raw:String) = pairing(raw, "1")
+    fun remotePairing(raw:String) = pairing(raw, "2")
+    private fun pairing(raw:String, version:String):Pair<String,String>? {
         if(raw.length !in 32..39) return null
         val parts=raw.split(':')
-        if(parts.size!=4 || parts[0]!="ASIS" || parts[1]!="1")return null
+        if(parts.size!=4 || parts[0]!="ASIS" || parts[1]!=version)return null
         return runCatching {
             val ip=host(parts[2]).hostAddress
             val secret=password(parts[3])
@@ -266,90 +270,158 @@ private class LibraryExchange(val store:MusicStore, val uid:String, val progress
     }
 }
 
-private val sharingLibrary=AtomicBoolean(false)
+internal data class PcTransferState(val uid: String = "", val active: Boolean = false, val message: String = "")
+
+/** One file exchange per MusicStore. Dismissing a sheet only removes its observer. */
+internal class PcTransfers(private val store: MusicStore) {
+    private val status = MutableStateFlow(PcTransferState())
+    val state = status.asStateFlow()
+    private var socket: Socket? = null
+    private var task: Job? = null
+
+    @Synchronized
+    fun start(uid: String, host: InetAddress, code: String): Boolean {
+        if (socket != null || store.profile.value?.uid != uid || uid.isBlank() ||
+            host !is Inet4Address || !host.isSiteLocalAddress) return false
+        val link = Socket()
+        socket = link
+        status.value = PcTransferState(uid, true, "Устанавливаем соединение…")
+        // Blocking socket I/O must not retain an Activity or delay playback commands.
+        var result = "Обмен остановлен"
+        val job = store.scope.launch(Dispatchers.IO) {
+            try {
+                result = link.use {
+                    LibraryExchange(store, uid) { text ->
+                        status.value = PcTransferState(uid, true, text)
+                    }.exchange(it, host, code)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                result = when (e) {
+                    is MusicError -> e.message ?: "Не удалось завершить обмен"
+                    is ConnectException, is SocketTimeoutException ->
+                        "Проверьте общую сеть и входящий TCP 46271 на ПК. Через 5 минут нужен новый код."
+                    else -> "Обмен прерван. Проверьте аккаунт и код с ПК."
+                }
+            }
+        }
+        task = job
+        job.invokeOnCompletion { error ->
+            runCatching { link.close() }
+            synchronized(this@PcTransfers) {
+                socket = null
+                task = null
+                status.value = if (store.profile.value?.uid != uid) PcTransferState()
+                else PcTransferState(uid, false, if (error == null) result else "Обмен остановлен")
+            }
+        }
+        return true
+    }
+
+    @Synchronized
+    fun stop() {
+        task?.cancel()
+        runCatching { socket?.close() }
+    }
+}
+
+internal fun MainActivity.scanPcCode(result: (String?) -> Unit) {
+    if (bridgeScanResult != null) return
+    bridgeScanResult = result
+    try {
+        // The shared source also builds for Wear. Only the phone APK packages this local Activity.
+        val intent = android.content.Intent("com.google.zxing.client.android.SCAN")
+            .setClassName(this, "com.journeyapps.barcodescanner.CaptureActivity")
+            .putExtra("SCAN_FORMATS", "QR_CODE").putExtra("SCAN_ORIENTATION_LOCKED", false)
+            .putExtra("PROMPT_MESSAGE", "Наведите камеру на QR-код ASIS на экране ПК")
+            .putExtra("BEEP_ENABLED", false).putExtra("BARCODE_IMAGE_ENABLED", false)
+        scanLibraryQr.launch(intent)
+    } catch (_: Exception) {
+        bridgeScanResult = null
+        result(null)
+    }
+}
+
 internal fun MainActivity.libraryExchange() {
-    val uid=store.profile.value?.uid ?: return toast("Войдите в ASIS")
-    val body=ui.column().apply {setPadding(ui.dp(22),ui.dp(20),ui.dp(22),ui.dp(26))}
-    fun add(v: View) = body.addView(v,ui.full().apply{topMargin=ui.dp(12)})
-    fun field(h:String) = EditText(this).apply {
+    val uid = store.profile.value?.uid ?: return toast("Войдите в ASIS")
+    val transfers = store.pcTransfers
+    val body = ui.column().apply { setPadding(ui.dp(22), ui.dp(20), ui.dp(22), ui.dp(26)) }
+    fun add(v: View) = body.addView(v,ui.full().apply { topMargin=ui.dp(12) })
+    fun field(h: String) = EditText(this).apply {
         hint=h;typeface=ui.regular;textSize=16f;setTextColor(ui.palette.text);setHintTextColor(ui.palette.muted)
         setSingleLine(true); isSaveEnabled=false;inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         setPadding(ui.dp(14),ui.dp(12),ui.dp(14),ui.dp(12));background=ui.shape(ui.palette.lifted,12)
     }
-    val host=field("Локальный IP компьютера")
-    val code=field("Одноразовый код с ПК")
-    val status=ui.text("ASIS передаст файлы, обложки и тексты личных песен в обе стороны. Приоритет правок выбирается на ПК. Ничего не удаляется.",14,ui.palette.muted)
-    lateinit var dialog:android.app.Dialog
+    val host = field("Локальный IP компьютера")
+    val code = field("Одноразовый код с ПК")
+    val status = ui.text("",14,ui.palette.muted)
+    lateinit var dialog: android.app.Dialog
     add(ui.row().apply {
         addView(ui.text("Обмен с ПК",21,bold=true),ui.weight())
         addView(ui.icon(Symbol.CLOSE,"Закрыть"){dialog.dismiss()})
     })
-    add(ui.text("Подключите оба устройства к одной сети. В ASIS на ПК откройте настройки и выберите «Личная библиотека по Wi-Fi».",15))
-    var job:Job?=null
-    val scan=ui.button("Сканировать QR-код",false){
-        if(job?.isActive==true || bridgeScanResult!=null)return@button
-        bridgeScanResult={raw ->
-            if(dialog.isShowing && store.profile.value?.uid==uid){
-                val pair=raw?.let(BridgeWire::pairing)
-                if(pair!=null){
+    val help = ui.text("Подключите устройства к одной сети Wi-Fi. На ПК в настройках откройте «Личная библиотека по Wi-Fi». ASIS передаст личные файлы, обложки и тексты в обе стороны. Приоритет правок выбирается на ПК.",15)
+    add(help)
+    val scan = ui.button("Сканировать QR-код") {
+        if (transfers.state.value.active) return@button
+        scanPcCode { raw ->
+            if (dialog.isShowing && store.profile.value?.uid == uid && !transfers.state.value.active) {
+                val pair = raw?.let(BridgeWire::pairing)
+                if (pair != null) {
                     host.setText(pair.first)
                     code.setText(pair.second)
-                    status.text="ПК "+pair.first+". Сверьте адрес на экране компьютера и нажмите «Сверить библиотеку» для обмена файлами в обе стороны."
-                }else{
-                    status.text=if(raw==null)"Сканирование отменено или камера недоступна. Адрес и код можно ввести вручную."
-                        else "Не удалось прочитать код ASIS. Откройте свежий код в настройках ПК."
+                    status.text = "ПК ${pair.first}. Сверьте адрес и нажмите «Сверить библиотеку»."
+                } else {
+                    code.text.clear()
+                    status.text = if (raw == null) "Камера недоступна или сканирование отменено. Можно ввести код вручную."
+                        else "Откройте QR-код обмена библиотекой. Для управления музыкой выберите «Пульт компьютера»."
                 }
             }
         }
-        try {
-            // The shared source also builds for Wear. Only the phone APK packages this local Activity.
-            val intent=android.content.Intent("com.google.zxing.client.android.SCAN")
-                .setClassName(this@libraryExchange,"com.journeyapps.barcodescanner.CaptureActivity")
-                .putExtra("SCAN_FORMATS","QR_CODE").putExtra("SCAN_ORIENTATION_LOCKED",false)
-                .putExtra("PROMPT_MESSAGE","Наведите камеру на QR-код ASIS на экране ПК")
-                .putExtra("BEEP_ENABLED",false).putExtra("BARCODE_IMAGE_ENABLED",false)
-            scanLibraryQr.launch(intent)
-        } catch (_:Exception) {
-            bridgeScanResult=null
-            status.text="Камера недоступна. Введите адрес и код вручную."
-        }
     }
     add(scan)
-    add(host);add(code);add(status)
-    var live:Socket?=null
-    lateinit var start:android.widget.TextView
-    start=ui.button("Сверить библиотеку",true) {
-        if(job?.isActive==true){job?.cancel();live?.close();return@button}
-        val address=runCatching{BridgeWire.host(host.text.toString())}.getOrNull()
-        val secret=runCatching{BridgeWire.password(code.text.toString())}.getOrNull()
-        if(address==null || secret==null){status.text="Проверьте адрес и 16 символов кода";return@button}
-        if(!sharingLibrary.compareAndSet(false,true)){status.text="Дождитесь окончания обмена";return@button}
-        code.text.clear()
-        val socket=Socket()
-        live=socket
-        status.text="Устанавливаем соединение…"
-        val btn=start
-        btn.text="Остановить"
-        job=action {
-            try {
-                status.text=withContext(Dispatchers.IO){
-                    socket.use {LibraryExchange(store,uid){msg ->status.post{if(job?.isActive==true)status.text=msg}}
-                        .exchange(it,address,secret)}
-                }
-            } catch (e:CancellationException){status.text="Обмен остановлен"; throw e}
-            catch (e:Exception){
-                status.text=when(e){
-                    is MusicError -> e.message
-                    is ConnectException,is SocketTimeoutException -> "Проверьте адрес ПК, общую сеть и входящий TCP 46271 на ПК. Через 5 минут нужен новый код."
-                    else -> "Обмен прерван. Сверьте аккаунт, код, формат записи и версию ASIS."
-                }
-            } finally {socket.close();live=null;sharingLibrary.set(false);btn.text="Сверить библиотеку"}
+    add(host)
+    add(code)
+    add(status)
+    val start = ui.button("Сверить библиотеку", true) {
+        if (store.profile.value?.uid != uid) return@button
+        val address = runCatching { BridgeWire.host(host.text.toString()) }.getOrNull()
+        val secret = runCatching { BridgeWire.password(code.text.toString()) }.getOrNull()
+        if (address == null || secret == null) {
+            status.text = "Проверьте адрес и 16 символов кода"
+            return@button
         }
+        if (transfers.start(uid, address, secret)) code.text.clear()
+        else status.text = "Дождитесь окончания обмена"
     }
+    val stop = ui.button("Остановить обмен") {
+        if (transfers.state.value.uid == uid) transfers.stop()
+    }
+    val hide = ui.button("Свернуть") { dialog.dismiss() }
     add(start)
+    add(stop)
+    add(hide)
     dialog=bottomSheet(body)
-    dialog.setOnDismissListener {bridgeScanResult=null;code.text.clear();job?.cancel();live?.close()}
     dialog.show()
     dialog.window?.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
     dialog.window?.setLayout(-1,-2)
+    val observer = lifecycleScope.launch {
+        launch { store.profile.collect { if (it?.uid != uid) dialog.dismiss() } }
+        transfers.state.collect { state ->
+            val busy = state.active && state.uid == uid
+            listOf(help,scan,host,code,start).forEach { it.visibility = if (busy) View.GONE else View.VISIBLE }
+            stop.visibility = if (busy) View.VISIBLE else View.GONE
+            hide.visibility = stop.visibility
+            val message = if (state.uid == uid) state.message else ""
+            status.text = if (busy) "$message\nОбмен продолжится, если свернуть окно."
+                else message.ifEmpty { "Код действует 5 минут." }
+        }
+    }
+    dialog.setOnDismissListener {
+        observer.cancel()
+        bridgeScanResult = null
+        code.text.clear()
+    }
+    observer.invokeOnCompletion { if (dialog.isShowing) dialog.dismiss() }
 }

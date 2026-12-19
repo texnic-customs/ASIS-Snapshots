@@ -115,12 +115,14 @@ internal object WidgetArt {
             val sh = maxOf(h, art.height * scale)
             val x = (w * .73f - sw * key.theme.focusX).coerceIn(w - sw, 0f)
             val y = (h * .42f - sh * key.theme.focusY).coerceIn(h - sh, 0f)
+            paint.colorFilter = key.theme.artworkFilter()
             fill(BitmapShader(art, clamp, clamp).apply {
                 setLocalMatrix(Matrix().apply {
                     setScale(scale, scale)
                     postTranslate(x, y)
                 })
             })
+            paint.colorFilter = null
             fun shade(alpha: Int) = Color.argb(alpha + (255 - alpha) * key.dim / 100, 3, 5, 12)
             fill(LinearGradient(0f, 0f, w, 0f, intArrayOf(shade(174), shade(145), shade(42), shade(84)),
                 floatArrayOf(0f, .4f, .76f, 1f), clamp))

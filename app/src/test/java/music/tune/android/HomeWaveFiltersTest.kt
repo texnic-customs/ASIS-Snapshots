@@ -12,6 +12,40 @@ class HomeWaveFiltersTest {
     private val seeds=waveSessionSeeds(listOf(HOME_SEED),settings,WaveMoodRotation(calm))
     private val track=Track("1","Песня",genres=listOf("pop"),language="russian")
 
+    @Test fun resetClearsPreviousNoticeEvenWhileLoadingOrPlayingFromDownloads() {
+        val reset=HomeWaveFilters.summary(emptySet(),null,emptyList())
+        assertEquals("",reset)
+        assertNull(HomeWaveFilters.notice(null,null,null))
+        repeat(2) {
+            assertNull(HomeWaveFilters.notice(reset,null,"Спокойно"))
+            for(label in listOf(HomeWaveFilters.confirmed(reset),
+                HomeWaveFilters.confirmed(reset,approximate=true),HomeWaveFilters.confirmed(reset,offline=true))) {
+                assertEquals("",label)
+                assertNull(HomeWaveFilters.notice(null,null,label))
+            }
+        }
+        val error=HomeWaveFilters.failure("Нет сети",reset)
+        assertEquals("Нет сети\nНажмите, чтобы повторить подбор",HomeWaveFilters.notice(null,error,null))
+    }
+
+    @Test fun applyingAfterResetShowsTheNewFiltersAndKeepsFeedback() {
+        val title=HomeWaveFilters.summary(setOf("genre:pop"),null,emptyList())
+        assertEquals("Поп",title)
+        assertEquals("Подбираем треки · Поп",HomeWaveFilters.notice(title,null,null))
+        assertEquals("Поп",HomeWaveFilters.notice(null,null,HomeWaveFilters.confirmed(title)))
+        assertEquals("Близкая подборка · Поп",HomeWaveFilters.confirmed(title,approximate=true))
+        assertEquals("Близкая подборка из загрузок · Поп",HomeWaveFilters.confirmed(title,offline=true))
+        val error=HomeWaveFilters.failure("Нет сети",title)
+        assertEquals("Нет сети\nНажмите, чтобы повторить подбор · Поп",HomeWaveFilters.notice(null,error,"Спокойно"))
+    }
+
+    @Test fun savedGenreKeepsItsCaptionWithoutCreatingEmptyChips() {
+        assertNull(HomeWaveFilters.selectedGenre(setOf("genre:  ")))
+        assertEquals("Русский",HomeWaveFilters.summary(setOf("genre:","settingLanguage:russian"),null,emptyList()))
+        assertEquals("Поп",HomeWaveFilters.summary(setOf("genre:pop"),null,listOf(" " to "genre:pop")))
+        assertEquals("Джаз",HomeWaveFilters.summary(setOf("genre:jazz"),null,listOf("Джаз" to "genre:jazz")))
+    }
+
     @Test fun exactExampleAndFullMoodSquare() {
         assertEquals("Спокойно + Любимое + Поп + Русский",HomeWaveFilters.summary(settings,calm,emptyList()))
         assertEquals(listOf(HOME_SEED)+settings+"settingMoodEnergy:calm",seeds)

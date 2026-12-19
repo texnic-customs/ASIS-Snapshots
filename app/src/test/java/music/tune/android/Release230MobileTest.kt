@@ -1,5 +1,7 @@
 package music.tune.android
 
+import android.content.SharedPreferences
+import java.lang.reflect.Proxy
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -54,12 +56,30 @@ class Release230MobileTest {
         assertEquals(750L,quickDjCues(a,b,0,null,null).spanMs)
     }
 
-    @Test fun cubicGainHasExactEndpointsAndFineSteps() {
-        assertEquals(0f,AsisVolume.gain(-1),0f)
-        assertEquals(.125f,AsisVolume.gain(500),0f)
-        assertEquals(1f,AsisVolume.gain(1001),0f)
-        assertEquals("3,9%",AsisVolume.text(39))
-        for(i in 1..1000)assertTrue(AsisVolume.gain(i)>AsisVolume.gain(i-1))
+    @Test fun androidDropsOnlyLegacyPlayerVolumeAndLeavesWatchGainIntact() {
+        val settings = mutableMapOf<String, Any>("normalize" to true, "speed" to 1.25f)
+        val otherSettings = settings.toMap()
+        val prefs = Proxy.newProxyInstance(javaClass.classLoader,
+            arrayOf(SharedPreferences::class.java, SharedPreferences.Editor::class.java)) { proxy, method, args ->
+            when (method.name) {
+                "contains" -> settings.containsKey(args[0] as String)
+                "getInt" -> settings[args[0] as String] ?: args[1]
+                "edit" -> proxy
+                "remove" -> proxy.also { settings.remove(args[0] as String) }
+                "apply" -> null
+                else -> error(method.name)
+            }
+        } as SharedPreferences
+        val legacyKey = "player.volume.step"
+        for (old in listOf(0, 1, 100, 500, 1000, 0.1f)) {
+            settings[legacyKey] = old
+            assertEquals(1f, AsisVolume.playbackGain(prefs), 0f)
+            assertEquals(otherSettings, settings)
+            assertEquals(1f, AsisVolume.playbackGain(prefs), 0f)
+        }
+        settings[legacyKey] = 500
+        assertEquals(.125f, AsisVolume.playbackGain(prefs, watch = true), 0f)
+        assertEquals(500, settings[legacyKey])
     }
 
     @Test fun namedSqOutputBindingsDoNotOverlapOtherAccountsOrTypes() {

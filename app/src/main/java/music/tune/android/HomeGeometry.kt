@@ -11,7 +11,9 @@ internal fun homeRailRows(heightPx: Int, density: Float): Int =
 internal data class HomeGeometry(
     val width: Int, val height: Int, val mixes: Boolean,
     val topInset: Int = 24, val bottomInset: Int = 24,
+    val themeId: String = AsisThemes.STANDARD,
 ) {
+    val illustrated = themeId != AsisThemes.STANDARD
     val book = isBookWindow(width, height)
     val split = mixes && width >= 552 && height >= 394 && width * 10 >= height * 11
     val rail = if (split) (width * .37f).toInt().coerceIn(212, 392) else 0
@@ -46,6 +48,17 @@ internal data class HomeGeometry(
     private val maxCover = stage - head - gap * 2 - artistHeight - titleHeight - 2
     val side = minOf(maxCover, (space * .73f).toInt(), if (book) 350 else 388).coerceAtLeast(60)
     val coverTop = head + (maxCover - side).coerceAtLeast(0) / 2
+
+    // Filters may use the spare space above the dock, never the cover's square.
+    fun mixTileReduction(filterHeight: Int): Int {
+        if (filterHeight <= 0 || !mixes || book || split || height <= width) return 0
+        return (stage + rowHeight + filterHeight - contentBottom).coerceIn(0, filterHeight)
+    }
 }
 
 internal const val HOME_HEADING_DP = 52
+
+// The measured header already includes the top inset. Before its first layout
+// (and during a fold), reserve at least the safe area plus the heading.
+internal fun homeRefreshOrigin(safeTop: Int, headerBottom: Int, heading: Int, gap: Int): Int =
+    maxOf(headerBottom, safeTop + heading) + gap

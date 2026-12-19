@@ -43,11 +43,22 @@ import java.text.NumberFormat
 import java.util.Locale
 import kotlin.math.abs
 
-// The player controls are outside the lyrics viewport, particularly on a closed Fold.
-internal fun lyricViewportCenter(viewportHeight: Int) = viewportHeight / 2
+private const val READING_IDLE_MS = 5_000L
 
-internal fun lyricScrollTarget(top: Int, bottom: Int, viewportHeight: Int, contentHeight: Int): Int =
-    (top + (bottom - top) / 2 - lyricViewportCenter(viewportHeight))
+// All inputs are measured pixels. Only the two-column player supplies a seek position.
+internal fun lyricFocusY(viewportHeight: Int, viewportTop: Int, surfaceHeight: Int, seekY: Int?): Int {
+    if (viewportHeight <= 0) return 0
+    if (seekY == null || surfaceHeight <= 0) return viewportHeight / 2
+    val middle = surfaceHeight / 2
+    // Large accessibility fonts and split windows can push the controls far from the middle.
+    val anchor = if (abs(seekY - middle) <= surfaceHeight / 20) seekY else middle
+    val guard = viewportHeight / 3
+    return (anchor - viewportTop).coerceIn(guard, viewportHeight - guard)
+}
+
+internal fun lyricScrollTarget(top: Int, bottom: Int, viewportHeight: Int, contentHeight: Int,
+                              focusY: Int = viewportHeight / 2): Int =
+    (top + (bottom - top) / 2 - focusY)
         .coerceIn(0, (contentHeight - viewportHeight).coerceAtLeast(0))
 
 internal class PlayerPanel(
@@ -214,6 +225,10 @@ internal class PlayerPanel(
     private var lastAnchor = -1
     private var lastAnchorEnd = -1
     private var recenterLyrics = false
+    private var sideFocusY: Int? = null
+    private val lyricFocus: Int
+        get() = if (reading) lyricScroll.height / 2
+            else sideFocusY?.coerceIn(0, lyricScroll.height) ?: lyricScroll.height / 2
     private var queueAdapter: BaseAdapter? = null
     private var currentId: String? = null
 
@@ -684,8 +699,7 @@ internal class PlayerPanel(
         val hasUncensor = isFck || isCatalog || (!store.versions.hasCatalogLoaded() && track.alternate) || hasLocal
         val uncensored = store.files.playingReplacement(track.id) && player?.playbackState == Player.STATE_READY
         val canSwitch = track.originalAvailable != false && !track.unavailable
-        val volumeStep = AsisVolume.step(store.preferences)
-        val soundActive = soundIsAdjusted(store.preferences) || volumeStep < AsisVolume.MAX
+        val soundActive = soundIsAdjusted(store.preferences)
         val speed = store.preferences.getFloat("speed", 1f).coerceIn(.5f, 2f)
         val speedChanged = abs(speed - 1f) > 0.001f
         val sleep = store.sleepTimer.value
@@ -694,7 +708,7 @@ internal class PlayerPanel(
         val details = report?.label
         val cap = activity.trafficLabel(track.id)
         val sq = SqRouteDisplay.value
-        val sig = "$sq:${track.id}:$hasUncensor:$uncensored:$canSwitch:$hasLocal:$soundActive:$volumeStep:$speed:$sleepMinutes:${sleep.afterTrack}:$details:$cap"
+        val sig = "$sq:${track.id}:$hasUncensor:$uncensored:$canSwitch:$hasLocal:$soundActive:$speed:$sleepMinutes:${sleep.afterTrack}:$details:$cap"
         if (sig == lastStatusSignature) return
         lastStatusSignature = sig
 
@@ -783,9 +797,8 @@ internal class PlayerPanel(
                     maximumFractionDigits = 2
                 }.format(speed) + "×"
             } else null
-            val level = AsisVolume.text(volumeStep)
-            addPill(Symbol.SETTINGS, if (volumeStep < AsisVolume.MAX) level else speedLabel, active = true,
-                label = "Настройки звука. Громкость ASIS $level", click = ::showSound)
+            addPill(Symbol.SETTINGS, speedLabel, active = true,
+                label = "Настройки звука", click = ::showSound)
         }
         if (sleep.active) {
             val sleepLabel = if (sleepMinutes != null) "$sleepMinutes мин" else "До конца"
@@ -921,7 +934,7 @@ internal class PlayerPanel(
         if ((anchor != lastAnchor || recenterLyrics) && !lyricScroll.isManuallyScrolling && lyricScroll.height > 0) {
             val row = lyricRows[anchor]
             if (row.height == 0) return
-            val y = lyricScrollTarget(row.top, lyricRows[end].bottom, lyricScroll.height, lyricBody.height)
+            val y = lyricScrollTarget(row.top, lyricRows[end].bottom, lyricScroll.height, lyricBody.height, lyricFocus)
             val jumped = anchor > lastAnchorEnd + 1 || end < lastAnchor - 1
             if (lastAnchor < 0 || jumped || !ValueAnimator.areAnimatorsEnabled()) {
                 scrollAnimator?.cancel()
@@ -975,7 +988,9 @@ internal class PlayerPanel(
 
     // Keep the original ScrollView attached so that Android can finish the same drag and fling.
     private var reading = false
-    private val endReading = Runnable { exitReading() }
+    private val endReading = Runnable {
+        if (lyricScroll.isAttachedToWindow && showingLyrics && reading) exitReading()
+    }
     private fun readingTarget(): View = if (side == null) transport else container.getChildAt(0)
 
     private fun expandLyrics() {
@@ -1027,9 +1042,15 @@ internal class PlayerPanel(
             target.animate().alpha(1f).setDuration(150).start()
         }
         lyricScroll.resetManualScroll()
-        recenterLyrics = true
-        lastAnchor = -1
-        lyricScroll.post(::progress)
+        // The narrow pane rewraps lines. Sample the player again after layout, even on pause.
+        val rows = lyricRows
+        androidx.core.view.OneShotPreDrawListener.add(lyricScroll) {
+            if (showingLyrics && !reading && rows === lyricRows && timedLyrics) {
+                recenterLyrics = true
+                lastAnchor = -1
+                progress()
+            }
+        }
         return true
     }
 
@@ -1640,7 +1661,7 @@ internal class PlayerPanel(
         val fade = (lyricScroll.height * .16f).toInt()
         val padding = maxOf(ui.dp(24), fade)
         lyricScroll.setFadingEdgeLength(fade)
-        val target = if (timedLyrics) lyricViewportCenter(lyricScroll.height) else padding
+        val target = if (timedLyrics) lyricFocus else padding
         lyricBody.setPadding(0, target, 0, if (timedLyrics) lyricScroll.height - target else padding)
     }
 
@@ -1759,7 +1780,9 @@ internal class PlayerPanel(
                         recenterLyrics = true
                     }
                     moving = false
-                    if (reading && timedLyrics) postDelayed(endReading, 4_000)
+                    // A second drag or a long hold restarts the full idle interval.
+                    removeCallbacks(endReading)
+                    if (reading) postDelayed(endReading, READING_IDLE_MS)
                 }
             }
             return super.dispatchTouchEvent(event)
@@ -1793,7 +1816,7 @@ internal class PlayerPanel(
     }
 
     private fun updateSoundButton() {
-        val active = soundIsAdjusted(store.preferences) || AsisVolume.step(store.preferences) < AsisVolume.MAX
+        val active = soundIsAdjusted(store.preferences)
         activity.setIcon(soundButton, Symbol.SETTINGS, "Настройки звука",
             if (active) Palette.accent else 0xd9ffffff.toInt())
         soundButton.background = if (active) ui.touch(0x24ffffff, 22) else ui.touch()
@@ -1839,6 +1862,25 @@ internal class PlayerPanel(
         private var velocity: VelocityTracker? = null
         private val location = IntArray(2)
         private val slop = ViewConfiguration.get(activity).scaledTouchSlop
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            super.onLayout(changed, left, top, right, bottom)
+            if (!geometry.sideBySide || reading || !showingLyrics || lyricScroll.height == 0 || seek.height == 0) return
+            // Both columns have finished laying out, including the toolbar and system insets.
+            getLocationInWindow(location)
+            val surfaceTop = location[1]
+            lyricScroll.getLocationInWindow(location)
+            val viewportTop = location[1] - surfaceTop
+            seek.getLocationInWindow(location)
+            val focus = lyricFocusY(lyricScroll.height, viewportTop, height, location[1] - surfaceTop + seek.height / 2)
+            if (focus == sideFocusY) return
+            sideFocusY = focus
+            if (timedLyrics && lyricRows.isNotEmpty()) {
+                padLyrics()
+                lastAnchor = -1
+                lyricScroll.post(::progress)
+            }
+        }
 
         private fun startedIn(child: View): Boolean {
             if (!child.isShown) return false
@@ -1964,6 +2006,7 @@ internal class PlayerPanel(
         override fun onDetachedFromWindow() {
             velocity?.recycle()
             velocity = null
+            lyricScroll.removeCallbacks(endReading)
             lyricScroll.animate().cancel()
             lyricScroll.translationX = 0f
             super.onDetachedFromWindow()

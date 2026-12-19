@@ -21,9 +21,9 @@ internal object HomeWaveFilters {
                 add(active.joinToString(" · ") { if(active.size==1)moods[it] else moods[it]+" "+percents[it]+"%" })
             }
             diversity.firstOrNull { it.second in settings }?.let { add(it.first) }
-            settings.firstOrNull { it.startsWith("genre:") }?.let { seed ->
+            selectedGenre(settings)?.let { seed ->
                 val id=seed.substringAfter(':')
-                add(genres.firstOrNull { it.second==seed }?.first ?: when(id) {
+                add(genres.firstOrNull { it.second==seed }?.first?.takeIf(String::isNotBlank) ?: when(id) {
                     "pop" -> "Поп"
                     "rock" -> "Рок"
                     "hiphop" -> "Хип-хоп"
@@ -33,7 +33,28 @@ internal object HomeWaveFilters {
             }
             languages.firstOrNull { it.second in settings }?.let { add(it.first) }
         }
-        return parts.joinToString(" + ").ifEmpty { "Без фильтров" }
+        return parts.joinToString(" + ")
+    }
+
+    fun selectedGenre(settings:Set<String>) =
+        settings.firstOrNull { it.startsWith("genre:") && it.substringAfter(':').isNotBlank() }
+
+    // null means no Apply request. An empty summary is a real request to reset the wave.
+    fun notice(requested:String?,problem:String?,active:String?):String? {
+        if(requested!=null)return requested.takeIf(String::isNotBlank)?.let { "Подбираем треки · $it" }
+        return (problem ?: active)?.takeIf(String::isNotBlank)
+    }
+
+    fun failure(message:String,summary:String):String {
+        val retry="$message\nНажмите, чтобы повторить подбор"
+        return if(summary.isBlank())retry else "$retry · $summary"
+    }
+
+    fun confirmed(summary:String,approximate:Boolean=false,offline:Boolean=false):String = when {
+        summary.isBlank() -> ""
+        offline -> "Близкая подборка из загрузок · $summary"
+        approximate -> "Близкая подборка · $summary"
+        else -> summary
     }
 
     private val prefixes=setOf("genre","settingMoodEnergy","settingDiversity","settingLanguage","activity","settingActivity")

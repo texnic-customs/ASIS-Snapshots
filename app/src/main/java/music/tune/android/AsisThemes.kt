@@ -6,6 +6,7 @@ import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
@@ -44,15 +45,13 @@ internal object AsisThemes {
 
     val all = listOf(
         AsisTheme(STANDARD, "Стандартная", 0xffff2885.toInt()),
-        AsisTheme("eclipse", "Красная луна", 0xffff315f.toInt(), .73f, .42f),
-        AsisTheme("lantern", "После дождя", 0xffffa66b.toInt(), .75f, .32f),
+        AsisTheme("eclipse", "Красная луна", 0xffff2885.toInt(), .65f, .15f),
+        AsisTheme("winter", "Новый год", 0xff9de9ff.toInt(), .66f, .42f),
         AsisTheme("orbit", "Лунный кот", 0xffffce77.toInt(), .5f, .27f),
         AsisTheme("akane", "Аканэ Курокава", 0xffbb91ff.toInt(), .73f, .34f),
         AsisTheme("sakura", "Ночная сакура", 0xffff97be.toInt(), .68f, .45f),
-        AsisTheme("winter", "Новый год", 0xff9de9ff.toInt(), .66f, .42f),
         AsisTheme("aquarium", "Aquarium", 0xff87f8df.toInt(), .40f, .50f),
         AsisTheme("freeze", "Everything Will Freeze", 0xffdddddd.toInt(), .50f, .42f),
-        AsisTheme("aero", "Frutiger Aero", 0xff75d5ff.toInt(), .72f, .85f),
         AsisTheme("kokou", "Kokou no Sousei", 0xffbdccda.toInt(), .50f, .38f),
         AsisTheme("knights", "Night of Knights", 0xffff5379.toInt(), .75f, .25f),
     )
@@ -75,9 +74,17 @@ internal object AsisThemes {
     fun background(context: Context, prefs: SharedPreferences): View =
         ThemeArtwork(context, current(prefs), prefs)
 
-    fun gallery(ui: TuneUi, prefs: SharedPreferences, onThemeSelected: (String) -> Unit): View =
+    fun gallery(ui: TuneUi, prefs: SharedPreferences, onThemeSelected: (String) -> Unit) =
         ThemeGallery(ui, prefs, onThemeSelected)
 }
+
+// Shift the crimson sky toward the ASIS accent without tinting the neutral highlights.
+internal fun AsisTheme.artworkFilter() = if (id == "eclipse") ColorMatrixColorFilter(floatArrayOf(
+    1f, 0f, 0f, 0f, 5f,
+    .12f, .88f, 0f, 0f, 1f,
+    .46f, 0f, .54f, 0f, 9f,
+    0f, 0f, 0f, 1f, 0f,
+)) else null
 
 /** The app's Coil cache is shared across screens. Cards never request a full-size image. */
 private class ThemeArtwork(
@@ -132,6 +139,7 @@ private class ThemeArtwork(
         image = null
         invalidate()
         val id = theme.id
+        paint.colorFilter = theme.artworkFilter()
         if (id == AsisThemes.STANDARD) return
         val app = context.applicationContext
         val size = if (preview) 512 else 1920
@@ -165,7 +173,6 @@ private class ThemeArtwork(
         val scale = maxOf(w / bitmap.width, h / bitmap.height)
         val sw = maxOf(w, bitmap.width * scale)
         val sh = maxOf(h, bitmap.height * scale)
-        // Center the subject on a narrow screen and retain its height on a wide Fold.
         val left = (w * .5f - sw * theme.focusX).coerceIn(w - sw, 0f)
         val top = (h * .42f - sh * theme.focusY).coerceIn(h - sh, 0f)
         bounds.set(left, top, left + sw, top + sh)
@@ -199,7 +206,7 @@ private class ThemeArtwork(
     }
 }
 
-private class ThemeGallery(
+internal class ThemeGallery(
     private val ui: TuneUi,
     private val prefs: SharedPreferences,
     onThemeSelected: (String) -> Unit,
@@ -239,7 +246,7 @@ private class ThemeGallery(
     private val value = ui.line("", 15, ui.palette.accentText, true).apply {
         fontFeatureSettings = "tnum"
     }
-    private val dim = SeekBar(context).apply {
+    val dim = SeekBar(context).apply {
         max = 100
         contentDescription = "Затемнение фона"
         progressTintList = ColorStateList.valueOf(ui.palette.accent)

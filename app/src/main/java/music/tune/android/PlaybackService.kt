@@ -260,8 +260,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 musicHaptics.update(updated)
             }
             key == "normalize" -> volume(QueueItems.track(player.currentMediaItem))
-            key == AsisVolume.KEY -> {
-                masterGain = AsisVolume.gain(AsisVolume.step(store.preferences))
+            BuildConfig.IS_WATCH && key == AsisVolume.KEY -> {
+                masterGain = AsisVolume.playbackGain(store.preferences)
                 if (crossfade?.mixing != true) player.volume = trackGain * masterGain
             }
             key == "backgroundWords" || key == "syncWords" -> prepareVocals()
@@ -377,7 +377,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 .build()
             return PlaybackDeck(engine, signals)
         }
-        masterGain = AsisVolume.gain(AsisVolume.step(store.preferences))
+        masterGain = AsisVolume.playbackGain(store.preferences)
         val initial = makeDeck(true)
         player = initial.player.also {
             it.volume = masterGain
