@@ -1008,7 +1008,6 @@ class WatchActivity : ComponentActivity() {
     }
 
     private fun ringPage() = page == null || page is WatchTilePlayer || (page as? WatchPage)?.lyricControls == true
-    private var ignoreRotaryUntil = 0L
 
     private fun clearRing() {
         touchRing.reset()
@@ -1019,7 +1018,6 @@ class WatchActivity : ComponentActivity() {
         volumeJob?.cancel()
         volumeJob = null
         ringHint.clear()
-        ignoreRotaryUntil = 0L
         activeRing = null
         ringUntil = 0L
         volumeUntil = 0L
@@ -1095,9 +1093,11 @@ class WatchActivity : ComponentActivity() {
             initialTouch = null
             if (ringEnabled && ::root.isInitialized && ringPage() && minOf(root.width,root.height) > 0) {
                 root.getLocationOnScreen(ringOrigin)
-                val space = RingSpace(root.width, root.height)
+                val bounds = windowManager.currentWindowMetrics.bounds
+                val space = if (bounds.isEmpty) RingSpace(root.width, root.height, ringOrigin[0], ringOrigin[1])
+                    else RingSpace(bounds.width(), bounds.height(), bounds.left, bounds.top)
                 ringSpace = space
-                touchRing.begin(space.x(event.rawX-ringOrigin[0]),space.y(event.rawY-ringOrigin[1]),event.eventTime)
+                touchRing.begin(space.x(event.rawX),space.y(event.rawY),event.eventTime)
                 if (touchRing.contentGesture) {
                     // Do not start an underlying swipe, button or lyrics scroll until
                     // the gesture is classified. Replay a tap once, with its own DOWN.
@@ -1118,20 +1118,18 @@ class WatchActivity : ComponentActivity() {
         }
         if ((event.actionMasked == MotionEvent.ACTION_MOVE || event.actionMasked == MotionEvent.ACTION_UP)
             && event.pointerCount == 1 && touchRing.role != null) {
-            val ox = event.rawX - event.x - ringOrigin[0]
-            val oy = event.rawY - event.y - ringOrigin[1]
+            val ox = event.rawX - event.x
+            val oy = event.rawY - event.y
             val mode=touchRing.role
             var ticks = 0
             for (i in 0 until event.historySize) {
                 ticks += touchRing.move(space.x(event.getHistoricalX(i) + ox),
                     space.y(event.getHistoricalY(i) + oy), event.getHistoricalEventTime(i))
             }
-            ticks += touchRing.move(space.x(event.rawX-ringOrigin[0]),space.y(event.rawY-ringOrigin[1]),event.eventTime)
+            ticks += touchRing.move(space.x(event.rawX),space.y(event.rawY),event.eventTime)
             ringTicks(ticks.coerceIn(-4,4),mode)
         }
-        if (touchRing.captured) {
-            ignoreRotaryUntil = SystemClock.elapsedRealtime() + 120L
-        } else if (touchRing.role == null || end) {
+        if (!touchRing.captured && (touchRing.role == null || end)) {
             val down = initialTouch
             initialTouch = null
             if (down != null) {
@@ -1146,7 +1144,7 @@ class WatchActivity : ComponentActivity() {
         if (end) {
             initialTouch?.recycle()
             initialTouch = null
-            touchRing.reset()
+            touchRing.finish(event.eventTime, event.actionMasked == MotionEvent.ACTION_CANCEL)
             ringSpace = null
         }
         return true
@@ -1157,11 +1155,12 @@ class WatchActivity : ComponentActivity() {
             val delta = -event.getAxisValue(MotionEvent.AXIS_SCROLL)
             if (!delta.isFinite() || abs(delta) < .001f) return true
             if (ringEnabled && ringPage()) {
-                if (touchRing.claimRotary(event.eventTime)) {
-                    ringTicks((if (delta > 0) 1 else -1) * abs(delta).roundToInt().coerceIn(1,4))
+                val selected = touchRing.rotaryRole(event.eventTime)
+                if (selected != null) {
+                    ringTicks((if (delta > 0) 1 else -1) * abs(delta).roundToInt().coerceIn(1,4), selected)
                     return true
                 }
-                if (touchRing.captured || SystemClock.elapsedRealtime() < ignoreRotaryUntil) return true
+                if (touchRing.blocksFallback(event.eventTime)) return true
             }
             activeRing = null
             when (val panel = page) {

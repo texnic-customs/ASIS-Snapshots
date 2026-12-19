@@ -4,6 +4,11 @@ internal data class ReleaseSummary(val version: String, val phone: List<String>,
 
 // Entries follow the published builds, newest first. Keep local-only versions labelled.
 internal val releaseHistory = listOf(
+    ReleaseSummary("2.4.5", listOf(
+        "В «Звуке» можно настроить кнопку «Назад». Одно нажатие вернёт к началу песни, два быстрых откроют предыдущую.",
+        "Включите волну по текущей песне. Она доиграет до конца, а затем начнутся рекомендации.",
+        "Обновили сканер QR-кодов для пульта и обмена библиотекой с компьютером."
+    )),
     ReleaseSummary("2.4.4", listOf(
         "В Android Auto на главной можно продолжить песню с места остановки, включить «Мою волну» или вернуться к недавним трекам.",
         "В «Коллекции» собраны любимые треки, альбомы и исполнители. У плейлистов и музыки без интернета теперь свои вкладки.",

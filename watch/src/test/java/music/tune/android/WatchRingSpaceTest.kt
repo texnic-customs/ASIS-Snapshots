@@ -5,6 +5,72 @@ import org.junit.Test
 import kotlin.math.*
 
 class WatchRingSpaceTest {
+    @Test fun allFourQuadrantsKeepTheSameActionAcrossTheWholeRim() {
+        for (dpi in listOf(160,220,240,320,400)) for (side in listOf(320,396,438,480)) {
+            val px = (side * 160.0 / dpi).roundToInt() * dpi / 160
+            val space = RingSpace(px,px,17,29)
+            for (start in listOf(-150,-30,30,150)) for (dir in listOf(-1,1)) {
+                for (radius in listOf(.75,.90,.98)) {
+                    fun x(a:Int,r:Double) = space.x((17 + px/2.0*(1+r*cos(Math.toRadians(a.toDouble())))).toFloat())
+                    fun y(a:Int,r:Double) = space.y((29 + px/2.0*(1+r*sin(Math.toRadians(a.toDouble())))).toFloat())
+                    val ring = WatchTouchRing()
+                    ring.begin(x(start,radius),y(start,radius),100)
+                    assertEquals(0,ring.move(x(start,.75),y(start,.75),110))
+                    val target = start + dir*23
+                    assertEquals(dir,ring.move(x(target,.90),y(target,.90),190))
+                    assertEquals(if (start<0) BezelRole.VOLUME else BezelRole.SEEK,ring.role)
+                    assertNull(ring.rotaryRole(200))
+                    assertTrue(ring.blocksFallback(200))
+                }
+            }
+        }
+    }
+
+    @Test fun systemTakesOverAtOuterEdgeWithoutFallingBackToTheWrongRole() {
+        for (side in listOf(-1,1)) {
+            val ring = WatchTouchRing()
+            val selected = if (side < 0) BezelRole.VOLUME else BezelRole.SEEK
+            ring.begin(0.0,side*.98,50)
+            ring.finish(75,cancelled=true)
+            assertNull(ring.role)
+            for (time in listOf(90L,220L,370L,550L)) assertEquals(selected,ring.rotaryRole(time))
+            assertNull(ring.rotaryRole(800))
+            assertFalse(ring.blocksFallback(800))
+            ring.begin(.0,side*.90,850)
+            ring.finish(860,true)
+            ring.begin(.0,-side*.90,870)
+            assertNotEquals(selected,requireNotNull(ring.rotaryRole(880)))
+            ring.finish(900,false)
+            assertNull(ring.rotaryRole(930))
+            assertTrue(ring.blocksFallback(930))
+            assertFalse(ring.blocksFallback(1200))
+        }
+    }
+
+    @Test fun duplicateTicksCancellationAndIdlePhysicalBezel() {
+        val ring = WatchTouchRing()
+        assertNull(ring.rotaryRole(10))
+        assertFalse(ring.blocksFallback(10))
+        ring.begin(.0,-.96,50)
+        assertEquals(1,ring.move(.42,-.84,100))
+        ring.finish(110,true)
+        assertNull(ring.rotaryRole(125))
+        assertTrue(ring.blocksFallback(125))
+        assertEquals(BezelRole.VOLUME,ring.rotaryRole(220))
+        ring.reset()
+        assertNull(ring.rotaryRole(250))
+        assertFalse(ring.blocksFallback(250))
+        ring.begin(.0,.9,260)
+        ring.cancelSelection()
+        ring.finish(290,true)
+        assertNull(ring.rotaryRole(320))
+        assertTrue(ring.blocksFallback(320))
+        ring.begin(.0,-.96,460)
+        ring.finish(470,false)
+        assertNull(ring.rotaryRole(490))
+        assertFalse(ring.blocksFallback(490))
+    }
+
     @Test fun realPixelArcsAcrossDifferentDensitiesAndInsets() {
         for (side in listOf(320,384,396,432,438,454,480,544)) for (dpi in listOf(160,220,240,320,400)) {
             // Converting a measured dial to dp and rounding its layout can lose a pixel.

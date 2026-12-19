@@ -326,16 +326,13 @@ internal class PcTransfers(private val store: MusicStore) {
     }
 }
 
-internal fun MainActivity.scanPcCode(result: (String?) -> Unit) {
+internal fun MainActivity.scanPcCode(remote: Boolean = false, result: (String?) -> Unit) {
     if (bridgeScanResult != null) return
     bridgeScanResult = result
     try {
         // The shared source also builds for Wear. Only the phone APK packages this local Activity.
-        val intent = android.content.Intent("com.google.zxing.client.android.SCAN")
-            .setClassName(this, "com.journeyapps.barcodescanner.CaptureActivity")
-            .putExtra("SCAN_FORMATS", "QR_CODE").putExtra("SCAN_ORIENTATION_LOCKED", false)
-            .putExtra("PROMPT_MESSAGE", "Наведите камеру на QR-код ASIS на экране ПК")
-            .putExtra("BEEP_ENABLED", false).putExtra("BARCODE_IMAGE_ENABLED", false)
+        val intent = android.content.Intent().setClassName(this, "music.tune.android.PcScannerActivity")
+            .putExtra("remote", remote)
         scanLibraryQr.launch(intent)
     } catch (_: Exception) {
         bridgeScanResult = null

@@ -13,11 +13,11 @@ internal enum class RingSensitivity(val title:String, val scale:Double, val inne
     }
 }
 
-/** Screen pixels relative to the actual player bounds, independent of density and font size. */
-internal class RingSpace(width:Int, height:Int) {
-    private val cx = width / 2.0
-    private val cy = height / 2.0
-    private val radius = min(cx, cy)
+/** Raw pixels relative to the dial, not the inset content or its dp size. */
+internal class RingSpace(width:Int, height:Int, left:Int=0, top:Int=0) {
+    private val cx = left + width / 2.0
+    private val cy = top + height / 2.0
+    private val radius = min(width, height) / 2.0
     fun x(px:Float) = (px - cx) / radius
     fun y(py:Float) = (py - cy) / radius
 }
@@ -36,6 +36,9 @@ internal class WatchTouchRing {
     private var startRadius = 0.0
     private var lastTime = 0L
     private var native = false
+    private var handoff: BezelRole? = null
+    private var handoffTime = 0L
+    private var suppressUntil = 0L
 
     fun reset() {
         role = null
@@ -43,6 +46,8 @@ internal class WatchTouchRing {
         captured = false
         native = false
         remainder = 0.0
+        handoff = null
+        suppressUntil = 0L
     }
 
     fun cancelSelection() {
@@ -55,8 +60,8 @@ internal class WatchTouchRing {
         reset()
         startRadius = hypot(x,y)
         // Protect taps, the ambiguous equator and the actual Back edge.
-        if (!startRadius.isFinite() || abs(y) < .025 ||
-            startRadius !in sensitivity.inner..1.06 || (x < -.80 && abs(y)<.21)) return
+        if (!startRadius.isFinite() || startRadius !in sensitivity.inner..1.06 ||
+            abs(y) < startRadius * (if (x < 0) .21 else .025)) return
         contentGesture = true
         role = if (y < 0) BezelRole.VOLUME else BezelRole.SEEK
         angle = atan2(y,x)
@@ -73,6 +78,36 @@ internal class WatchTouchRing {
         return true
     }
 
+    // At the outer rim the OS can take the finger stream (CANCEL) and
+    // immediately emit scroll events instead. Only hand off a known start.
+    // A real UP, new DOWN, page change or multi-touch must end ownership.
+    fun finish(time: Long, cancelled: Boolean) {
+        val selected = if (cancelled && time >= lastTime) role else null
+        val quiet = when {
+            captured && selected == null -> 160L
+            captured && !native -> 75L
+            else -> 0L
+        }
+        reset()
+        handoff = selected
+        handoffTime = time
+        suppressUntil = time + quiet
+    }
+
+    fun rotaryRole(time: Long): BezelRole? {
+        if (claimRotary(time)) return role
+        val pending = handoff ?: return null
+        if (time < handoffTime) return null
+        if (time - handoffTime > 220L) {
+            handoff = null
+            return null
+        }
+        handoffTime = time
+        return pending.takeIf { time >= suppressUntil }
+    }
+
+    fun blocksFallback(time: Long) = contentGesture || handoff != null || time < suppressUntil
+
     fun move(x: Double, y: Double, time: Long): Int {
         val mode = role ?: return 0
         if (native && time-lastTime<=220L) return 0
@@ -88,7 +123,8 @@ internal class WatchTouchRing {
         }
         val delta = Math.toDegrees(atan2(sin(next-angle),cos(next-angle)))
         if (!radius.isFinite() || radius !in .44..1.10 || abs(delta) > 95.0 || time < lastTime ||
-            (!captured && abs(radius-startRadius) > .14 && abs(remainder+delta) < abs(radius-startRadius)*68.0)) {
+            (!captured && radius < sensitivity.inner && abs(radius-startRadius) > .14 &&
+                abs(remainder+delta) < abs(radius-startRadius)*68.0)) {
             role = null
             return 0
         }

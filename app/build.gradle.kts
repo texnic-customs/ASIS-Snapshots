@@ -9,6 +9,7 @@ val pagesHost = providers.environmentVariable("ASIS_PAGES_HOST").orElse("asis-mu
 require(pagesHost.isEmpty() || pagesHost.matches(Regex("""[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.pages\.dev""")))
 
 android {
+    sourceSets["main"].java.srcDir("src/phone/java")
     namespace = "music.tune.android"
     compileSdk = 35
     buildToolsVersion = "35.0.0"
@@ -19,8 +20,8 @@ android {
         minSdk = 26
         targetSdk = 35
         buildConfigField("boolean", "IS_WATCH", "false")
-        versionCode = 154
-        versionName = "2.4.4"
+        versionCode = 155
+        versionName = "2.4.5"
         for (field in listOf("ASIS_ADMIN_VERIFIER", "ASIS_HQ_VERIFIER")) {
             val verifier = providers.environmentVariable(field).orElse("").get()
             require(verifier.isEmpty() || verifier.matches(Regex("[a-f0-9]{32}:[a-f0-9]{64}")))

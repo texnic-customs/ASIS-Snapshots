@@ -73,7 +73,7 @@ private class ComputerPanel(private val host: MainActivity, private val uid: Str
         if (remote.state.value.let { it.connecting || it.connected }) return
         pairing = null
         consent.showIf(false)
-        host.scanPcCode { raw ->
+        host.scanPcCode(remote = true) { raw ->
             if (!dialog.isShowing || host.store.profile.value?.uid != uid ||
                 remote.state.value.let { it.connecting || it.connected }) return@scanPcCode
             val pair = raw?.let(BridgeWire::remotePairing)

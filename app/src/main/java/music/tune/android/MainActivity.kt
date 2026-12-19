@@ -5788,8 +5788,16 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
         } else {
             item("Волна по треку", Symbol.WAVE) {
-                closePlayer()
-                startWave(listOf("track:" + track.id), "Волна по треку «" + track.title + "»")
+                val player = controller
+                if (player != null && player.currentMediaItem?.mediaId == track.id &&
+                    player.playbackState != Player.STATE_ENDED) {
+                    cancelWaveRequest()
+                    player.sendCustomCommand(androidx.media3.session.SessionCommand(QueueItems.AFTER_TRACK, Bundle.EMPTY),
+                        Bundle().apply { putString("track", track.id) })
+                } else {
+                    closePlayer()
+                    startWave(listOf("track:" + track.id), "Волна по треку «" + track.title + "»")
+                }
             }
         }
         item("Поделиться", Symbol.SHARE) { shareTrack(track) }
@@ -7180,8 +7188,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if(requestedFilters!=null)cancelWaveRequest()
         controller?.let { player ->
             root.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
-            if (player.hasPreviousMediaItem()) player.seekToPreviousMediaItem()
-            else player.seekToPrevious()
+            player.sendCustomCommand(androidx.media3.session.SessionCommand(QueueItems.SWIPE_PREVIOUS, Bundle.EMPTY), Bundle.EMPTY)
         }
     }
     internal fun next() {
@@ -7189,7 +7196,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         controller?.let { player ->
             root.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
             if (player.hasNextMediaItem()) player.seekToNextMediaItem()
-            else if (QueueItems.continuation(player).let { it.wave != null || it.kind == "album" }) {
+            else {
                 player.sendCustomCommand(androidx.media3.session.SessionCommand(QueueItems.EXTEND_WAVE, Bundle.EMPTY), Bundle.EMPTY)
             }
         }

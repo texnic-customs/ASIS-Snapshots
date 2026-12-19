@@ -150,6 +150,12 @@ internal fun SettingsGroup.mixOptions(prefs: SharedPreferences, activity: MainAc
         prefs.edit().putBoolean(MANUAL_BLEND, it).apply()
         refresh()
     }
+    if (!BuildConfig.IS_WATCH) toggle("«Назад» начинает трек заново", prefs.getBoolean(PreviousPress.KEY, false),
+        "Одно нажатие вернёт к началу песни. Два быстрых включат предыдущую.",
+        keywords = "назад повтор с начала предыдущий трек двойное нажатие") {
+        prefs.edit().putBoolean(PreviousPress.KEY, it).apply()
+        refresh()
+    }
     if (smart || pure) return
     val seconds = ordinaryBlendSeconds(prefs)
     toggle("Автосведение", seconds != 0,
