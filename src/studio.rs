@@ -254,6 +254,12 @@ impl App {
                 self.studio.sq_confirm=None;
                 self.studio.sq_number=None;
                 let Some(p)=&self.player else{return Task::none()};
+                if matches!(cmd,Sq::BindOutput(_)) {
+                    let (_,bank)=p.pan.snapshot();
+                    if bank.drafts!=bank.slots {
+                        return self.notify_quick("Сохраните или отмените правки во всех профилях".into());
+                    }
+                }
                 let anchor = if let Sq::Anchor(i) = &cmd { Some(*i) } else { None };
                 let save=matches!(cmd,Sq::Save);
                 if p.reconnecting() || !p.pan.command(epoch,cmd){
@@ -344,6 +350,7 @@ impl App {
         Task::none()
     }
     pub fn restore_studio(&mut self,uid:&str) {
+        self.stop_issue_preview();
         self.studio.close();
         self.traffic.lock();
         if let Some(grant)=studio_grant::restore(uid) {
@@ -356,6 +363,7 @@ impl App {
         }
     }
     pub fn studio_lock(&mut self) {
+        self.stop_issue_preview();
         self.studio.close();
         if studio_grant::revoke().is_err() {
             self.studio.visible=true;
@@ -432,6 +440,9 @@ impl App {
             .push(row![text_input("Название профиля",&profile.name).on_input(move|s|msg(Action::Profile(epoch,Sq::Rename(s)))).padding(8),
                 pill(if profile.enabled {"SQ включён"}else{"SQ выключен"},profile.enabled,command(Sq::Enable))].spacing(8))
             .push(note(status));
+        if let Some(player)=&self.player {
+            panel=panel.push(text(format!("Аудиовыход · {}",player.pan.output_label())).size(13).color(ui::c().muted));
+        }
 
         let mut images=column![
             heading("Образы LC и RC"),
@@ -518,15 +529,36 @@ impl App {
             .push(sq_panel("Дополнительно","Эквалайзер и сброс".into(),self.studio.sq_advanced_open,Action::SqAdvancedPanel));
 
         if self.studio.sq_advanced_open {
+            if let Some(player)=&self.player {
+                let (bound,choices)=player.pan.bindings();
+                if !choices.is_empty() || bound.is_some(){
+                    panel=panel.push(heading("Привязка профилей"))
+                        .push(note("Если система заново определила устройство, выберите его сохранённые профили. Изменения будут общими для обоих выходов."));
+                    let mut buttons=row![pill("Свои профили",bound.is_none(),command(Sq::BindOutput(None)))].spacing(8);
+                    for (id,name) in choices {
+                        let selected=bound.as_ref()==Some(&id);
+                        buttons=buttons.push(button(text(name).size(13)).padding([9,13]).style(ui::chip(selected))
+                            .on_press_maybe((enabled && !selected).then(||msg(command(Sq::BindOutput(Some(id)))))));
+                    }
+                    panel=panel.push(buttons.wrap().vertical_spacing(6));
+                }
+                let eq=if self.studio.pure {"Pure Audio · эквалайзер ASIS отключён".to_owned()}else{player.pan.eq_label()};
+                panel=panel.push(heading("Эквалайзер профиля")).push(text(eq).size(14).color(ui::c().text))
+                    .push(note("В ASIS работает один эквалайзер. Системные эффекты и обработка в наушниках могут дополнительно изменить звук."));
+            }
             panel=panel
-                .push(heading("Эквалайзер профиля"))
-                .push(note(match profile.eq{None=>"Профиль следует общим настройкам ASIS.",Some(e) if e.enabled=>"В профиле своя копия настроек эквалайзера.",_=>"В профиле сохранена копия выключенного эквалайзера."}))
                 .push(note("Копия сохранит текущие значения, даже если позже изменить общий эквалайзер. После выбора нажмите «Сохранить профиль»."))
                 .push(row![control("Скопировать эквалайзер ASIS в профиль",command(Sq::Eq)),control("Использовать общий эквалайзер ASIS",command(Sq::Bypass))].spacing(8).wrap().vertical_spacing(6))
                 .push(heading("Сброс настроек SQ"))
                 .push(row![control("Сбросить этот профиль",Action::SqConfirm(Some((epoch,false)))),control("Сбросить SQ на всех выходах",Action::SqConfirm(Some((epoch,true))))].spacing(8).wrap().vertical_spacing(6));
             if let Some((_,all))=self.studio.sq_confirm.filter(|(e,_)|*e==epoch) {
-                panel=panel.push(text(if all {"Удалить профили и черновики для всех выходов этого аккаунта на ПК?"}else{"Сбросить сдвиги LC и RC, задержку, позиции, уровни, эквалайзер и название этого профиля на выбранном выходе?"}).size(14))
+                let confirmation=if all {
+                    let outputs=self.player.as_ref().map(|p|p.pan.reset_description()).unwrap_or_default();
+                    format!("Сбросить все профили, черновики и привязки этого аккаунта на ПК? Выходы · {outputs}. Сброс затронет и ранее отключённые устройства.")
+                }else{
+                    "Сбросить сдвиги LC и RC, задержку, позиции, уровни, эквалайзер и название этого профиля? Если профиль общий, изменения затронут все привязанные выходы.".into()
+                };
+                panel=panel.push(text(confirmation).size(14))
                     .push(row![control("Сбросить",command(if all {Sq::ResetAll}else{Sq::Reset})),control("Отмена",Action::SqConfirm(None))].spacing(8));
             }
         }
@@ -574,7 +606,9 @@ fn github_downloads() -> Element<'static, Message> {
         for (label, platform) in ["Android", "Windows", "Galaxy Watch", "Linux"].into_iter().zip(stats.platforms) {
             let latest = match platform.latest {
                 Some(([a, b, c], count)) => {
-                    let value = count.map(crate::grouped).unwrap_or_else(|| "нет данных".into());
+                    let value = download_total(crate::update::DownloadTotal{
+                        known:count, partial:label=="Linux" && stats.linux_latest_partial
+                    });
                     format!("{a}.{b}.{c} · {value}")
                 }
                 None => "Нет данных".into(),
@@ -584,6 +618,14 @@ fn github_downloads() -> Element<'static, Message> {
                 text(latest).size(14).color(colors.text).width(Length::FillPortion(4)),
                 text(download_total(platform.total)).size(14).font(ui::font_medium()).color(colors.text)
                     .width(Length::FillPortion(3)).align_x(Right),
+            ].spacing(8));
+        }
+        for (name, total) in crate::update::LINUX_PACKAGES.iter().zip(stats.linux_files) {
+            if total.known.is_none() && !total.partial { continue; }
+            let (arch,kind)=name.split_once('.').unwrap();
+            body = body.push(row![
+                text(format!("Linux · {arch} · {kind}")).size(13).color(colors.muted).width(Length::Fill),
+                text(download_total(total)).size(13).color(colors.muted)
             ].spacing(8));
         }
         body = body.push(row![

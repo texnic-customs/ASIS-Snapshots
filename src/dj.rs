@@ -837,19 +837,54 @@ mod tests {
     }
 }
 
-// Manual Next uses the next queue item, never a new candidate or an intro trim.
-// The cue is armed only when the incoming PCM queue is primed.
+// Manual Next only uses existing measurements. Do not block a button press
+// on network analysis, and do not infer a safe cut from tempo alone.
 pub fn quick(current:&Track,next:&Track,position:f32)->Option<FadeWindow>{
     if current.remember || current.smart_preview || next.remember || next.smart_preview {return None}
-    let (a,b,_)=context(current,next);
-    let span=quick_length(a,b).min(current.duration.as_secs_f32()-position-0.09)
-        .min(next.duration.as_secs_f32()/3.);
+    let tail=edges(&current.id).tail;
+    let head=edges(&next.id).head;
+    let describe=|edge:Option<Edge>,t:&Track|edge.and_then(|e|e.grid).map(|g|60./g.period)
+        .or_else(||tempo(edge.and_then(|e|e.profile),t.wave_params.map(|p|p.bpm)));
+    let (a,b)=(describe(tail,current),describe(head,next));
+    let pair=tail.and_then(|e|e.profile).zip(head.and_then(|e|e.profile));
+    let overlap=pair.is_some_and(|(x,y)|x.vocal.unwrap_or(0.)>0.58 && y.vocal.unwrap_or(0.)>0.58);
+    let span=if overlap {0.55}else{quick_length(a,b)};
+    quick_window(position,current.duration.as_secs_f32(),next.duration.as_secs_f32(),span,
+        tail.and_then(|e|e.grid),head)
+}
+
+fn quick_window(position:f32,end:f32,next:f32,span:f32,outgoing:Option<Grid>,head:Option<Edge>)->Option<FadeWindow>{
+    if !position.is_finite() || position<0. || !end.is_finite() || !next.is_finite() {return None}
+    let mut start=0.;
+    if let Some(e)=head {
+        if e.profile.and_then(|p|p.vocal).is_some_and(|v|v<0.48) {
+            // Only a measured quiet boundary ahead of an instrumental downbeat.
+            let cap=(next*0.08).min(2.5);
+            start=e.padding.clamp(0.,cap.max(0.));
+            if let Some(cue)=e.cue.filter(|&c|c>start+0.09 && c<=cap){start=cue-0.09;}
+            if start<0.08 || !start.is_finite(){start=0.;}
+        }
+    }
+    let valid=|g:&Grid|g.phase.is_finite() && (0.25..=1.25).contains(&g.period);
+    let a=outgoing.filter(valid);
+    let b=head.and_then(|e|e.grid).filter(valid);
+    let wait=match (a,b) {
+        (Some(a),Some(b))=>{
+            let period=a.period.min(b.period);
+            let ratio=a.period.max(b.period)/period;
+            if (ratio-1.).abs()<0.08 || (ratio-2.).abs()<0.12 {
+                // Align both clocks near the middle of the fade. An offset outside
+                // the latency budget is skipped, never rounded into a false beat.
+                let last=position+span+0.13;
+                let aligned=align_end(last,start,span,a,b)-span-position;
+                if (-0.001..=0.131).contains(&aligned){aligned.clamp(0.,0.13)}else{0.}
+            }else{0.}
+        }
+        _=>0.,
+    };
+    let span=span.min(end-position-wait-0.09).min((next-start)/3.);
     if span<0.5{return None}
-    let wait=edges(&current.id).tail.and_then(|e|e.grid)
-        .filter(|grid|grid.period>0. && grid.period.is_finite())
-        .map_or(0.,|grid|(grid.phase-position).rem_euclid(grid.period))
-        .min(0.13);
-    Some(FadeWindow{out:(position+wait,position+wait+span),fade_in:(0.,span)})
+    Some(FadeWindow{out:(position+wait,position+wait+span),fade_in:(start,start+span)})
 }
 fn quick_length(a:Option<f32>,b:Option<f32>)->f32{
     match (a,b){
@@ -862,4 +897,22 @@ fn manual_fade_is_short_and_preserves_a_vocal_intro(){
     assert_eq!(quick_length(None,None),0.75);
     assert_eq!(quick_length(Some(120.),Some(121.)),1.);
     assert_eq!(quick_length(Some(120.),Some(174.)),0.75);
+    let mut head=Edge{profile:Some(AudioProfile{energy:0.65,bass:0.6,brightness:0.3,tempo:120.,pulse:0.4,
+        mood:audio_profile::Mood::Active,vocal:Some(0.85),timbre:None}),padding:0.15,
+        grid:Some(Grid{period:0.5,phase:0.04}),rms_db:-11.,active:0.75,seconds:18.,file_end:18.,cue:Some(2.),tonic:None};
+    let beat=Some(Grid{period:0.5,phase:0.14});
+    let protected=quick_window(8.,22.,60.,0.55,beat,Some(head)).unwrap();
+    assert_eq!(protected.fade_in,(0.,0.55));
+    assert!((protected.out.0-8.10).abs()<0.001);
+    head.profile.as_mut().unwrap().vocal=Some(0.1);
+    let drop=quick_window(8.,22.,60.,1.,beat,Some(head)).unwrap();
+    assert!((drop.fade_in.0-1.91).abs()<0.001);
+    assert!(drop.out.0>=8. && drop.out.0<=8.13);
+    head.profile=None;
+    head.grid=Some(Grid{period:0.7,phase:0.1});
+    let unknown=quick_window(8.,22.,60.,1.,beat,Some(head)).unwrap();
+    assert_eq!(unknown.fade_in.0,0.);
+    assert_eq!(unknown.out.0,8.);
+    assert!(quick_window(8.,8.35,60.,1.,beat,Some(head)).is_none());
+    assert!(quick_window(8.,22.,1.,1.,beat,Some(head)).is_none());
 }

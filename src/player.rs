@@ -408,6 +408,7 @@ pub struct Player {
     clock: Arc<Mutex<Option<Clock>>>,
     _device: Arc<Mutex<Option<SendDevice>>>,
     reconnecting: Arc<AtomicBool>,
+    output_fault: Arc<AtomicU32>,
     /// Сигнал, что устройство пропало и его надо открыть заново.
     device_lost: Sender<()>,
     play_request: Arc<Mutex<PlayIntent>>,
@@ -718,6 +719,34 @@ impl Source for LiveRelay {
     fn total_duration(&self)->Option<Duration>{None}
 }
 type Endpoint=(String,u16,u32);
+
+// Driver callbacks run independently of playback ticks (a paused UI has none).
+// Wake the application only on a route change instead of polling in the UI.
+type RouteSender = iced::futures::channel::mpsc::UnboundedSender<()>;
+static ROUTE_WAKE: Mutex<Option<RouteSender>> = Mutex::new(None);
+pub fn route_events() -> iced::futures::channel::mpsc::UnboundedReceiver<()> {
+    let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+    *ROUTE_WAKE.lock().unwrap() = Some(tx);
+    rx
+}
+fn route_changed() {
+    if let Some(tx) = ROUTE_WAKE.lock().unwrap().as_ref() { let _ = tx.unbounded_send(()); }
+}
+
+const OUTPUT_MISSING: u32 = 1;
+const OUTPUT_BUSY: u32 = 2;
+const OUTPUT_STALLED: u32 = 3;
+const RECOVER_FOR: Duration = Duration::from_secs(10);
+
+fn retry_wait(elapsed: Duration, failures:u32) -> Option<Duration> {
+    let left = RECOVER_FOR.checked_sub(elapsed)?;
+    (!left.is_zero()).then(|| left.min(Duration::from_millis((180u64 << failures.min(3)).min(1200))))
+}
+
+fn resume_after_idle(old:&Option<Endpoint>, new:&Option<Endpoint>) -> bool {
+    new.is_some() && old != new
+}
+
 // Keep the last explicit decision separate from a temporary pause caused by the driver.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum PlayIntent { #[default] Follow, Resume, Pause }
@@ -730,7 +759,11 @@ impl PlayIntent {
 // WASAPI and Bluetooth drivers can stall in open/configure. A late successful open
 // must never acquire the mixer. Limit abandoned driver calls even after long sleep.
 fn bounded_driver<T:Send+'static>(calls:&Arc<AtomicUsize>, wait:Duration, job:impl FnOnce()->T+Send+'static)->Option<T>{
-    calls.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<3).then_some(n+1)).ok()?;
+    driver_call(calls, 3, wait, job)
+}
+
+fn driver_call<T:Send+'static>(calls:&Arc<AtomicUsize>, limit:usize, wait:Duration, job:impl FnOnce()->T+Send+'static)->Option<T>{
+    calls.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<limit).then_some(n+1)).ok()?;
     let count=calls.clone();
     let (tx,rx)=mpsc::sync_channel(0);
     std::thread::spawn(move||{
@@ -745,15 +778,18 @@ fn output_id()->Option<Endpoint>{
     use rodio::cpal::traits::{HostTrait,DeviceTrait};
     let device=rodio::cpal::default_host().default_output_device()?;
     let config=device.default_output_config().ok()?;
-    let id=device.id().ok()?.to_string();
+    let id=device.id().map(|id|id.to_string()).unwrap_or_else(|_|{
+        format!("unnamed:{}",device.description().ok().map(|d|d.name().to_owned()).unwrap_or_default())
+    });
     #[cfg(target_os="linux")]
     let id=crate::linux::audio::endpoint(id);
     Some((id,config.channels(),config.sample_rate()))
 }
-fn open_device(lost:Sender<()>,live:Arc<AtomicBool>)->Result<(MixerDeviceSink,Endpoint),String>{
+fn open_device(lost:Sender<()>,live:Arc<AtomicBool>)->Result<(MixerDeviceSink,Endpoint,String),String>{
     use rodio::cpal::traits::{HostTrait,DeviceTrait};
     let raw=rodio::cpal::default_host().default_output_device().ok_or("Нет выхода")?;
-    let id=raw.id().map_err(|e|e.to_string())?.to_string();
+    let name=raw.description().ok().map(|d|d.name().to_owned()).unwrap_or_default();
+    let id=raw.id().map(|id|id.to_string()).unwrap_or_else(|_|format!("unnamed:{name}"));
     #[cfg(target_os="linux")]
     let id=crate::linux::audio::endpoint(id);
     // Compare like with like. The stream may use a fallback sample rate that
@@ -765,13 +801,13 @@ fn open_device(lost:Sender<()>,live:Arc<AtomicBool>)->Result<(MixerDeviceSink,En
         }).open_sink_or_fallback().map_err(|e|e.to_string())?;
     device.log_on_drop(false);
     let endpoint=(id,config.channels(),config.sample_rate());
-    Ok((device,endpoint))
+    Ok((device,endpoint,name))
 }
 
 fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Receiver<()>, signal:Sender<()>,
                 decks:Weak<[rodio::Player;2]>, reconnecting:Arc<AtomicBool>,mut live:Arc<AtomicBool>,
                 mut endpoint:Option<Endpoint>, play_request:Arc<Mutex<PlayIntent>>,pan:crate::sq::Control,
-                image_check:Arc<AtomicBool>){
+                image_check:Arc<AtomicBool>,fault:Arc<AtomicU32>){
     std::thread::spawn(move||{
         let mut last=0;
         let mut misses=0;
@@ -799,19 +835,28 @@ fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Re
             for deck in outputs.iter(){deck.pause();}
             drop(outputs);
             drop(intent);
+            route_changed();
             let retired=slot.upgrade().and_then(|s|s.lock().ok()?.take());
             // CPAL joins its rendering thread on Drop. Do not join on the UI
             // thread or hold the lock while a Bluetooth endpoint is draining.
             if let Some(old)=retired { std::thread::spawn(move||drop(old)); }
             while lost.try_recv().is_ok(){}
-            let mut retry=Duration::from_millis(180);
+            let mut started=std::time::Instant::now();
+            let mut attempts=0u32;
+            let mut manually_requested=false;
             loop {
                 if slot.strong_count()==0{return}
+                // Discard callbacks from a previous failed candidate before issuing
+                // a fresh lease. Never drain after attaching a new live device.
+                while lost.try_recv().is_ok(){}
                 live=Arc::new(AtomicBool::new(true));
                 let callback=signal.clone();
                 let lease=live.clone();
-                let opened=bounded_driver(&opens, Duration::from_secs(3),move||{
-                    let (device,id)=open_device(callback,lease.clone()).ok()?;
+                // Reserve one worker for an explicit retry if two opens are stuck in the OS.
+                let wait=Duration::from_secs(3).min(RECOVER_FOR.saturating_sub(started.elapsed()));
+                let limit=if manually_requested {3} else {2};
+                let opened=driver_call(&opens,limit,wait,move||{
+                    let (device,id,name)=open_device(callback,lease.clone()).ok()?;
                     // Wait for this sink to actually pull audio. Silent probe keeps
                     // the queue and playhead untouched until the driver is ready.
                     let ready=Arc::new(AtomicBool::new(false));
@@ -822,14 +867,14 @@ fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Re
                     device.mixer().add(silence);
                     for _ in 0..50 {
                         if !lease.load(Ordering::Acquire){return None}
-                        if ready.load(Ordering::Acquire){return Some((SendDevice(device),id))}
+                        if ready.load(Ordering::Acquire){return Some((SendDevice(device),id,name))}
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     None
                 }).flatten();
-                if let Some((device,id))=opened{
+                if let Some((device,id,name))=opened{
                     let Some(slot)=slot.upgrade() else{return};
-                    pan.output(&id.0);
+                    pan.output_named(&id.0,&name);
                     device.0.mixer().add(LiveRelay{relay:relay.clone(),live:live.clone()});
                     *slot.lock().unwrap()=Some(device);
                     let same=endpoint.as_ref().is_some_and(|old|old.0==id.0);
@@ -842,11 +887,49 @@ fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Re
                         for (i,d) in outputs.iter().enumerate(){if play.play(same,resume[i]){d.play()} else if play==PlayIntent::Pause {d.pause()}}
                     }
                     reconnecting.store(false,Ordering::Release);
+                    drop(intent);
+                    route_changed();
                     break
                 }
                 live.store(false,Ordering::Release);
-                let _=lost.recv_timeout(retry);
-                retry=(retry*2).min(Duration::from_millis(1200));
+                if let Some(delay)=retry_wait(started.elapsed(),attempts) {
+                    // A failed probe's own callback must not create a busy retry loop.
+                    std::thread::sleep(delay);
+                    attempts+=1;
+                    continue
+                }
+                // Park after the bounded recovery window. Probe only for a newly
+                // available endpoint. A click can restart immediately, even for
+                // the same device, without losing the paused mixer or play intent.
+                let initial=bounded_driver(&probes, Duration::from_millis(650),output_id);
+                let cause=match &initial {
+                    Some(None)=>OUTPUT_MISSING,
+                    Some(Some(_)) if opens.load(Ordering::Acquire)==0 => OUTPUT_BUSY,
+                    _=>OUTPUT_STALLED,
+                };
+                let mut last_seen=initial.flatten();
+                while lost.try_recv().is_ok(){}
+                fault.store(cause,Ordering::Release);
+                route_changed();
+                loop {
+                    if slot.strong_count()==0{return}
+                    let _=lost.recv_timeout(Duration::from_secs(2));
+                    if fault.load(Ordering::Acquire)==0 {
+                        manually_requested=true;
+                        break
+                    }
+                    if let Some(next)=bounded_driver(&probes,Duration::from_millis(650),output_id) {
+                        if resume_after_idle(&last_seen,&next) {
+                            manually_requested=false;
+                            break
+                        }
+                        last_seen=next;
+                    }
+                }
+                fault.store(0,Ordering::Release);
+                route_changed();
+                attempts=0;
+                started=std::time::Instant::now();
             }
         }
     });
@@ -1011,15 +1094,38 @@ pub fn calibration_excerpt(
     local: Option<(PathBuf, String)>, id: &str, token: Option<String>, stop: &AtomicBool,
     duration_ms: u64, cap: Option<u64>,
 ) -> Option<rodio::buffer::SamplesBuffer> {
+    short_excerpt(local,id,token,stop,duration_ms,cap,None)
+}
+
+pub fn issue_excerpt(local:Option<(PathBuf,String)>,track:&crate::api::Track,
+    token:Option<String>,stop:&AtomicBool,cap:Option<u64>,at:Duration)->Option<rodio::buffer::SamplesBuffer>{
+    if !crate::sharing::public_track_id(&track.id) || track.ugc || at>track.duration || track.duration.is_zero(){return None}
+    short_excerpt(local,&track.id,token,stop,track.duration.as_millis() as u64,cap,Some(at))
+}
+
+fn excerpt_at(mut source:impl Source,stop:&AtomicBool,at:Option<Duration>)->Option<rodio::buffer::SamplesBuffer>{
+    if stop.load(Ordering::Acquire){return None}
+    if let Some(at)=at{
+        if source.total_duration().is_some_and(|len|at>len+Duration::from_secs(1)){return None}
+        let start=at.saturating_sub(Duration::from_secs(4));
+        if !start.is_zero(){source.try_seek(start).ok()?}
+    }
+    excerpt(source,stop)
+}
+
+fn short_excerpt(local:Option<(PathBuf,String)>,id:&str,token:Option<String>,stop:&AtomicBool,
+    duration_ms:u64,cap:Option<u64>,at:Option<Duration>)->Option<rodio::buffer::SamplesBuffer>{
     if let Some((path, codec)) = local {
         if let Ok(file) = File::open(path) {
             if let Some(source) = file.metadata().ok().and_then(|m| decode_source(file, m.len(), &codec).ok()) {
-                return excerpt(source, stop);
+                if let Some(audio)=excerpt_at(source,stop,at){return Some(audio)}
             }
         }
     }
     let token = token?;
     for quality in [crate::SMART_PREVIEW, crate::Quality::Normal.code()] {
+        // A service trailer has an unrelated time origin and cannot be used for a report.
+        if at.is_some() && quality==crate::SMART_PREVIEW{continue}
         if stop.load(Ordering::Relaxed) { return None; }
         let candidate = match cap {
             Some(max) => crate::traffic::select(id, duration_ms, &token, max, quality == crate::SMART_PREVIEW).ok().flatten(),
@@ -1030,7 +1136,12 @@ pub fn calibration_excerpt(
         let Ok((mut body, length)) = request(&agent(), &info.url, 0) else { continue };
         let mut cipher = Cipher::new(info.key.as_deref()).ok()?;
         // Limit fallback traffic even if a provider only has a full track.
-        let limit = length.min(2 * 1024 * 1024) as usize;
+        // For random access keep the complete compressed seek table, with a firm
+        // traffic/memory cap. Do not retry with a different recording on failure.
+        let limit = if at.is_some(){
+            if length>24*1024*1024{return None}
+            length as usize
+        }else{length.min(2 * 1024 * 1024) as usize};
         let mut bytes = vec![0; limit];
         let mut pos = 0;
         while pos < limit {
@@ -1040,9 +1151,10 @@ pub fn calibration_excerpt(
             cipher.apply(&mut bytes[pos..pos+n]);
             pos += n;
         }
+        if at.is_some() && pos!=limit{return None}
         bytes.truncate(pos);
         if let Ok(source) = decode_source(io::Cursor::new(bytes), pos as u64, &info.codec) {
-            if let Some(clip) = excerpt(source, stop) { return Some(clip); }
+            if let Some(clip) = excerpt_at(source, stop,at) { return Some(clip); }
         }
     }
     None
@@ -1066,6 +1178,21 @@ pub(crate) fn excerpt(source: impl Source, stop: &AtomicBool) -> Option<rodio::b
         frame.iter_mut().for_each(|s| *s *= gain);
     }
     Some(rodio::buffer::SamplesBuffer::new(channels, rate, samples))
+}
+
+#[cfg(test)]
+#[test]
+fn issue_excerpt_seeks_before_mark_and_never_plays_a_wrong_intro() {
+    let data:Vec<_>=(0..8000*40).map(|i|if (8000*24..8000*25).contains(&i){0.25}else{0.}).collect();
+    let source=rodio::buffer::SamplesBuffer::new(ChannelCount::new(1).unwrap(),SampleRate::new(8000).unwrap(),data);
+    let at=Some(Duration::from_secs(24));
+    let cancel=AtomicBool::new(false);
+    let clip=excerpt_at(source.clone(),&cancel,at).unwrap().collect::<Vec<_>>();
+    assert_eq!(clip.len(),8000*15);
+    assert_eq!(clip[8000*2],0.);
+    assert_eq!(clip[8000*4+10],0.25);
+    assert!(excerpt_at(source.clone(),&cancel,Some(Duration::from_secs(73))).is_none());
+    assert!(excerpt_at(source,&AtomicBool::new(true),at).is_none());
 }
 
 #[cfg(test)]
@@ -1105,9 +1232,17 @@ impl Player {
     pub fn new() -> Result<Self, String> {
         let (signal, lost) = mpsc::channel();
         let live=Arc::new(AtomicBool::new(true));
-        let opened=open_device(signal.clone(),live.clone()).ok();
+        // Never call a Bluetooth driver synchronously on the GUI thread. If the
+        // cold open is slow, retain an operable stereo mixer and let the watcher
+        // finish the connection. A late initial sink has no access to the mixer.
+        let callback=signal.clone();
+        let lease=live.clone();
+        let opened=bounded_driver(&Arc::default(),Duration::from_millis(120),move ||
+            open_device(callback,lease).ok().map(|(sink,id,name)|(SendDevice(sink),id,name))
+        ).flatten();
+        if opened.is_none(){live.store(false,Ordering::Release);}
         // Do not lock the whole listening session to the hands-free mix format.
-        let (channels,rate)=opened.as_ref().filter(|(d,_)|d.config().channel_count().get()==2 && d.config().sample_rate().get()>=44100).map(|(d,_)|(d.config().channel_count(),d.config().sample_rate()))
+        let (channels,rate)=opened.as_ref().filter(|(d,_,_)|d.0.config().channel_count().get()==2 && d.0.config().sample_rate().get()>=44100).map(|(d,_,_)|(d.0.config().channel_count(),d.0.config().sample_rate()))
             .unwrap_or((ChannelCount::new(2).unwrap(),SampleRate::new(48000).unwrap()));
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let relay = Relay {
@@ -1115,16 +1250,17 @@ impl Player {
                 Spectrum::new(channels, rate, Default::default())))),
             channels, rate, heartbeat: Arc::default(), samples: 0, want_levels: Arc::default(), want_spectrum: Arc::default(),
         };
-        let endpoint=opened.as_ref().map(|(_,id)|id.clone());
-        let slot=Arc::new(Mutex::new(opened.map(|(device,_)|{
-            device.mixer().add(LiveRelay{relay:relay.clone(),live:live.clone()});SendDevice(device)
+        let endpoint=opened.as_ref().map(|(_,id,_)|id.clone());
+        let label=opened.as_ref().map(|(_,_,name)|name.clone()).unwrap_or_default();
+        let slot=Arc::new(Mutex::new(opened.map(|(device,_,_)|{
+            device.0.mixer().add(LiveRelay{relay:relay.clone(),live:live.clone()});device
         })));
         let player = Self::connected(&mixer, &relay, slot.clone(), signal.clone());
-        if let Some(id)=&endpoint{player.pan.output(&id.0);}
+        if let Some(id)=&endpoint{player.pan.output_named(&id.0,&label);}
         if endpoint.is_none(){player.reconnecting.store(true,Ordering::Release);let _=signal.send(());}
         watch_device(Arc::downgrade(&slot),relay,lost,signal.clone(),Arc::downgrade(&player.outputs),
             player.reconnecting.clone(),live,endpoint,player.play_request.clone(),player.pan.clone(),
-            player.image_check.clone());
+            player.image_check.clone(),player.output_fault.clone());
         Ok(player)
     }
 
@@ -1172,6 +1308,7 @@ impl Player {
             clock: Arc::default(),
             _device: slot,
             reconnecting: Arc::default(),
+            output_fault: Arc::default(),
             device_lost: signal,
             play_request: Arc::default(),
             levels: control.1.out.clone(),
@@ -1619,7 +1756,22 @@ impl Player {
                 return format!("{rate} Гц · {channels} кан.{hint}")
             }
         }
-        "Подключаем выход…".into()
+        self.output_problem().unwrap_or("Подключаем выход…").into()
+    }
+
+    pub fn output_problem(&self)->Option<&'static str>{
+        match self.output_fault.load(Ordering::Acquire) {
+            OUTPUT_MISSING => Some("Нет аудиовыхода. Подключите устройство и повторите."),
+            OUTPUT_BUSY => Some("Не удалось открыть аудиовыход. Проверьте устройство в настройках звука."),
+            OUTPUT_STALLED => Some("Аудиодрайвер не отвечает. Проверьте подключение устройства."),
+            _ => None,
+        }
+    }
+
+    pub fn retry_output(&self) {
+        if self.output_fault.swap(0,Ordering::AcqRel)!=0 {
+            let _=self.device_lost.send(());
+        }
     }
 
     pub fn reconnecting(&self) -> bool { self.reconnecting.load(Ordering::Acquire) }
@@ -1627,6 +1779,11 @@ impl Player {
     pub fn toggle_waiting(&self)->bool {
         let mut request=self.play_request.lock().unwrap();
         if !self.reconnecting(){return false}
+        if self.output_problem().is_some() {
+            *request=PlayIntent::Resume;
+            self.retry_output();
+            return true
+        }
         *request=if *request==PlayIntent::Resume{PlayIntent::Pause}else{PlayIntent::Resume};
         // The watchdog already owns one live reconnect attempt. Do not enqueue
         // another disconnect for a newly opened sink.
@@ -1674,6 +1831,7 @@ impl Player {
     }
 
     pub fn is_paused(&self) -> bool {
+        if self.output_problem().is_some(){return true}
         if self.reconnecting(){return *self.play_request.lock().unwrap()!=PlayIntent::Resume;}
         // The freshly cleared deck is paused while its decoder opens.
         // Use the audible deck until both are attached to the mixer.
@@ -1786,9 +1944,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn driver_recovery_stops_and_reserves_a_manual_retry(){
+        assert_eq!(retry_wait(Duration::ZERO,0),Some(Duration::from_millis(180)));
+        assert_eq!(retry_wait(RECOVER_FOR-Duration::from_millis(2),99),Some(Duration::from_millis(2)));
+        assert_eq!(retry_wait(RECOVER_FOR,99),None);
+        let active=Arc::new(AtomicUsize::new(2));
+        assert!(driver_call(&active,2,Duration::from_secs(1),||true).is_none());
+        assert_eq!(driver_call(&active,3,Duration::from_secs(1),||true),Some(true));
+        let buds=Some(("buds".to_owned(),2,48000));
+        let desk=Some(("speakers".to_owned(),2,48000));
+        assert!(!resume_after_idle(&buds,&buds));
+        assert!(!resume_after_idle(&buds,&None));
+        assert!(resume_after_idle(&None,&buds));
+        assert!(resume_after_idle(&buds,&desk));
+    }
+
+    #[test]
     #[ignore = "requires a Windows playback endpoint"]
     fn reopen_real_device_silently() {
         let p=Player::new().unwrap();
+        let deadline=std::time::Instant::now()+Duration::from_secs(8);
+        while p.reconnecting() && std::time::Instant::now()<deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         assert!(p._device.lock().unwrap().is_some());
         eprintln!("{}",p.output_label());
         for _ in 0..10 {

@@ -209,14 +209,17 @@ impl App {
                 } else { rows.push(entry("Размер файла", file)) };
             }
             rows = rows.push(entry("Микшер ASIS", channel_info(s.output_rate, s.output_channels)));
-            if let Some(player)=self.player.as_ref(){rows=rows.push(entry("Выход Windows",player.output_label()));}
+            if let Some(player)=self.player.as_ref(){
+                rows=rows.push(entry("Аудиовыход",format!("{} · {}",player.pan.output_label(),player.output_label())))
+                    .push(entry("Обработка ASIS",if self.studio.pure {"Pure Audio".to_owned()}else{player.pan.eq_label()}));
+            }
             if let Some(p) = self.current_track().and_then(|t| audio_profile::get(&t.id))
                 .filter(|p| p.pulse >= 0.15 && p.tempo.is_finite() && p.tempo > 0.) {
                 rows = rows.push(entry("Темп", format!("≈ {:.0} BPM", p.tempo)));
             }
             body = body.push(text(title).size(17).font(ui::font_medium()).color(if verified { accent } else { ink }))
                 .push(graph).push(rows)
-                .push(note("Спектр измеряется после обработки звука в ASIS. Windows и устройство вывода могут дополнительно изменить сигнал."));
+                .push(note("Спектр измеряется после обработки звука в ASIS. Система и устройство вывода могут дополнительно изменить сигнал."));
         } else {
             let empty = if self.starting { "Загружаем запись…" } else { "Начните воспроизведение, чтобы узнать формат записи." };
             body = body.push(text(empty).size(14).color(quiet));

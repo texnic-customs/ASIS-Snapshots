@@ -131,11 +131,30 @@ impl Seek {
     }
 }
 
+fn rail(bounds:Rectangle,volume:bool)->Rectangle {
+    if !volume{return bounds}
+    let inset=KNOB.min(bounds.width/4.).min(bounds.height/2.);
+    Rectangle{x:bounds.x+inset,width:bounds.width-2.*inset,..bounds}
+}
+
+#[test]
+fn quiet_rail_first_pixels_move_the_knob(){
+    let bounds=Rectangle{x:25.,y:18.,width:138.,height:24.};
+    let path=rail(bounds,true);
+    for i in 0..=6{
+        let x=path.x+i as f32;
+        let value=value_at(Point::new(x,20.),path,1.);
+        assert!((path.x+value*path.width-x).abs()<0.0001);
+    }
+    assert_eq!(value_at(Point::new(bounds.x,20.),path,1.),0.);
+    assert_eq!(value_at(Point::new(bounds.x+bounds.width,20.),path,1.),1.);
+}
+
 impl canvas::Program<Message> for Seek {
     type State = State;
 
     fn update(&self, state: &mut State, event: &Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<Action<Message>> {
-        self.input(state, event, bounds, cursor, bounds)
+        self.input(state, event, bounds, cursor, rail(bounds,self.on_done.is_none()))
     }
 
     fn draw(&self, state: &State, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
@@ -144,18 +163,20 @@ impl canvas::Program<Message> for Seek {
         }
         let mut frame = Frame::new(renderer, bounds.size());
         let thick = (THIN + (THICK - THIN) * state.level).min(bounds.height);
+        let path=rail(bounds,self.on_done.is_none());
+        let inset=path.x-bounds.x;
         let top = (bounds.height - thick) / 2.0;
         let bar = |frame: &mut Frame, width: f32, color: Color| {
             if width > 0.0 {
-                frame.fill(&Path::rounded_rectangle(Point::new(0.0, top), Size::new(width, thick), (width.min(thick) / 2.0).into()), color);
+                frame.fill(&Path::rounded_rectangle(Point::new(inset, top), Size::new(width, thick), (width.min(thick) / 2.0).into()), color);
             }
         };
-        bar(&mut frame, bounds.width, ui::c().control_pressed);
-        let to = (self.value / self.total.max(0.001)).clamp(0.0, 1.0) * bounds.width;
+        bar(&mut frame, path.width, ui::c().control_pressed);
+        let to = (self.value / self.total.max(0.001)).clamp(0.0, 1.0) * path.width;
         bar(&mut frame, to, ui::c().accent);
         if state.level > 0.0 {
             let r = KNOB.min(bounds.width.min(bounds.height) / 2.0);
-            let center = Point::new(to.clamp(r, bounds.width - r), bounds.height / 2.0);
+            let center = Point::new((inset+to).clamp(r, bounds.width - r), bounds.height / 2.0);
             frame.fill(&Path::circle(center, r * state.level), ui::c().accent);
         }
         vec![frame.into_geometry()]

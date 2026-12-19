@@ -82,7 +82,7 @@ mod tests {
         let origin = QueueFrom::List(Playlist::album("42", "Альбом"));
         let song = |id: &str| Track { id: id.into(), ..Track::default() };
         let request = AlbumEnd::from_queue(&origin, &song("5"), Repeat::Off, false, false, false).unwrap();
-        let wave = Wave { session: "s".into(), tracks: vec![song("5")], seeds: vec!["album:42".into()] };
+        let wave = Wave { approximate:false, session: "s".into(), tracks: vec![song("5")], seeds: vec!["album:42".into()] };
         let ready = request.prepare(wave.clone(), |_| true, |session, queue| {
             assert_eq!(session, "s");
             assert_eq!(queue, ["5"]);

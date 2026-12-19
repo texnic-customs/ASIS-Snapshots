@@ -18,13 +18,15 @@ fn part(row:&serde_json::Value,key:&str)->Option<u64>{
 }
 #[cfg(test)]
 pub const BASE: &str = "https://github.com/texnic-customs/ASIS-Library/releases/download/audio-1/";
-const FEED: &str = "https://asis-music.pages.dev/api/library";
+const FEED: &str = "https://asis-music.pages.dev/api/library?format=2";
 const RAW: &str = "https://raw.githubusercontent.com/texnic-customs/ASIS-Library/main/index.json";
 #[derive(Clone)]
 pub struct Item {
     pub album: String,
     pub artist: String,
     pub artist_id:String,
+    pub artists:Vec<(String,String)>,
+    pub disc:usize,
     pub position:usize,
     pub title: String,
     pub release: String,
@@ -40,11 +42,12 @@ struct Library {
     order: Vec<String>,
 }
 fn parse(raw: &str) -> Option<Library> {
-    if raw.len() > 2_000_000 {
+    if raw.len() > 32_000_000 {
         return None;
     }
     let envelope: Value = serde_json::from_str(raw).ok()?;
     let body = envelope["body"].as_str()?;
+    if body.len()>1_000_000 { return None }
     let sig = envelope["sig"].as_str()?;
     if sig.len() != 128 || !sig.is_ascii() {
         return None;
@@ -60,7 +63,24 @@ fn parse(raw: &str) -> Option<Library> {
     .verify(body.as_bytes(), &bytes)
     .ok()?;
     let data: Value = serde_json::from_str(body).ok()?;
-    contents(&data)
+    unpack(data,&envelope["packed"]).and_then(|v|contents(&v))
+}
+
+fn unpack(mut data:Value,packed:&Value)->Option<Value>{
+    let Some(list)=data.get("shards") else {return Some(data)};
+    let hashes=list.as_array()?.clone();
+    let parts=packed.as_array()?;
+    if hashes.len()>36 || parts.len()!=hashes.len(){return None}
+    for (hash,part) in hashes.iter().zip(parts){
+        let s=part.as_str()?;
+        if s.len()>700_000 || hash.as_str()?!=checksum(s.as_bytes()) {return None}
+        let mut rows:Value=serde_json::from_str(s).ok()?;
+        for kind in ["tracks","singles"]{
+            let target=data.as_object_mut()?.entry(kind).or_insert_with(||Value::Array(vec![])).as_array_mut()?;
+            target.append(rows[kind].as_array_mut()?);
+        }
+    }
+    Some(data)
 }
 
 fn number(s: &str, max: usize) -> bool {
@@ -131,6 +151,30 @@ fn clean(raw: &str, limit: usize) -> String {
         .take(limit)
         .collect()
 }
+pub(crate) fn credits(raw:&[(String,String)])->Option<Vec<(String,String)>> {
+    if !(1..=8).contains(&raw.len()){return None}
+    let mut list=Vec::<(String,String)>::new();
+    for (name,id) in raw{
+        let (name,id)=(name.trim(),id.trim());
+        if name.is_empty() || name.chars().any(|c|c.is_control()) || name.encode_utf16().count()>80
+            || (!id.is_empty() && !number(id,10)) || list.iter().any(|(n,v)|v==id && (!id.is_empty() || n==name)){return None}
+        list.push((name.to_owned(),id.to_owned()));
+    }
+    (credit_title(&list).encode_utf16().count()<=180).then_some(list)
+}
+pub(crate) fn credit_title(list:&[(String,String)])->String{
+    list.iter().map(|(name,_)|name.as_str()).collect::<Vec<_>>().join(", ")
+}
+pub(crate) fn credit_json(list:&[(String,String)])->Value{
+    Value::Array(list.iter().map(|(name,id)|serde_json::json!({"id":id,"name":name})).collect())
+}
+fn read_credits(value:&Value)->Option<Vec<(String,String)>> {
+    let list=value.as_array()?;
+    if list.len()>8{return None}
+    let pairs=list.iter().map(|v|Some((v["name"].as_str()?.to_owned(),v["id"].as_str()?.to_owned())))
+        .collect::<Option<Vec<_>>>()?;
+    credits(&pairs)
+}
 fn contents(data: &Value) -> Option<Library> {
     let mut lib = Library {
         version: data["version"].as_u64()?,
@@ -176,8 +220,12 @@ fn contents(data: &Value) -> Option<Library> {
             .unwrap_or_default()
             .split_once(" · ")
             .unwrap_or_default();
-        let entry = Item {
-            artist_id:row["artistId"].as_str().filter(|s|number(s,10)).unwrap_or_default().into(),
+        let artists=read_credits(&row["artists"]).unwrap_or_default();
+        let mut entry = Item {
+            artist_id:artists.first().map(|v|v.1.clone()).unwrap_or_else(||
+                row["artistId"].as_str().filter(|s|number(s,10)).unwrap_or_default().into()),
+            artists,
+            disc:row["disc"].as_u64().filter(|v|*v<=99).unwrap_or_default() as usize,
             position:row["position"].as_u64().filter(|v|*v<=999).unwrap_or_default() as usize,
             album: album.into(),
             ms,
@@ -186,7 +234,7 @@ fn contents(data: &Value) -> Option<Library> {
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(artist),
-                160,
+                180,
             ),
             title: clean(
                 row["song"]
@@ -206,6 +254,7 @@ fn contents(data: &Value) -> Option<Library> {
                 bytes,
             },
         };
+        if !entry.artists.is_empty(){entry.artist=credit_title(&entry.artists);}
         if lib.tracks.insert(id.into(), entry).is_some() {
             return None;
         }
@@ -223,12 +272,20 @@ pub fn matches_edition(id: &str, album: Option<&str>) -> bool {
 pub fn item(id: &str) -> Option<Item> {
     LIB.read().ok()?.tracks.get(id).cloned()
 }
+pub(crate) fn at_version(id:&str,version:u64)->Option<Item>{
+    let lib=LIB.read().ok()?;
+    if lib.version!=version{return None}
+    lib.tracks.get(id).cloned()
+}
 pub fn pin(url: &str) -> Option<Pin> {
     let id = asset_name(url)?.split_once('-')?.0;
     item(id).filter(|i| i.url == url).map(|i| i.pin)
 }
 fn accept(raw: &str) -> bool {
     let Some(next) = parse(raw) else { return false };
+    apply(next)
+}
+fn apply(next:Library)->bool {
     let mut lock = LIB.write().unwrap();
     if next.version <= lock.version {
         return false;
@@ -251,14 +308,16 @@ pub(crate) fn refresh() -> Option<u64> {
         .timeout_global(Some(Duration::from_secs(8)))
         .build()
         .into();
-    for uri in [FEED, RAW] {
+    let feed=format!("{FEED}&since={}",LIB.read().ok()?.version);
+    for uri in [feed.as_str(), RAW] {
         let Ok(mut res) = client.get(uri).call() else {
             continue;
         };
+        if res.status().as_u16()==204 {return Some(LIB.read().ok()?.version)}
         let Ok(raw) = res
             .body_mut()
             .with_config()
-            .limit(2_000_000)
+            .limit(32_000_000)
             .read_to_string()
         else {
             continue;
@@ -267,14 +326,15 @@ pub(crate) fn refresh() -> Option<u64> {
         if lib.version < LIB.read().ok()?.version {
             continue;
         }
-        if accept(&raw) {
+        let version=lib.version;
+        if apply(lib) {
             let path = cache();
             let tmp = path.with_extension("download");
             if std::fs::write(&tmp, raw).is_ok() {
                 let _ = std::fs::rename(tmp, &path);
             }
         }
-        return Some(lib.version);
+        return Some(version);
     }
     None
 }
@@ -354,7 +414,10 @@ impl Item {
             }
             v
         };
-        if !self.artist_id.is_empty() && v["artists"][0].is_object() {v["artists"][0]["id"]=self.artist_id.clone().into();}
+        if !self.artists.is_empty(){
+            v["artists"]=credit_json(&self.artists);
+            if !self.title.is_empty(){v["title"]=self.title.clone().into();}
+        }else if !self.artist_id.is_empty() && v["artists"][0].is_object() {v["artists"][0]["id"]=self.artist_id.clone().into();}
         if !self.release.is_empty() && self.album != "0" {
             v["albums"][0]["title"] = self.release.clone().into()
         }
@@ -376,6 +439,11 @@ pub(crate) fn enrich(track: &mut crate::api::Track) {
     };
     if track.album.as_deref().is_some_and(|id| id != entry.album) {
         return;
+    }
+    if !entry.artists.is_empty(){
+        track.artist_list=entry.artists.clone();
+        track.artists=entry.artist.clone();
+        if !entry.title.is_empty(){track.title=entry.title.clone();}
     }
     if entry.album != "0" {
         track.album = Some(entry.album.clone());
@@ -405,7 +473,8 @@ fn ids_where(mut keep: impl FnMut(&Item) -> bool) -> Vec<String> {
 }
 pub(crate) fn for_artist(id:&str) -> (Vec<String>,Vec<String>) {
     if id.is_empty(){return (vec![],vec![])}
-    let ids=ids_where(|t|t.artist_id==id).into_iter().filter(|k|song(k).is_some()).collect::<Vec<_>>();
+    let ids=ids_where(|t|t.artist_id==id || t.artists.iter().any(|a|a.1==id))
+        .into_iter().filter(|k|song(k).is_some()).collect::<Vec<_>>();
     let mut albums=Vec::new();
     for k in &ids {
         if let Some(t)=item(k) { if t.album!="0" && !albums.contains(&t.album){albums.push(t.album)} }
@@ -418,12 +487,31 @@ fn same(a: &crate::api::Track, b: &crate::api::Track) -> bool {
             && key(&a.artists) == key(&b.artists)
             && !key(&a.title).is_empty())
 }
+fn place(volumes:&mut Vec<usize>,len:usize,disc:usize,pos:usize)->usize{
+    if volumes.is_empty() || volumes.iter().sum::<usize>()!=len{*volumes=vec![len];}
+    let disc=if disc==0{volumes.len()}else{disc.min(99)};
+    if disc>volumes.len(){volumes.resize(disc,0);}
+    let index=disc-1;
+    let offset=if pos==0{volumes[index]}else{(pos-1).min(volumes[index])};
+    volumes[index]+=1;
+    volumes[..index].iter().sum::<usize>()+offset
+}
+fn remove_slot(volumes:&mut [usize],mut i:usize){
+    for count in volumes{
+        if i<*count{*count-=1;break}
+        i-=*count;
+    }
+}
 pub(crate) fn complete_album(album: &mut crate::api::Album, tracks: &mut Vec<crate::api::Track>) {
     if album.kind != crate::api::AlbumKind::Music || !number(&album.id, 9) {
         return;
     }
-    let before = tracks.len();
-    for id in ids_where(|i| i.album == album.id) {
+    let mut ids=ids_where(|i| i.album==album.id).into_iter().filter_map(|id|{
+        let t=item(&id)?;
+        Some((id,t.disc,t.position))
+    }).collect::<Vec<_>>();
+    ids.sort_by_key(|(_,disc,pos)|(if *disc==0{100}else{*disc},if *pos==0{1000}else{*pos}));
+    for (id,disc,pos) in ids {
         if song(&id).is_none() {
             continue;
         }
@@ -436,7 +524,8 @@ pub(crate) fn complete_album(album: &mut crate::api::Album, tracks: &mut Vec<cra
         if album.cover.is_none() {
             album.cover = hit.cover.clone();
         }
-        if let Some(existing) = tracks.iter_mut().find(|t| t.id == id) {
+        if let Some(i) = tracks.iter().position(|t| t.id == id) {
+            let existing=&mut tracks[i];
             if existing.album.as_deref() == Some(&album.id) || existing.album.is_none() {
                 existing.album = Some(album.id.clone());
                 existing.album_title = album.title.clone();
@@ -445,6 +534,13 @@ pub(crate) fn complete_album(album: &mut crate::api::Album, tracks: &mut Vec<cra
                     .take()
                     .or_else(|| album.cover.clone())
                     .or(hit.cover);
+                enrich(existing);
+                if disc>0 || pos>0{
+                    let old=tracks.remove(i);
+                    remove_slot(&mut album.volumes,i);
+                    let target=place(&mut album.volumes,tracks.len(),disc,pos);
+                    tracks.insert(target,old);
+                }
             }
             continue;
         }
@@ -455,16 +551,8 @@ pub(crate) fn complete_album(album: &mut crate::api::Album, tracks: &mut Vec<cra
         if hit.cover.as_deref().and_then(picture_hash).is_none() {
             hit.cover = album.cover.clone().or(hit.cover);
         }
-        let pos=item(&id).map(|t|t.position).unwrap_or_default();
-        if pos>0 && album.volumes.len()<=1 {tracks.insert((pos-1).min(tracks.len()),hit)} else {tracks.push(hit)}
-    }
-    let added = tracks.len() - before;
-    if added > 0 {
-        if let Some(last) = album.volumes.last_mut() {
-            *last += added
-        } else {
-            album.volumes.push(tracks.len())
-        }
+        let target=place(&mut album.volumes,tracks.len(),disc,pos);
+        tracks.insert(target,hit);
     }
 }
 fn key(text: &str) -> String {
@@ -491,6 +579,7 @@ fn search_ids(query: &str) -> Vec<String> {
         let title = key(&i.title);
         let artist = key(&i.artist);
         q == i.pin.id
+            || i.artists.iter().any(|(name,_)|key(name)==q || crate::song_match::matches(query,&i.title,name))
             || crate::song_match::matches(query,&i.title,&i.artist)
             || q == title
             || q == artist
@@ -574,6 +663,38 @@ mod art_tests {
         assert!(picture_hash(&url.replace("github.com", "example.org")).is_none());
     }
     #[test]
+    fn contributor_id_and_multi_disc_order_round_trip() {
+        let rows=vec![("Альфа, Бета".into(),"17".into()),("Гамма".into(),"23".into()),("Гость".into(),String::new())];
+        let credits_value=credit_json(&rows);
+        assert_eq!(read_credits(&credits_value).unwrap(),rows);
+        let mut dup=rows.clone();
+        dup.push(("Дубль".into(),"17".into()));
+        assert!(credits(&dup).is_none());
+        dup[3].1.clear();
+        assert_eq!(credits(&dup).unwrap().len(),4);
+        dup[3].0="Гость".to_string();
+        assert!(credits(&dup).is_none());
+        assert!(credits(&[("a".into(),"origin".into())]).is_none());
+        assert!(credits(&[("я".repeat(81),"1".into())]).is_none());
+        let row=json!({"id":"88","album":"77","hash":"a".repeat(64),"bytes":2048,"ms":120000,
+            "ext":"mp3","song":"Запись","artists":credits_value,"position":2,"disc":2,"release":"Сборник"});
+        let lib=contents(&json!({"version":5,"tracks":[row]})).unwrap();
+        let entry=&lib.tracks["88"];
+        assert_eq!(entry.artist_id,"17");
+        assert_eq!(entry.artist,"Альфа, Бета, Гамма, Гость");
+        assert_eq!(entry.value().unwrap()["artists"],credits_value);
+        let mut counts=vec![3,4];
+        assert_eq!(place(&mut counts,7,entry.disc,entry.position),4);
+        assert_eq!(counts,[3,5]);
+        remove_slot(&mut counts,4);
+        assert_eq!(counts,[3,4]);
+        assert_eq!(place(&mut counts,7,0,0),7);
+        assert_eq!(place(&mut counts,8,1,1),0);
+        assert_eq!(place(&mut counts,9,3,1),9);
+        assert_eq!(counts,[4,5,1]);
+    }
+
+    #[test]
     fn metadata_and_singles_are_separate_and_unique() {
         let picture = "b".repeat(64);
         let mut row = json!({"id":"88","album":"0","hash":"a".repeat(64),"bytes":2048,"ms":120000,"ext":"mp3","song":"Запись","artist":"Группа","picture":picture,"cover":"file:///bad"});
@@ -613,4 +734,15 @@ mod art_tests {
             .artist
             .is_empty());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn signed_root_requires_exact_shard_data(){
+    use serde_json::json;
+    let piece=r#"{"tracks":[{"id":"7"}],"singles":[]}"#;
+    let root=json!({"version":4,"tracks":[],"shards":[checksum(piece.as_bytes())]});
+    assert!(unpack(root.clone(),&json!([])).is_none());
+    assert!(unpack(root.clone(),&json!([piece.replace('7',"8")])).is_none());
+    assert_eq!(unpack(root,&json!([piece])).unwrap()["tracks"][0]["id"],"7");
 }

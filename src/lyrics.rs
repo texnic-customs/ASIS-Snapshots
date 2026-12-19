@@ -240,7 +240,7 @@ fn editor_words(raw: String) -> String {
     let lines = api::parse_lrc(&raw);
     if lines.iter().any(|(t, _)| t.is_some()) { return raw; }
     let before = lines.len();
-    let grouped = phrases(Lyrics { lines, source: "LRCLIB", view: None, authors: vec![] });
+    let grouped = phrases(Lyrics { lines, shared_version: None, source: "LRCLIB", view: None, authors: vec![] });
     if grouped.lines.len() == before { return raw; }
     grouped.lines.into_iter().map(|(_, words)| words).collect::<Vec<_>>().join("\n")
 }
@@ -537,7 +537,7 @@ fn mog_page(track: &Track, url: &str, page: &str) -> Option<Lyrics> {
     let lines: Vec<Line> = lyrics.lines().map(str::trim).filter(|l| !l.is_empty())
         .map(|s| (None, s.to_owned())).collect();
     if lines.len() < 2 { return None; }
-    Some(Lyrics { lines, source:"MogText", authors:Vec::new(), view:None })
+    Some(Lyrics { lines, shared_version: None, source:"MogText", authors:Vec::new(), view:None })
 }
 
 fn mogtext(track: &Track) -> Result<Option<Lyrics>, String> {
@@ -598,7 +598,7 @@ fn netease_query(track: &Track, artist: &str, title: &str) -> Result<Option<Lyri
 /// Текст из чужой базы: без строк с авторами; отчёта о просмотре Яндексу у него нет.
 fn external(text: &str, source: &'static str) -> Lyrics {
     let lines = api::parse_lrc(text).into_iter().filter(|(_, words)| !is_credit(words)).collect();
-    Lyrics { lines, authors: Vec::new(), view: None, source }
+    Lyrics { lines, shared_version: None, authors: Vec::new(), view: None, source }
 }
 
 type Line = (Option<f32>, String);
@@ -774,23 +774,77 @@ pub fn community(track: &Track) -> Option<String> {
         edition.id, edition.album, edition.duration))
 }
 
-/// A failed or slow community request must not suppress the other providers.
-/// Only return Ok(None) on an explicit 404, so interrupted refreshes never
-/// clear a good copy which is already being displayed.
-pub fn shared(track: &Track) -> Result<Option<Lyrics>, ()> {
-    let url = community(track).ok_or(())?;
+use crate::studio_grant::library_api::{Edition, Revision};
+
+fn cache_path(edition: &Edition) -> std::path::PathBuf {
+    api::cache_dir().join("lyrics-community").join(format!(
+        "{}-{}-{}.json", edition.id, edition.album, edition.duration
+    ))
+}
+
+fn verified(value: &Value) -> Option<Revision> {
+    use sha2::{Digest,Sha256};
+    let version = value["version"].as_u64().filter(|v| *v > 0)?;
+    let text = value["text"].as_str()?;
+    let hash = Sha256::digest(text.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
+    if value["digest"].as_str()? != hash { return None; }
+    let text = crate::studio_grant::library_api::checked_text(text).ok()?;
+    Some(Revision {version, text})
+}
+
+fn cached(path: &std::path::Path) -> Option<Revision> {
+    use std::io::Read;
+    let mut bytes=Vec::new();
+    std::fs::File::open(path).ok()?.take(256*1024+1).read_to_end(&mut bytes).ok()?;
+    if bytes.len()>256*1024 {return None;}
+    verified(&serde_json::from_slice(&bytes).ok()?)
+}
+
+fn display_revision(revision: Revision) -> Option<Lyrics> {
+    let mut text = crate::manual_lyrics::parse(&revision.text).ok()?;
+    text.source = "ASIS";
+    text.shared_version = Some(revision.version);
+    Some(text)
+}
+
+pub fn offline_shared(track: &Track) -> Option<Lyrics> {
+    let edition = Edition::new(track)?;
+    display_revision(cached(&cache_path(&edition))?)
+}
+
+// Readers and administrators use the same verified public endpoint. A cache hit
+// alone must never confirm a pending upload. A verified 404 retracts the copy.
+pub(crate) fn public_read(edition: &Edition) -> Result<Option<Revision>, ()> {
+    let url = format!("https://asis-music.pages.dev/api/lyrics?track={}&album={}&duration={}",
+        edition.id, edition.album, edition.duration);
+    let path = cache_path(edition);
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(3))).https_only(true).max_redirects(0)
         .max_redirects_will_error(false).http_status_as_error(false).build().into();
     let mut response = agent.get(url).header("Cache-Control", "no-cache").call().map_err(|_| ())?;
-    if response.status().as_u16() == 404 { return Ok(None); }
+    if response.status().as_u16() == 404 {
+        let _ = crate::manual_lyrics::remove(&path);
+        return Ok(None);
+    }
     if !response.status().is_success() { return Err(()); }
     let bytes = response.body_mut().with_config().limit(256*1024).read_to_vec().map_err(|_| ())?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
-    let raw = value["text"].as_str().ok_or(())?;
-    let mut text = crate::manual_lyrics::parse(raw).map_err(|_| ())?;
-    text.source = "ASIS";
-    Ok(Some(text))
+    let revision = verified(&value).ok_or(())?;
+    if let Some(previous)=cached(&path) {
+        if revision.version < previous.version { return Err(()); }
+        if revision.version == previous.version {
+            return (revision.text == previous.text).then_some(Some(revision)).ok_or(());
+        }
+    }
+    if let Ok(raw)=std::str::from_utf8(&bytes) {
+        let _=crate::manual_lyrics::write(&path,raw);
+    }
+    Ok(Some(revision))
+}
+
+pub fn shared(track: &Track) -> Result<Option<Lyrics>, ()> {
+    let edition = Edition::new(track).ok_or(())?;
+    public_read(&edition)?.map(|revision| display_revision(revision).ok_or(())).transpose()
 }
 
 pub fn soundcloud(query: &str) -> Option<String> {
@@ -803,7 +857,7 @@ pub fn find(track: &Track, mut sources: Sources, token: &str) -> Result<Option<L
     if crate::personal_song::is_local(&track.id) { return Ok(None); }
     if track.ugc { sources.enabled = false; }
     if sources.enabled {
-        if let Ok(Some(words)) = shared(track) { return Ok(Some(words)); }
+        if let Some(words) = shared(track).unwrap_or_else(|_|offline_shared(track)) { return Ok(Some(words)); }
     }
     lookup(sources, |service| match service {
         Provider::Yandex => match catalogue_id(&track.id) {
@@ -819,6 +873,22 @@ pub fn find(track: &Track, mut sources: Sources, token: &str) -> Result<Option<L
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn community_requires_matching_bytes_and_positive_revision() {
+        use sha2::{Digest,Sha256};
+        let text = "[00:00.500]Ветер в поле\n[00:02.500]Утро над рекой";
+        let digest=Sha256::digest(text.as_bytes()).iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let mut reply=serde_json::json!({"version":4,"text":text,"digest":digest});
+        let shown=display_revision(verified(&reply).unwrap()).unwrap();
+        assert_eq!(shown.shared_version,Some(4));
+        assert!(shown.synced());
+        reply["version"]=0.into();
+        assert!(verified(&reply).is_none());
+        reply["version"]=4.into();
+        reply["text"]="По дороге домой".into();
+        assert!(verified(&reply).is_none());
+    }
 
     fn minutes(id: u64, artist: &str, title: &str, seconds: u64) -> Value {
         serde_json::json!({

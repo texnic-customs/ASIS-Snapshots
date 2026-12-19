@@ -537,6 +537,7 @@ mod tests {
         let start = Instant::now();
         let mut s = geometry(&[32.0; 6]);
         let lyrics = Lyrics {
+            shared_version: None,
             lines: (0..6).map(|i| (Some(i as f32 * 0.09), format!("Ряд {i}"))).collect(),
             authors: vec![], source: "Тест", view: None,
         };

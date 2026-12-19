@@ -227,14 +227,33 @@ fn server(addr:Ipv4Addr,password:String,uid:String,prefer_pc:bool,stop:Arc<Atomi
         return Ok(format!("На телефон отправлено или обновлено {a}, на ПК {c}. Пропущено по размеру или формату {}",b+d))
     }
 }
+// Render the short-lived LAN pairing string once. Never send the code to a QR service.
+fn pairing_payload(addr:Ipv4Addr,password:&str)->String{ format!("ASIS:1:{addr}:{password}") }
+fn pairing_qr(addr:Ipv4Addr,password:&str)->Option<iced::widget::image::Handle>{
+    let qr=qrcode::QrCode::new(pairing_payload(addr,password).as_bytes()).ok()?;
+    let scale=5;
+    let size=(qr.width()+8)*scale;
+    let mut rgba=vec![255u8;size*size*4];
+    for y in 0..qr.width(){
+        for x in 0..qr.width(){
+            if qr[(x,y)]!=qrcode::Color::Dark {continue}
+            for dy in 0..scale {
+                let base=((y+4)*scale+dy)*size+(x+4)*scale;
+                for dx in 0..scale {let offset=(base+dx)*4;rgba[offset..offset+3].fill(0);}
+            }
+        }
+    }
+    Some(iced::widget::image::Handle::from_rgba(size as u32,size as u32,rgba))
+}
 #[derive(Default)]
 pub(super) struct State{
+    qr:Option<iced::widget::image::Handle>,
     pending:Option<(String,Arc<AtomicBool>)>,message:String,serial:u64,
 }
 impl State{
     pub fn reset(&mut self){
         if let Some((_,flag))=self.pending.take(){flag.store(true,Ordering::Release)}
-        self.message.clear();self.serial=self.serial.wrapping_add(1);
+        self.qr=None;self.message.clear();self.serial=self.serial.wrapping_add(1);
     }
 }
 #[derive(Clone,Debug)]
@@ -257,6 +276,7 @@ impl App{
                 let stop=Arc::new(AtomicBool::new(false));
                 let pretty=password.as_bytes().chunks(4).map(|p|std::str::from_utf8(p).unwrap_or_default()).collect::<Vec<_>>().join(" ");
                 self.bridge.reset();let serial=self.bridge.serial;
+                self.bridge.qr=pairing_qr(addr,&password);
                 self.bridge.pending=Some((format!("{addr}    ·    {pretty}"),stop.clone()));
                 return Task::perform(background(move || server(addr,password,uid,pc,stop)),move |v|Message::Bridge(Action::Finished(serial,v)))
             }
@@ -268,9 +288,15 @@ impl App{
         let c=ui::c();
         let mut body=column![
             self.explain("Личная библиотека по Wi-Fi", "На телефоне войдите в тот же аккаунт и выберите «Обмен с ПК». При совпадении аудио приоритет определяет, с какого устройства взять название, обложку и текст."),
-            text("Новые файлы передаются между телефоном и ПК в обе стороны.").size(14).color(c.muted),
+            text("Файлы передаются в обе стороны. Если мешает фаервол, разрешите входящий TCP 46271 на ПК только с адреса телефона в локальной сети.").size(14).color(c.muted),
         ].spacing(10);
         if let Some((label,_))=&self.bridge.pending{
+            if let Some(qr)=&self.bridge.qr{
+                body=body.push(row![
+                    iced::widget::image(qr.clone()).width(185).height(185),
+                    text("На телефоне откройте «Обмен с ПК» и нажмите «Сканировать QR-код». Сверьте адрес и подтвердите обмен. Можно ввести данные вручную.").size(14).width(iced::Length::Fill)
+                ].spacing(16).align_y(iced::Alignment::Center));
+            }
             body=body.push(text(label).size(20).color(c.accent).font(ui::font_medium()))
                 .push(text("Код действует 5 минут для одного подключения. Не передавайте код другим людям.").size(13).color(c.muted))
                 .push(button(text("Остановить")).padding([8,16]).style(ui::secondary).on_press(Message::Bridge(Action::Stop)));
@@ -286,6 +312,15 @@ impl App{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn qr_contract(){
+        let addr=Ipv4Addr::new(192,168,10,8);
+        let token="23456789ABCDEFGH";
+        assert_eq!(pairing_payload(addr,token),"ASIS:1:192.168.10.8:23456789ABCDEFGH");
+        assert!(pairing_qr(addr,token).is_some());
+        let mut state=State{qr:pairing_qr(addr,token),..Default::default()};
+        state.reset();assert!(state.qr.is_none());
+    }
     #[test]
     #[ignore="Run with the Android JVM test and a fresh isolated LOCALAPPDATA"]
     fn paired_loopback() {

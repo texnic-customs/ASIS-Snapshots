@@ -102,6 +102,17 @@ fn align(lines: &[String], heard: &[Word], duration: f32) -> Option<Marks> {
     let mut marks = vec![];
     for (row, mut hits) in rows.into_iter().enumerate() {
         hits.reverse();
+        // A backing vocal or a swallowed opening consonant can produce a
+        // low-confidence match long before the lead singer enters. Only
+        // extrapolate from three consecutive strong words of the same line.
+        if hits.first().is_some_and(|(_, w)| w.confidence < 0.65) {
+            let Some(start)=hits.windows(3).position(|run| {
+                run[0].0 <= 2 && run.iter().all(|(_,w)|w.confidence >= 0.75) &&
+                    run.windows(2).all(|p|p[1].0 == p[0].0 + 1 &&
+                        (0.08..=0.56).contains(&(p[1].1.at-p[0].1.at)))
+            }) else { continue; };
+            hits.drain(..start);
+        }
         let Some(&(skip, first)) = hits.first() else { continue };
         let second = hits.get(1).filter(|(k, w)| {
             *k <= skip + 2 && w.at - first.at < 2.5
@@ -116,6 +127,7 @@ fn align(lines: &[String], heard: &[Word], duration: f32) -> Option<Marks> {
         // Fit each phrase to the local delivery rate. A long gap before a
         // new vocalist does not change timestamps in earlier sections.
         let mut steps = hits.windows(2).filter_map(|pair| {
+            if pair.iter().any(|(_,w)|w.confidence < 0.65) { return None; }
             let dt = pair[1].1.at - pair[0].1.at;
             let rate = dt / (pair[1].0 - pair[0].0) as f32;
             (0.08..=0.56).contains(&rate).then_some(rate)
@@ -457,6 +469,18 @@ mod tests {
         assert_eq!(marks[1].0,2);
         assert!((marks[1].1-19.82).abs()<0.005);
         assert_eq!(marks[2].0,3);
+    }
+
+    #[test]
+    fn weak_opener_before_duet_does_not_drag_the_next_verse() {
+        let rows=["Тихая дорога домой","Новый ритм этой строки","Темп снова меняется"].map(String::from);
+        let mut heard=words("тихая дорога домой новый ритм этой строки темп снова меняется");
+        heard[3].confidence=0.20;
+        for (ix,word) in heard.iter_mut().enumerate().skip(4) { word.at=25.0+(ix-4) as f32 * 0.15; }
+        let marks=align(&rows,&heard,32.).unwrap();
+        assert_eq!(marks[1].0,1);
+        assert!((marks[1].1-24.85).abs()<0.005);
+        assert_eq!(marks[2].0,2);
     }
 
     #[test]

@@ -197,6 +197,7 @@ pub struct Pin {
 
 #[derive(Clone, Debug)]
 pub struct Wave {
+    pub approximate: bool,
     pub session: String,
     pub tracks: Vec<Track>,
     /// Затравки, с которыми Яндекс ведёт сессию.
@@ -338,6 +339,19 @@ pub fn load_token() -> Option<String> {
 
 #[cfg(target_os="linux")]
 pub(crate) use account::{session_only, remember};
+#[cfg(target_os="linux")]
+pub(crate) fn has_session_file() -> bool {
+    token_path().try_exists().unwrap_or(true)
+}
+#[cfg(target_os="linux")]
+pub(crate) fn persist_session() -> bool {
+    account::persist_pending(&token_path())
+}
+#[cfg(target_os="linux")]
+pub(crate) fn session_rejected(token: &str) -> bool {
+    matches!(get_fresh("account/status", &[], token), Err(e) if e == NEED_LOGIN)
+}
+
 pub fn save_token(token: &str) -> std::io::Result<()> {
     account::save(&token_path(), token)
 }
@@ -471,8 +485,11 @@ fn post_once(path: &str, content_type: &str, body: String, token: &str) -> Resul
         forget_cache();
     }
     let url = format!("{API}/{path}");
-    let resp = music_agent(&url, token)?
-        .post(url)
+    let request = music_agent(&url, token)?.post(url);
+    let request = if path=="rotor/session/new" {
+        request.config().timeout_global(Some(Duration::from_millis(3500))).build()
+    } else {request};
+    let resp = request
         .header("Authorization", &format!("OAuth {token}"))
         .header("X-Yandex-Music-Client", CLIENT)
         .header("Content-Type", content_type)
@@ -4156,10 +4173,12 @@ fn wave_new_raw(seeds: &[String], interactive: bool, queue: &[String], token: &s
     if !queue.is_empty() {
         payload["queue"] = json!(queue);
     }
-    let v = post("rotor/session/new", "application/json", payload.to_string(), token)?;
+    let v = post_once("rotor/session/new", "application/json", payload.to_string(), token)?;
     let v = result(&v);
     let session = v["radioSessionId"].as_str().ok_or("Яндекс не запустил волну")?;
-    Ok(Wave { session: session.to_string(), tracks: parse_sequence(v), seeds: wave_seeds(v) })
+    let accepted = wave_seeds(v);
+    let approximate = partial_station(seeds, &accepted, v);
+    Ok(Wave { approximate, session: session.to_string(), tracks: parse_sequence(v), seeds: accepted })
 }
 
 pub fn stations(token:&str) -> Vec<crate::stations::Station> {
@@ -4167,7 +4186,100 @@ pub fn stations(token:&str) -> Vec<crate::stations::Station> {
     crate::stations::catalogue(result(&v))
 }
 
+fn personal_filter(s: &str) -> bool {
+    ["settingDiversity:", "settingLanguage:", "settingMoodEnergy:", "genre:", "activity:"]
+        .iter().any(|prefix| s.starts_with(prefix))
+}
+
+fn partial_station(asked: &[String], accepted: &[String], data: &Value) -> bool {
+    if !asked.iter().any(|s| personal_filter(s)) { return false; }
+    let rejected=&data["rejectedSeeds"];
+    if rejected.as_array().is_some_and(|a| !a.is_empty()) ||
+       rejected.as_object().is_some_and(|a| !a.is_empty()) ||
+       rejected.as_str().is_some_and(|a| !a.trim().is_empty()) { return true; }
+    // Some Rotor responses only echo the station. No echo is not evidence that
+    // the service rejected a request. Explicit partial responses are labelled.
+    accepted.iter().any(|s| personal_filter(s)) &&
+        asked.iter().filter(|s| personal_filter(s)).any(|s| !accepted.contains(s))
+}
+
+fn personal_station(asked: &[String], mut fetch: impl FnMut(&[String]) -> Result<Wave, String>) -> Result<Wave, String> {
+    let mut previous = Vec::new();
+    let start=std::time::Instant::now();
+    for level in 0..=3 {
+        if start.elapsed() >= Duration::from_secs(3) { break; }
+        let attempt: Vec<_> = asked.iter().filter(|s| s.as_str()==MY_WAVE || match level {
+            0 => true,
+            1 => !(s.starts_with("settingDiversity:") || s.starts_with("activity:")),
+            2 => s.starts_with("settingMoodEnergy:") || s.starts_with("settingLanguage:"),
+            _ => false,
+        }).cloned().collect();
+        if previous == attempt { continue; }
+        previous = attempt;
+        match fetch(&previous) {
+            Ok(mut wave) if wave.tracks.iter().any(|t| !t.unavailable || crate::uncensor::file(&t.id).is_some()) => {
+                wave.approximate |= previous != asked;
+                return Ok(wave);
+            }
+            Ok(_) => {}
+            Err(e) if ["Яндекс ответил 400", "Яндекс ответил 422", "Яндекс не запустил волну"]
+                .iter().any(|p|e.starts_with(p)) && previous.len() > 1 => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err("Пока нет доступных треков".into())
+}
+
+/// Choose a close first track inside an already mixed batch. Leave the rest
+/// in weighted order and never filter tracks on missing metadata.
+pub fn rank_wave_match(tracks: &mut [Track], asked: &[String], liked: &HashSet<String>) {
+    if tracks.len()<2 || !asked.iter().any(|s|s==MY_WAVE) { return; }
+    let field = |key: &str| asked.iter().find_map(|s|s.strip_prefix(key));
+    let language=field("settingLanguage:");
+    let genre=field("genre:");
+    let preference=field("settingDiversity:");
+    let mood=field("settingMoodEnergy:").and_then(|m|["active","fun","calm","sad"].iter().position(|v|*v==m));
+    if (language,genre,preference,mood)==(None,None,None,None) { return; }
+    let score = |i:usize, track:&Track| {
+        let mut n= -(i as f32)*0.065;
+        if let Some(k)=mood {
+            if let Some(a)=crate::smart_wave::mood_affinities(track,crate::audio_profile::get(&track.id)) {
+                n += (a[k]-0.5)*12.;
+            }
+        }
+        if let (Some(wanted),Some(have))=(language,track.language.as_deref()) {
+            let actual=match have {
+                "ru"|"rus"|"ru-ru"|"russian"=>"russian",
+                "instrumental"|"without-words"|"zxx"=>"without-words",
+                "not-russian"|"eng"|"foreign"=>"not-russian",
+                s if s.len()==2 && s.bytes().all(|c|c.is_ascii_lowercase())=>"not-russian",
+                _=>"",
+            };
+            if !actual.is_empty(){ n+=if actual==wanted{2.25}else{-2.25}; }
+        }
+        if let Some(g)=genre {
+            let family=crate::taste::genre_family(g);
+            n+=if track.genres.iter().any(|s|s.eq_ignore_ascii_case(g)){1.8}
+                else if family!="other" && track.genres.iter().any(|s|crate::taste::genre_family(s)==family){1.2}
+                else if track.genres.is_empty(){0.}else{-1.};
+        }
+        if liked.contains(&track.id) { n+=match preference{Some("favorite")=>1.15,Some("discover")=>-1.15,_=>0.}; }
+        n
+    };
+    let mut best=0;
+    let mut highest=f32::NEG_INFINITY;
+    for (i,t) in tracks.iter().take(32).enumerate() {
+        let value=score(i,t);
+        if value>highest {best=i;highest=value;}
+    }
+    tracks[..=best].rotate_right(1);
+}
+
 pub fn wave_new(seeds: &[String], token: &str) -> Result<Wave, String> {
+    if seeds.len()>1 && seeds.iter().any(|s|s==MY_WAVE)
+        && seeds.iter().all(|s|s==MY_WAVE || personal_filter(s)) {
+        return personal_station(seeds, |attempt| wave_new_raw(attempt, false, &[], token));
+    }
     let resolved = crate::uncensor::resolve_wave_seeds(seeds);
     let queue = if resolved.synthetic { recent_synthetic_wave_queue() } else { Vec::new() };
     let mut wave = match wave_new_raw(&resolved.seeds, resolved.synthetic, &queue, token) {
@@ -4221,7 +4333,12 @@ fn finish_synthetic_wave(mut wave: Wave, resolved: &crate::uncensor::ResolvedWav
 
 /// Затравки сессии: `acceptedSeeds` — `{type, value}`, вместе `user:onyourwave`.
 fn wave_seeds(v: &Value) -> Vec<String> {
-    v["acceptedSeeds"].as_array().into_iter().flatten().filter_map(|seed| Some(format!("{}:{}", seed["type"].as_str()?, seed["value"].as_str()?))).collect()
+    v["acceptedSeeds"].as_array().into_iter().flatten().filter_map(|seed| {
+        if let Some(s)=seed.as_str() { return s.contains(':').then(||s.to_owned()); }
+        let kind=seed["type"].as_str()?;
+        let value=seed["value"].as_str().or_else(||seed["tag"].as_str())?;
+        Some(format!("{kind}:{value}"))
+    }).collect()
 }
 
 /// Моя волна на двоих: комната, в которой вкусы двух людей сводятся в одну волну.
@@ -4492,7 +4609,7 @@ pub fn wave_clone(session: &str, queue: &[String], token: &str) -> Result<Wave, 
     let v = post(&format!("rotor/session/{session}/clone"), "application/json", body, token)?;
     let v = result(&v);
     let session = v["radioSessionId"].as_str().ok_or("Яндекс не продолжил волну")?;
-    Ok(Wave { session: session.to_string(), tracks: parse_sequence(v), seeds: wave_seeds(v) })
+    Ok(Wave { approximate: false, session: session.to_string(), tracks: parse_sequence(v), seeds: wave_seeds(v) })
 }
 
 /// Разбирает последнюю волну: зёрна без настроек (они выбираются отдельно) и название.
@@ -4757,6 +4874,8 @@ pub fn plays(reports: Vec<Value>, token: &str) -> Result<(), String> {
 /// Текст песни. У синхронного у каждой строки есть время.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lyrics {
+    /// Public ASIS revision, never a device timing offset or a provider identifier.
+    pub shared_version: Option<u64>,
     pub lines: Vec<(Option<f32>, String)>,
     pub authors: Vec<String>,
     /// Что нужно для отчёта о просмотре текста.
@@ -4860,7 +4979,7 @@ fn lyrics_in(id: &str, format: &'static str, token: &str) -> Result<Option<Lyric
     let Some(url) = v["downloadUrl"].as_str() else { return Ok(None) };
     let text = agent().get(url).call().map_err(|e| format!("Не удалось загрузить текст: {e}"))?.into_body().read_to_string().map_err(|e| e.to_string())?;
     let authors = v["writers"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(str::to_string)).collect();
-    Ok(Some(Lyrics { lines: parse_lrc(&text), authors, view: parse_lyric_view(v, format), source: "Яндекс Музыка" }).filter(|lyrics| lyrics.lines.iter().any(|(_, words)| !words.is_empty())))
+    Ok(Some(Lyrics { shared_version: None, lines: parse_lrc(&text), authors, view: parse_lyric_view(v, format), source: "Яндекс Музыка" }).filter(|lyrics| lyrics.lines.iter().any(|(_, words)| !words.is_empty())))
 }
 
 /// Сначала синхронный текст, потом обычный. У многих треков есть только один из них.
@@ -5294,6 +5413,73 @@ mod tests {
         assert_eq!(cards, vec![("5".to_string(), WordCard { id: "fact:1".into(), text: "Факт".into(), big: Some("big:1".into()), feedback: "like".into() })]);
         let big = parse_word_big(&json!({"id": "big:1", "text": "Долго", "actions": [{"title": "Обсудить с Алисой AI", "url": "https://alice.yandex.ru/"}]})).unwrap();
         assert_eq!(big.action, Some(("Обсудить с Алисой AI".to_string(), "https://alice.yandex.ru/".to_string())));
+    }
+
+    fn calm_pop() -> Vec<String> {
+        [MY_WAVE, "genre:pop", "settingDiversity:favorite","settingMoodEnergy:calm", "settingLanguage:russian"]
+            .map(String::from).to_vec()
+    }
+
+    fn radio_fixture(tracks: Vec<Track>) -> Wave {
+        Wave { session:"fixture".into(), tracks, seeds:vec![], approximate:false }
+    }
+
+    #[test]
+    fn exact_wave_first_then_nearest_nonempty_without_history_loss() {
+        let request=calm_pop();
+        let mut calls = Vec::new();
+        let wave=personal_station(&request,|asked| {
+            calls.push(asked.to_vec());
+            match calls.len() {
+                1 => Err("Яндекс ответил 400: no-combination".into()),
+                2 => Ok(radio_fixture(vec![])),
+                _ => Ok(radio_fixture(vec![Track::default()])),
+            }
+        }).unwrap();
+        assert_eq!(calls[0],request);
+        assert_eq!(calls[1],[MY_WAVE,"genre:pop","settingMoodEnergy:calm","settingLanguage:russian"]);
+        assert_eq!(calls[2],[MY_WAVE,"settingMoodEnergy:calm","settingLanguage:russian"]);
+        assert_eq!(calls.len(),3);
+        assert!(wave.approximate);
+        let fresh=personal_station(&request,|asked|{
+            assert_eq!(asked,request);
+            Ok(radio_fixture(vec![Track::default()]))
+        }).unwrap();
+        assert!(!fresh.approximate);
+    }
+
+    #[test]
+    fn sparse_wave_fallback_is_bounded_and_preserves_service_errors() {
+        for why in [NEED_LOGIN, BUSY, "Яндекс ответил 403", "Сеть недоступна"] {
+            let mut n=0;
+            assert_eq!(personal_station(&calm_pop(),|_|{n+=1;Err(why.into())}).unwrap_err(),why);
+            assert_eq!(n,1);
+        }
+        let mut calls=vec![];
+        let station=personal_station(&[MY_WAVE.into(),"settingMoodEnergy:fun".into()],|asked|{
+            calls.push(asked.to_vec());
+            Ok(radio_fixture(if asked.len()==1 {vec![Track::default()]} else {vec![]}))
+        }).unwrap();
+        assert!(station.approximate);
+        assert_eq!(calls.len(),2);
+        let partial=json!({"acceptedSeeds":[MY_WAVE,{"type":"genre","tag":"pop"}]});
+        assert!(partial_station(&calm_pop(), &wave_seeds(&partial), &partial));
+        assert!(partial_station(&calm_pop(), &[], &json!({"rejectedSeeds":["genre:pop"]})));
+    }
+
+    #[test]
+    fn nearest_wave_song_gets_first_slot_without_dropping_the_queue() {
+        let song=|id:&str,lang:&str,genre:&str,bpm:f32,energy:f32| Track {
+            id:id.into(),language:Some(lang.into()),genres:vec![genre.into()],
+            wave_mood_hint: Some((bpm,energy)),..Default::default()
+        };
+        let mut tracks=vec![song("a","foreign","metal",155.,0.9),song("b","russian","pop",86.,0.2),
+            song("c","ru","pop",86.,0.2),Track::default()];
+        rank_wave_match(&mut tracks,&calm_pop(),&HashSet::from(["c".into()]));
+        assert_eq!(tracks.iter().map(|t|t.id.as_str()).collect::<Vec<_>>(),["c","a","b",""]);
+        let previous=tracks.clone();
+        rank_wave_match(&mut tracks,&["artist:2".into()],&HashSet::new());
+        assert_eq!(tracks,previous);
     }
 
     #[test]
@@ -5783,14 +5969,14 @@ mod tests {
         // Короткая пауза — без точек; долгое вступление — с точками в начале.
         assert_eq!(parse_lrc("[00:01.00]раз\n[00:02.00]\n[00:03.00]два").len(), 2);
         assert_eq!(parse_lrc("[00:12.00]раз\n[00:14.00]два")[0], (Some(0.0), String::new()));
-        let lyrics = Lyrics { lines, authors: Vec::new(), view: None, source: "Яндекс Музыка" };
+        let lyrics = Lyrics { shared_version: None, lines, authors: Vec::new(), view: None, source: "Яндекс Музыка" };
         let view = parse_lyric_view(&json!({"lyricId": 5, "externalLyricId": "e1", "major": {"id": 9}}), "LRC").unwrap();
         assert_eq!((view.lyric.as_str(), view.external.as_str(), view.major.as_str()), ("5", "e1", "9"));
         assert!(lyrics.synced());
         assert_eq!(lyrics.line_at(0.5), None);
         assert_eq!(lyrics.line_at(2.0), Some(0));
         assert_eq!(lyrics.line_at(90.0), Some(2));
-        assert!(!Lyrics { lines: parse_lrc("текст"), authors: Vec::new(), view: None, source: "Яндекс Музыка" }.synced());
+        assert!(!Lyrics { shared_version: None, lines: parse_lrc("текст"), authors: Vec::new(), view: None, source: "Яндекс Музыка" }.synced());
     }
 
     #[test]

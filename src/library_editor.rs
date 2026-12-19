@@ -9,9 +9,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 #[derive(Clone)]
 pub(super) enum Action {
     Open(Option<Track>),
-    Create(Option<api::Card>,String,String),
+    Create(Option<api::Card>,Vec<(String,String)>),
     NewField(usize,String),
-    Lookup(bool),
+    Lookup(Option<usize>),
+    ArtistField(usize,bool,String),
+    AddArtist,
+    RemoveArtist(usize),
+    Disc(String),
+    EditLinks(bool),
+    PublishLinks,
     Attach(bool,Option<api::Card>),
     BackToSearch,
     Query(String),
@@ -23,6 +29,9 @@ pub(super) enum Action {
     ClearPicture,
     AddWords,
     ImportWords,
+    WordRevisions,
+    RestoreWords(usize),
+    UndoWords,
     EditWords(text_editor::Action),
     OnlyWords,
     Time(String),
@@ -41,7 +50,8 @@ pub(super) enum Outcome {
     File(Option<Arc<Checked>>),
     Audio(rodio::buffer::SamplesBuffer),
     Remote(Reply, Option<api::Card>, Option<Result<manual_lyrics::Publication, String>>),
-    WordsFile(Option<String>),
+    WordsFile(Option<(String,u64,String)>),
+    WordRevisions(Vec<library_api::Revision>),
     WordsPublished(manual_lyrics::Publication),
     Picture(Option<Picture>),
 }
@@ -54,8 +64,8 @@ fn msg(a: Action) -> Message {
     Message::Library(Box::new(a))
 }
 pub(super) fn create(album:&api::Album)->Message {
-    let (name,id)=album.artists.first().cloned().unwrap_or_default();
-    msg(Action::Create(Some(api::Card{id:album.id.clone(),title:album.title.clone(),subtitle:name.clone(),cover:album.cover.clone()}),name,id))
+    let names=library::credit_title(&album.artists);
+    msg(Action::Create(Some(api::Card{id:album.id.clone(),title:album.title.clone(),subtitle:names,cover:album.cover.clone()}),album.artists.clone()))
 }
 pub(super) fn open(t: Option<Track>) -> Message {
     msg(Action::Open(t))
@@ -71,6 +81,7 @@ enum Busy {
     Preview,
     History,
     Publish,
+    Edit,
     Revoke,
 }
 #[derive(Clone)]
@@ -101,7 +112,10 @@ pub struct Editor {
     creating: bool,
     new_fields: [String;4],
     new_album: Option<api::Card>,
-    artist_id:String,
+    credits:Vec<(String,String)>,
+    disc:String,
+    edit_version:Option<u64>,
+    artist_row:usize,
     cards:Vec<api::Card>,
     cards_artist:bool,
     found: Vec<Track>,
@@ -112,6 +126,9 @@ pub struct Editor {
     use_album: bool,
     stamp: String,
     words: Option<text_editor::Content>,
+    words_base: Option<u64>,
+    words_revisions: Vec<library_api::Revision>,
+    words_undo: Option<(String, Option<u64>)>,
     rights: bool,
     confirm: Option<bool>,
     revision: u64,
@@ -181,14 +198,19 @@ fn find(q: &str, token: &str) -> Result<Vec<Track>, String> {
 }
 impl Editor {
     pub fn posting(&self) -> bool {
-        matches!(self.busy, Some(Busy::Publish | Busy::Revoke | Busy::PublishingWords))
+        matches!(self.busy, Some(Busy::Publish | Busy::Edit | Busy::Revoke | Busy::PublishingWords))
     }
     fn select(&mut self, track: Track, at: Duration) {
+        self.edit_version=None;
+        self.cards.clear();
         self.album_art = Edition::new(&track).and_then(|e| e.cover);
         self.use_album = false;
         self.picture = None;
         self.selected = Some(track);
         self.words = None;
+        self.words_base = None;
+        self.words_undo = None;
+        self.words_revisions.clear();
         self.file = None;
         self.rights = false;
         self.confirm = None;
@@ -236,8 +258,9 @@ impl Editor {
         if !self.rights { return Task::none(); }
         let (uid, grant, cancel) = (self.owner.clone(), self.grant.clone(), self.cancelled.clone());
         let local = manual_lyrics::Publication::snapshot(&uid, &edition.id);
+        let base = self.words_base.unwrap_or_default();
         self.work(Busy::PublishingWords, move || {
-            library_api::publish_lyrics(&uid, &grant, &edition, &words, &cancel)?;
+            library_api::publish_revision(&uid, &grant, &edition, &words, &cancel, Some(base))?;
             Ok(Outcome::WordsPublished(local.confirmed()))
         })
     }
@@ -279,16 +302,58 @@ impl Editor {
                 .and_then(Edition::new)
                 .is_some_and(|e| library::item(&e.id).is_some_and(|i| i.album == e.album))
     }
+    fn begin_links(&mut self)->Result<(),String>{
+        let t=self.selected.as_ref().ok_or("Сначала выберите запись")?;
+        let entry=library::at_version(&t.id,self.revision)
+            .filter(|v|t.album.as_deref().unwrap_or("0")==v.album)
+            .ok_or("Обновите историю для сверки версии каталога")?;
+        self.credits=if !entry.artists.is_empty(){entry.artists}
+            else if !t.artist_list.is_empty(){t.artist_list.clone()}
+            else{vec![(entry.artist,entry.artist_id)]};
+        self.new_fields[0]=if entry.title.is_empty(){t.title.clone()}else{entry.title};
+        self.new_fields[2]=if entry.release.is_empty(){t.album_title.clone()}else{entry.release};
+        self.new_fields[3]=if entry.position>0{entry.position.to_string()}else{String::new()};
+        self.disc=if entry.disc>0{entry.disc.to_string()}else{String::new()};
+        self.cards.clear();self.note.clear();self.rights=false;
+        self.edit_version=Some(self.revision);
+        Ok(())
+    }
+    fn edit_links(&self,edition:&mut Edition)->Result<(),String>{
+        let saved=library::at_version(&edition.id,self.revision)
+            .filter(|i|i.album==edition.album && self.edit_version==Some(self.revision))
+            .ok_or("Каталог изменился. Вернитесь к записи и обновите историю.")?;
+        edition.duration=saved.ms;
+        edition.song=self.new_fields[0].trim().to_owned();
+        if edition.song.chars().any(|c|c.is_control()) || edition.song.encode_utf16().count()>160{
+            return Err("Проверьте название трека, максимум 160 символов.".into())
+        }
+        edition.release=if edition.album=="0"{String::new()}else{self.new_fields[2].clone()};
+        edition.links(&self.credits,&self.disc,&self.new_fields[3],true)
+    }
     fn remote(&mut self, action: Busy, token: Option<String>) -> Task<Message> {
         let Some(mut edition) = self.selected.as_ref().and_then(Edition::new) else {
             return Task::none();
         };
-        if self.creating {
-            edition.position=self.new_fields[3].trim().to_owned();
+        if self.creating && action==Busy::Publish {
+            if let Err(note)=edition.links(&self.credits,&self.disc,&self.new_fields[3],false){
+                self.note=note;return Task::none()
+            }
             edition.create=true;
+        }else if action==Busy::Publish {
+            if let Some(item)=library::item(&edition.id).filter(|i|!i.artists.is_empty() && i.album==edition.album){
+                // Replacing an MP3 must retain the existing disc, slot and participant IDs.
+                edition.song=item.title;
+                let disc=if item.disc>0{item.disc.to_string()}else{String::new()};
+                let pos=if item.position>0{item.position.to_string()}else{String::new()};
+                if let Err(note)=edition.links(&item.artists,&disc,&pos,false){self.note=note;return Task::none()}
+            }
         }
         let command = match action {
             Busy::History => Command::History,
+            Busy::Edit if self.edit_version.is_some() && self.rights && self.can_revoke() => {
+                if let Err(note)=self.edit_links(&mut edition){self.note=note;return Task::none()}
+                Command::Edit
+            }
             Busy::Publish if self.can_publish() => {
                 Command::Upload(self.file.as_ref().unwrap().clone())
             }
@@ -310,8 +375,9 @@ impl Editor {
                 Err(err) => { self.note = err; return Task::none(); }
             }
         } else { None };
+        let words_base = self.words_base.unwrap_or_default();
         let job = Job {
-            picture: self.picture.as_ref().map(|p| p.bytes.clone()),
+            picture: self.picture.as_ref().filter(|_|action==Busy::Publish).map(|p| p.bytes.clone()),
             edition,
             version: self.revision,
             stamp: stamp_ms(&self.stamp).unwrap_or_default(),
@@ -331,14 +397,14 @@ impl Editor {
             });
             // Audio first. A text error must not discard the successful upload.
             let words = words.map(|(edition, text, cancelled, local)|
-                library_api::publish_lyrics(&uid, &grant, &edition, &text, &cancelled).map(|_| local.confirmed()));
+                library_api::publish_revision(&uid, &grant, &edition, &text, &cancelled, Some(words_base)).map(|_| local.confirmed()));
             Ok(Outcome::Remote(reply, card, words))
         })
     }
     fn status(&self) -> String {
         match self.busy {
             None => self.note.clone(),
-            Some(Busy::WordsFile) => "Выберите файл TXT или LRC".into(),
+            Some(Busy::WordsFile) => "Проверяем текст и редакцию…".into(),
             Some(Busy::PublishingWords) => "Сохраняем текст для всех…".into(),
             Some(Busy::Search) => "Ищем в Яндекс Музыке…".into(),
             Some(Busy::History) => "Проверяем библиотеку…".into(),
@@ -346,6 +412,7 @@ impl Editor {
             Some(Busy::Picture) => "Готовим обложку…".into(),
             Some(Busy::Preview) => "Готовим фрагмент…".into(),
             Some(Busy::Revoke) => "Возвращаем предыдущую версию…".into(),
+            Some(Busy::Edit) => "Сохраняем участников и проверяем каталог…".into(),
             Some(Busy::Publish) => {
                 let bytes = self.file.as_ref().map_or(1, |f| f.bytes.len().max(1))
                     + self.picture.as_ref().map_or(0, |p| p.bytes.len());
@@ -389,16 +456,15 @@ impl App {
         let (Some(uid), Some(grant)) = (self.uid.as_ref(), self.studio.admin_stamp()) else {
             return Task::none();
         };
-        if let Action::Create(album,name,id)=a {
+        if let Action::Create(album,artists)=a {
             if self.dialog.is_some() && self.dialog!=Some(Dialog::Library){return Task::none()}
             if self.studio.editor.as_ref().is_some_and(|e|e.busy.is_some()){return Task::none()}
             let mut editor=Editor::default();
             editor.owner=uid.clone();
             editor.grant=grant.to_owned();
             editor.creating=true;
-            editor.new_fields[1]=name;
+            editor.credits=if artists.is_empty(){vec![Default::default()]}else{artists};
             editor.new_fields[2]=album.as_ref().map(|a|a.title.clone()).unwrap_or_default();
-            editor.artist_id=id;
             editor.new_album=album;
             self.studio.editor=Some(editor);
             self.menu=None;
@@ -455,6 +521,7 @@ impl App {
                     | Action::ClearPicture
                     | Action::File
                     | Action::Change
+                    | Action::EditLinks(_)
                     | Action::Ask(_)
                     | Action::Time(_)
             )
@@ -465,26 +532,50 @@ impl App {
             e.preview = false;
         }
         match a {
+            Action::EditLinks(true) if e.can_revoke()=>{
+                if let Err(note)=e.begin_links(){e.note=note;}
+            }
+            Action::EditLinks(false)=>{
+                e.edit_version=None;e.cards.clear();e.rights=false;e.note.clear();
+            }
+            Action::PublishLinks if e.edit_version.is_some()=>return e.remote(Busy::Edit,token),
+            Action::ArtistField(i,is_id,value)=>{
+                if let Some((name,id))=e.credits.get_mut(i){
+                    if is_id {*id=value.chars().take(11).collect()}
+                    else{*name=value.chars().take(81).collect();id.clear();}
+                    e.rights=false;e.cards.clear();e.note.clear();
+                }
+            }
+            Action::AddArtist if e.credits.len()<8=>{
+                e.credits.push(Default::default());e.cards.clear();e.rights=false;
+            }
+            Action::RemoveArtist(i) if e.credits.len()>1 && i<e.credits.len()=>{
+                e.credits.remove(i);e.cards.clear();e.rights=false;
+            }
+            Action::Disc(value)=>{e.disc=value.chars().take(3).collect();e.rights=false;}
             Action::NewField(index,value) if index<4=>{
-                e.new_fields[index]=value.chars().take(160).collect();
-                if index==1 {e.artist_id.clear()}
+                e.new_fields[index]=value.chars().take(if index==3{4}else{160}).collect();
+                e.rights=false;
                 if index==2 {e.new_album=None}
                 if index==1 || index==2 {e.cards.clear()}
             }
             Action::BackToSearch=>{e.creating=false;e.cards.clear();e.note.clear()}
             Action::Attach(artist,item)=>{
                 if artist {
-                    if let Some(c)=item {e.new_fields[1]=c.title;e.artist_id=c.id;}
+                    if let (Some(c),Some(row))=(item,e.credits.get_mut(e.artist_row)){*row=(c.title,c.id);}
                 }else{
                     e.new_fields[2]=item.as_ref().map(|c|c.title.clone()).unwrap_or_default();
-                    if item.is_none(){e.new_fields[3].clear()}
+                    if item.is_none(){e.new_fields[3].clear();e.disc.clear()}
                     e.new_album=item;
                 }
-                e.cards.clear();e.note.clear();
+                e.cards.clear();e.note.clear();e.rights=false;
             }
-            Action::Lookup(artist)=>{
+            Action::Lookup(row)=>{
                 let Some(token)=token else{return Task::none()};
-                let q=e.new_fields[if artist {1}else{2}].trim().to_owned();
+                let artist=row.is_some();
+                e.artist_row=row.unwrap_or(0);
+                let q=if artist{e.credits.get(e.artist_row).map(|v|v.0.trim().to_owned()).unwrap_or_default()}
+                    else{e.new_fields[2].trim().to_owned()};
                 if q.is_empty(){e.note="Введите имя или название".into();return Task::none()}
                 return e.work(Busy::Search,move||{
                     let id=q.split("/album/").last().unwrap_or("").split(&['/','?','#'][..]).next().unwrap_or("");
@@ -551,15 +642,21 @@ impl App {
             }
             Action::File if e.selected.is_some() || e.creating => {
                 if e.creating && e.selected.is_none(){
-                    if e.new_fields[0].trim().is_empty() || e.new_fields[1].trim().is_empty() {
-                        e.note="Укажите название песни и исполнителя".into(); return Task::none()
+                    let Some(artists)=library::credits(&e.credits)else{
+                        e.note="Нужно от 1 до 8 исполнителей без повторов. Неизвестные ID можно пропустить. Имя до 80 символов, все имена вместе до 180.".into();return Task::none()
+                    };
+                    let title=e.new_fields[0].trim();
+                    if title.is_empty() || title.encode_utf16().count()>160 || title.encode_utf16().count()+library::credit_title(&artists).encode_utf16().count()>237 {
+                        e.note="Проверьте название песни, максимум 160 символов и 237 вместе с исполнителями".into(); return Task::none()
                     }
                     if !e.new_fields[2].trim().is_empty() && e.new_album.is_none(){
                         e.note="Выберите альбом из списка или нажмите «Без альбома»".into(); return Task::none()
                     }
-                    if !e.new_fields[3].is_empty() && (e.new_album.is_none() ||
-                       !e.new_fields[3].parse::<usize>().is_ok_and(|n|(1..=999).contains(&n))){
-                        e.note="Проверьте номер песни в альбоме".into();return Task::none()
+                    for (s,max) in [(&e.disc,2),(&e.new_fields[3],3)]{
+                        if !s.trim().is_empty() && (e.new_album.is_none() || s.trim().starts_with('0') ||
+                            s.trim().len()>max || !s.trim().bytes().all(|b|b.is_ascii_digit())){
+                            e.note="Укажите диск от 1 до 99 и номер от 1 до 999 или оставьте поля пустыми.".into();return Task::none()
+                        }
                     }
                 }
                 let hwnd = self.hwnd;
@@ -574,8 +671,38 @@ impl App {
                 });
             }
             Action::AddWords if e.selected.is_some() => {
-                e.words.get_or_insert_with(text_editor::Content::new);
-                return operation::focus(Id::new("library-words"));
+                let Some(edition) = e.selected.as_ref().and_then(Edition::new) else { return Task::none(); };
+                let uid = e.owner.clone();
+                let create = e.creating;
+                return e.work(Busy::WordsFile, move || {
+                    if create { return Ok(Outcome::WordsFile(Some((String::new(),0,String::new())))); }
+                    let state = library_api::reconcile(&uid,&edition)?;
+                    Ok(Outcome::WordsFile(Some((state.draft.unwrap_or(state.current.text),state.base,state.note))))
+                });
+            }
+            Action::WordRevisions if !e.creating => {
+                let Some(edition) = e.selected.as_ref().and_then(Edition::new) else { return Task::none(); };
+                let (uid,grant)=(e.owner.clone(),e.grant.clone());
+                return e.work(Busy::WordsFile,move || library_api::lyrics_history(&uid,&grant,&edition).map(Outcome::WordRevisions));
+            }
+            Action::RestoreWords(index) => {
+                let Some(revision) = e.words_revisions.get(index) else { return Task::none(); };
+                let before = e.words.as_ref().map(|w|w.text()).unwrap_or_default();
+                let changed = before.lines().zip(revision.text.lines()).filter(|(a,b)|a!=b).count()
+                    + before.lines().count().abs_diff(revision.text.lines().count());
+                e.words_undo = Some((before,e.words_base));
+                e.words = Some(text_editor::Content::with_text(&revision.text));
+                e.words_base = e.words_revisions.first().map(|r|r.version);
+                e.note = format!("Редакция №{} · Изменено строк {}. Проверьте текст перед публикацией.",revision.version,changed);
+                e.rights = false;
+            }
+            Action::UndoWords => {
+                if let Some((raw,base))=e.words_undo.take() {
+                    e.words = Some(text_editor::Content::with_text(&raw));
+                    e.words_base = base;
+                    e.rights = false;
+                    e.note = "Вернули предыдущий текст".into();
+                }
             }
             Action::EditWords(action) => {
                 if let Some(words) = &mut e.words {
@@ -594,10 +721,15 @@ impl App {
             }
             Action::ImportWords if e.selected.is_some() => {
                 let hwnd = self.hwnd;
+                let Some(edition)=e.selected.as_ref().and_then(Edition::new) else {return Task::none();};
+                let (uid,base) = (e.owner.clone(),e.words_base.or_else(|| e.creating.then_some(0)));
                 return e.work(Busy::WordsFile, move || {
                     let file = pick::song_text(hwnd);
-                    let raw = file.as_deref().map(manual_lyrics::import).transpose()?;
-                    Ok(Outcome::WordsFile(raw))
+                    let Some(raw) = file.as_deref().map(manual_lyrics::import).transpose()? else {
+                        return Ok(Outcome::WordsFile(None));
+                    };
+                    let base = match base { Some(v) => v, None => library_api::reconcile(&uid,&edition)?.base };
+                    Ok(Outcome::WordsFile(Some((raw,base,"Проверьте текст перед публикацией".into()))))
                 });
             }
             Action::OnlyWords if !e.creating => return e.send_words(),
@@ -622,7 +754,7 @@ impl App {
                     library_mp3::preview(&file, stamp).map(Outcome::Audio)
                 });
             }
-            Action::Rights if e.file.is_some() || e.words.is_some() => e.rights = !e.rights,
+            Action::Rights if e.file.is_some() || e.words.is_some() || e.edit_version.is_some()=>e.rights=!e.rights,
             Action::History => return e.remote(Busy::History, token),
             Action::Ask(add) if if add { e.can_publish() } else { e.can_revoke() } => {
                 e.note.clear();
@@ -638,7 +770,7 @@ impl App {
                 let kind = e.busy.take().unwrap();
                 match result {
                     Err(err) => {
-                        if matches!(kind, Busy::Publish | Busy::History | Busy::Revoke) {
+                        if matches!(kind, Busy::Publish | Busy::History | Busy::Revoke | Busy::Edit) {
                             e.revision = 0;
                             e.rights = false;
                         }
@@ -656,16 +788,25 @@ impl App {
                             .collect();
                         return self.fetch_cover_jobs(jobs, "200x200");
                     }
-                    Ok(Outcome::WordsFile(raw)) => {
-                        if let Some(raw) = raw {
-                            e.words = Some(text_editor::Content::with_text(&raw));
-                            e.rights = false;
-                            e.note = "Проверьте текст перед публикацией".into();
-                        }
+                    Ok(Outcome::WordsFile(Some((raw,base,note)))) => {
+                        e.words_undo = e.words.as_ref().map(|w|(w.text(),e.words_base));
+                        e.words = Some(text_editor::Content::with_text(&raw));
+                        e.words_base = Some(base);
+                        e.rights = false;
+                        e.note = note;
+                        return operation::focus(Id::new("library-words"));
+                    }
+                    Ok(Outcome::WordsFile(None)) => {}
+                    Ok(Outcome::WordRevisions(records)) => {
+                        e.note = if records.is_empty() {"История пока пуста".into()} else {"Выберите редакцию для сравнения".into()};
+                        e.words_revisions = records;
                     }
                     Ok(Outcome::WordsPublished(local)) => {
                         e.rights = false;
                         e.words = None;
+                        e.words_base = None;
+                        e.words_revisions.clear();
+                        e.words_undo = None;
                         e.note = "Текст сохранён для всех. Аудио и обложка не изменились.".into();
                         e.note.push_str(local.apply(&mut self.manual));
                     }
@@ -685,7 +826,7 @@ impl App {
                             let key=library::checksum(format!("{}-{nonce}",file.hash).as_bytes());
                             let id=(9700000000u64+u64::from_str_radix(&key[..8],16).unwrap_or_default()%100000000).to_string();
                             let mut v=serde_json::json!({"id":id,"title":e.new_fields[0].trim(),"durationMs":file.ms,
-                              "artists":[{"name":e.new_fields[1].trim(),"id":e.artist_id}]});
+                              "artists":library::credit_json(&e.credits)});
                             if let Some(c)=&e.new_album {
                                 v["albums"]=serde_json::json!([{"id":c.id.parse::<u64>().unwrap_or_default(),"title":c.title,"coverUri":c.cover}]);
                                 v["coverUri"]=serde_json::json!(c.cover);
@@ -693,7 +834,7 @@ impl App {
                             if let Some(mut t)=api::parse_track(&v){
                                 t.album=e.new_album.as_ref().map(|c|c.id.clone());
                                 t.album_title=e.new_fields[2].clone();
-                                t.artist_list=vec![(e.new_fields[1].clone(),e.artist_id.clone())];
+                                t.artist_list=e.credits.clone();
                                 e.select(t,Duration::ZERO);
                                 e.file=Some(file);
                                 return e.remote(Busy::History,token);
@@ -738,11 +879,18 @@ impl App {
                         }
                         e.rights = false;
                         match reply {
+                            Reply::Edited(version,checked)=>{
+                                e.edit_version=None;e.revision=0;e.history.clear();e.cards.clear();
+                                if let Some(t)=&mut e.selected{library::enrich(t);}
+                                e.note=if checked{format!("Связи обновлены · каталог №{version}. Аудио и обложка сохранены.")}
+                                    else{format!("Сервер принял правки · №{version}. Обновите историю для проверки.")};
+                            }
                             Reply::History(version, list) => {
                                 e.revision = version;
                                 e.history = list;
                             }
                             Reply::Published(version, duplicate, checked) => {
+                                e.creating=false;
                                 e.revision = 0;
                                 e.history.clear();
                                 e.note = if !checked {
@@ -770,6 +918,9 @@ impl App {
                                 Ok(local) => {
                                     e.note.push_str(" Текст сохранён для всех.");
                                     e.words = None;
+                                    e.words_base = None;
+                                    e.words_revisions.clear();
+                                    e.words_undo = None;
                                     e.note.push_str(local.apply(&mut self.manual));
                                 }
                                 Err(error) => {
@@ -813,6 +964,41 @@ fn pill<'a>(name: &'static str, a: Action, enabled: bool, accent: bool) -> Eleme
     } else {
         b.style(ui::secondary).into()
     }
+}
+fn credit_form(e:&Editor,album:bool)->Element<'_,Message>{
+    let idle=e.busy.is_none();
+    let mut list=column![
+        text_input("Название песни",&e.new_fields[0]).id(Id::new("new-song"))
+            .on_input_maybe(idle.then_some(|s|msg(Action::NewField(0,s)))).style(ui::input).size(15).padding(10),
+        text("Исполнители").size(17).font(ui::font_medium()),
+        text("Первый исполнитель основной. Выберите участников из поиска или впишите ID вручную. Неизвестные ID можно пропустить.").size(13).color(ui::c().muted),
+    ].spacing(8);
+    for (i,(name,id)) in e.credits.iter().enumerate(){
+        let mut line=row![
+            text_input(if i==0{"Основной исполнитель"}else{"Участник"},name)
+                .on_input_maybe(idle.then_some(move|s|msg(Action::ArtistField(i,false,s)))).style(ui::input).size(14).padding(10),
+            text_input("ID",id).width(106.).on_input_maybe(idle.then_some(move|s|msg(Action::ArtistField(i,true,s)))).style(ui::input).size(14).padding(10),
+            pill("Найти",Action::Lookup(Some(i)),idle && !name.trim().is_empty(),false),
+        ].spacing(6);
+        if e.credits.len()>1{line=line.push(pill("Убрать",Action::RemoveArtist(i),idle,false))}
+        list=list.push(line);
+        if e.cards_artist && i==e.artist_row{
+            for c in e.cards.iter().take(24){
+                list=list.push(button(text(format!("{} · {} · #{}",c.title,c.subtitle,c.id)).size(14))
+                    .style(ui::secondary).on_press_maybe(idle.then(||msg(Action::Attach(true,Some(c.clone()))))));
+            }
+        }
+    }
+    if e.credits.len()<8{list=list.push(pill("Добавить исполнителя",Action::AddArtist,idle,false))}
+    if album{
+        list=list.push(text("Положение в альбоме").size(16).font(ui::font_medium()))
+            .push(row![
+                text_input("Диск",&e.disc).on_input_maybe(idle.then_some(|s|msg(Action::Disc(s)))).style(ui::input).size(15).padding(10),
+                text_input("Номер трека на диске",&e.new_fields[3]).on_input_maybe(idle.then_some(|s|msg(Action::NewField(3,s)))).style(ui::input).size(15).padding(10),
+            ].spacing(8))
+            .push(text("Необязательно. Пустое поле снимает ручную привязку.").size(13).color(ui::c().muted));
+    }
+    list.into()
 }
 impl App {
     fn edition_tile<'a>(&'a self, t: &'a Track, select: bool) -> Element<'a, Message> {
@@ -884,7 +1070,19 @@ impl App {
         .spacing(12)
         .align_y(Alignment::Center);
         let mut body = column![].spacing(12);
-        if let Some(t) = e.selected.as_ref() {
+        if let (Some(t),Some(base))=(e.selected.as_ref(),e.edit_version){
+            body=body.push(text("Изменить связи записи").size(20).font(ui::font_medium()))
+                .push(text(format!("Каталог №{base} · трек #{} · {}",t.id,t.album.as_ref()
+                    .map(|a|format!("{} · #{}",e.new_fields[2],a)).unwrap_or_else(||"Без альбома".to_owned()))).size(14).color(colors.muted))
+                .push(credit_form(e,t.album.is_some()))
+                .push(text("Обновятся название, участники и расположение трека. Альбом, обложка, аудио и текст сохранятся.").size(14).color(colors.muted));
+            let check=if e.rights{"✓ Могу опубликовать эти правки для всех"}else{"○ Могу опубликовать эти правки для всех"};
+            body=body.push(pill(check,Action::Rights,idle,false))
+                .push(row![
+                    pill("Назад",Action::EditLinks(false),idle,false),
+                    pill("Сохранить для всех",Action::PublishLinks,idle && e.rights && base==e.revision,true),
+                ].spacing(8).wrap());
+        }else if let Some(t) = e.selected.as_ref() {
             body = body.push(self.edition_tile(t, false));
             if e.confirm != Some(false) {
                 let art = e.current_art();
@@ -949,6 +1147,11 @@ impl App {
                         .color(colors.text),
                 );
                 if add {
+                    if e.creating && t.album.is_some(){
+                        body=body.push(text(format!("Диск {} · номер {}",
+                            if e.disc.is_empty(){"авто"}else{&e.disc},
+                            if e.new_fields[3].is_empty(){"авто"}else{&e.new_fields[3]})).size(14).color(colors.muted));
+                    }
                     if let Some(f) = e.file.as_ref() {
                         body = body.push(
                             text(format!(
@@ -1007,6 +1210,7 @@ impl App {
                 ]
                 .spacing(8);
                 if matched {
+                    controls=controls.push(pill("Изменить связи",Action::EditLinks(true),idle && e.can_revoke(),false));
                     controls = controls.push(pill(
                         "Отозвать",
                         Action::Ask(false),
@@ -1105,9 +1309,22 @@ impl App {
                 let mut options = row![text("Текст песни").size(16).font(ui::font_medium()).color(colors.text)]
                     .spacing(8).align_y(Alignment::Center);
                 if e.words.is_none() {
-                    options = options.push(pill("Ввести или вставить", Action::AddWords, idle, false));
+                    options = options.push(pill("Открыть редактор", Action::AddWords, idle, false));
                 }
                 options = options.push(pill("TXT / LRC", Action::ImportWords, idle, false));
+                if e.words.is_some() && !e.creating {
+                    options = options.push(pill("История текста",Action::WordRevisions,idle,false));
+                    if let Some(base)=e.words_base.filter(|v|*v>0) {
+                        options = options.push(text(format!("ASIS · №{base}")).size(13).color(colors.muted));
+                    }
+                    for (i,record) in e.words_revisions.iter().take(6).enumerate() {
+                        options = options.push(button(text(format!("№{}",record.version))).style(ui::secondary)
+                            .on_press_maybe(idle.then(||msg(Action::RestoreWords(i)))));
+                    }
+                }
+                if e.words_undo.is_some() {
+                    options = options.push(pill("Отменить замену",Action::UndoWords,idle,false));
+                }
                 body = body.push(options.wrap().vertical_spacing(6));
                 if let Some(words) = &e.words {
                     let editor = text_editor(words)
@@ -1169,25 +1386,24 @@ impl App {
             }
         } else if e.creating {
             body=body.push(text("Добавить запись").size(20).font(ui::font_medium()));
-            for (i,hint) in ["Название песни","Исполнитель","Альбом, ссылка или ID","Номер в альбоме (по желанию)"].iter().enumerate(){
-                let input=text_input(hint,&e.new_fields[i]).id(Id::new(if i==0{"new-song"}else if i==1{"new-artist"}else if i==2{"new-album"}else{"new-position"}))
-                    .on_input_maybe(idle.then_some(move |s|msg(Action::NewField(i,s)))).style(ui::input).size(15).padding(10);
-                let mut fields=row![input].spacing(8);
-                if i==1||i==2{fields=fields.push(pill("Найти",Action::Lookup(i==1),idle,false))}
-                if i==2{fields=fields.push(pill("Без альбома",Action::Attach(false,None),idle,false))}
-                body=body.push(fields);
-                if (i==1&&e.cards_artist)||(i==2&&!e.cards_artist){
-                    for c in e.cards.iter().take(24){
-                        body=body.push(button(text(format!("{} · {} · #{}",c.title,c.subtitle,c.id)).size(14))
-                            .style(ui::secondary).on_press(msg(Action::Attach(e.cards_artist,Some(c.clone())))));
-                    }
+            body=body.push(credit_form(e,e.new_album.is_some()))
+                .push(row![
+                    text_input("Альбом, ссылка или ID",&e.new_fields[2]).id(Id::new("new-album"))
+                        .on_input_maybe(idle.then_some(|s|msg(Action::NewField(2,s)))).style(ui::input).size(15).padding(10),
+                    pill("Найти",Action::Lookup(None),idle,false),
+                    pill("Без альбома",Action::Attach(false,None),idle,false),
+                ].spacing(8));
+            if !e.cards_artist{
+                for c in e.cards.iter().take(24){
+                    body=body.push(button(text(format!("{} · {} · #{}",c.title,c.subtitle,c.id)).size(14))
+                        .style(ui::secondary).on_press_maybe(idle.then(||msg(Action::Attach(false,Some(c.clone()))))));
                 }
             }
             body=body.push(text(e.new_album.as_ref().map(|a|format!("Обложка альбома · #{}",a.id))
                 .unwrap_or_else(||"Без альбома · выберите свою обложку в редакторе".to_owned())).size(14).color(colors.muted))
                 .push(row![pill("Выбрать MP3",Action::File,idle,true),pill("К поиску",Action::BackToSearch,idle,false)].spacing(8));
         } else {
-            body = body.push(pill("Добавить запись",Action::Create(None,String::new(),String::new()),idle,true))
+            body = body.push(pill("Добавить запись",Action::Create(None,Vec::new()),idle,true))
                 .push(
                     text("Изменить существующую запись или текст")
                         .color(colors.muted)

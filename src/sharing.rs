@@ -244,6 +244,7 @@ impl Problem {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
+    draft_key: String,
     artist: String,
     title: String,
     ids: Option<(String, Option<String>)>,
@@ -254,6 +255,40 @@ pub struct Report {
     pub comment: String,
 }
 
+// Keep only the editable fields. Metadata and sharing permissions always
+// come from the current track, never from a previous browser handoff.
+struct Draft {
+    owner:Option<String>, key:String, problem:Problem,
+    timestamp:String, comment:String, opened:bool,
+}
+#[derive(Default)]
+pub struct Drafts(std::collections::VecDeque<Draft>);
+impl Drafts {
+    fn find(&self,user:Option<&str>,report:&Report)->Option<usize>{
+        self.0.iter().position(|d|d.owner.as_deref()==user && d.key==report.draft_key)
+    }
+    pub fn remember(&mut self,user:Option<&str>,report:&Report,stamp:&str,opened:bool){
+        self.forget(user,report);
+        if self.0.len()>=64 {self.0.pop_front();}
+        self.0.push_back(Draft{owner:user.map(str::to_owned),key:report.draft_key.clone(),
+            problem:report.problem,timestamp:stamp.chars().take(7).collect(),
+            comment:report.comment.chars().take(180).collect(),opened});
+    }
+    pub fn forget(&mut self,user:Option<&str>,report:&Report){
+        if let Some(i)=self.find(user,report){self.0.remove(i);}
+    }
+    pub fn opened(&self,user:Option<&str>,report:&Report)->Option<bool>{
+        self.find(user,report).map(|i|self.0[i].opened)
+    }
+    pub fn restore(&self,user:Option<&str>,report:&mut Report)->String{
+        let Some(i)=self.find(user,report) else{return report.timestamp.clone()};
+        let d=&self.0[i];
+        report.problem=d.problem;
+        report.comment=d.comment.clone();
+        d.timestamp.clone()
+    }
+}
+
 impl Report {
     pub fn new(track: &Track, position: Duration) -> Self {
         let link = public_link(track);
@@ -262,6 +297,9 @@ impl Report {
         });
         let at = if track.duration.is_zero() { position } else { position.min(track.duration) };
         Self {
+            draft_key:crate::library::checksum(format!("{}\0{}\0{}\0{}",track.ugc,
+                track.id,track.album.as_deref().unwrap_or(""),
+                if track.id.is_empty(){format!("{}\0{}",track.artists,track.title)}else{String::new()}).as_bytes()),
             artist: metadata(track, &track.artists),
             title: metadata(track, &track.title),
             ids,
@@ -551,6 +589,31 @@ mod tests {
                 assert!(!url.contains(value));
             }
         }
+    }
+
+    #[test]
+    fn report_drafts_are_private_to_one_user_and_edition_and_survive_handoff() {
+        let mut drafts=Drafts::default();
+        let track=song();
+        let mut original=Report::new(&track,Duration::ZERO);
+        original.comment="Проверить паузу".into();
+        original.problem=Problem::Cut;
+        drafts.remember(Some("one"),&original,"00:42",false);
+        let mut other=Report::new(&track,Duration::ZERO);
+        assert_eq!(drafts.restore(Some("two"),&mut other),"00:00");
+        assert!(other.comment.is_empty());
+        let mut alt=track.clone();
+        alt.album=Some("77".into());
+        let mut other_album=Report::new(&alt,Duration::ZERO);
+        assert_eq!(drafts.restore(Some("one"),&mut other_album),"00:00");
+        assert_eq!(drafts.restore(Some("one"),&mut other),"00:42");
+        assert_eq!(other.comment,original.comment);
+        assert_eq!(other.problem,Problem::Cut);
+        drafts.remember(Some("one"),&other,"00:42",true);
+        assert_eq!(drafts.opened(Some("one"),&original),Some(true));
+        assert_eq!(drafts.0.len(),1);
+        drafts.forget(Some("one"),&original);
+        assert_eq!(drafts.opened(Some("one"),&original),None);
     }
 
     #[test]

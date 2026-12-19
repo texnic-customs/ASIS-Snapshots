@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 #[derive(Clone, Debug)]
 pub enum Command {
     Select(usize), Rename(String), Save, Cancel, Compare, Reset, ResetAll, Recall(usize), Anchor(usize), Eq, Bypass, Enable,
+    BindOutput(Option<String>),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
@@ -74,7 +75,7 @@ impl Bank {
 }
 #[derive(Default)]
 pub(super) struct Route {
-    user:Option<String>,output:Option<String>,epoch:u64,bank:Bank,
+    user:Option<String>,output:Option<String>,label:String,epoch:u64,bank:Bank,
     // Legacy files hash account + device together, and cannot be enumerated by account.
     // The per-user reset barrier also covers devices that are not currently connected.
     doc:Option<Value>,base_eq:EqSettings,
@@ -99,11 +100,60 @@ impl Route {
         let hash=crate::library::checksum(self.user.as_deref()?.as_bytes());
         Some(self.file()?.with_file_name(format!("sq3-{hash}.json")))
     }
-    fn key(&self)->Option<String>{Some(crate::library::checksum(self.output.as_deref()?.as_bytes()))}
+    fn physical(&self)->Option<String>{Some(crate::library::checksum(self.output.as_deref()?.as_bytes()))}
+    fn key(&self)->Option<String>{
+        let physical=self.physical()?;
+        // A binding always names a bank directly, never another binding.
+        if let Some(doc)=&self.doc {
+            if let Some(k)=doc["bindings"][&physical].as_str().filter(|k|doc["outputs"][*k].is_object()){
+                return Some(k.to_owned())
+            }
+        }
+        Some(physical)
+    }
+    fn label(&self)->String{
+        if self.label.trim().is_empty(){"Текущий выход".to_owned()}else{self.label.clone()}
+    }
+    fn banks(&self) -> Vec<(String,String)> {
+        let mut banks=Vec::new();
+        let physical=self.physical();
+        if let Some(saved)=self.doc.as_ref().and_then(|d|d["outputs"].as_object()) {
+            for (i,(k,b)) in saved.iter().enumerate(){
+                let name=if Some(k)==physical.as_ref(){self.label()}else{
+                    let label=b["label"].as_str().filter(|s|!s.trim().is_empty())
+                        .or_else(||b["slots"][0]["name"].as_str()).unwrap_or("Без названия");
+                    format!("№{} · {}",i+1,clean_label(label))
+                };
+                banks.push((k.clone(),name));
+            }
+        }
+        banks
+    }
+    fn bind_output(&mut self, bank:Option<String>)->Option<()> {
+        if self.bank.drafts!=self.bank.slots{return None}
+        let physical=self.physical()?;
+        let mut doc=self.doc.clone()?;
+        if doc["bindings"].is_null(){doc["bindings"]=json!({});}
+        match bank {
+            Some(k) if k!=physical && Bank::decode(&doc["outputs"][&k]).is_some()=>{
+                doc["bindings"].as_object_mut()?.insert(physical,json!(k));
+            },
+            None=>{doc["bindings"].as_object_mut()?.remove(&physical);},
+            _=>return None,
+        }
+        self.write(doc)
+    }
     fn save(&mut self,bank:&Bank,all:bool)->Option<()>{
-        let path=self.bank_file()?;
         let mut doc=if all {json!({"version":3,"reset":true,"outputs":{}})} else {self.doc.clone()?};
-        doc["outputs"][self.key()?]=bank.encode();
+        let physical=self.physical()?;
+        let key=if all {physical.clone()} else {self.key()?};
+        let label=if key==physical{self.label.clone()}else{doc["outputs"][&key]["label"].as_str().unwrap_or("").to_owned()};
+        doc["outputs"][&key]=bank.encode();
+        if !label.is_empty(){doc["outputs"][&key]["label"]=json!(label);}
+        self.write(doc)
+    }
+    fn write(&mut self,doc:Value)->Option<()> {
+        let path=self.bank_file()?;
         let temp=path.with_extension("tmp");
         std::fs::write(&temp,serde_json::to_vec(&doc).ok()?).ok()?;
         std::fs::rename(temp,path).ok()?;
@@ -111,17 +161,49 @@ impl Route {
         Some(())
     }
 }
+fn clean_label(s:&str)->String{s.chars().filter(|c|!c.is_control()).take(48).collect()}
 #[derive(Default)]
 pub struct SceneControl {
     pub(super) current:AtomicU64, pub(super) route:Mutex<Route>,pub(crate) eq:Shared,
+    eq_override:std::sync::atomic::AtomicBool,
 }
 impl SceneControl {
     pub fn get(&self)->Adjustment{Adjustment::unpack(self.current.load(Ordering::Acquire))}
+    pub fn has_correction(&self)->bool {
+        self.get()!=Adjustment::default() || self.eq_override.load(Ordering::Acquire)
+    }
+    pub fn output_label(&self)->String{self.route.lock().unwrap().label()}
+    pub fn reset_description(&self)->String{
+        let r=self.route.lock().unwrap();
+        let mut names:Vec<_>=r.banks().into_iter().map(|(_,n)|n).collect();
+        if !names.contains(&r.label()){names.insert(0,r.label());}
+        names.join(", ")
+    }
+    pub fn bindings(&self)->(Option<String>,Vec<(String,String)>){
+        let r=self.route.lock().unwrap();
+        let physical=r.physical();
+        let bound=r.key().filter(|k|Some(k)!=physical.as_ref());
+        let mut banks=r.banks();
+        banks.retain(|(k,_)|Some(k)!=physical.as_ref());
+        (bound,banks)
+    }
+    pub fn eq_label(&self)->String{
+        let r=self.route.lock().unwrap();
+        if r.bank.comparing{return "Сравнение · эквалайзер ASIS отключён".into()}
+        let p=r.bank.edit();
+        let (source,eq)=match p.eq {
+            Some(e) if p.enabled=>("Эквалайзер профиля SQ",e),
+            _=>("Общий эквалайзер ASIS",r.base_eq),
+        };
+        let state=if !eq.enabled {"выключен"}else if eq.is_flat() {"без поправок"}else{"включён"};
+        format!("{source} · {state}")
+    }
     fn apply(&self,r:&Route) {
         let p=r.bank.edit();
         let enabled=!r.bank.comparing && p.enabled;
         self.current.store(if enabled{p.scene.packed()}else{0},Ordering::Release);
         let eq=if r.bank.comparing {EqSettings::default()} else if enabled {p.eq.unwrap_or(r.base_eq)} else {r.base_eq};
+        self.eq_override.store(enabled && p.eq.is_some() && (!eq.is_flat() || !r.base_eq.is_flat()),Ordering::Release);
         self.eq.set(eq);
     }
     pub fn base_eq(&self,eq:EqSettings){
@@ -159,8 +241,11 @@ impl SceneControl {
         let mut r=self.route.lock().unwrap();
         if r.user.as_deref()!=user{r.user=user.map(str::to_owned);self.load(&mut r)}
     }
-    pub fn output(&self,id:&str){
+    #[cfg(test)]
+    pub fn output(&self,id:&str){self.output_named(id,"")}
+    pub fn output_named(&self,id:&str,label:&str){
         let mut r=self.route.lock().unwrap();
+        r.label=clean_label(label);
         if r.output.as_deref()!=Some(id){r.output=Some(id.into());self.load(&mut r)}
     }
     pub fn stop_editing(&self) {
@@ -196,6 +281,11 @@ impl SceneControl {
     pub fn command(&self,epoch:u64,cmd:Command)->bool{
         let mut r=self.route.lock().unwrap();
         if epoch!=r.epoch || r.user.is_none() || r.output.is_none(){return false}
+        if let Command::BindOutput(bank)=cmd {
+            if r.bind_output(bank).is_none(){return false}
+            self.load(&mut r);
+            return true
+        }
         let mut b=r.bank.clone();
         let i=b.active;
         let p=&mut b.drafts[i];
@@ -319,6 +409,46 @@ mod tests {
         assert!(action(Command::ResetAll));
         assert_eq!(create().get(),Adjustment::default());
         std::fs::remove_file(old).unwrap();
+        std::fs::remove_file(c.route.lock().unwrap().bank_file().unwrap()).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test] fn profile_eq_and_bound_output_survive_restart_and_reset_together(){
+        let root=std::env::temp_dir().join(format!("asis-binding-{}-{}",std::process::id(),crate::random_seed()));
+        std::fs::create_dir(&root).unwrap();
+        let create=||{
+            let c=Control::default();c.route.lock().unwrap().test_root=Some(root.clone());
+            c.bind(Some("user-a"));c.output_named("old-id","Наушники");c
+        };
+        let c=create();
+        let action=|cmd|c.command(c.status().0,cmd);
+        c.base_eq(EqSettings{enabled:true,preamp:0.9,..Default::default()});
+        assert!(!c.has_correction());
+        assert!(action(Command::Eq));
+        assert!(action(Command::Save));
+        assert!(c.has_correction());
+        assert!(c.eq_label().contains("профиля"));
+        c.output_named("new-id","Гарнитура");
+        assert!(!c.has_correction());
+        let old=c.bindings().1[0].0.clone();
+        assert!(!action(Command::BindOutput(Some("unknown".to_owned()))));
+        assert!(action(Command::Rename("Черновик".into())));
+        assert!(!action(Command::BindOutput(Some(old.clone()))));
+        assert!(action(Command::Cancel));
+        assert!(action(Command::BindOutput(Some(old.clone()))));
+        assert!(c.has_correction());
+        let loaded=create();
+        loaded.output_named("new-id","Гарнитура");
+        assert!(loaded.has_correction());
+        assert_eq!(loaded.bindings().0,Some(old));
+        let reset=loaded.reset_description();
+        assert!(reset.contains("Наушники") && reset.contains("Гарнитура") && !reset.contains("old-id"));
+        assert!(action(Command::Compare));
+        assert!(!c.has_correction());
+        assert!(action(Command::ResetAll));
+        assert!(c.bindings().0.is_none());
+        assert!(!create().has_correction());
+        assert_eq!(c.get(),Adjustment::default());
         std::fs::remove_file(c.route.lock().unwrap().bank_file().unwrap()).unwrap();
         std::fs::remove_dir(root).unwrap();
     }

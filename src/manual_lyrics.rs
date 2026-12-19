@@ -66,7 +66,7 @@ pub(crate) fn parse(raw: &str) -> Result<api::Lyrics, &'static str> {
     for (time, _) in &mut lines {
         if time.is_some_and(|s| !s.is_finite() || !(0.0..86400.0).contains(&s)) { *time = None; }
     }
-    let lyrics = api::Lyrics { lines, source: SOURCE, authors: Vec::new(), view: None };
+    let lyrics = api::Lyrics { lines, shared_version: None, source: SOURCE, authors: Vec::new(), view: None };
     // Keep an author's free-form line breaks and the editable file untouched.
     // Imported word-timed LRC is grouped only in the display copy.
     Ok(if lyrics.synced() { crate::lyrics::phrases(lyrics) } else { lyrics })
@@ -307,7 +307,7 @@ impl State {
     }
 
     pub fn refresh_soon(&mut self) { self.next_check = Some(Instant::now()); }
-    pub fn checked(&mut self) { self.next_check = Some(Instant::now() + Duration::from_secs(12)); }
+    pub fn checked(&mut self) { self.next_check = Some(Instant::now() + Duration::from_secs(10)); }
 
     pub fn revision(&self) -> u64 { self.revision }
 
@@ -411,6 +411,7 @@ impl App {
         if self.offline || !self.lyrics_sources.enabled ||
             (!self.lyrics_visible() && (!self.is_playing() || self.traffic.cap().is_some())) || self.lyrics_closing.is_some()
             || self.manual.editing() || self.manual.saved.is_some() || self.manual.posting.is_some()
+            || (self.manual.expanded && self.lyrics_rhythm.as_ref().is_some_and(crate::rhythm::Guide::aligned))
             || self.manual.next_check.is_none_or(|t| t > Instant::now()) {
             return Task::none();
         }
@@ -458,6 +459,12 @@ impl App {
             },
             Action::Shared(Ok(incoming)) if !self.manual.editing() && self.manual.saved.is_none() && self.lyrics_sources.enabled && !self.offline => {
                 if incoming == *words { return Task::none(); }
+                if self.manual.expanded && self.lyrics_rhythm.as_ref().is_some_and(crate::rhythm::Guide::aligned) {
+                    return Task::none();
+                }
+                if let (Some(next), Some(old)) = (&incoming, words) {
+                    if next.shared_version < old.shared_version { return Task::none(); }
+                }
                 if incoming.is_none() {
                     if words.as_ref().is_some_and(|w| w.source == "ASIS") {
                         self.manual.invalidate();
@@ -476,9 +483,15 @@ impl App {
                     self.studio.admin_stamp(), self.uid.as_ref(), self.current_track().and_then(Edition::new)
                 ) else { return Task::none() };
                 if self.offline { return self.notify_quick("Для публикации подключитесь к сети".into()); }
+                if self.manual.draft.is_some() && self.manual.base.is_none() {
+                    return self.notify_quick("Не удалось сверить общую редакцию. Сохраните у себя и откройте редактор снова.".into());
+                }
                 let raw = if let Some(draft) = &self.manual.draft {
                     draft.content.text()
                 } else if let Some(lyrics) = words.as_ref().filter(|w| self.manual.saved.is_some() || w.source == "ASIS") {
+                    if self.lyrics_rhythm.as_ref().is_some_and(|g| g.aligned() && !g.checked_for(lyrics)) {
+                        return self.notify_quick("Мало меток. Отметьте ещё несколько строк или сбросьте синхронизацию.".into());
+                    }
                     self.lyrics_rhythm.as_ref().and_then(|g| g.for_publication(lyrics))
                         .unwrap_or_else(|| match &self.manual.saved {
                             Some(saved) if lyrics.source == SOURCE => saved.clone(),
@@ -491,7 +504,7 @@ impl App {
                 };
                 let (uid, grant) = (uid.clone(), grant.to_owned());
                 let cancel = Arc::new(AtomicBool::new(false));
-                let base = self.manual.base;
+                let base = self.manual.base.or_else(||words.as_ref()?.shared_version).or(Some(0));
                 self.manual.since = Some(Instant::now());
                 self.manual.posting = Some(cancel.clone());
                 return Task::perform(background(move || {
@@ -520,6 +533,7 @@ impl App {
                 let Ok(mut lyrics) = parse(&raw) else { return Task::none() };
                 let id = id.clone();
                 lyrics.source = "ASIS";
+                lyrics.shared_version = Some(version);
                 self.manual.cancel();
                 self.manual.checked();
                 self.clear_lyric_cache();
@@ -535,6 +549,7 @@ impl App {
                 let source = words.as_ref().filter(|w| w.source == "ASIS" && self.studio.admin())
                     .map(editable).or_else(|| self.manual.saved.clone());
                 self.manual.cancel();
+                self.manual.base = words.as_ref().and_then(|w|w.shared_version);
                 let rev = self.manual.revision;
                 self.manual.draft = Some(Draft::new(source.as_deref()));
                 let focus = operation::focus(Id::new(EDITOR));
@@ -552,6 +567,11 @@ impl App {
             Action::Status(result) if self.manual.editing() && self.studio.admin_stamp().is_some() => {
                 match result {
                     Ok(info)=>{
+                        if self.manual.draft.as_ref().is_some_and(|d| d.changed) &&
+                            self.manual.base.is_some_and(|v|v != info.base) {
+                            self.manual.details="Появилась другая редакция. Ваша правка сохранена в редакторе. Сравните с историей.".into();
+                            return Task::none();
+                        }
                         self.manual.base = Some(info.base);
                         if let Some(editor)=self.manual.draft.as_mut().filter(|d| !d.changed) {
                             let source=info.draft.or_else(||(self.manual.saved.is_none() && info.current.version>0).then_some(info.current.text));
@@ -635,7 +655,9 @@ impl App {
                     return Task::none();
                 }
                 let id = id.clone();
+                let reviewed_base = self.manual.base;
                 self.manual.cancel();
+                self.manual.base = reviewed_base;
                 self.manual.saved = Some(raw);
                 self.manual.review = self.studio.admin_stamp().is_some() && self.current_track().and_then(Edition::new).is_some();
                 self.clear_lyric_cache();
@@ -776,7 +798,7 @@ impl State {
             .on_press(self.message(Action::Menu)), "Текст и синхронизация").into()
     }
 
-    pub fn controls(&self, admin: bool, busy: bool, aligned: bool) -> Element<'_, Message> {
+    pub fn controls(&self, admin: bool, busy: bool, aligned: bool, shared: Option<u64>, checked: bool) -> Element<'_, Message> {
         if self.posting.is_some() {
             return text("Сохраняем текст для всех…").size(14).color(ui::c().accent).into();
         }
@@ -799,12 +821,18 @@ impl State {
                 if self.saved.is_some() {
                     bar = bar.push(text("Общая версия заменит личную").size(13).color(ui::c().muted));
                 }
-                if !busy || aligned {
+                if let Some(version) = shared {
+                    bar = bar.push(text(format!("ASIS · №{version}")).size(13).color(ui::c().muted));
+                    if checked {
+                        bar = bar.push(crate::hint(self.button("Готово · Для всех", Action::Publish, true),
+                            "Опубликовать проверенные метки. Сдвиг устройства останется личным."));
+                    }
+                } else if !busy || aligned {
                     bar = bar.push(crate::hint(self.button("Сохранить у всех", Action::Publish, true),
                         "Подтверждаю право на публикацию текста для всех слушателей ASIS"));
                 }
             }
-            bar.push(self.button("Готово", Action::Cancel, false))
+            bar.push(self.button(if admin && shared.is_some() && checked {"Закрыть без публикации"} else {"Готово"}, Action::Cancel, false))
         };
         container(buttons.spacing(9).align_y(Alignment::Center).wrap().vertical_spacing(6)).center_x(Length::Fill).into()
     }

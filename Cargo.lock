@@ -42,7 +42,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -188,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "asis-windows"
-version = "2.2.1"
+version = "2.3.0"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -201,6 +200,7 @@ dependencies = [
  "image",
  "libc",
  "libloading",
+ "qrcode",
  "raw-window-handle",
  "ring",
  "rodio",
@@ -4227,6 +4227,12 @@ checksum = "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001"
 dependencies = [
  "bytemuck",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quick-error"

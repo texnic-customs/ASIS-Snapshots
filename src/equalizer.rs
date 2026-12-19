@@ -57,7 +57,7 @@ impl Default for EqSettings {
 
 impl EqSettings {
     /// Ничего не меняет в звуке: фильтры можно не считать.
-    fn is_flat(&self) -> bool {
+    pub(crate) fn is_flat(&self) -> bool {
         !self.enabled || (self.preamp == 1.0 && self.gains.iter().all(|gain| *gain == 0.0))
     }
 }

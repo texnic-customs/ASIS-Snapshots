@@ -5,6 +5,7 @@ use iced::widget::{button, column, container, row, text};
 use iced::{Element, Length, Task};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::{Arc,atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const REPO: &str = "https://api.github.com/repos/texnic-customs/ASIS";
@@ -32,6 +33,9 @@ pub enum Event {
     Change(&'static str, Vec<u32>),
     Confirm(bool),
     Inspect(u32),
+    Listen(u32),
+    Audio(Instant,Result<rodio::buffer::SamplesBuffer,String>),
+    Poll(Instant),
     Comments(u32, u32),
     Loaded(Instant, Result<ResultPage, String>),
 }
@@ -55,6 +59,25 @@ pub struct Board {
     last: String,
     note: String,
     confirm: Option<Vec<u32>>,
+    preview:Option<Preview>,
+}
+
+struct Preview {
+    issue:u32,
+    started:bool,
+    resume:bool,
+    ticket:Instant,
+    play_id:u64,
+    stop:Arc<AtomicBool>,
+}
+impl Drop for Preview {
+    fn drop(&mut self){self.stop.store(true,Ordering::Release)}
+}
+impl Issue {
+    fn matches(&self,t:&api::Track)->bool{
+        !t.ugc && self.track.as_deref()==Some(t.id.as_str())
+            && self.album.as_ref().is_none_or(|a|t.album.as_ref()==Some(a))
+    }
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -188,6 +211,93 @@ fn button_for(label: &str, e: Event) -> Element<'static, Message> {
         .into()
 }
 impl App {
+    pub(crate) fn stop_issue_preview(&mut self){
+        let Some(preview)=self.studio.issues.preview.take()else{return};
+        if !preview.started{return}
+        self.listen_count();
+        if let Some(player)=&self.player{
+            player.end_reference();
+            if preview.resume && self.active && !self.starting && preview.play_id==self.play_id
+                && !player.reconnecting() && player.is_paused() {
+                player.toggle();
+            }
+        }
+    }
+    pub(crate) fn check_issue_preview(&mut self){
+        if let Some(p)=&self.studio.issues.preview{
+            if self.section!=crate::Section::Settings || self.settings_tab!=crate::SettingsTab::Account
+                || self.dialog.is_some() || self.player_full || !self.studio.admin()
+                || self.play_id!=p.play_id || self.player.as_ref().is_none_or(crate::player::Player::reconnecting){
+                self.stop_issue_preview();
+            }
+        }
+    }
+    fn listen_to_issue(&mut self,n:u32)->Task<Message>{
+        let same=self.studio.issues.preview.as_ref().is_some_and(|p|p.issue==n);
+        self.stop_issue_preview();
+        if same || !self.studio.issues.open || self.studio.issues.selected!=Some(n){return Task::none()}
+        let Some(issue)=self.studio.issues.rows.iter().find(|r|r.n==n).cloned()else{return Task::none()};
+        let Some(id)=issue.track.clone()else{return Task::none()};
+        if self.starting || self.seeks.pending() || self.clip.is_some() ||
+            self.player.as_ref().is_none_or(|p|p.reconnecting() || p.reference_playing()){
+            self.studio.issues.note="Аудиовыход занят или недоступен. Повторите после подключения.".into();
+            return Task::none()
+        }
+        let local=self.downloads.iter().find(|s|issue.matches(&s.track))
+            .map(|s|(s.track.clone(),(s.path(),s.codec.clone())));
+        let token=self.token().filter(|_|!self.offline);
+        let cap=self.traffic.cap();
+        let ticket=Instant::now();
+        let stop=Arc::new(AtomicBool::new(false));
+        self.studio.issues.note.clear();
+        self.studio.issues.preview=Some(Preview{issue:n,started:false,resume:false,ticket,
+            play_id:self.play_id,stop:stop.clone()});
+        Task::perform(background(move ||{
+            let (track,file)=if let Some((track,file))=local{(track,Some(file))}else{
+                let tracks=api::tracks_by_ids(&[id],token.as_deref().ok_or("Для прослушивания нужна сеть.")?)?;
+                let t=tracks.into_iter().find(|t|issue.matches(t)).ok_or("Это издание не найдено.")?;
+                (t,None)
+            };
+            if issue.at>track.duration{return Err("Отметка за пределами трека.".into())}
+            crate::player::issue_excerpt(file,&track,token,&stop,cap,issue.at)
+                .ok_or_else(||"Не удалось открыть отрывок. Проверьте сеть и доступность издания.".into())
+        }),move |r|event(Event::Audio(ticket,r)))
+    }
+    fn issue_audio(&mut self,ticket:Instant,audio:Option<Result<rodio::buffer::SamplesBuffer,String>>)->Task<Message>{
+        let Some(p)=&self.studio.issues.preview else{return Task::none()};
+        if p.ticket!=ticket{return Task::none()}
+        if p.play_id!=self.play_id || self.starting || self.seeks.pending() || self.clip.is_some() ||
+            self.player.as_ref().is_none_or(crate::player::Player::reconnecting) {
+            self.stop_issue_preview();
+            return Task::none()
+        }
+        if let Some(result)=audio {
+            if p.started{return Task::none()}
+            let clip=match result{
+                Ok(clip)=>clip,
+                Err(note)=>{
+                    self.stop_issue_preview();
+                    self.studio.issues.note=note;
+                    return Task::none()
+                }
+            };
+            self.listen_count();
+            let player=self.player.as_ref().unwrap();
+            if player.reference_playing(){
+                self.stop_issue_preview();
+                return Task::none()
+            }
+            let state=self.studio.issues.preview.as_mut().unwrap();
+            state.resume=self.active && !player.is_paused();
+            if state.resume{player.toggle()}
+            player.play_excerpt(clip,if self.muted{0.}else{self.volume});
+            state.started=true;
+        }else if !self.player.as_ref().is_some_and(crate::player::Player::reference_playing) {
+            self.stop_issue_preview();
+            return Task::none()
+        }
+        Task::perform(background(||std::thread::sleep(Duration::from_millis(180))),move |_|event(Event::Poll(ticket)))
+    }
     pub fn issues_action(&mut self, e: Event) -> Task<Message> {
         let (Some(uid), Some(grant)) = (
             self.uid.clone(),
@@ -195,6 +305,13 @@ impl App {
         ) else {
             return Task::none();
         };
+        match e {
+            Event::Listen(n)=>return self.listen_to_issue(n),
+            Event::Audio(ticket,result)=>return self.issue_audio(ticket,Some(result)),
+            Event::Poll(ticket)=>return self.issue_audio(ticket,None),
+            Event::Close|Event::Load(1)|Event::Expand(_)|Event::Inspect(_)=>self.stop_issue_preview(),
+            _=>{}
+        }
         let token = self.token();
         let board = &mut self.studio.issues;
         if matches!(e, Event::Close) {
@@ -310,20 +427,14 @@ impl App {
                 }
                 Event::Inspect(_) => {
                     let issue = request.ok_or(NETWORK)?;
-                    let id = issue.track.ok_or(NETWORK)?;
+                    let id = issue.track.as_ref().ok_or(NETWORK)?;
                     let found = api::tracks_by_ids(
-                        std::slice::from_ref(&id),
+                        std::slice::from_ref(id),
                         token.as_deref().ok_or(NETWORK)?,
                     )?;
                     let result = found
                         .into_iter()
-                        .find(|t| {
-                            t.id == id
-                                && issue
-                                    .album
-                                    .as_ref()
-                                    .is_none_or(|a| t.album.as_ref() == Some(a))
-                        })
+                        .find(|t|issue.matches(t))
                         .ok_or("Издание не найдено. Проверьте его в библиотеке ASIS.")?;
                     Ok(ResultPage::Edition(result, issue.at))
                 }
@@ -392,7 +503,7 @@ impl Board {
             let mark = self.marks.as_ref().and_then(|m| m.get(&n));
             let (action, state) = match mark {
                 Some((t, due)) if *due || now() >= t.saturating_add(86400) => {
-                    (None, "Ожидает закрытия".into())
+                    (Some(("Отменить обработку", "undo")), "Ожидает закрытия".into())
                 }
                 Some((t, _)) => (
                     Some(("Отменить обработку", "undo")),
@@ -427,17 +538,18 @@ impl Board {
             }
             if self.selected == Some(n) {
                 section = section.push(text(&issue.body).size(14));
-                let label = if issue.track.is_some() {
-                    format!(
-                        "Проверить · {:02}:{:02}",
-                        issue.at.as_secs() / 60,
-                        issue.at.as_secs() % 60
-                    )
-                } else {
-                    "Найти вручную".into()
-                };
+                let label=if issue.track.is_some(){
+                    let listen=match self.preview.as_ref().filter(|p|p.issue==n){
+                        Some(p) if p.started=>"Остановить отрывок".to_owned(),
+                        Some(_)=>"Отменить загрузку".to_owned(),
+                        None=>format!("Слушать · {:02}:{:02}",issue.at.as_secs()/60,issue.at.as_secs()%60),
+                    };
+                    controls=controls.push(button_for(&listen,Event::Listen(n)));
+                    section=section.push(text("До 15 секунд с запасом 4 секунды перед отметкой. Очередь останется на месте.").size(13).color(ui::c().muted));
+                    "Открыть в библиотеке"
+                }else{"Найти вручную"};
                 controls = controls
-                    .push(button_for(&label, Event::Inspect(n)))
+                    .push(button_for(label, Event::Inspect(n)))
                     .push(github(format!("{SITE}/{n}")));
                 section = section.push(text("Комментарии").size(15).font(ui::font_medium()));
                 if self.comments.is_empty() && self.pending.is_none() {
@@ -479,6 +591,13 @@ mod tests {
         assert_eq!(issue.album.as_deref(), Some("52"));
         assert_eq!(issue.at.as_secs(), 83);
         assert_eq!(issue.reason, "Нет текста");
+        let mut track=api::Track{id:"121".into(),album:Some("52".into()),..Default::default()};
+        assert!(issue.matches(&track));
+        track.album=Some("77".into());
+        assert!(!issue.matches(&track));
+        track.album=Some("52".into());
+        track.ugc=true;
+        assert!(!issue.matches(&track));
         v["pull_request"] = true.into();
         assert!(parse(&v).is_none());
         assert!(parse(&serde_json::json!({"number":42,"state":"closed"})).is_none());

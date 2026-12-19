@@ -18,6 +18,8 @@ pub struct Edition {
     pub artist: String,
     pub song: String,
     pub artist_id:String,
+    pub artists:String,
+    pub disc:String,
     pub position:String,
     pub create:bool,
     pub release: String,
@@ -42,6 +44,30 @@ fn label(s: &str, limit: usize) -> String {
         .collect()
 }
 impl Edition {
+    pub fn links(&mut self,rows:&[(String,String)],disc:&str,position:&str,edit:bool)->Result<(),String>{
+        let rows=crate::library::credits(rows).ok_or("Укажите до 8 исполнителей без повторов. Неизвестные ID можно пропустить. Имя до 80 символов, все имена вместе до 180.")?;
+        let ordinal=|s:&str,digits:usize|if s.trim().is_empty(){Some(if edit{"0".to_owned()}else{String::new()})}
+            else if self.album!="0" && number(s.trim(),digits){Some(s.trim().to_owned())}else{None};
+        self.disc=ordinal(disc,2).ok_or("Укажите диск от 1 до 99 или оставьте поле пустым.")?;
+        self.position=ordinal(position,3).ok_or("Укажите номер трека от 1 до 999 или оставьте поле пустым.")?;
+        let artist=crate::library::credit_title(&rows);
+        let title=format!("{artist} · {}",self.song);
+        if self.song.trim().is_empty() || title.encode_utf16().count()>240 {
+            return Err("Проверьте название. Суммарная длина названия и исполнителей до 237 символов.".into())
+        }
+        self.artist=artist;
+        self.artist_id=rows[0].1.clone();
+        self.artists=crate::library::credit_json(&rows).to_string();
+        self.title=title;
+        Ok(())
+    }
+    fn matches_links(&self,item:&crate::library::Item)->bool{
+        self.id==item.pin.id && self.album==item.album && self.song==item.title &&
+        self.release==item.release && self.artist==item.artist &&
+        self.artists==crate::library::credit_json(&item.artists).to_string() &&
+        self.disc.parse::<usize>().is_ok_and(|v|item.disc==v) &&
+        self.position.parse::<usize>().is_ok_and(|v|item.position==v)
+    }
     pub fn new(t: &api::Track) -> Option<Self> {
         let album = t.album.as_deref().unwrap_or("0");
         if t.ugc
@@ -65,8 +91,9 @@ impl Edition {
             title,
             song: label(&t.title, 160),
             artist_id:t.artist_list.first().map(|a|a.1.clone()).filter(|id|number(id,10)).unwrap_or_default(),
+            artists:String::new(),disc:String::new(),
             position:String::new(),create:false,
-            artist: label(&t.artists, 160),
+            artist: label(&t.artists, 180),
             release: if album == "0" {
                 String::new()
             } else {
@@ -83,6 +110,7 @@ impl Edition {
 pub enum Command {
     History,
     Revoke,
+    Edit,
     Upload(Arc<Checked>),
 }
 pub struct Job {
@@ -98,6 +126,7 @@ pub struct Job {
 pub enum Reply {
     History(u64, Vec<String>),
     Published(u64, bool, bool),
+    Edited(u64,bool),
     Revoked(u64, bool),
 }
 fn failure(code: u16) -> String {
@@ -190,6 +219,13 @@ impl Read for Sending<'_> {
         Ok(n)
     }
 }
+fn library_size(bytes: u64) -> String {
+    match bytes {
+        0..=1023 => format!("{bytes} Б"),
+        1024..=1_048_575 => format!("{:.1} КиБ",bytes as f64/1024.),
+        _ => format!("{:.1} МиБ",bytes as f64/1_048_576.),
+    }
+}
 fn history(v: Value, id: &str) -> Result<Reply, String> {
     let entries = v["history"].as_array().ok_or(NETWORK)?;
     let ver = entries
@@ -201,9 +237,29 @@ fn history(v: Value, id: &str) -> Result<Reply, String> {
     if let Some(stats)=v["stats"].as_object(){
         let n=|key:&str|stats.get(key).and_then(|v|v.as_u64()).unwrap_or_default();
         lines.push(format!("Записей {} · текстов {} · с метками {}",n("tracks"),n("texts"),n("timed")));
+        let count = |key:&str|stats.get(key).and_then(|v|v.as_u64());
+        if let (Some(size),Some(shards))=(count("indexBytes"),count("shards")) {
+            lines.push(format!("Индекс {} · дополнительных частей {shards}",library_size(size)));
+        }
+        if let (Some(versions),Some(mirrored))=(count("versions"),count("mirrored")) {
+            let size=count("textBytes").map(|v|format!(" · тексты {}",library_size(v))).unwrap_or_default();
+            lines.push(format!("Одобрено редакций {versions} · с копией на GitHub {mirrored}{size}"));
+        }
         if let Some(parts)=stats.get("parts").and_then(|p|p.as_array()){
             for p in parts {
-                lines.push(format!("audio-{} · {} из 1000 · свободно {} · {} МБ",p["part"],p["count"],p["free"],p["bytes"].as_u64().unwrap_or_default()/1048576));
+                let (Some(part),Some(used),Some(free))=(p["part"].as_u64(),p["count"].as_u64(),p["free"].as_u64()) else {continue;};
+                let size=p["bytes"].as_u64().map(|v|format!(" · {}",library_size(v))).unwrap_or_default();
+                lines.push(format!("audio-{part} · {used} из 1000 · свободно {free}{size}"));
+                if let Some(pairs)=p["pairs"].as_u64().filter(|v|*v<=free/2) {
+                    let single=if free > pairs*2 {format!(" · отдельных мест {}",free-pairs*2)} else {String::new()};
+                    lines.push(format!("Резерв пар «трек + обложка» {pairs}{single}"));
+                }
+                if let (Some(audio),Some(covers))=(p["audio"].as_u64(),p["covers"].as_u64()) {
+                    lines.push(format!("Звук {} · обложки {}",library_size(audio),library_size(covers)));
+                }
+                if let Some(older)=p["older"].as_u64() {
+                    lines.push(format!("Вложений вне текущей версии {older}"));
+                }
             }
         }
     }
@@ -263,12 +319,6 @@ fn lyrics_request(edition: &Edition, raw: &str) -> Result<String, String> {
     Ok(body)
 }
 
-pub fn publish_lyrics(
-    uid: &str, grant: &str, edition: &Edition, raw: &str, cancelled: &AtomicBool,
-) -> Result<(), String> {
-    publish_revision(uid,grant,edition,raw,cancelled,None).map(|_| ())
-}
-
 #[derive(Clone)]
 pub struct Revision {
     pub version: u64,
@@ -276,11 +326,8 @@ pub struct Revision {
 }
 
 fn public_version(edition:&Edition) -> Result<Revision,String> {
-    let url = format!("{ORIGIN}/api/lyrics?track={}&album={}&duration={}", edition.id,edition.album,edition.duration);
-    let response = client().get(url).header("Cache-Control", "no-cache").call().map_err(|_| UNVERIFIED)?;
-    if response.status().as_u16() == 404 { return Ok(Revision {version:0,text:String::new()}); }
-    let body = json(Ok(response)).map_err(|_| UNVERIFIED)?;
-    revision(&body).ok_or_else(|| UNVERIFIED.into())
+    Ok(crate::lyrics::public_read(edition).map_err(|_|UNVERIFIED)?
+        .unwrap_or(Revision {version:0,text:String::new()}))
 }
 
 fn revision(body:&Value) -> Option<Revision> {
@@ -355,7 +402,13 @@ pub fn reconcile(uid:&str,edition:&Edition) -> Result<Status,String> {
         Err(_) if draft.is_some()=>return Ok(Status {base:before.unwrap_or_default(),draft,current:Revision{version:0,text:String::new()},note:UNVERIFIED.to_owned()}),
         Err(e)=>return Err(e),
     };
-    let confirmed = draft.as_deref()==Some(&current.text) && current.version>0;
+    let confirmed = draft.as_deref()==Some(&current.text) && current.version>0 &&
+        before.is_none_or(|v| current.version>=v);
+    if confirmed {
+        if let Ok(_guard)=SAVING.try_lock() {
+            if pending(&file)==stored { let _=crate::manual_lyrics::remove(&file); }
+        }
+    }
     let base=if confirmed { current.version } else { before.unwrap_or(current.version) };
     let note=if confirmed { format!("Сохранено для всех · №{}",current.version) }
         else if draft.is_some() && base!=current.version { CONFLICT.into() }
@@ -383,7 +436,7 @@ pub fn publish_revision(uid:&str,grant:&str,edition:&Edition,raw:&str,cancelled:
     // A deliberate selection in the history takes priority over an old retry.
     let known=base.or_else(||same.and_then(|v| v["baseVersion"].as_u64()));
     let save=|text:&str| crate::manual_lyrics::write(&path,text).map_err(|_| "Не удалось сохранить черновик");
-    if old.is_none() {
+    if same.is_none() {
         body["baseVersion"]=known.into();
         save(&body.to_string())?;
     }
@@ -410,17 +463,20 @@ pub fn publish_revision(uid:&str,grant:&str,edition:&Edition,raw:&str,cancelled:
         Some(code @ 400..=499)=>return Err(failure(code)),
         _=>{}
     }
-    let version=match json(result).ok().filter(|reply|reply["ok"]==true)
-        .and_then(|reply|reply["version"].as_u64()).filter(|v|*v>0 && *v>=expected) {
-        Some(v)=>v,
-        None=>{
-            let check=public_version(edition)?;
-            if check.version<=expected || check.text.trim()!=raw.trim() { return Err(UNVERIFIED.into()); }
-            check.version
-        }
-    };
+    let acknowledged=json(result).ok().filter(|reply|reply["ok"]==true)
+        .and_then(|reply|reply["version"].as_u64()).filter(|v|*v>0 && *v>=expected);
+    let version=confirm_publication(&public_version(edition)?, expected, acknowledged, raw)?;
     let _=crate::manual_lyrics::remove(&path);
     Ok(version)
+}
+fn confirm_publication(visible:&Revision, expected:u64, acknowledged:Option<u64>, raw:&str) -> Result<u64,String> {
+    if visible.version <= expected || acknowledged.is_some_and(|v|visible.version<v) {
+        return Err(UNVERIFIED.into());
+    }
+    if visible.text.trim()!=raw.trim() {
+        return Err((if visible.version>acknowledged.unwrap_or(expected) {CONFLICT} else {UNVERIFIED}).into());
+    }
+    Ok(visible.version)
 }
 fn upload_fields(job: &Job) -> Vec<(&'static str, &str)> {
     let e = &job.edition;
@@ -432,6 +488,8 @@ fn upload_fields(job: &Job) -> Vec<(&'static str, &str)> {
     ];
     if e.create { fields.push(("create","1")); }
     fields.push(("artistId",e.artist_id.as_str()));
+    fields.push(("artists",e.artists.as_str()));
+    fields.push(("disc",e.disc.as_str()));
     fields.push(("position",e.position.as_str()));
     fields.retain(|(_, s)| !s.is_empty());
     if let Some(cover) = e.cover.as_deref().filter(|_| job.picture.is_none()) {
@@ -505,7 +563,14 @@ fn execute(session: &Session, job: Job) -> Result<Reply, String> {
         .timeout_global(Some(Duration::from_secs(150)))
         .build()
         .into();
-    let op = if file.is_some() { "upload" } else { "revoke" };
+    let editing=matches!(job.command,Command::Edit);
+    let original=if editing {
+        let previous=crate::library::at_version(&e.id,job.version).filter(|i|i.album==e.album && i.ms==e.duration)
+            .ok_or_else(||failure(409))?;
+        if job.picture.is_some() || e.create || e.artists.is_empty() || e.song.is_empty(){return Err(failure(422))}
+        Some(previous)
+    }else{None};
+    let op = if editing {"edit"}else if file.is_some() { "upload" } else { "revoke" };
     let req = client
         .post(format!("{ORIGIN}/api/library-{op}"))
         .header(header::AUTHORIZATION, session.0.clone())
@@ -515,7 +580,13 @@ fn execute(session: &Session, job: Job) -> Result<Reply, String> {
         .query("duration", e.duration.to_string())
         .query("version", job.version.to_string())
         .query("rights", "1");
-    let value = if let Some(f) = file {
+    let value = if editing {
+        let mut req=req;
+        for (k,v) in upload_fields(&job){
+            if !matches!(k,"cover"|"create"){req=req.query(k,v);}
+        }
+        json(req.send_empty())?
+    }else if let Some(f) = file {
         let prefix = job.picture.as_deref().unwrap_or_default();
         let mut req = req;
         for (k, v) in upload_fields(&job) {
@@ -547,11 +618,16 @@ fn execute(session: &Session, job: Job) -> Result<Reply, String> {
         .as_u64()
         .filter(|n| *n >= job.version)
         .ok_or(NETWORK)?;
-    let duplicate = file.is_some() && value["duplicate"] == true;
+    let duplicate = (file.is_some() || editing) && value["duplicate"] == true;
     if value["ok"] != true || (!duplicate && version == job.version) {
         return Err(NETWORK.into());
     }
     let fresh = crate::library::refresh().is_some_and(|v| v >= version);
+    if let Some(old)=original{
+        let verified=fresh && crate::library::item(&e.id).is_some_and(|i|e.matches_links(&i)
+            && old.pin.hash==i.pin.hash && old.cover==i.cover);
+        return Ok(Reply::Edited(version,verified))
+    }
     if let Some(f) = file {
         let confirmed =
             fresh && crate::library::item(&e.id).is_some_and(|i| confirmed(&job, &i, f));
@@ -564,6 +640,63 @@ fn execute(session: &Session, job: Job) -> Result<Reply, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn storage_stats_show_odd_slot_and_hide_legacy_unknowns() {
+        let mut reply=serde_json::json!({"history":[{"version":1}],"stats":{"tracks":2,"texts":1,"timed":1,
+            "parts":[{"part":2,"count":997,"free":3,"bytes":1049088}]}});
+        let Reply::History(_,old)=history(reply.clone(),"55").unwrap() else { panic!() };
+        assert_eq!(old.len(),2);
+        assert!(old[1].contains("свободно 3"));
+        reply["stats"]["parts"][0]=serde_json::json!({"part":2,"count":997,"free":3,"bytes":1049088,
+            "pairs":1,"audio":1048576,"covers":512,"older":4});
+        for (k,v) in [("versions",7),("mirrored",6),("textBytes",2048),("indexBytes",512),("shards",3)] {
+            reply["stats"][k]=v.into();
+        }
+        let Reply::History(_,lines)=history(reply,"55").unwrap() else {panic!()};
+        let body=lines.join("\n");
+        for expected in ["с копией на GitHub 6","дополнительных частей 3","отдельных мест 1",
+            "вне текущей версии 4","Звук 1.0 МиБ","обложки 512 Б","тексты 2.0 КиБ"] {
+            assert!(body.contains(expected),"{body}");
+        }
+    }
+    #[test]
+    fn metadata_edit_carries_all_participants_without_mutating_identity() {
+        let t=api::Track{id:"77".into(),album:Some("88".into()),title:"День".into(),
+            album_title:"Альбом".into(),duration:Duration::from_secs(60),..Default::default()};
+        let mut e=Edition::new(&t).unwrap();
+        let rows=vec![("Первый".to_owned(),"123".to_owned()),("Второй".to_owned(),"321".to_owned())];
+        e.links(&rows,"2","17",true).unwrap();
+        assert_eq!(e.artist,"Первый, Второй");
+        assert_eq!(e.artist_id,"123");
+        assert_eq!((e.disc.as_str(),e.position.as_str()),("2","17"));
+        let v:Value=serde_json::from_str(&e.artists).unwrap();
+        assert_eq!(v[1]["id"],"321");
+        assert_eq!(v[1]["name"],"Второй");
+        assert!(e.links(&rows,"100","17",true).is_err());
+        assert!(e.links(&rows,"2","1000",true).is_err());
+        assert!(e.links(&rows,"2","0",true).is_err());
+        e.links(&rows,"","",true).unwrap();
+        assert_eq!((e.disc.as_str(),e.position.as_str()),("0","0"));
+        assert_eq!((e.id.as_str(),e.album.as_str()),("77","88"));
+        let mut job=Job{edition:e,command:Command::Edit,version:42,stamp:0,picture:None,
+            progress:Arc::default(),cancelled:Arc::default()};
+        let fields=upload_fields(&job);
+        assert!(fields.contains(&("disc","0")) && fields.contains(&("position","0")));
+        assert!(fields.contains(&("artists",job.edition.artists.as_str())));
+        job.edition.links(&rows,"","",false).unwrap();
+        assert!(!upload_fields(&job).iter().any(|(key,_)|matches!(*key,"disc"|"position")));
+        job.edition.album="0".into();
+        assert!(job.edition.links(&rows,"2","5",true).is_err());
+    }
+    #[test]
+    fn lost_response_resolves_only_after_matching_public_read() {
+        let visible=Revision{version:7,text:"Куплет".into()};
+        assert_eq!(confirm_publication(&visible,6,None,"Куплет"), Ok(7));
+        assert_eq!(confirm_publication(&visible,6,Some(7),"Куплет"), Ok(7));
+        assert_eq!(confirm_publication(&visible,6,Some(8),"Куплет"), Err(UNVERIFIED.into()));
+        assert_eq!(confirm_publication(&visible,7,None,"Куплет"), Err(UNVERIFIED.into()));
+        assert_eq!(confirm_publication(&visible,5,Some(6),"Другая строка"),Err(CONFLICT.into()));
+    }
     #[test]
     fn lyric_publication_id_follows_account_base_and_exact_payload() {
         let id=operation("admin",4,"payload");

@@ -105,8 +105,15 @@ pub(crate) struct PlatformDownloads {
 pub(crate) struct DownloadCounts {
     pub releases: usize,
     pub platforms: [PlatformDownloads; 4],
+    pub linux_files: [DownloadTotal; 8],
+    pub linux_latest_partial: bool,
     pub total: DownloadTotal,
 }
+
+pub(crate) const LINUX_PACKAGES: [&str; 8] = [
+    "x64.AppImage","arm64.AppImage","x64.deb","arm64.deb",
+    "x64.rpm","arm64.rpm","x64.tar.gz","arm64.tar.gz",
+];
 
 static DOWNLOAD_COUNTS: Mutex<Option<DownloadCounts>> = Mutex::new(None);
 
@@ -140,14 +147,11 @@ fn count_downloads(feed: &Value) -> Option<DownloadCounts> {
             format!("ASIS-{version}.apk"),
             format!("ASIS-{version}{SETUP_SUFFIX}"),
             format!("ASIS-Watch-{version}.apk"),
-            format!("ASIS-{version}-Linux-x64.AppImage"), format!("ASIS-{version}-Linux-arm64.AppImage"),
-            format!("ASIS-{version}-Linux-x64.deb"), format!("ASIS-{version}-Linux-arm64.deb"),
-            format!("ASIS-{version}-Linux-x64.rpm"), format!("ASIS-{version}-Linux-arm64.rpm"),
-            format!("ASIS-{version}-Linux-x64.tar.gz"), format!("ASIS-{version}-Linux-arm64.tar.gz"),
         ];
+        let linux_names=LINUX_PACKAGES.map(|file|format!("ASIS-{version}-Linux-{file}"));
         for asset in item["assets"].as_array().into_iter().flatten() {
             if asset["state"] != "uploaded" { continue; }
-            let Some(i) = names.iter().position(|name| asset["name"] == name.as_str()) else { continue };
+            let Some(i) = names.iter().chain(&linux_names).position(|name| asset["name"] == name.as_str()) else { continue };
             if counts[i].and_then(Value::as_u64).is_none() {
                 counts[i] = Some(&asset["download_count"]);
             }
@@ -157,11 +161,14 @@ fn count_downloads(feed: &Value) -> Option<DownloadCounts> {
     for (version, counts) in releases.into_iter().rev().take(20) {
         summary.releases += 1;
         let mut linux=DownloadTotal::default();
-        for count in counts[3..].iter().flatten() {
+        for (sum, slot) in summary.linux_files.iter_mut().zip(&counts[3..]) {
+            let Some(count) = slot else { continue; };
+            sum.add(count.as_u64())?;
             linux.add(count.as_u64())?;
         }
         if linux.known.is_some() || linux.partial {
             let platform=&mut summary.platforms[3];
+            if platform.latest.is_none() { summary.linux_latest_partial = linux.partial; }
             platform.latest.get_or_insert((version,linux.known));
             platform.total.add(linux.known)?;
             summary.total.add(linux.known)?;
@@ -470,6 +477,18 @@ mod tests {
             build("ASIS-2.2.0-Linux-x64.AppImage",json!(4)),build("ASIS-2.2.0-Linux-riscv64.deb",json!(200))]}])).unwrap();
         assert_eq!(stats.platforms[3].total.known,Some(19));
         assert_eq!(stats.total.known,Some(19));
+        assert_eq!(stats.linux_files[0].known,Some(4));
+        assert_eq!(stats.linux_files[2].known,Some(6));
+        assert_eq!(stats.linux_files[5].known,Some(9));
+        assert_eq!(stats.linux_files.iter().filter_map(|s|s.known).sum::<u64>(),19);
+    }
+
+    #[test]
+    fn missing_linux_counter_is_partial_and_does_not_hide_other_architecture(){
+        let stats=count_downloads(&json!([{"tag_name":"v2.2.0","assets":[
+            build("ASIS-2.2.0-Linux-arm64.deb",json!(null)),build("ASIS-2.2.0-Linux-x64.deb",json!(3))]}])).unwrap();
+        assert!(stats.linux_files[3].partial && stats.linux_latest_partial && stats.total.partial);
+        assert_eq!(stats.total.known,Some(3));
     }
     #[test]
     fn compares_versions() {

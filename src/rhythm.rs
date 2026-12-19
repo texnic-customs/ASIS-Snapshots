@@ -16,7 +16,7 @@ pub struct Guide {
     starts: Vec<f32>,
     base: Vec<f32>,
     marks: Vec<(usize, f32)>,
-    voice: usize,
+    voice: Vec<usize>,
     duration: f32,
     offset: f32,
     next_profile_check: Option<f32>,
@@ -25,9 +25,11 @@ pub struct Guide {
 pub fn visual_line(words:&Lyrics, row:Option<usize>, next:Option<f32>, position:f32, speed:f32,
                    time:impl Fn(usize) -> Option<f32>) -> (Option<usize>,Option<f32>) {
     let (Some(i), Some(at)) = (row, next) else { return (row,next) };
+    if !position.is_finite() || !speed.is_finite() || speed <= 0. || !at.is_finite()
+        || i >= words.lines.len() { return (row,next); }
     let Some(start) = time(i) else { return (row,next) };
-    if time(i+1) != Some(at) || words.lines[i].1.trim().is_empty() ||
-       words.lines.get(i+1).is_none_or(|line| line.1.trim().is_empty()) { return (row,next); }
+    if !start.is_finite() || position < start || time(i+1) != Some(at) || heading(&words.lines[i].1) ||
+       words.lines.get(i+1).is_none_or(|line| heading(&line.1)) { return (row,next); }
     let syllables = words.lines[i].1.to_lowercase().chars().filter(|c| "аеёиоуыэюяaeiouy".contains(*c)).count();
     let room = (at - start - (syllables as f32 * 0.16).max(0.76)) / 3.;
     let lead = room.clamp(0., (0.15 * speed).clamp(0.1,0.2));
@@ -129,7 +131,7 @@ impl Guide {
             };
             starts.push((start as f32).max(earliest).min(latest));
         }
-        let mut guide = Self { starts, duration, offset: 0.0, next_profile_check: Some(0.0), base: vec![], marks: vec![], voice: 0 };
+        let mut guide = Self { starts, duration, offset: 0.0, next_profile_check: Some(0.0), base: vec![], marks: vec![], voice: vec![] };
         if let Some(bpm) = bpm {
             guide.align(bpm, -1.0);
         }
@@ -166,7 +168,7 @@ impl Guide {
             self.base = aligned;
             self.starts = calibrated;
         }
-        self.voice = points.len();
+        self.voice = points.iter().map(|p| p.0).collect();
         self.next_profile_check = None;
         true
     }
@@ -230,12 +232,27 @@ impl Guide {
 
     /// Publish only timings the admin could actually check. An uncalibrated
     /// rhythm estimate must never masquerade as an aligned recording.
-    pub fn aligned(&self) -> bool { self.voice > 0 || !self.marks.is_empty() }
+    pub fn aligned(&self) -> bool { !self.voice.is_empty() || !self.marks.is_empty() }
+
+    pub fn checked_for(&self, lyrics: &Lyrics) -> bool {
+        if self.starts.len() != lyrics.lines.len() || !self.aligned() { return false; }
+        if lyrics.synced() { return true; }
+        // A manual correction of a recognized word counts once. An intro or
+        // a section title cannot turn a sparse estimate into a verified LRC.
+        let mut total = 0;
+        let mut checked = 0;
+        for (i, (_, words)) in lyrics.lines.iter().enumerate() {
+            if heading(words) { continue; }
+            total += 1;
+            if self.voice.binary_search(&i).is_ok() || self.marks.binary_search_by_key(&i, |m| m.0).is_ok() {
+                checked += 1;
+            }
+        }
+        total > 0 && checked >= total.min(2) && checked * 2 >= total
+    }
 
     pub fn for_publication(&self, lyrics: &Lyrics) -> Option<String> {
-        if self.starts.len() != lyrics.lines.len() || (self.voice == 0 && self.marks.is_empty() && !lyrics.synced()) {
-            return None;
-        }
+        if !self.checked_for(lyrics) { return None; }
         let mut lines = Vec::with_capacity(self.starts.len());
         for (i, (_, words)) in lyrics.lines.iter().enumerate() {
             if words.trim().is_empty() { continue; }
@@ -247,7 +264,7 @@ impl Guide {
 
     pub fn label(&self) -> String {
         let title = if !self.marks.is_empty() { format!("Меток {}", self.marks.len()) }
-            else if self.voice > 0 { format!("По голосу · {}", self.voice) }
+            else if !self.voice.is_empty() { format!("По голосу · {}", self.voice.len()) }
             else { "Примерно".to_string() };
         if self.offset == 0.0 {
             title
@@ -272,6 +289,7 @@ mod tests {
 
     fn plain(lines: &[&str]) -> Lyrics {
         Lyrics {
+            shared_version: None,
             lines: lines.iter().map(|s| (None, s.to_string())).collect(),
             authors: vec![],
             source: "ASIS",
@@ -298,9 +316,24 @@ mod tests {
     }
 
     #[test]
+    fn sparse_voice_and_manual_marks_on_same_line_are_not_enough() {
+        let words = plain(&["[Куплет]", "раз", "два", "три", "четыре"]);
+        let mut guide = Guide::new(&words, 32., None).unwrap();
+        assert!(guide.use_voice(&[(0, 0.1), (1, 4.)]));
+        assert!(guide.mark(1, 4.1));
+        assert!(guide.for_publication(&words).is_none());
+        assert!(guide.mark(3, 18.));
+        assert!(guide.for_publication(&words).is_some());
+    }
+
+    #[test]
     fn visual_lead_is_limited_to_the_silent_gap() {
         let mut words=plain(&["Да", "Один", "Два"]);
         let cue=|i:usize| [0.0,2.0,3.0].get(i).copied();
+        assert_eq!(visual_line(&words,Some(0),Some(2.),1.90,f32::NAN,cue).0,Some(0));
+        assert_eq!(visual_line(&words,Some(0),Some(2.),1.79,2.,cue).0,Some(0));
+        assert_eq!(visual_line(&words,Some(0),Some(2.),1.81,2.,cue).0,Some(1));
+        assert_eq!(visual_line(&words,Some(0),Some(2.),1.89,0.5,cue).0,Some(0));
         assert_eq!(visual_line(&words,Some(0),Some(2.),1.90,1.,cue).0,Some(1));
         words.lines[0].1="Слишком много слогов на одну быструю строчку".into();
         assert_eq!(visual_line(&words,Some(0),Some(2.),1.99,1.,cue).0,Some(0));

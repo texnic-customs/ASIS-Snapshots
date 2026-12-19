@@ -143,15 +143,7 @@ fn poll(revision: u64) -> Task<Message> {
 
 impl App {
     pub fn apply_quick_wave(&mut self) -> Task<Message> {
-        // Keep playback, pending crossfades and manual queues intact. Personal
-        // batches use the new weights locally; the next session updates Rotor.
-        if self.wave_queue && self.wave_base==[crate::api::MY_WAVE] {
-            return self.notify("Настроение учтём в следующих рекомендациях. Все фильтры применятся при новом запуске волны.".into());
-        }
-        if self.current.is_some() || self.wave_loading || (self.section == Section::Settings && !self.player_full) {
-            return self.notify("Настройки сохранены для следующего запуска Моей волны.".into());
-        }
-        self.update(Message::WaveStart)
+        self.start_tuned_wave()
     }
 
     pub fn bind_calibration(&mut self, uid: Option<&str>) {

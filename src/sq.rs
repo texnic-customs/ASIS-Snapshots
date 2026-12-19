@@ -393,6 +393,28 @@ mod tests {
     }
 
     #[test]
+    fn image_shifts_preserve_mono_polarity_and_reset_restores_unity() {
+        let mono:Vec<_>=(0..8192).flat_map(|i|{
+            let sample=(i as f32*0.171).sin()*0.22;
+            [sample,sample]
+        }).collect();
+        let c=Control::default();
+        for shift in [[100,-100],[-100,100],[0,0]] {
+            c.current.store(Adjustment{shift,..Default::default()}.packed(),Ordering::Release);
+            let src=rodio::buffer::SamplesBuffer::new(
+                ChannelCount::new(2).unwrap(),SampleRate::new(48000).unwrap(),mono.clone());
+            let rendered:Vec<_>=Pan::new(src,c.clone()).collect();
+            if shift==[0,0]{assert_eq!(rendered,mono);continue}
+            for i in 4096..8192 {
+                let expected=mono[(i-512)*2];
+                for sample in &rendered[2*i..2*i+2] {
+                    assert!((*sample-expected).abs()<0.0001);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stereo_preserved_and_five_positions() {
         for p in 0..6 {
             let source = rodio::buffer::SamplesBuffer::new(

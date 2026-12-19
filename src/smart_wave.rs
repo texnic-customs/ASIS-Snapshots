@@ -244,7 +244,7 @@ fn affinity(track:&Value,near:&[String],seeds:&[Value])->f64 {
         by_artist + if overlap(&seed["g"],&track["g"]) { 0.8 } else { 0.0 }
     }).fold(0.,f64::max)
 }
-fn mood_affinities(t:&Track,profile:Option<audio_profile::AudioProfile>)->Option<[f32;4]> {
+pub(crate) fn mood_affinities(t:&Track,profile:Option<audio_profile::AudioProfile>)->Option<[f32;4]> {
     use audio_profile::Mood::{Active,Fun,Calm,Sad};
     let (p,confidence)=match profile {
         Some(p)=>(p,1.0),
