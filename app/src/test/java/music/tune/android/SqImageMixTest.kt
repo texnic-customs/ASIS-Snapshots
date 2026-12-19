@@ -35,7 +35,7 @@ class SqImageMixTest {
             }
             pair
         }
-        for ((lc,rc) in listOf(0 to 0, 60 to 0, 0 to -60, 60 to -60, -60 to 60)) {
+        for ((lc,rc) in listOf(0 to 0, 60 to 0, 0 to -60, 60 to -60, -60 to 60, 300 to -300, -300 to 300)) {
             val dsp=SqMixer(48000,SqMix(lcShift=lc,rcShift=rc))
             val projection=FloatArray(5)
             repeat(16384) { n ->
@@ -52,13 +52,20 @@ class SqImageMixTest {
             }
             val expected=listOf(0,lc,0,rc,0)
             SqPoint.entries.forEachIndexed { k,p ->
-                assertEquals(p.name,.00075f*expected[k]*(p.left+p.right),projection[k]/4096f/.09f,.003f)
+                val delta = when {
+                    expected[k] == 300 && p == SqPoint.LC -> (p.left - p.right) / 2f
+                    expected[k] == -300 && p == SqPoint.RC -> (p.left - p.right) / 2f
+                    expected[k] == 300 -> p.left
+                    expected[k] == -300 -> -p.right
+                    else -> .00075f * expected[k] * (p.left + p.right)
+                }
+                assertEquals(p.name,delta,projection[k]/4096f/.09f,.003f)
             }
         }
     }
 
     @Test fun fullScaleAndBypassDoNotLeaveOldAudio() {
-        val mix=SqMix(lcShift=-100,rcShift=100)
+        val mix=SqMix(lcShift=-300,rcShift=300)
         val dsp=SqMixer(44100,mix)
         val frame=FloatArray(2)
         repeat(10000) { i ->

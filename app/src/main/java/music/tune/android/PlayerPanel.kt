@@ -727,7 +727,7 @@ internal class PlayerPanel(
                 setOnClickListener { activity.showRecordingDetails(track) }
             }, LinearLayout.LayoutParams(-2, ui.dp(20)))
         }
-        if (sq != null) {
+        if (sq != null && sq.effective().active) {
             val active = sq.enabled && !sq.pure
             val color = if (active) Palette.accent else subdued
             statusRow.addView(ui.line(sq.label(), 10, color, bold = true).apply {

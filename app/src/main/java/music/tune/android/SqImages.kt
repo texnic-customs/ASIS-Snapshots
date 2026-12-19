@@ -80,7 +80,20 @@ internal class SqImages(rate: Int) {
                 val coherence=((c*c/maxOf(l*r,1e-20f)-.8f)*5f).coerceIn(0f,1f)
                 val mask=minOf(weight(pos),weight(now))*coherence
                 val amount=if(l>r) lc else rc
-                gain=.00075f*amount*mask*mask*(3f-2f*mask)
+                // Keep the old 1% steps bit-identical. Beyond them interpolate
+                // to equal L/R (inward) or zero on the weaker channel (outward).
+                // Use both pan estimates so a changing source stays on its side.
+                val strength = abs(amount)
+                val transfer = if (strength <= SqImageScale.LEGACY) .00075f * amount else {
+                    val inward = (amount > 0) == (l > r)
+                    val distance = if (inward) minOf(pos, now) else 1f - maxOf(pos, now)
+                    val start = .00075f * SqImageScale.LEGACY
+                    val fraction = (strength - SqImageScale.LEGACY).toFloat() /
+                        (SqImageScale.CENTER - SqImageScale.LEGACY)
+                    val magnitude = start + fraction * maxOf(0f, .5f * distance - start)
+                    if (amount > 0) magnitude else -magnitude
+                }
+                gain=transfer*mask*mask*(3f-2f*mask)
             }
             re[k]=(lr+rr)*gain
             re[j]=re[k]

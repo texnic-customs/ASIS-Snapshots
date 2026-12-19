@@ -8,6 +8,12 @@ internal data class PlayerGeometry(val widthDp: Int, val heightDp: Int, val pane
     companion object {
         const val SIDE_HIDDEN = "player.fold.sideHidden"
 
+        fun coverSize(width: Int, height: Int, inset: Int, density: Float, car: Boolean): Int {
+            fun px(dp: Int) = (dp * density + .5f).toInt()
+            return minOf(width - inset * 2, height - px(if (car) 12 else 24),
+                px(if (car) 180 else 536)).coerceAtLeast(0)
+        }
+
         /** Use measured pixels inside the player pane, including any optional queue button. */
         fun centeredTitleWidth(available: Int, left: Int, right: Int): Int =
             (available - 2 * maxOf(left, right)).coerceAtLeast(0)

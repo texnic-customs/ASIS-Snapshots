@@ -24,6 +24,9 @@ internal data class SqDevice(val key:String,val name:String,val delay:Int?,val e
         else -> offsetText(delay ?: 0)
     }
 }
+// A neutral slot must not hide the way back to another saved correction.
+private val SqDevice.showProfiles get() = !pure && bank.slots.any { it.mix.active }
+
 internal object SqRouteDisplay { @Volatile var value:SqDevice? = null }
 internal data class SqRoute(val id:String, val name:String, val manual:Boolean = false) {
     fun key(uid:String) = "sq3."+digest(uid)+"."+digest(id)
@@ -79,7 +82,7 @@ internal fun MusicStore.linkSqRoute(uid:String, route:SqRoute, enabled:Boolean):
     preferences.edit().putBoolean("$key.linked",enabled).putString("$key.name",route.name).apply()
     val next=sqDevice()
     SqScene.restore(next?.effective() ?: SqMix(),true)
-    SqRouteDisplay.value=next?.takeIf{it.effective().active}
+    SqRouteDisplay.value=next?.takeIf{it.showProfiles}
     return true
 }
 
@@ -155,7 +158,7 @@ internal fun MusicStore.saveSqBank(device:SqDevice, bank:SqBank, all:Boolean=fal
     edit.apply()
     val next=current.copy(bank=bank,scene=bank.selected.mix,delay=bank.selected.mix.delay,enabled=bank.selected.enabled)
     SqScene.restore(next.effective(),true)
-    SqRouteDisplay.value=next.takeIf{it.effective().active}
+    SqRouteDisplay.value=next.takeIf{it.showProfiles}
     return true
 }
 internal fun MusicStore.saveDelay(device:SqDevice, value:Int?, on:Boolean):Boolean {
@@ -187,7 +190,7 @@ internal class DelayMonitor(private val store:MusicStore):AudioDeviceCallback(),
         if(next==device && !force)return
         val old=device
         device=next
-        SqRouteDisplay.value=next?.takeIf{it.effective().active}
+        SqRouteDisplay.value=next?.takeIf{it.showProfiles}
         SqScene.restore(next?.effective() ?: SqMix(),force || next?.key!=old?.key)
     }
 }

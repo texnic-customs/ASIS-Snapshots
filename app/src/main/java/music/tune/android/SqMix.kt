@@ -54,7 +54,8 @@ internal data class SqMix(
     val sumL: Float
     val sumR: Float
     init {
-        require(lcShift in -100..100 && rcShift in -100..100)
+        val limit = SqImageScale.CENTER
+        require(lcShift in -limit..limit && rcShift in -limit..limit)
         require(leftLevel in SQ_MIN_LEVEL..0 && rightLevel in SQ_MIN_LEVEL..0)
         val pos = position ?: 1000
         val a = SqPoint.entries[pos / 500]

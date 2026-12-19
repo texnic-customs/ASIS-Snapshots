@@ -5,20 +5,37 @@ import org.junit.Test
 
 class SqImageControlTest {
     @Test fun shiftSaturatesAtBothEnds() {
-        assertEquals(-100, SqImageScale.shift(0))
-        assertEquals(-50, SqImageScale.shift(50))
-        assertEquals(0, SqImageScale.shift(100))
-        assertEquals(50, SqImageScale.shift(150))
-        assertEquals(100, SqImageScale.shift(200))
-        assertEquals(-100, SqImageScale.shift(-40))
-        assertEquals(100, SqImageScale.shift(240))
-        for (p in 0..200) {
+        assertEquals(-300, SqImageScale.shift(0))
+        assertEquals(-100, SqImageScale.shift(200))
+        assertEquals(0, SqImageScale.shift(300))
+        assertEquals(100, SqImageScale.shift(400))
+        assertEquals(300, SqImageScale.shift(600))
+        assertEquals(-300, SqImageScale.shift(-40))
+        assertEquals(300, SqImageScale.shift(640))
+        for (p in 0..600) {
             val s = SqImageScale.shift(p)
-            assertTrue(s in -100..100)
+            assertTrue(s in -300..300)
             assertEquals(p, SqImageScale.progress(s))
         }
-        assertEquals(0, SqImageScale.progress(-100))
-        assertEquals(200, SqImageScale.progress(100))
+        assertEquals(0, SqImageScale.progress(-301))
+        assertEquals(600, SqImageScale.progress(301))
+    }
+
+    @Test fun wideProfilesKeepLegacyValuesAndRejectInconsistentData() {
+        val mix = SqMix(lcShift = -300, rcShift = 222)
+        val bank = SqBank(active = 1).save(SqProfile.initial(1).copy(mix = mix))
+        val doc = org.json.JSONObject(bank.encode())
+        val slot = doc.getJSONArray("slots").getJSONObject(1)
+        assertEquals(bank, SqBank.parse(doc.toString()))
+        assertEquals(-100, slot.getInt("lcShift"))
+        assertEquals(100, slot.getInt("rcShift"))
+        slot.put("lcShiftWide", -301)
+        assertNull(SqBank.parse(doc.toString()))
+        slot.put("lcShiftWide", 300)
+        assertNull(SqBank.parse(doc.toString()))
+        slot.remove("lcShiftWide")
+        slot.remove("rcShiftWide")
+        assertEquals(SqMix(lcShift = -100, rcShift = 100), SqBank.parse(doc.toString())?.selected?.mix)
     }
 
     @Test fun labelsDescribeBothSides() {
@@ -41,8 +58,8 @@ class SqImageControlTest {
         assertEquals(0, reset.rcShift)
         assertTrue(reset.active)
         assertFalse(SqImageScale.adjust(reset, true, 0).active)
-        val shifted = SqImageScale.adjust(SqMix(delay = -17, leftLevel = -10), false, -104)
-        assertEquals(SqMix(delay = -17, leftLevel = -10, rcShift = -100), shifted)
+        val shifted = SqImageScale.adjust(SqMix(delay = -17, leftLevel = -10), false, -304)
+        assertEquals(SqMix(delay = -17, leftLevel = -10, rcShift = -300), shifted)
     }
 
     @Test fun localBankDoesNotAliasOtherOutputsOrAccounts() {

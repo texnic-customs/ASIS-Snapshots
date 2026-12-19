@@ -4,7 +4,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 internal object SqImageScale {
-    const val CENTER = 100
+    const val LEGACY = 100
+    const val CENTER = 300
     fun shift(progress: Int) = progress.coerceIn(0, CENTER * 2) - CENTER
     fun progress(shift: Int) = shift.coerceIn(-CENTER, CENTER) + CENTER
     fun label(shift: Int) = when {
@@ -53,8 +54,15 @@ internal data class SqProfile(
     }
     fun encode(): JSONObject {
         val out = JSONObject().put("name", name).put("delay", mix.delay).put("left", mix.leftLevel)
-            .put("lcShift", mix.lcShift).put("rcShift", mix.rcShift)
             .put("right", mix.rightLevel).put("enabled", enabled).put("anchors", JSONArray(anchors))
+        // Preserve the closest readable position if the app rolls back to 2.4.1.
+        fun putShift(key: String, shift: Int) {
+            val base = shift.coerceIn(-SqImageScale.LEGACY, SqImageScale.LEGACY)
+            out.put(key, base)
+            if (base != shift) out.put(key + "Wide", shift)
+        }
+        putShift("lcShift", mix.lcShift)
+        putShift("rcShift", mix.rcShift)
         mix.eq?.let { eq ->
             out.put("eq", JSONObject().put("enabled", eq.gains.isNotEmpty())
                 .put("preamp", eq.preamp.toDouble()).put("gains", JSONArray(eq.gains.ifEmpty { List(10) { 0f } })))
@@ -66,8 +74,17 @@ internal data class SqProfile(
         fun parse(v: JSONObject): SqProfile {
             val eq = v.optJSONObject("eq")?.let { e -> if (!e.getBoolean("enabled")) SqEqualizer()
                 else SqEqualizer(List(10) { e.getJSONArray("gains").getDouble(it).toFloat() }, e.getDouble("preamp").toFloat()) }
-            val steering = v.has("lcShift") || v.has("rcShift")
-            fun shift(key: String): Int = if (!steering) 0 else (v.get(key) as Int).also { require(it in -100..100) }
+            val steering = v.has("lcShift") || v.has("rcShift") || v.has("lcShiftWide") || v.has("rcShiftWide")
+            fun shift(key: String): Int {
+                if (!steering) return 0
+                val base = v.get(key) as Int
+                val limit = SqImageScale.LEGACY
+                require(base in -limit..limit)
+                if (!v.has(key + "Wide")) return base
+                val wide = v.get(key + "Wide") as Int
+                require(wide != base && wide.coerceIn(-limit, limit) == base)
+                return wide
+            }
             return SqProfile(v.getString("name"), SqMix(delay = v.getInt("delay"), leftLevel = v.getInt("left"),
                 rightLevel = v.getInt("right"), eq = eq, lcShift = shift("lcShift"), rcShift = shift("rcShift")), v.getBoolean("enabled"), List(5) { v.getJSONArray("anchors").getInt(it) })
         }
