@@ -343,6 +343,15 @@ pub struct State {
     pub skipped: Option<String>,
 }
 
+#[cfg(any(windows, test))]
+impl State {
+    /// Only a release returned by the platform-specific feed validator may be offered.
+    pub fn caption_release<'a>(&self, found: Option<&'a Release>, dismissed: Option<&str>) -> Option<&'a Release> {
+        found.filter(|r| self.auto && self.skipped.as_deref() != Some(r.version.as_str())
+            && dismissed != Some(r.version.as_str()))
+    }
+}
+
 fn state_path() -> PathBuf {
     crate::api::data_dir().join("update.json")
 }
@@ -498,6 +507,32 @@ mod tests {
         assert!(!newer("0.1.0", "0.1.0"));
         assert!(!newer("0.1", "0.1.0"));
         assert!(!newer("0.0.9", "0.1.0"));
+    }
+
+    #[test]
+    fn caption_only_offers_compatible_updates_and_dismissal_is_per_launch() {
+        let feed = json!([
+            {"tag_name":"v3.0.0","assets":[{"name":"ASIS-3.0.0.apk"}]},
+            {"tag_name":"v2.4.0","prerelease":true,"assets":[]},
+            {"tag_name":"v2.3.1","assets":[{
+                "name":"ASIS-2.3.1-Windows-x64.exe","state":"uploaded","size":3000000,
+                "browser_download_url":format!("{DOWNLOADS}v2.3.1/ASIS-2.3.1-Windows-x64.exe"),
+                "digest":format!("sha256:{}", "a".repeat(64))
+            }]}
+        ]);
+        let mut settings = State { auto:true, seen:None, skipped:None };
+        let found = windows_release(&feed,"2.3.0").unwrap();
+        let same = windows_release(&feed,"2.3.1").unwrap();
+        assert!(settings.caption_release(same.as_ref(),None).is_none());
+        assert_eq!(settings.caption_release(found.as_ref(),None).unwrap().version,"2.3.1");
+        assert!(settings.caption_release(found.as_ref(),Some("2.3.1")).is_none());
+        assert!(settings.caption_release(found.as_ref(),Some("2.3.0")).is_some());
+        assert!(settings.caption_release(found.as_ref(),None).is_some());
+        settings.skipped = Some("2.3.1".into());
+        assert!(settings.caption_release(found.as_ref(),None).is_none());
+        settings.skipped = None;
+        settings.auto = false;
+        assert!(settings.caption_release(found.as_ref(),None).is_none());
     }
 
     #[test]

@@ -147,28 +147,6 @@ pub const EVERYTHING_WILL_FREEZE: Colors = Colors {
     danger: color!(0xf87171),
 };
 
-/// Тема Frutiger Aero: лазурное глянцевое стекло в духе Windows 7 и светящиеся акценты.
-pub const FRUTIGER_AERO: Colors = Colors {
-    base: color!(0x0a3a6e),
-    content: rgba8(12, 70, 130, 0.34),
-    player: rgba8(12, 70, 130, 0.44),
-    tile: white(0.09),
-    popover: rgba8(12, 70, 130, 0.92),
-    menu: rgba8(12, 70, 130, 0.94),
-    tooltip: rgba8(12, 70, 130, 0.94),
-    strong: color!(0xffffff),
-    text: color!(0xebf7ff),
-    muted: rgba8(235, 247, 255, 0.74),
-    faint: rgba8(235, 247, 255, 0.44),
-    control: white(0.12),
-    control_hover: white(0.19),
-    control_pressed: white(0.28),
-    accent: color!(0x2fb5ff),
-    accent_hover: color!(0x7fd4ff),
-    on_accent: color!(0x06284d),
-    danger: color!(0xff6b72),
-};
-
 /// Тема Kokou no Sousei: холодный дымчатый кристалл и прозрачное стекло.
 pub const KOKOU_NO_SOUSEI: Colors = Colors {
     base: color!(0x0b0c11),
@@ -251,18 +229,18 @@ pub const WINTER: Colors = Colors {
     on_accent: color!(0x071b32),
     ..AKANE
 };
-pub const LANTERN: Colors = Colors { accent: color!(0xffa66b), accent_hover: color!(0xffc598), ..ECLIPSE };
 pub const ORBIT: Colors = Colors { accent: color!(0xffce77), accent_hover: color!(0xffddaa), ..WINTER };
 pub const ECLIPSE: Colors = Colors {
-    base: color!(0x09060c),
-    content: rgba8(14, 6, 14, 0.48),
-    player: rgba8(15, 7, 15, 0.86),
-    popover: rgba8(27, 12, 24, 0.98),
-    menu: rgba8(27, 12, 24, 0.98),
-    accent: color!(0xff3289),
-    accent_hover: color!(0xff67ac),
-    muted: color!(0xd8becd),
-    on_accent: color!(0x08050b),
+    base: color!(0x110710),
+    content: rgba8(25, 7, 20, 0.46),
+    player: rgba8(28, 8, 21, 0.78),
+    popover: rgba8(34, 12, 27, 0.98),
+    menu: rgba8(34, 12, 27, 0.98),
+    tooltip: color!(0x38162b),
+    accent: DARK.accent,
+    accent_hover: DARK.accent_hover,
+    on_accent: DARK.on_accent,
+    muted: color!(0xe3c4d2),
     ..AKANE
 };
 
@@ -271,13 +249,11 @@ pub fn palette(skin: Skin) -> &'static Colors {
         Skin::Standard => &DARK,
         Skin::Aquarium => &AQUARIUM,
         Skin::EverythingWillFreeze => &EVERYTHING_WILL_FREEZE,
-        Skin::FrutigerAero => &FRUTIGER_AERO,
         Skin::KokouNoSousei => &KOKOU_NO_SOUSEI,
         Skin::NightOfKnights => &NIGHT_OF_KNIGHTS,
         Skin::Akane => &AKANE,
         Skin::Sakura => &SAKURA,
         Skin::Eclipse => &ECLIPSE,
-        Skin::Lantern => &LANTERN,
         Skin::Orbit => &ORBIT,
         Skin::Winter => &WINTER,
     }
@@ -289,10 +265,9 @@ pub fn rim(skin: Skin) -> Color {
         Skin::Standard => DARK.control,
         Skin::Aquarium => rgba8(220, 255, 250, 0.18),
         Skin::EverythingWillFreeze => rgba8(255, 255, 255, 0.24),
-        Skin::FrutigerAero => rgba8(255, 255, 255, 0.42),
         Skin::KokouNoSousei => rgba8(189, 204, 216, 0.26),
         Skin::NightOfKnights => rgba8(255, 255, 255, 0.20),
-        Skin::Akane | Skin::Sakura | Skin::Eclipse | Skin::Winter | Skin::Lantern | Skin::Orbit => palette(skin).accent.scale_alpha(0.27),
+        Skin::Akane | Skin::Sakura | Skin::Eclipse | Skin::Winter | Skin::Orbit => palette(skin).accent.scale_alpha(0.27),
     }
 }
 

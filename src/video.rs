@@ -868,8 +868,17 @@ pub struct Panel {
     pub glass: f32,
     /// Отсвет кромки и нижнего свечения Liquid Glass.
     pub glow: [f32; 3],
-    /// Глянец верхней половины панели в стиле Windows 7 / Frutiger Aero (0..1).
-    pub sheen: f32,
+    /// Мягкая подсветка внутренней кромки стекла.
+    pub edge_glow: f32,
+}
+
+// Keep the panel texture and the background aligned even in ultrawide windows.
+pub(super) fn cover_picture(view: (f32, f32), source: (u32, u32), focus: (f32, f32)) -> [f32; 4] {
+    let (width, height) = view;
+    let (w, h) = (source.0.max(1) as f32, source.1.max(1) as f32);
+    let fill = (width / w).max(height / h);
+    let (pw, ph) = ((w * fill).max(width), (h * fill).max(height));
+    [(width - pw) * focus.0, (height - ph) * focus.1, pw, ph]
 }
 
 /// Живой или картиночный фон темы на всё окно: кадр как `cover` (`focus` — какая точка
@@ -1110,17 +1119,13 @@ impl shader::Primitive for BackdropPrimitive {
         let (width, height) = (window.width as f32, window.height as f32);
         // Кадр закрывает всё окно, лишнее обрезается; у панелей то же место кадра, что у фона.
         let picture = match pipeline.texture.as_ref() {
-            Some((_, _, w, h)) => {
-                let fill = (width / *w as f32).max(height / *h as f32);
-                let (pw, ph) = (*w as f32 * fill, *h as f32 * fill);
-                [(width - pw) * self.focus.0, (height - ph) * self.focus.1, pw, ph]
-            }
+            Some((_, _, w, h)) => cover_picture((width, height), (*w, *h), self.focus),
             None => [0.0; 4],
         };
         let ready = pipeline.texture.is_some() && active_owner != 0 && active_owner == pipeline.shown.0 && active_serial > 0;
         let has = if ready { 1.0 } else { 0.0 };
-        let (mode, radius, tint, panel_blur, glass, glow, sheen) = match self.panel {
-            Some(panel) => (1.0, panel.radius * scale, [panel.tint.r, panel.tint.g, panel.tint.b, panel.tint.a], panel.blur * scale, panel.glass, panel.glow, panel.sheen),
+        let (mode, radius, tint, panel_blur, glass, glow, edge_glow) = match self.panel {
+            Some(panel) => (1.0, panel.radius * scale, [panel.tint.r, panel.tint.g, panel.tint.b, panel.tint.a], panel.blur * scale, panel.glass, panel.glow, panel.edge_glow),
             None => (0.0, 0.0, [0.0; 4], 0.0, 0.0, [0.0; 3], 0.0),
         };
         let (particle_mode, particle_count, pcolor) = match self.particles {
@@ -1138,7 +1143,7 @@ impl shader::Primitive for BackdropPrimitive {
             picture,
             [scale, has, radius, mode],
             self.look,
-            [self.blur * scale, panel_blur, glass, sheen],
+            [self.blur * scale, panel_blur, glass, edge_glow],
             tint,
             [width, height, self.vignette_center.0, self.vignette_center.1],
             [self.vignette_edge, particle_mode, particle_count, eyes_on],
@@ -1170,7 +1175,7 @@ struct Uniforms {
     extra: vec4<f32>,
     // яркость, насыщенность, контраст, время
     look: vec4<f32>,
-    // размытие фона, размытие панели, Liquid Glass, глянец Aero
+    // размытие фона, размытие панели, Liquid Glass, мягкая подсветка кромки
     blur: vec4<f32>,
     tint: vec4<f32>,
     // ширина окна, высота окна, центр виньетки (x, y)
@@ -1502,7 +1507,7 @@ fn panel(pos: vec2<f32>) -> vec4<f32> {
     }
     let scale = u.extra.x;
     let glass = u.blur.z;
-    let sheen = u.blur.w;
+    let edge_glow = u.blur.w;
     // Линза считается по прямоугольнику с большим скруглением: у обычного направление от
     // края на диагонали угла скачет, и угол делился бы швом надвое.
     let band = 44.0 * scale;
@@ -1532,11 +1537,9 @@ fn panel(pos: vec2<f32>) -> vec4<f32> {
         color = mix(seen, u.tint.rgb, density);
     }
     let y = (pos.y - u.area.y) / max(u.area.w, 1.0);
-    if (sheen > 0.0) {
-        // Глянец Aero в духе Windows 7: светлая верхняя половина с переломом и голубой отсвет снизу.
-        let top_gloss = mix(0.28, 0.08, clamp(y / 0.46, 0.0, 1.0)) * (1.0 - smoothstep(0.46, 0.50, y));
-        let bot_bounce = smoothstep(0.78, 1.0, y) * 0.14;
-        color = color + vec3<f32>(1.0) * top_gloss * sheen + u.glow.rgb * bot_bounce * sheen;
+    if (edge_glow > 0.0) {
+        let falloff = 1.0 - smoothstep(0.0, 24.0 * scale, -d);
+        color += u.glow.rgb * edge_glow * falloff * falloff;
     }
     if (glass > 0.0) {
         // Мягкий блик сверху и свечение снизу в цвете темы.

@@ -220,6 +220,16 @@ mod tests {
         let frames: Vec<_> = (0..32_000).flat_map(|i| [i as f32, -(i as f32)]).collect();
         let pcm = rodio::buffer::SamplesBuffer::new(ChannelCount::new(2).unwrap(),SampleRate::new(8000).unwrap(),frames.clone());
         let mut source = ReadAhead::new(Box::new(pcm), SampleRate::new(8000).unwrap(), false).unwrap();
+        // The test consumes faster than real time. Stage complete decoder blocks to avoid an artificial underrun.
+        let (sender, buffered) = queue();
+        let mut ready = source.chunk.len();
+        while ready < 5000 {
+            let block = source.chunks.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(!block.is_empty());
+            ready += block.len();
+            sender.try_send(block).unwrap();
+        }
+        source.chunks = buffered;
         assert_eq!(source.by_ref().take(5000).collect::<Vec<_>>(), frames[..5000]);
         source.try_seek(Duration::from_secs(3)).unwrap();
         assert_eq!(source.by_ref().take(1500).collect::<Vec<_>>(), frames[48_000..49_500]);

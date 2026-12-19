@@ -81,29 +81,27 @@ pub enum Skin {
     Standard = 0,
     Aquarium = 1,
     EverythingWillFreeze = 2,
-    FrutigerAero = 3,
     KokouNoSousei = 4,
     NightOfKnights = 5,
     Akane = 6,
     Sakura = 7,
     Eclipse = 8,
     Winter = 9,
-    Lantern = 10,
     Orbit = 11,
 }
 
 impl Skin {
-    pub const ALL: [Skin; 12] = [
+    // Display order is independent of the persisted numeric IDs. IDs 3 and 10
+    // are retired and must never select another theme in existing installs.
+    pub const ALL: [Skin; 10] = [
         Skin::Standard,
+        Skin::Eclipse,
+        Skin::Winter,
+        Skin::Orbit,
         Skin::Akane,
         Skin::Sakura,
-        Skin::Eclipse,
-        Skin::Lantern,
-        Skin::Orbit,
-        Skin::Winter,
         Skin::Aquarium,
         Skin::EverythingWillFreeze,
-        Skin::FrutigerAero,
         Skin::KokouNoSousei,
         Skin::NightOfKnights,
     ];
@@ -113,13 +111,11 @@ impl Skin {
             Skin::Standard => "Стандартная",
             Skin::Aquarium => "Aquarium",
             Skin::EverythingWillFreeze => "EVERYTHING WILL FREEZE",
-            Skin::FrutigerAero => "Frutiger Aero",
             Skin::KokouNoSousei => "Kokou no Sousei",
             Skin::NightOfKnights => "Night of Knights",
             Skin::Akane => "Аканэ Курокава",
-            Skin::Sakura => "Вечерняя сакура",
+            Skin::Sakura => "Ночная сакура",
             Skin::Eclipse => "Красная луна",
-            Skin::Lantern => "После дождя",
             Skin::Orbit => "Лунный кот",
             Skin::Winter => "Новый год",
         }
@@ -130,13 +126,11 @@ impl Skin {
             Skin::Standard => "standard",
             Skin::Aquarium => "aquarium",
             Skin::EverythingWillFreeze => "everything-will-freeze",
-            Skin::FrutigerAero => "frutiger-aero",
             Skin::KokouNoSousei => "kokou-no-sousei",
             Skin::NightOfKnights => "night-of-knights",
             Skin::Akane => "akane",
             Skin::Sakura => "sakura",
             Skin::Eclipse => "eclipse",
-            Skin::Lantern => "lantern",
             Skin::Orbit => "orbit",
             Skin::Winter => "winter",
         }
@@ -154,13 +148,11 @@ impl Skin {
         match v {
             1 => Skin::Aquarium,
             2 => Skin::EverythingWillFreeze,
-            3 => Skin::FrutigerAero,
             4 => Skin::KokouNoSousei,
             5 => Skin::NightOfKnights,
             6 => Skin::Akane,
             7 => Skin::Sakura,
             8 => Skin::Eclipse,
-            10 => Skin::Lantern,
             11 => Skin::Orbit,
             9 => Skin::Winter,
             _ => Skin::Standard,
@@ -190,12 +182,10 @@ impl ThemePrefs {
         match skin {
             Skin::Standard | Skin::Aquarium => ThemePrefs { live: true, particles: true, reactive: false, dim: 0.42, backdrop_blur: 0.0, panel_blur: 0.40, panel_density: 0.45 },
             Skin::EverythingWillFreeze => ThemePrefs { live: false, particles: false, reactive: false, dim: 0.44, backdrop_blur: 0.0, panel_blur: 0.28, panel_density: 0.55 },
-            Skin::FrutigerAero => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.16, backdrop_blur: 0.0, panel_blur: 0.35, panel_density: 0.30 },
             Skin::KokouNoSousei => ThemePrefs { live: false, particles: false, reactive: false, dim: 0.22, backdrop_blur: 0.0, panel_blur: 0.25, panel_density: 0.30 },
             Skin::Akane => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.13, backdrop_blur: 0.0, panel_blur: 0.0, panel_density: 0.22 },
             Skin::Sakura => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.24, backdrop_blur: 0.0, panel_blur: 0.06, panel_density: 0.36 },
-            Skin::Eclipse => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.10, backdrop_blur: 0.0, panel_blur: 0.0, panel_density: 0.30 },
-            Skin::Lantern => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.10, backdrop_blur: 0.0, panel_blur: 0.0, panel_density: 0.30 },
+            Skin::Eclipse => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.10, backdrop_blur: 0.0, panel_blur: 0.10, panel_density: 0.32 },
             Skin::Orbit => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.10, backdrop_blur: 0.0, panel_blur: 0.0, panel_density: 0.30 },
             Skin::Winter => ThemePrefs { live: false, particles: true, reactive: false, dim: 0.22, backdrop_blur: 0.0, panel_blur: 0.0, panel_density: 0.46 },
             Skin::NightOfKnights => ThemePrefs { live: false, particles: true, reactive: true, dim: 0.34, backdrop_blur: 0.0, panel_blur: 0.35, panel_density: 0.40 },
@@ -207,13 +197,11 @@ impl ThemePrefs {
 pub struct SkinPrefs {
     pub aquarium: ThemePrefs,
     pub freeze: ThemePrefs,
-    pub aero: ThemePrefs,
     pub kokou: ThemePrefs,
     pub knights: ThemePrefs,
     pub akane: ThemePrefs,
     pub sakura: ThemePrefs,
     pub eclipse: ThemePrefs,
-    pub lantern: ThemePrefs,
     pub orbit: ThemePrefs,
     pub winter: ThemePrefs,
 }
@@ -223,13 +211,11 @@ impl Default for SkinPrefs {
         Self {
             aquarium: ThemePrefs::default_for(Skin::Aquarium),
             freeze: ThemePrefs::default_for(Skin::EverythingWillFreeze),
-            aero: ThemePrefs::default_for(Skin::FrutigerAero),
             kokou: ThemePrefs::default_for(Skin::KokouNoSousei),
             knights: ThemePrefs::default_for(Skin::NightOfKnights),
             akane: ThemePrefs::default_for(Skin::Akane),
             sakura: ThemePrefs::default_for(Skin::Sakura),
             eclipse: ThemePrefs::default_for(Skin::Eclipse),
-            lantern: ThemePrefs::default_for(Skin::Lantern),
             orbit: ThemePrefs::default_for(Skin::Orbit),
             winter: ThemePrefs::default_for(Skin::Winter),
         }
@@ -241,13 +227,11 @@ impl SkinPrefs {
         match skin {
             Skin::Standard | Skin::Aquarium => self.aquarium,
             Skin::EverythingWillFreeze => self.freeze,
-            Skin::FrutigerAero => self.aero,
             Skin::KokouNoSousei => self.kokou,
             Skin::NightOfKnights => self.knights,
             Skin::Akane => self.akane,
             Skin::Sakura => self.sakura,
             Skin::Eclipse => self.eclipse,
-            Skin::Lantern => self.lantern,
             Skin::Orbit => self.orbit,
             Skin::Winter => self.winter,
         }
@@ -257,13 +241,11 @@ impl SkinPrefs {
         match skin {
             Skin::Standard | Skin::Aquarium => &mut self.aquarium,
             Skin::EverythingWillFreeze => &mut self.freeze,
-            Skin::FrutigerAero => &mut self.aero,
             Skin::KokouNoSousei => &mut self.kokou,
             Skin::NightOfKnights => &mut self.knights,
             Skin::Akane => &mut self.akane,
             Skin::Sakura => &mut self.sakura,
             Skin::Eclipse => &mut self.eclipse,
-            Skin::Lantern => &mut self.lantern,
             Skin::Orbit => &mut self.orbit,
             Skin::Winter => &mut self.winter,
         }
@@ -625,13 +607,11 @@ fn parse_themes(v: &Value) -> SkinPrefs {
             panel_density: unit(&aq["panelDensity"], aq_d.panel_density),
         },
         freeze: parse_theme(&t[Skin::EverythingWillFreeze.code()], Skin::EverythingWillFreeze),
-        aero: parse_theme(&t[Skin::FrutigerAero.code()], Skin::FrutigerAero),
         kokou: parse_theme(&t[Skin::KokouNoSousei.code()], Skin::KokouNoSousei),
         knights: parse_theme(&t[Skin::NightOfKnights.code()], Skin::NightOfKnights),
         akane: parse_theme(&t[Skin::Akane.code()], Skin::Akane),
         sakura: parse_theme(&t[Skin::Sakura.code()], Skin::Sakura),
         eclipse: parse_theme(&t[Skin::Eclipse.code()], Skin::Eclipse),
-        lantern: parse_theme(&t[Skin::Lantern.code()], Skin::Lantern),
         orbit: parse_theme(&t[Skin::Orbit.code()], Skin::Orbit),
         winter: parse_theme(&t[Skin::Winter.code()], Skin::Winter),
     }
@@ -695,13 +675,11 @@ fn as_json(settings: Settings) -> Value {
     let aq = settings.themes.aquarium;
     let themes = json!({
         Skin::EverythingWillFreeze.code(): theme_json(settings.themes.freeze),
-        Skin::FrutigerAero.code(): theme_json(settings.themes.aero),
         Skin::KokouNoSousei.code(): theme_json(settings.themes.kokou),
         Skin::NightOfKnights.code(): theme_json(settings.themes.knights),
         Skin::Akane.code(): theme_json(settings.themes.akane),
         Skin::Sakura.code(): theme_json(settings.themes.sakura),
         Skin::Eclipse.code(): theme_json(settings.themes.eclipse),
-        Skin::Lantern.code(): theme_json(settings.themes.lantern),
         Skin::Orbit.code(): theme_json(settings.themes.orbit),
         Skin::Winter.code(): theme_json(settings.themes.winter),
     });
@@ -773,6 +751,26 @@ mod tests {
     }
 
     #[test]
+    fn catalog_order_preserves_skin_ids_and_retired_skins_fall_back_to_standard() {
+        assert_eq!(Skin::ALL.map(Skin::to_u8), [0, 8, 9, 11, 6, 7, 1, 2, 4, 5]);
+        assert_eq!(Skin::Sakura.label(), "Ночная сакура");
+        for old_id in [3, 10, u8::MAX] {
+            assert_eq!(Skin::from_u8(old_id), Skin::Standard);
+        }
+        let old = parse(&json!({
+            "skin": "retired-skin",
+            "themes": {"retired-skin": {"dim": 0.9}, "eclipse": {"dim": 0.4, "panelBlur": 0.0}}
+        }));
+        assert_eq!(old.skin, Skin::Standard);
+        let saved = as_json(old);
+        assert_eq!(saved["skin"], "standard");
+        assert!(saved["themes"].get("retired-skin").is_none());
+        let restored = parse(&saved);
+        assert_eq!(restored.themes.eclipse.dim, 0.4);
+        assert_eq!(restored.themes.eclipse.panel_blur, 0.0);
+    }
+
+    #[test]
     fn track_facts_are_optional_and_survive_restarts() {
         assert!(!parse(&Value::Null).words);
         for enabled in [true, false] {
@@ -827,6 +825,5 @@ mod tests {
         let nok = parse(&json!({ "skin": "night-of-knights", "themes": { "night-of-knights": { "particles": false, "reactive": false, "dim": 0.5, "backdropBlur": 0.2, "panelBlur": 0.6, "panelDensity": 0.7 } } }));
         assert_eq!(nok.skin, Skin::NightOfKnights);
         assert_eq!(nok.themes.knights, ThemePrefs { live: false, particles: false, reactive: false, dim: 0.5, backdrop_blur: 0.2, panel_blur: 0.6, panel_density: 0.7 });
-        assert_eq!(nok.themes.aero, ThemePrefs::default_for(Skin::FrutigerAero));
     }
 }

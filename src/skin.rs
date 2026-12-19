@@ -23,12 +23,10 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 const AQUARIUM_BYTES: &[u8] = include_bytes!("../assets/aquarium-poster.jpg");
 const FREEZE_BYTES: &[u8] = include_bytes!("../assets/themes/everything-will-freeze.jpg");
-const AERO_BYTES: &[u8] = include_bytes!("../assets/themes/frutiger-aero.jpg");
 const KOKOU_BYTES: &[u8] = include_bytes!("../assets/themes/kokou-no-sousei.jpg");
 const AKANE_BYTES: &[u8] = include_bytes!("../assets/themes/akane.png");
 const SAKURA_BYTES: &[u8] = include_bytes!("../assets/themes/sakura.png");
 const ECLIPSE_BYTES: &[u8] = include_bytes!("../assets/themes/eclipse.png");
-const LANTERN_BYTES: &[u8] = include_bytes!("../assets/themes/lantern.png");
 const ORBIT_BYTES: &[u8] = include_bytes!("../assets/themes/orbit.png");
 const WINTER_BYTES: &[u8] = include_bytes!("../assets/themes/winter.png");
 const KNIGHTS_BYTES: &[u8] = include_bytes!("../assets/themes/night-of-knights.jpg");
@@ -47,7 +45,7 @@ pub struct Spec {
     pub panel_color: Color,
     pub panel_preview_alpha: f32,
     pub glass_glow: [f32; 3],
-    pub aero_sheen: f32,
+    pub edge_glow: f32,
     pub particles: Particles,
     pub eyes_reactive: bool,
     pub has_live_video: bool,
@@ -68,7 +66,7 @@ pub fn spec(skin: Skin) -> Spec {
             panel_color: Color::BLACK,
             panel_preview_alpha: 1.0,
             glass_glow: [1.0, 1.0, 1.0],
-            aero_sheen: 0.0,
+            edge_glow: 0.0,
             particles: Particles::None,
             eyes_reactive: false,
             has_live_video: false,
@@ -86,7 +84,7 @@ pub fn spec(skin: Skin) -> Spec {
             panel_color: Color::from_rgb8(6, 46, 58),
             panel_preview_alpha: 0.55,
             glass_glow: [0.55, 0.97, 0.91],
-            aero_sheen: 0.0,
+            edge_glow: 0.0,
             particles: Particles::Bubbles { color: [0.63, 1.0, 0.94], count: 14.0 },
             eyes_reactive: false,
             has_live_video: true,
@@ -104,30 +102,12 @@ pub fn spec(skin: Skin) -> Spec {
             panel_color: Color::from_rgb8(10, 10, 10),
             panel_preview_alpha: 0.72,
             glass_glow: [0.92, 0.92, 0.92],
-            aero_sheen: 0.0,
+            edge_glow: 0.0,
             particles: Particles::None,
             eyes_reactive: false,
             has_live_video: false,
             particles_label: "",
             particles_about: "",
-        },
-        Skin::FrutigerAero => Spec {
-            about: "Голубое небо, зелёные холмы, глянец Windows 7 и воздушные пузыри",
-            focus: (0.72, 0.85),
-            saturation: 1.1,
-            contrast: 1.02,
-            vignette_center: (0.7, 0.2),
-            vignette_edge: 0.18,
-            dim_color: Color::from_rgb8(6, 48, 96),
-            panel_color: Color::from_rgb8(12, 70, 130),
-            panel_preview_alpha: 0.34,
-            glass_glow: [0.49, 0.83, 1.0],
-            aero_sheen: 1.0,
-            particles: Particles::Bubbles { color: [0.63, 0.88, 1.0], count: 14.0 },
-            eyes_reactive: false,
-            has_live_video: false,
-            particles_label: "Пузыри",
-            particles_about: "Медленно поднимаются по небу Aero",
         },
         Skin::KokouNoSousei => Spec {
             about: "Холодное кристальное стекло, дымка и прозрачные панели",
@@ -140,7 +120,7 @@ pub fn spec(skin: Skin) -> Spec {
             panel_color: Color::from_rgb8(14, 17, 26),
             panel_preview_alpha: 0.42,
             glass_glow: [0.74, 0.80, 0.85],
-            aero_sheen: 0.0,
+            edge_glow: 0.0,
             particles: Particles::None,
             eyes_reactive: false,
             has_live_video: false,
@@ -167,24 +147,23 @@ pub fn spec(skin: Skin) -> Spec {
             particles_about: "Лепестки подхватывает вечерний ветер",
             ..spec(Skin::Standard)
         },
-        Skin::Lantern => Spec {
-            about: "Отражения тёплых огней после дождя",
-            focus:(0.64,0.20),
-            glass_glow: [1., 0.65, 0.42],
-            ..spec(Skin::Eclipse)
-        },
         Skin::Orbit => Spec {
             about: "Тихая ночь в лунном свете",
-            focus:(0.50,0.40),
-            glass_glow: [1., 0.81, 0.47],
-            ..spec(Skin::Eclipse)
-        },
-        Skin::Eclipse => Spec {
-            about: "Чёрное небо, малиновая корона и мерцающие звёзды",
-            focus: (0.55, 0.16), saturation: 1.0, contrast: 1.02,
+            focus: (0.50, 0.40), contrast: 1.02,
             vignette_center: (0.72, 0.46), vignette_edge: 0.18,
             dim_color: Color::from_rgb8(9, 2, 8), panel_color: Color::from_rgb8(12, 6, 13),
-            panel_preview_alpha: 0.30, glass_glow: [1.0, 0.19, 0.48],
+            panel_preview_alpha: 0.30, glass_glow: [1., 0.81, 0.47],
+            particles: Particles::Stars, particles_label: "Звёзды",
+            particles_about: "Мягкое мерцание на тёмных участках фона",
+            ..spec(Skin::Standard)
+        },
+        Skin::Eclipse => Spec {
+            about: "Бордовая луна, розовая подсветка стекла и мерцающие звёзды",
+            focus: (0.55, 0.16), contrast: 1.02,
+            vignette_center: (0.56, 0.46), vignette_edge: 0.18,
+            dim_color: Color::from_rgb8(20, 3, 14), panel_color: Color::from_rgb8(25, 7, 20),
+            panel_preview_alpha: 0.32, glass_glow: [1.0, 40.0 / 255.0, 133.0 / 255.0],
+            edge_glow: 0.055,
             particles: Particles::Stars, particles_label: "Звёзды",
             particles_about: "Мягкое мерцание на тёмных участках фона",
             ..spec(Skin::Standard)
@@ -210,7 +189,7 @@ pub fn spec(skin: Skin) -> Spec {
             panel_color: Color::from_rgb8(12, 18, 48),
             panel_preview_alpha: 0.46,
             glass_glow: [1.0, 0.30, 0.44],
-            aero_sheen: 0.0,
+            edge_glow: 0.0,
             particles: Particles::Petals { count: 18.0 },
             eyes_reactive: true,
             has_live_video: false,
@@ -267,19 +246,24 @@ fn download(part: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// Картинка темы для запасного фона.
+// Grade the red light only. Neutral stars stay white, and the original
+// artwork remains untouched. Run once in the shared canvas cache.
+fn eclipse_light(rgb: &mut [u8]) {
+    let red = rgb[0].saturating_sub(rgb[1].max(rgb[2]));
+    rgb[1] += red / 18;
+    rgb[2] += red / 3;
+}
+
 // Landscape canvas shared by the GPU, fallback and thumbnail. The portrait
 // artwork sits on a soft extension of its own edges, without stretching subjects.
 fn landscape(skin: Skin) -> Option<&'static ::image::RgbaImage> {
     use ::image::imageops::{resize,blur,FilterType};
     type Cache=OnceLock<::image::RgbaImage>;
     static CAT:Cache=Cache::new();
-    static RAIN:Cache=Cache::new();
     static MOON:Cache=Cache::new();
     let (cache,src,start,height,center)=match skin {
         Skin::Orbit => (&CAT,ORBIT_BYTES,0,770,0.52),
         Skin::Eclipse => (&MOON,ECLIPSE_BYTES,0,790,0.56),
-        Skin::Lantern => (&RAIN,LANTERN_BYTES,0,875,0.64),
         _=>return None,
     };
     Some(cache.get_or_init(||{
@@ -294,6 +278,11 @@ fn landscape(skin: Skin) -> Option<&'static ::image::RgbaImage> {
             let base=canvas.get_pixel_mut(left+x,y);
             for k in 0..3{base[k]=(base[k] as f32*(1.-alpha)+p[k] as f32*alpha).round() as u8;}
         }
+        if skin == Skin::Eclipse {
+            for pixel in canvas.pixels_mut() {
+                eclipse_light(&mut pixel.0);
+            }
+        }
         canvas
     }))
 }
@@ -301,30 +290,26 @@ fn landscape(skin: Skin) -> Option<&'static ::image::RgbaImage> {
 pub fn poster(skin: Skin) -> Option<image::Handle> {
     static AQUARIUM: OnceLock<image::Handle> = OnceLock::new();
     static FREEZE: OnceLock<image::Handle> = OnceLock::new();
-    static AERO: OnceLock<image::Handle> = OnceLock::new();
     static KOKOU: OnceLock<image::Handle> = OnceLock::new();
     static KNIGHTS: OnceLock<image::Handle> = OnceLock::new();
     static AKANE: OnceLock<image::Handle> = OnceLock::new();
     static SAKURA: OnceLock<image::Handle> = OnceLock::new();
     static ECLIPSE: OnceLock<image::Handle> = OnceLock::new();
-    static LANTERN: OnceLock<image::Handle> = OnceLock::new();
     static ORBIT: OnceLock<image::Handle> = OnceLock::new();
     static WINTER: OnceLock<image::Handle> = OnceLock::new();
     if let Some(pic)=landscape(skin){
-        let cache=match skin{Skin::Orbit=>&ORBIT,Skin::Lantern=>&LANTERN,_=>&ECLIPSE};
+        let cache = if skin == Skin::Orbit { &ORBIT } else { &ECLIPSE };
         return Some(cache.get_or_init(|| image::Handle::from_rgba(pic.width(),pic.height(),pic.as_raw().clone())).clone());
     }
     match skin {
         Skin::Standard => None,
         Skin::Aquarium => Some(AQUARIUM.get_or_init(|| image::Handle::from_bytes(AQUARIUM_BYTES)).clone()),
         Skin::EverythingWillFreeze => Some(FREEZE.get_or_init(|| image::Handle::from_bytes(FREEZE_BYTES)).clone()),
-        Skin::FrutigerAero => Some(AERO.get_or_init(|| image::Handle::from_bytes(AERO_BYTES)).clone()),
         Skin::KokouNoSousei => Some(KOKOU.get_or_init(|| image::Handle::from_bytes(KOKOU_BYTES)).clone()),
         Skin::NightOfKnights => Some(KNIGHTS.get_or_init(|| image::Handle::from_bytes(KNIGHTS_BYTES)).clone()),
         Skin::Akane => Some(AKANE.get_or_init(|| image::Handle::from_bytes(AKANE_BYTES)).clone()),
         Skin::Sakura => Some(SAKURA.get_or_init(|| image::Handle::from_bytes(SAKURA_BYTES)).clone()),
         Skin::Eclipse => Some(ECLIPSE.get_or_init(|| image::Handle::from_bytes(ECLIPSE_BYTES)).clone()),
-        Skin::Lantern => Some(LANTERN.get_or_init(|| image::Handle::from_bytes(LANTERN_BYTES)).clone()),
         Skin::Orbit => Some(ORBIT.get_or_init(|| image::Handle::from_bytes(ORBIT_BYTES)).clone()),
         Skin::Winter => Some(WINTER.get_or_init(|| image::Handle::from_bytes(WINTER_BYTES)).clone()),
     }
@@ -341,30 +326,26 @@ fn decode_preview(bytes: &[u8]) -> image::Handle {
 pub fn preview(skin: Skin) -> Option<image::Handle> {
     static AQUARIUM: OnceLock<image::Handle> = OnceLock::new();
     static FREEZE: OnceLock<image::Handle> = OnceLock::new();
-    static AERO: OnceLock<image::Handle> = OnceLock::new();
     static KOKOU: OnceLock<image::Handle> = OnceLock::new();
     static KNIGHTS: OnceLock<image::Handle> = OnceLock::new();
     static AKANE: OnceLock<image::Handle> = OnceLock::new();
     static SAKURA: OnceLock<image::Handle> = OnceLock::new();
     static ECLIPSE: OnceLock<image::Handle> = OnceLock::new();
-    static LANTERN: OnceLock<image::Handle> = OnceLock::new();
     static ORBIT: OnceLock<image::Handle> = OnceLock::new();
     static WINTER: OnceLock<image::Handle> = OnceLock::new();
     if let Some(pic)=landscape(skin){
-        let cache=match skin{Skin::Orbit=>&ORBIT,Skin::Lantern=>&LANTERN,_=>&ECLIPSE};
+        let cache = if skin == Skin::Orbit { &ORBIT } else { &ECLIPSE };
         return Some(cache.get_or_init(|| {let scaled=::image::imageops::resize(pic,360,203,::image::imageops::FilterType::Triangle);image::Handle::from_rgba(360,203,scaled.into_raw())}).clone());
     }
     match skin {
         Skin::Standard => None,
         Skin::Aquarium => Some(AQUARIUM.get_or_init(|| decode_preview(AQUARIUM_BYTES)).clone()),
         Skin::EverythingWillFreeze => Some(FREEZE.get_or_init(|| decode_preview(FREEZE_BYTES)).clone()),
-        Skin::FrutigerAero => Some(AERO.get_or_init(|| decode_preview(AERO_BYTES)).clone()),
         Skin::KokouNoSousei => Some(KOKOU.get_or_init(|| decode_preview(KOKOU_BYTES)).clone()),
         Skin::NightOfKnights => Some(KNIGHTS.get_or_init(|| decode_preview(KNIGHTS_BYTES)).clone()),
         Skin::Akane => Some(AKANE.get_or_init(|| decode_preview(AKANE_BYTES)).clone()),
         Skin::Sakura => Some(SAKURA.get_or_init(|| decode_preview(SAKURA_BYTES)).clone()),
         Skin::Eclipse => Some(ECLIPSE.get_or_init(|| decode_preview(ECLIPSE_BYTES)).clone()),
-        Skin::Lantern => Some(LANTERN.get_or_init(|| decode_preview(LANTERN_BYTES)).clone()),
         Skin::Orbit => Some(ORBIT.get_or_init(|| decode_preview(ORBIT_BYTES)).clone()),
         Skin::Winter => Some(WINTER.get_or_init(|| decode_preview(WINTER_BYTES)).clone()),
     }
@@ -394,30 +375,26 @@ fn decode_frame(bytes: &[u8], mask_bytes: Option<&[u8]>) -> Arc<StaticFrame> {
 pub fn backdrop_frame(skin: Skin) -> Option<Arc<StaticFrame>> {
     static AQUARIUM: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static FREEZE: OnceLock<Arc<StaticFrame>> = OnceLock::new();
-    static AERO: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static KOKOU: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static KNIGHTS: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static AKANE: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static SAKURA: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static ECLIPSE: OnceLock<Arc<StaticFrame>> = OnceLock::new();
-    static LANTERN: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static ORBIT: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     static WINTER: OnceLock<Arc<StaticFrame>> = OnceLock::new();
     if let Some(pic)=landscape(skin){
-        let cache=match skin{Skin::Orbit=>&ORBIT,Skin::Lantern=>&LANTERN,_=>&ECLIPSE};
+        let cache = if skin == Skin::Orbit { &ORBIT } else { &ECLIPSE };
         return Some(cache.get_or_init(|| {let mut pixels=pic.as_raw().clone();for p in pixels.chunks_exact_mut(4){p[3]=0;}Arc::new(StaticFrame{width:pic.width(),height:pic.height(),pixels})}).clone());
     }
     match skin {
         Skin::Standard => None,
         Skin::Aquarium => Some(AQUARIUM.get_or_init(|| decode_frame(AQUARIUM_BYTES, None)).clone()),
         Skin::EverythingWillFreeze => Some(FREEZE.get_or_init(|| decode_frame(FREEZE_BYTES, None)).clone()),
-        Skin::FrutigerAero => Some(AERO.get_or_init(|| decode_frame(AERO_BYTES, None)).clone()),
         Skin::KokouNoSousei => Some(KOKOU.get_or_init(|| decode_frame(KOKOU_BYTES, None)).clone()),
         Skin::NightOfKnights => Some(KNIGHTS.get_or_init(|| decode_frame(KNIGHTS_BYTES, Some(KNIGHTS_EYES_BYTES))).clone()),
         Skin::Akane => Some(AKANE.get_or_init(|| decode_frame(AKANE_BYTES, None)).clone()),
         Skin::Sakura => Some(SAKURA.get_or_init(|| decode_frame(SAKURA_BYTES, None)).clone()),
         Skin::Eclipse => Some(ECLIPSE.get_or_init(|| decode_frame(ECLIPSE_BYTES, None)).clone()),
-        Skin::Lantern => Some(LANTERN.get_or_init(|| decode_frame(LANTERN_BYTES, None)).clone()),
         Skin::Orbit => Some(ORBIT.get_or_init(|| decode_frame(ORBIT_BYTES, None)).clone()),
         Skin::Winter => Some(WINTER.get_or_init(|| decode_frame(WINTER_BYTES, None)).clone()),
     }
@@ -426,6 +403,20 @@ pub fn backdrop_frame(skin: Skin) -> Option<Arc<StaticFrame>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eclipse_tints_red_light_and_keeps_stars_neutral() {
+        let mut moon = [230, 14, 20, 255];
+        let mut star = [240, 240, 240, 255];
+        eclipse_light(&mut moon);
+        eclipse_light(&mut star);
+        assert!(moon[0] > moon[2] && moon[2] > 20);
+        assert_eq!(moon[3], 255);
+        assert_eq!(star, [240, 240, 240, 255]);
+        for skin in Skin::ALL {
+            assert_eq!(spec(skin).edge_glow > 0.0, skin == Skin::Eclipse);
+        }
+    }
 
     #[test]
     fn embedded_theme_assets_decode_and_knights_has_eyes_mask() {
@@ -438,6 +429,10 @@ mod tests {
             let frame = backdrop_frame(skin).expect("missing backdrop frame");
             assert!(frame.width > 0 && frame.height > 0);
             assert_eq!(frame.pixels.len(), (frame.width * frame.height * 4) as usize);
+            for (w, h) in [(300., 188.), (900., 1080.), (1366., 768.), (1920., 1080.), (3440., 1440.)] {
+                let [x, y, pw, ph] = crate::video::cover_picture((w, h), (frame.width, frame.height), spec(skin).focus);
+                assert!(x <= 0. && y <= 0. && x + pw >= w && y + ph >= h, "uncovered edge: {skin:?}, {w}x{h}");
+            }
         }
         let knights = backdrop_frame(Skin::NightOfKnights).unwrap();
         let eye_pixels = knights.pixels.chunks_exact(4).filter(|px| px[3] > 10).count();

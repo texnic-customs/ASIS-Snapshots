@@ -223,8 +223,7 @@ const DRAG_EDGE_TOP: f32 = 180.0;
 const DRAG_SCROLL_SPEED: f32 = 900.0;
 /// Как часто сверяется тема Windows, когда выбрано «Как в системе».
 const SYSTEM_LOOK_CHECK: Duration = Duration::from_secs(2);
-/// Первая проверка обновлений — когда запуск уже улёгся, потом раз в шесть часов.
-const UPDATE_FIRST_CHECK: Duration = Duration::from_secs(10);
+/// Повторная проверка после старта.
 const UPDATE_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// Сколько треков «Знакомо вам» видно на странице исполнителя; играют все.
 const FAMILIAR_SHOWN: usize = 5;
@@ -1321,6 +1320,8 @@ struct App {
     /// Обновления: настройки, найденный релиз и что сейчас происходит.
     upd: update::State,
     upd_found: Option<update::Release>,
+    #[cfg(windows)]
+    upd_dismissed: Option<String>,
     upd_status: UpdStatus,
     /// Перетаскивание: список, откуда взят трек, и над какой строкой он сейчас (ниже ли середины).
     drag: Option<(DragList, usize, Option<(usize, bool)>)>,
@@ -2127,7 +2128,7 @@ enum Message {
     PlaylistsLoaded(String, Result<Vec<Playlist>, String>),
     FilterPlaylists(PlaylistFilter),
     PlaylistOpen(usize),
-    PinOpen(usize),
+    PinPlay(usize),
     PinPage(usize),
     PinMenu(usize),
     PinTracks(u64, Playlist, String, Result<Vec<Track>, String>),
@@ -2328,6 +2329,8 @@ enum Message {
     UpdateProgress(u64, u64),
     UpdateDone(Result<(), String>),
     UpdateSkip,
+    #[cfg(windows)]
+    UpdateDismiss,
     UpdateAutoToggle,
     NewsOpen,
     /// Ползунок отпустили: настройки на диск.
@@ -2431,6 +2434,8 @@ impl App {
             hwnd: None,
             upd: update::load(),
             upd_found: None,
+            #[cfg(windows)]
+            upd_dismissed: None,
             upd_status: UpdStatus::Idle,
             page_menu: None,
             page_menu_fade: Fade::new(POPUP_OPEN, POPUP_CLOSE),
@@ -4473,7 +4478,7 @@ impl App {
     /// Живой фон плеера на весь экран просит кадры, пока играет музыка или он ещё замирает.
     fn full_shader(&self) -> bool {
         self.full_fade.item.is_some() && !self.lite &&
-            !matches!(self.skin, Skin::Akane | Skin::Sakura | Skin::Eclipse | Skin::Winter | Skin::Lantern | Skin::Orbit)
+            !matches!(self.skin, Skin::Akane | Skin::Sakura | Skin::Eclipse | Skin::Winter | Skin::Orbit)
     }
 
     fn vibe_moving(&self) -> bool {
@@ -6211,7 +6216,7 @@ impl App {
         }
         let save_flac=matches!(&message,Message::SaveFlac(_));
         if matches!(&message, Message::Toggle | Message::Seek(_) | Message::SeekDone | Message::Previous
-            | Message::Next | Message::QueuePlay(_) | Message::PinOpen(_) | Message::PlayNext(_) |
+            | Message::Next | Message::QueuePlay(_) | Message::PinPlay(_) | Message::PlayNext(_) |
             Message::PlayLast(_) | Message::QueueRemove(_)) {
             self.cancel_wave_search();
         }
@@ -6665,7 +6670,7 @@ impl App {
                         self.preview = None;
                         self.muted = true;
                         self.apply_volume();
-                        return Task::batch([covers, self.handle(Message::PinOpen(index))]);
+                        return Task::batch([covers, self.handle(Message::PinPlay(index))]);
                     }
                     _ => {}
                 }
@@ -6674,7 +6679,8 @@ impl App {
             // Закрепления не должны мешать музыке.
             Message::PinsLoaded(Err(_)) => {}
             // Закреп включает то, что на нём: волну, плейлист, альбом или исполнителя.
-            Message::PinOpen(index) => {
+            Message::PinPlay(index) => {
+                self.pin_menu = None;
                 let Some(pin) = self.pins.get(index).cloned() else { return Task::none() };
                 if self.pin_active(&pin) && self.current.is_some() {
                     return self.handle(Message::Toggle);
@@ -6705,14 +6711,24 @@ impl App {
                     Err(e) => self.fail(e),
                 };
             }
-            // Страница закрепа: открывается из его меню.
+            // Переход со строки или из меню не затрагивает воспроизведение.
             Message::PinPage(index) => {
                 self.pin_menu = None;
-                match self.pins.get(index).map(|p| p.target.clone()) {
-                    Some(PinTarget::List(list)) if list.source == Source::Artist => return self.handle(Message::ArtistOpen(list.kind)),
-                    Some(PinTarget::List(list)) if self.is_favorites(&list) => return self.handle(Message::Open(Section::Likes)),
-                    Some(PinTarget::List(list)) => return self.open_list(list),
-                    Some(PinTarget::Wave(_)) | None => {}
+                let Some(pin) = self.pins.get(index).cloned() else { return Task::none() };
+                match pin.target {
+                    PinTarget::List(list) if list.source == Source::Artist => return self.handle(Message::ArtistOpen(list.kind)),
+                    PinTarget::List(list) if self.is_favorites(&list) => return self.handle(Message::Open(Section::Likes)),
+                    PinTarget::List(list) => return self.open_list(list),
+                    PinTarget::Wave(seeds) if seeds == [api::MY_WAVE] || (self.wave_queue && seeds == self.wave_base) =>
+                        return self.handle(Message::Open(Section::Wave)),
+                    PinTarget::Wave(seeds) => {
+                        // У тематических волн нет страницы. Показываем обычную карточку
+                        // подборки, а запуск оставляем отдельным действием.
+                        self.block_open(pin.subtitle, vec![HomeItem::Wave {
+                            title: pin.title, seeds, cover: pin.cover, color: pin.color,
+                        }]);
+                        return self.visible_covers();
+                    }
                 }
             }
             Message::PinMenu(index) => {
@@ -9797,27 +9813,27 @@ impl App {
             Message::PinDone(Some(path))=>return self.handle(Message::RevealFile(path)),
             Message::PinDone(None)=>return self.notify("Не удалось создать ASIS.exe. Проверьте доступ к папке.".into()),
             Message::UpdateCheck(manual) => {
-                if self.preview.is_some() || matches!(self.upd_status, UpdStatus::Checking | UpdStatus::Loading(..) | UpdStatus::Installing) {
+                if self.preview.is_some() || (!manual && !self.upd.auto) ||
+                    matches!(self.upd_status, UpdStatus::Checking | UpdStatus::Loading(..) | UpdStatus::Installing) {
                     return Task::none();
                 }
-                if manual {
-                    self.upd_status = UpdStatus::Checking;
-                }
+                self.upd_status = UpdStatus::Checking;
                 return Task::perform(background(update::check), move |result| Message::UpdateChecked(manual, result));
             }
             Message::UpdateChecked(manual, result) => {
                 if matches!(self.upd_status, UpdStatus::Loading(..) | UpdStatus::Installing) {
                     return Task::none();
                 }
+                self.upd_status = UpdStatus::Idle;
+                if !manual && !self.upd.auto { return Task::none(); }
                 match result {
                     Ok(Some(release)) => {
-                        self.upd_status = UpdStatus::Idle;
                         let skipped = !manual && self.upd.skipped.as_deref() == Some(release.version.as_str());
                         let fresh = self.upd_found.as_ref().is_none_or(|known| known.version != release.version);
                         let version = release.version.clone();
                         self.upd_found = Some(release);
                         // Об одной и той же версии сама проверка напоминает один раз за запуск.
-                        if !skipped && (manual || fresh) {
+                        if manual || (!cfg!(windows) && !skipped && fresh) {
                             let task = self.notify(format!("Доступна версия ASIS {version}"));
                             self.notice_action = Some(("Обновить".to_string(), Box::new(Message::UpdateInstall)));
                             return task;
@@ -9884,9 +9900,14 @@ impl App {
                     update::save(&self.upd);
                 }
             }
+            #[cfg(windows)]
+            Message::UpdateDismiss => {
+                self.upd_dismissed = self.upd_found.as_ref().map(|r| r.version.clone());
+            }
             Message::UpdateAutoToggle => {
                 self.upd.auto = !self.upd.auto;
                 update::save(&self.upd);
+                if self.upd.auto { return self.update(Message::UpdateCheck(false)); }
             }
             Message::NewsOpen => {
                 return self.update(Message::DialogOpen(Dialog::News(update::news_current())));
@@ -11036,7 +11057,7 @@ impl App {
         let prefs = self.themes.get(self.skin);
         let tint = iced::Color { a: (0.1 + prefs.panel_density * 0.8 + extra).min(0.97), ..spec.panel_color };
         let glass = if self.glass.on { 0.2 + self.glass.strength * 0.8 } else { 0.0 };
-        let program = video::Backdrop::panel(&self.backdrop_program(), slot, video::Panel { radius: 12.0, tint, blur: prefs.panel_blur * PANEL_BLUR_MAX, glass, glow: spec.glass_glow, sheen: spec.aero_sheen });
+        let program = video::Backdrop::panel(&self.backdrop_program(), slot, video::Panel { radius: 12.0, tint, blur: prefs.panel_blur * PANEL_BLUR_MAX, glass, glow: spec.glass_glow, edge_glow: spec.edge_glow });
         stack![panel].push_under(iced::widget::shader(program).width(Length::Fill).height(Length::Fill)).into()
     }
 
@@ -11437,16 +11458,37 @@ impl App {
             self.upd.seen = Some(update::VERSION.to_string());
             update::save(&self.upd);
         }
+        // Start independently of login and settings as soon as the window is ready.
+        #[cfg(windows)]
+        tasks.push(self.update(Message::UpdateCheck(false)));
+        #[cfg(target_os="linux")]
         if self.upd.auto {
             tasks.push(Task::perform(
-                background(|| {
-                    std::thread::sleep(UPDATE_FIRST_CHECK);
-                    update::check()
-                }),
-                |result| Message::UpdateChecked(false, result),
+                background(|| std::thread::sleep(Duration::from_secs(10))),
+                |_| Message::UpdateCheck(false),
             ));
         }
         Task::batch(tasks)
+    }
+
+    #[cfg(windows)]
+    fn view_update_offer(version: &str, progress: Option<String>) -> Element<'static, Message> {
+        let c = ui::c();
+        let content: Element<'_, Message> = if let Some(line) = progress {
+            text(line).size(13).color(c.accent).into()
+        } else {
+            let label = text(format!("Вышло обновление {version}"))
+                .size(13).font(ui::font_medium()).color(c.accent).wrapping(Wrapping::None);
+            let action = button(text("Обновить").size(13).font(ui::font_medium()))
+                .padding([5,12]).style(ui::accent).on_press(Message::UpdateInstall);
+            let tip = container(text("Скрыть до следующего запуска").size(13).color(c.text))
+                .padding([6,10]).style(ui::tip);
+            let later = tooltip(button(ui::icon(ui::CLOSE, 15., c.text))
+                .padding(5).style(ui::ghost).on_press(Message::UpdateDismiss),
+                tip, tooltip::Position::Bottom).gap(6).delay(HINT_DELAY);
+            row![label, action, later].spacing(8).align_y(Alignment::Center).into()
+        };
+        container(content).center_x(caption::UPDATE_WIDTH).center_y(caption::HEIGHT).into()
     }
 
     /// Строка о состоянии обновления в настройках; `None` — сказать нечего.
@@ -11526,14 +11568,17 @@ impl App {
         reveal(mouse_area(container(mouse_area(window).on_press(Message::DialogInput(self.dialog_text.clone()))).center(Length::Fill).style(move |_| container::Style::default().background(dim))).on_press(Message::MenuClose)).inert(!self.dialog_fade.live).into()
     }
 
-    /// Меню закрепа: открепить и перейти на страницу, если она есть.
+    /// Явное управление воспроизведением отдельно от перехода на страницу.
     fn view_pin_menu(&self, index: usize, x: f32, y: f32) -> Element<'_, Message> {
         let Some(pin) = self.pins.get(index) else { return Space::new().into() };
         let (alpha, live) = (self.pin_fade.shown(), self.pin_fade.live);
         let item = |icon, label, message| {
             glow(button(row![ui::icon(icon, 20.0, ui::c().muted.scale_alpha(alpha)), text(label).color(ui::c().text.scale_alpha(alpha))].spacing(12).align_y(Alignment::Center)).width(Length::Fill).height(MENU_ITEM).padding([9, 10]).style(ui::menu_item).on_press(message), 6.0)
         };
-        let mut items = column![];
+        let (play_icon, play_label) = if self.pin_active(pin) && self.current.is_some() {
+            if self.is_playing() { (ui::PAUSE, "Пауза") } else { (ui::PLAY, "Продолжить") }
+        } else { (ui::PLAY, "Слушать") };
+        let mut items = column![item(play_icon, play_label, Message::PinPlay(index))];
         let mut count = 1.0;
         if let PinTarget::List(list) = &pin.target {
             let (icon, label) = match list.source {
@@ -11544,7 +11589,10 @@ impl App {
             items = items.push(item(icon, label, Message::PinPage(index)));
             count += 1.0;
         }
-        items = items.push(item(ui::PIN, "Открепить", Message::Pin(pin.reference())));
+        if pin.removable() {
+            items = items.push(item(ui::PIN, "Открепить", Message::Pin(pin.reference())));
+            count += 1.0;
+        }
         let height = (WINDOW.lock().unwrap().1 - caption::HEIGHT - 32.0).max(100.0);
         let extent = count * MENU_ITEM;
         let content: Element<'_, Message> = if extent > height {
@@ -12673,12 +12721,22 @@ impl App {
             ..button::Style::default()
         };
         let close_tint = if close_hover { iced::Color::WHITE } else { tint };
-        row![
-            name,
-            button(face(ui::WINDOW_MINIMIZE, tint)).padding(0).style(plain).on_press(Message::CaptionMinimize),
-            button(face(if zoomed { ui::WINDOW_RESTORE } else { ui::WINDOW_MAXIMIZE }, tint)).padding(0).style(maximize),
-            mouse_area(button(face(ui::WINDOW_CLOSE, close_tint)).padding(0).style(close).on_press(Message::CloseWindow)).on_enter(Message::CaptionCloseHover(true)).on_exit(Message::CaptionCloseHover(false)),
-        ]
+        let title = row![name];
+        #[cfg(windows)]
+        let title = {
+            let offer = self.upd.caption_release(self.upd_found.as_ref(), self.upd_dismissed.as_deref());
+            caption::show_update(offer.is_some());
+            if let Some(release) = offer {
+                let progress = match self.upd_status {
+                    UpdStatus::Loading(..) | UpdStatus::Installing => self.update_line(),
+                    _ => None,
+                };
+                title.push(Self::view_update_offer(&release.version, progress))
+            } else { title }
+        };
+        title.push(button(face(ui::WINDOW_MINIMIZE, tint)).padding(0).style(plain).on_press(Message::CaptionMinimize))
+        .push(button(face(if zoomed { ui::WINDOW_RESTORE } else { ui::WINDOW_MAXIMIZE }, tint)).padding(0).style(maximize))
+        .push(mouse_area(button(face(ui::WINDOW_CLOSE, close_tint)).padding(0).style(close).on_press(Message::CloseWindow)).on_enter(Message::CaptionCloseHover(true)).on_exit(Message::CaptionCloseHover(false)))
         .height(caption::HEIGHT)
         .width(Length::Fill)
         .into()
@@ -12757,7 +12815,7 @@ impl App {
                     }
                     None => container(Space::new()).width(40).height(40).style(if pin.round { ui::avatar } else { ui::tile }).into(),
                 };
-                let mut line = row![
+                let line = row![
                     cover,
                     column![
                         fit(&pin.title).size(13).font(ui::font_medium()).color(if self.pin_active(pin) { ui::c().accent } else { ui::c().text }),
@@ -12768,15 +12826,18 @@ impl App {
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center);
-                // У Моей волны нет ни страницы, ни открепления, так что и меню не нужно.
-                let menu = pin.removable();
-                if menu {
-                    line = line.push(hint(glow(button(ui::icon(ui::MORE, 16.0, ui::c().muted)).padding(4).style(ui::ghost).on_press(Message::PinMenu(index)), 14.0), "Ещё"));
-                }
-                let row = glow(button(line).width(Length::Fill).padding(6).style(ui::row).on_press(Message::PinOpen(index)), 8.0);
-                list.push(if menu { Element::from(mouse_area(row).on_right_press(Message::PinMenu(index))) } else { row.into() })
+                list.push(Self::pin_row(index, line))
             })
             .into()
+    }
+
+    fn pin_row<'a>(index: usize, line: iced::widget::Row<'a, Message>) -> Element<'a, Message> {
+        let page = glow(button(line).width(Length::Fill).padding(6).style(ui::row)
+            .on_press(Message::PinPage(index)), 8.0);
+        let more = hint(glow(button(ui::icon(ui::MORE, 16.0, ui::c().muted))
+            .padding(4).style(ui::ghost).on_press(Message::PinMenu(index)), 14.0), "Ещё");
+        mouse_area(row![page, more].width(Length::Fill).align_y(Alignment::Center))
+            .on_right_press(Message::PinMenu(index)).into()
     }
 
     /// Обложка и сетка подборок прокручиваются вместе, в том числе при узком окне.
@@ -12851,8 +12912,8 @@ impl App {
         ].align_y(Alignment::Center).width(room);
         let mut body = column![head].spacing(0).align_x(Alignment::Center);
         if !tuned.is_empty() {
-            body = body.push(button(text(tuned).size(14).align_x(Alignment::Center)
-                .wrapping(Wrapping::WordOrGlyph).color(ui::c().accent))
+            body = body.push(button(text(tuned).size(14).font(ui::font_medium()).align_x(Alignment::Center)
+                .wrapping(Wrapping::WordOrGlyph).color(if failed { ui::c().text } else { ui::c().accent }))
                 .style(ui::ghost).padding([4,8]).on_press(Message::DialogOpen(Dialog::WaveTune)));
         }
         let tint = active.and_then(|t| self.cover_tints.get(&t.id).copied()).unwrap_or(ui::c().accent);
@@ -13210,7 +13271,7 @@ impl App {
             .padding(Padding::new(margin).top(caption::HEIGHT + 8.0).bottom(if compact { 20.0 } else { 40.0 }))
             .width(Length::Fill).height(Length::Fill);
         let tint = self.full_tint;
-        let illustrated = matches!(self.skin, Skin::Akane | Skin::Sakura | Skin::Eclipse | Skin::Winter | Skin::Lantern | Skin::Orbit);
+        let illustrated = matches!(self.skin, Skin::Akane | Skin::Sakura | Skin::Eclipse | Skin::Winter | Skin::Orbit);
         let art = illustrated && self.full_fade.shown() >= 0.999;
         let light = ui::is_light();
         let lite = self.lite;
@@ -13374,6 +13435,7 @@ impl App {
                     ]
                     .spacing(12),
                     column![toggle("Включить lite-версию", "Визуальные эффекты и анимации будут загружаться в облегчённом формате", Some(self.lite), Some(Message::LiteToggle))].spacing(12),
+                    self.mark("Пульт телефона по Wi-Fi", self.remote_settings()),
                     self.mark("Личная библиотека по Wi-Fi", self.bridge_settings()),
                     group("Боковая панель", vec![
                         toggle("Книги и подкасты", "Пункт «Книги и подкасты» в боковой панели: аудиокниги, подкасты и выпуски", Some(self.books_tab), Some(Message::BooksToggle)),
@@ -16900,6 +16962,76 @@ mod lyrics_tests {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn caption_offer_has_separate_update_and_later_targets_then_locks_during_download() {
+        use super::{caption, App, Message};
+        use iced::advanced::{clipboard, layout, renderer::Headless, widget::Tree, Layout, Shell};
+        use iced::futures::FutureExt;
+        use iced::{mouse, Event, Pixels, Point, Rectangle, Size};
+        let renderer = <iced::Renderer as Headless>::new(
+            iced::Font::default(), Pixels(16.0), Some("tiny-skia"),
+        ).now_or_never().flatten().expect("tiny-skia is synchronous");
+        let size = Size::new(caption::UPDATE_WIDTH, caption::HEIGHT);
+        for busy in [false, true] {
+            let mut view = App::view_update_offer("2.3.1", busy.then(|| "Скачивается обновление: 20%".into()));
+            let mut tree = Tree::new(&view);
+            let node = view.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+            assert_eq!(node.size(), size);
+            let mut targets = [0, 0];
+            for x in 0..size.width as usize {
+                let cursor = mouse::Cursor::Available(Point::new(x as f32, size.height / 2.));
+                let mut messages = Vec::new();
+                for event in [mouse::Event::ButtonPressed(mouse::Button::Left),
+                              mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                    view.as_widget_mut().update(&mut tree, &Event::Mouse(event), Layout::new(&node),
+                        cursor, &renderer, &mut clipboard::Null, &mut Shell::new(&mut messages),
+                        &Rectangle::with_size(size));
+                }
+                match messages.as_slice() {
+                    [Message::UpdateInstall] => targets[0] += 1,
+                    [Message::UpdateDismiss] => targets[1] += 1,
+                    [] => {}
+                    _ => panic!("a click must trigger at most one update action"),
+                }
+            }
+            if busy { assert_eq!(targets, [0, 0]); }
+            else { assert!(targets[0] >= 40 && targets[1] >= 20, "{targets:?}"); }
+        }
+    }
+
+    #[test]
+    fn sidebar_pin_click_opens_page_and_menu_never_starts_playback() {
+        use super::{App, Message, Space};
+        use iced::advanced::{clipboard, layout, renderer::Headless, widget::Tree, Layout, Shell};
+        use iced::futures::FutureExt;
+        use iced::{mouse, Event, Length, Pixels, Point, Rectangle, Size};
+        let renderer = <iced::Renderer as Headless>::new(
+            iced::Font::default(), Pixels(16.0), Some("tiny-skia"),
+        ).now_or_never().flatten().expect("tiny-skia is synchronous");
+        let line = iced::widget::row![Space::new().width(40).height(40), Space::new().width(Length::Fill)];
+        let mut view = App::pin_row(3, line);
+        let mut tree = Tree::new(&view);
+        let size = Size::new(200.0, 52.0);
+        let node = view.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        for (x, button, menu) in [
+            (25.0, mouse::Button::Left, false),  // обложка
+            (95.0, mouse::Button::Left, false),  // название
+            (188.0, mouse::Button::Left, true),  // многоточие
+            (95.0, mouse::Button::Right, true),
+        ] {
+            let cursor = mouse::Cursor::Available(Point::new(x, node.size().height / 2.0));
+            let mut messages = Vec::new();
+            for event in [mouse::Event::ButtonPressed(button), mouse::Event::ButtonReleased(button)] {
+                view.as_widget_mut().update(&mut tree, &Event::Mouse(event), Layout::new(&node),
+                    cursor, &renderer, &mut clipboard::Null, &mut Shell::new(&mut messages),
+                    &Rectangle::with_size(size));
+            }
+            assert!(matches!((menu, messages.as_slice()),
+                (true, [Message::PinMenu(3)]) | (false, [Message::PinPage(3)])), "x={x}, {button:?}");
+        }
+    }
+
     #[test]
     fn likes_scrollbar_stays_grabbed_over_4120_tracks() {
         use super::{page_with_top_button, ui, Message, Space};

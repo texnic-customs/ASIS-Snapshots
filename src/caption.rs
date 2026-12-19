@@ -28,6 +28,23 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub const HEIGHT: f32 = 36.0;
 /// Ширина кнопки окна, как у системных.
 pub const BUTTON: f32 = 52.0;
+/// Fixed space immediately before the three native buttons, only while an update is offered.
+pub const UPDATE_WIDTH: f32 = 340.0;
+static UPDATE_SHOWN: AtomicBool = AtomicBool::new(false);
+
+pub fn show_update(shown: bool) {
+    UPDATE_SHOWN.store(shown, Ordering::Relaxed);
+}
+
+fn title_hit(from_right: i32, scale: f32, update: bool) -> u32 {
+    // Measure against the same logical widths as iced, including fractional DPI.
+    let edge = |width: f32| (width * scale).round() as i32;
+    if from_right <= edge(BUTTON) { HTCLIENT }
+    else if from_right <= edge(BUTTON * 2.) { HTMAXBUTTON }
+    else if from_right <= edge(BUTTON * 3.) ||
+        (update && from_right <= edge(BUTTON * 3. + UPDATE_WIDTH)) { HTCLIENT }
+    else { HTCAPTION }
+}
 
 /// Обработчик, стоявший до нас (dpi и winit).
 static NEXT: AtomicIsize = AtomicIsize::new(0);
@@ -154,12 +171,24 @@ unsafe fn hit(hwnd: HWND, lparam: LPARAM) -> Option<u32> {
         if point.y >= (HEIGHT * scale).round() as i32 {
             return None;
         }
-        let button = (BUTTON * scale).round() as i32;
-        Some(match (client.right - point.x) / button.max(1) {
-            0 | 2 => HTCLIENT,
-            1 => HTMAXBUTTON,
-            _ => HTCAPTION,
-        })
+        Some(title_hit(client.right - point.x, scale, UPDATE_SHOWN.load(Ordering::Relaxed)))
+    }
+}
+
+#[test]
+fn update_hit_area_preserves_drag_and_system_buttons_at_each_scale() {
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.25] {
+        let hit = |dp: f32, shown| title_hit((dp * scale).round() as i32, scale, shown);
+        for shown in [false, true] {
+            assert_eq!(hit(BUTTON * 0.5, shown), HTCLIENT);
+            assert_eq!(hit(BUTTON * 1.5, shown), HTMAXBUTTON);
+            assert_eq!(hit(BUTTON * 2.5, shown), HTCLIENT);
+            assert_eq!(hit(BUTTON * 3.0 + UPDATE_WIDTH + 1., shown), HTCAPTION);
+        }
+        for x in [BUTTON * 3. + 2., BUTTON * 3. + UPDATE_WIDTH - 1.] {
+            assert_eq!(hit(x, false), HTCAPTION);
+            assert_eq!(hit(x, true), HTCLIENT);
+        }
     }
 }
 

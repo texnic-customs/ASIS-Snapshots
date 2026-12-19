@@ -182,9 +182,10 @@ impl Request {
         }
         for group in [1, 3, 0] {
             if group == 3 {
-                if let Some(genre) = asked.iter().find(|seed| seed.starts_with("genre:")) {
+                if let Some(genre) = asked.iter().find(|seed|
+                    seed.strip_prefix("genre:").is_some_and(|id| !id.trim().is_empty())) {
                     let name = stations.iter().find(|s| s.seed == *genre)
-                        .map(|s| s.name.as_str()).unwrap_or_else(|| match genre.as_str() {
+                        .map(|s| s.name.trim()).filter(|name| !name.is_empty()).unwrap_or_else(|| match genre.as_str() {
                             "genre:pop"=>"Поп", "genre:rock"=>"Рок", "genre:rap"=>"Рэп", "genre:hiphop"=>"Хип-хоп",
                             _=>genre.trim_start_matches("genre:"),
                         });
@@ -196,7 +197,7 @@ impl Request {
                 parts.push((if seed == "settingDiversity:popular" { "Хиты" } else { name }).to_owned());
             }
         }
-        let summary = if parts.is_empty() { "Без фильтров".to_owned() } else { parts.join(" + ") };
+        let summary = parts.join(" + ");
         Self { id, summary, asked: asked.to_vec(), point, phase: Phase::Searching }
     }
 
@@ -212,6 +213,9 @@ impl Request {
             Phase::Local => "Близкая подборка из скачанного",
             Phase::Failed => "Не удалось запустить",
         };
+        if self.summary.is_empty() {
+            return if self.phase == Phase::Failed { prefix.to_owned() } else { String::new() };
+        }
         if prefix.is_empty() { self.summary.clone() } else { format!("{prefix} · {}", self.summary) }
     }
 }
@@ -332,6 +336,38 @@ impl canvas::Program<Message> for Pad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resetting_filters_removes_the_entire_caption_but_keeps_real_errors() {
+        let base = [crate::api::MY_WAVE.to_owned()];
+        let mut current = Request::new(1, &base, Mix::from_choice(3), &[]);
+        assert_eq!(current.description(), "Ищем треки · Спокойно");
+        current.phase = Phase::Local;
+        assert_eq!(current.description(), "Близкая подборка из скачанного · Спокойно");
+        let mut bare = Request::new(2, &base, None, &[]);
+        assert!(bare.is_pending(2));
+        assert!(bare.summary.is_empty());
+        for phase in [Phase::Searching, Phase::Ready, Phase::Local, Phase::Approximate] {
+            bare.phase = phase;
+            assert!(bare.description().is_empty());
+        }
+        bare.phase = Phase::Failed;
+        assert_eq!(bare.description(), "Не удалось запустить");
+        current.phase = Phase::Failed;
+        assert_eq!(current.description(), "Не удалось запустить · Спокойно");
+    }
+
+    #[test]
+    fn genre_alone_survives_missing_station_metadata() {
+        let station = crate::stations::Station {
+            seed: "genre:pop".into(), name: " ".into(), group: 3, search: "поп".into(),
+        };
+        let mut r = Request::new(3, &["genre: ".into(), station.seed.clone()], None, &[station]);
+        r.phase = Phase::Ready;
+        assert_eq!(r.description(), "Поп");
+        assert!(Request::new(4, &["genre:".into()], None, &[]).summary.is_empty());
+    }
+
     #[test]
     fn applying_same_filters_again_invalidates_the_old_result() {
         let asked = [crate::api::MY_WAVE, "genre:pop", "settingDiversity:favorite",

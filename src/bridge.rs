@@ -14,6 +14,7 @@ use std::time::{Instant,Duration};
 use std::collections::HashMap;
 use std::fs::{self,File};
 use std::thread;
+mod remote;
 
 const PORT:u16=46271;
 const CHUNK:usize=256*1024;
@@ -197,6 +198,9 @@ fn address()->R<Ipv4Addr>{
 }
 fn server(addr:Ipv4Addr,password:String,uid:String,prefer_pc:bool,stop:Arc<AtomicBool>)->R<String>{
     let listener=TcpListener::bind((addr,PORT)).map_err(|_|"Не удалось открыть соединение. Повторите позже")?;
+    exchange(listener,None,password,uid,prefer_pc,stop)
+}
+fn exchange(listener:TcpListener,paired:Option<std::net::IpAddr>,password:String,uid:String,prefer_pc:bool,stop:Arc<AtomicBool>)->R<String>{
     listener.set_nonblocking(true).map_err(|_|LINK)?;
     let start=Instant::now();
     loop {
@@ -207,7 +211,9 @@ fn server(addr:Ipv4Addr,password:String,uid:String,prefer_pc:bool,stop:Arc<Atomi
             Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{thread::sleep(Duration::from_millis(150));continue}
             _=>return Err(LINK.into()),
         };
-        if !matches!(peer,SocketAddr::V4(a) if a.ip().is_private()){continue}
+        if let Some(phone)=paired {
+            if peer.ip()!=phone {continue}
+        } else if !matches!(peer,SocketAddr::V4(a) if a.ip().is_private()){continue}
         drop(listener);
         socket.set_nonblocking(false).map_err(|_|LINK)?;
         socket.set_nodelay(true).map_err(|_|LINK)?;
@@ -230,7 +236,10 @@ fn server(addr:Ipv4Addr,password:String,uid:String,prefer_pc:bool,stop:Arc<Atomi
 // Render the short-lived LAN pairing string once. Never send the code to a QR service.
 fn pairing_payload(addr:Ipv4Addr,password:&str)->String{ format!("ASIS:1:{addr}:{password}") }
 fn pairing_qr(addr:Ipv4Addr,password:&str)->Option<iced::widget::image::Handle>{
-    let qr=qrcode::QrCode::new(pairing_payload(addr,password).as_bytes()).ok()?;
+    render_qr(&pairing_payload(addr,password))
+}
+fn render_qr(payload:&str)->Option<iced::widget::image::Handle>{
+    let qr=qrcode::QrCode::new(payload.as_bytes()).ok()?;
     let scale=5;
     let size=(qr.width()+8)*scale;
     let mut rgba=vec![255u8;size*size*4];
@@ -247,21 +256,24 @@ fn pairing_qr(addr:Ipv4Addr,password:&str)->Option<iced::widget::image::Handle>{
 }
 #[derive(Default)]
 pub(super) struct State{
+    remote:remote::Session,
     qr:Option<iced::widget::image::Handle>,
     pending:Option<(String,Arc<AtomicBool>)>,message:String,serial:u64,
 }
 impl State{
     pub fn reset(&mut self){
+        self.remote.clear();
         if let Some((_,flag))=self.pending.take(){flag.store(true,Ordering::Release)}
         self.qr=None;self.message.clear();self.serial=self.serial.wrapping_add(1);
     }
 }
 #[derive(Clone,Debug)]
-pub(super) enum Action{Start(bool),Stop,Finished(u64,Result<String,String>)}
+pub(super) enum Action{Start(bool),Stop,Finished(u64,Result<String,String>),Remote(remote::Event)}
 impl App{
     pub(super) fn bridge_action(&mut self,action:Action)->Task<Message>{
         let Some(uid)=self.uid.clone() else{return Task::none()};
         match action{
+            Action::Remote(event)=>return self.remote_event(event,uid),
             Action::Stop=>{self.bridge.reset();return self.load_songs(uid)},
             Action::Finished(n,r) if n==self.bridge.serial=>{
                 self.bridge.reset();
@@ -270,7 +282,7 @@ impl App{
                 self.covers.retain(|id,_|!personal_song::is_local(id));
                 return self.load_songs(uid)
             }
-            Action::Start(pc) if self.bridge.pending.is_none()=>{
+            Action::Start(pc) if self.bridge.pending.is_none() && !self.bridge.remote.active()=>{
                 let addr=match address(){Ok(v)=>v,Err(e)=>return self.notify(e)};
                 let Ok(password)=code()else{return self.notify("Не удалось создать код".into())};
                 let stop=Arc::new(AtomicBool::new(false));
@@ -302,7 +314,7 @@ impl App{
                 .push(button(text("Остановить")).padding([8,16]).style(ui::secondary).on_press(Message::Bridge(Action::Stop)));
         }else{
             let option=|name: &'static str,pc|button(text(name)).padding([9,16]).style(ui::secondary)
-                .on_press_maybe(self.uid.is_some().then_some(Message::Bridge(Action::Start(pc))));
+                .on_press_maybe((self.uid.is_some() && !self.bridge.remote.active()).then_some(Message::Bridge(Action::Start(pc))));
             body=body.push(row![option("Приоритет ПК",true),option("Приоритет телефона",false)].spacing(8).wrap());
             if !self.bridge.message.is_empty(){body=body.push(text(&self.bridge.message).size(14).color(c.accent));}
         }
