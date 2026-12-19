@@ -116,9 +116,10 @@ impl ShiftEdit {
         let shift=scene.shift.get_mut(side)?;
         let value=match self {
             Self::To(value)=>value,
-            Self::Step(delta)=>i16::from(*shift).saturating_add(delta),
+            Self::Step(delta)=>shift.saturating_add(delta),
         };
-        *shift=value.clamp(-100,100) as i8;
+        let max=crate::sq::Adjustment::MAX_SHIFT;
+        *shift=value.clamp(-max,max);
         Some(scene)
     }
 }
@@ -447,7 +448,7 @@ impl App {
         let mut images=column![
             heading("Образы LC и RC"),
             note("LC находится между левым краем и центром, RC между центром и правым краем. В стерео положение образов приблизительное. Оба сдвига действуют одновременно."),
-            note("Минус смещает образ влево, плюс вправо. Шаг кнопок 1%."),
+            note("Минус сдвигает влево, плюс вправо с шагом 1%. До 100% действует прежняя шкала, до 300% можно двигать дальше к соседней позиции."),
             image_shift(epoch,adjustment.shift[0],0,enabled),
             image_shift(epoch,adjustment.shift[1],1,enabled)
         ].spacing(10);
@@ -643,7 +644,7 @@ fn github_downloads() -> Element<'static, Message> {
 fn pill(label:&'static str,on:bool,a:Action)->Element<'static,Message>{
     button(text(label).size(14)).padding([10,16]).style(ui::chip(on)).on_press(msg(a)).into()
 }
-fn shift_label(shift:i8)->String {
+fn shift_label(shift:i16)->String {
     match shift {
         0=>"0%".to_owned(),
         n if n<0=>format!("−{}%",n.unsigned_abs()),
@@ -651,12 +652,12 @@ fn shift_label(shift:i8)->String {
     }
 }
 
-fn image_shift(epoch:u64,shift:i8,side:usize,enabled:bool)->Element<'static,Message>{
-    let value=i16::from(shift);
+fn image_shift(epoch:u64,shift:i16,side:usize,enabled:bool)->Element<'static,Message>{
+    let max=crate::sq::Adjustment::MAX_SHIFT;
     let change=move |edit|msg(Action::SqShift(epoch,side,edit));
     let step=|label:&'static str,delta:i16| {
         button(text(label).size(16).center()).width(36).padding([7,5])
-            .on_press_maybe((enabled && (-100..=100).contains(&(value+delta))).then(||change(ShiftEdit::Step(delta))))
+            .on_press_maybe((enabled && (-max..=max).contains(&(shift+delta))).then(||change(ShiftEdit::Step(delta))))
             .style(ui::chip(false))
     };
     row![
@@ -664,7 +665,7 @@ fn image_shift(epoch:u64,shift:i8,side:usize,enabled:bool)->Element<'static,Mess
         text(shift_label(shift)).font(ui::font_medium()).size(15)
             .color(if shift!=0 && enabled{ui::c().accent}else{ui::c().muted}).width(58),
         step("−",-1),
-        iced::widget::slider(-100i16..=100,value,move|n|change(ShiftEdit::To(n)))
+        iced::widget::slider(-max..=max,shift,move|n|change(ShiftEdit::To(n)))
             .step(1i16).default(0i16).style(ui::eq_slider(enabled,1.)),
         step("+",1),
         button(text("В ноль").size(13).center()).padding([8,10]).style(ui::chip(false))
@@ -820,8 +821,8 @@ mod tests {
         let right=ShiftEdit::To(0).apply(fine,0).unwrap();
         assert_eq!(right,crate::sq::Adjustment{shift:[0,40],..base});
         assert_eq!(ShiftEdit::To(0).apply(right,1),Some(base));
-        assert_eq!(ShiftEdit::Step(i16::MAX).apply(right,1).unwrap().shift,[0,100]);
-        assert_eq!(ShiftEdit::Step(i16::MIN).apply(lc,0).unwrap().shift,[-100,0]);
+        assert_eq!(ShiftEdit::Step(i16::MAX).apply(right,1).unwrap().shift,[0,300]);
+        assert_eq!(ShiftEdit::Step(i16::MIN).apply(lc,0).unwrap().shift,[-300,0]);
         assert!(ShiftEdit::To(1).apply(both,2).is_none());
         assert_eq!(shift_label(-1),"−1%");
         assert_eq!(shift_label(1),"+1%");

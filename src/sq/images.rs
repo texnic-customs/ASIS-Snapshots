@@ -42,7 +42,7 @@ impl Images {
         self.age = 0;
         self.wet = 0.;
     }
-    fn analyze(&mut self, shift: [i8; 2]) {
+    fn analyze(&mut self, shift: [i16; 2]) {
         let w = &*HANN;
         for i in 0..N {
             let [x, y] = self.history[(self.index + i) & (N - 1)];
@@ -84,7 +84,17 @@ impl Images {
                 let windows = |p: f32| ((p - 0.08) / 0.34).min((0.85 - p) / 0.43).clamp(0., 1.);
                 let mask = windows(pos).min(windows(now)) * coherence;
                 let amount = shift[usize::from(al < br)] as f32;
-                gain = 0.00075 * amount * mask * mask * (3. - 2. * mask);
+                // Keep the original ±100 intact. Continue to equal channels
+                // inward, or zero on the weaker channel outward.
+                let transfer = if amount.abs() <= 100. {
+                    0.00075 * amount
+                } else {
+                    let inward = (amount > 0.) == (al > br);
+                    let distance = if inward { pos.min(now) } else { 1. - pos.max(now) };
+                    let fraction = (amount.abs() - 100.) / (super::Adjustment::MAX_SHIFT as f32 - 100.);
+                    (0.075 + fraction * (0.5 * distance - 0.075).max(0.)).copysign(amount)
+                };
+                gain = transfer * mask * mask * (3. - 2. * mask);
             }
             // Conjugate the symmetric correction spectrum for inverse FFT.
             re[k] = (lr + rr) * gain;
@@ -99,7 +109,7 @@ impl Images {
             self.delta[(self.index + i) & (N - 1)] += re[i] * norm;
         }
     }
-    pub(super) fn apply(&mut self, input: [f32; 2], shift: [i8; 2]) -> [f32; 2] {
+    pub(super) fn apply(&mut self, input: [f32; 2], shift: [i16; 2]) -> [f32; 2] {
         if shift == [0, 0] && self.wet == 0. {
             if self.age != 0 {
                 self.clear()

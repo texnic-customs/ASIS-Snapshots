@@ -1287,7 +1287,65 @@ enum Preview {
 struct Portrait {
     id:String, name:String, urls:Vec<String>, index:usize, image:Option<image::Handle>, zoom:bool,
 }
+
+/// The playing source owns the output until EOF, even if the radio is ready.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WaveBoundary { Listening, Skip, Finished, Ready }
+
+struct AfterTrack {
+    id: String,
+    phase: WaveBoundary,
+}
+
+impl AfterTrack {
+    fn request(seeds: &[String], current: Option<&Track>) -> Option<Self> {
+        let song = current?;
+        if seeds.len() != 1 || seeds[0].strip_prefix("track:") != Some(song.id.as_str()) { return None; }
+        Some(Self { id: song.id.clone(), phase: WaveBoundary::Listening })
+    }
+
+    fn filter(&self, tracks: &mut Vec<Track>) {
+        tracks.retain(|t| t.id != self.id && App::is_track_playable(t));
+    }
+
+    fn attach(queue: &mut Vec<Track>, index: usize, tracks: Vec<Track>) {
+        queue.truncate(index + 1);
+        queue.extend(tracks);
+    }
+}
+
+#[cfg(test)]
+mod track_wave_tests {
+    use super::*;
+    fn song(id: &str) -> Track { Track { id: id.into(), ..Default::default() } }
+
+    #[test]
+    fn only_defer_exact_current_track() {
+        let current = song("11");
+        for seed in ["track:1", "artist:11", api::MY_WAVE] {
+            assert!(AfterTrack::request(&[seed.into()], Some(&current)).is_none());
+        }
+        assert!(AfterTrack::request(&["track:11".into()], None).is_none());
+        let request = AfterTrack::request(&["track:11".into()], Some(&current)).unwrap();
+        assert_eq!(request.phase, WaveBoundary::Listening);
+    }
+
+    #[test]
+    fn preserve_history_and_exclude_seed() {
+        let mut queue = vec![song("7"), song("11"), song("9")];
+        let request = AfterTrack::request(&["track:11".into()], queue.get(1)).unwrap();
+        let mut tracks = vec![song("11"), song("5"), song("11"), song("6")];
+        request.filter(&mut tracks);
+        AfterTrack::attach(&mut queue, 1, tracks);
+        assert_eq!(queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["7", "11", "5", "6"]);
+        let mut duplicate = vec![song("11")];
+        request.filter(&mut duplicate);
+        assert!(duplicate.is_empty());
+    }
+}
+
 struct App {
+    after_track: Option<AfterTrack>,
     legal:Option<usize>,
     studio: studio::Studio,
     screen: Screen,
@@ -2565,6 +2623,7 @@ impl App {
             preview_end: false,
             queue_scroll: None,
             wave_queue: false,
+            after_track: None,
             wave_loading: false,
             wave_fetching: false,
             vibe_rooms: Vec::new(),
@@ -3386,6 +3445,7 @@ impl App {
         self.ai_less = None;
         self.pins.clear();
         self.pin_menu = None;
+        self.after_track = None;
         self.wave_queue = false;
         self.wave_request = None;
         self.album_request = None;
@@ -4533,6 +4593,7 @@ impl App {
     fn restore_queue(&mut self, saved: session::Saved) -> Task<Message> {
         self.queue_order = queue_order::Order::restore(saved.next_count, saved.tracks.len(), saved.current, &saved.from["shuffleOrder"]);
         self.session_key = Some(queue_key(&saved.tracks, &saved.title, self.queue_order.ranks()));
+        self.cancel_after_track();
         self.queue = saved.tracks;
         for track in &mut self.queue {
             if uncensor::file(&track.id).is_some() {
@@ -4605,6 +4666,9 @@ impl App {
     }
 
     fn play_with_choice(&mut self,index:usize,choice:source_plan::Choice) -> Task<Message> {
+        if self.current != Some(index) || self.after_track.as_ref().is_some_and(|a| self.queue.get(index).is_none_or(|t| t.id != a.id)) {
+            self.cancel_after_track();
+        }
         if matches!(self.dialog,Some(Dialog::SourceChoice(..))) {self.dialog=None;}
         self.cancel_album_request();
         // На недоступный трек попадают перемешиванием или сменой очереди: играет следующий доступный.
@@ -4630,7 +4694,7 @@ impl App {
             return Task::none();
         };
         if let Some(state) = &mut self.wave_return { state.exclude(&track.id); }
-        if let Some(session) = self.wave_pending.take() {
+        if let Some(session) = self.after_track.is_none().then(|| self.wave_pending.take()).flatten() {
             self.wave = Some(session);
             self.feedback("radioStarted", None, None);
             // Новая волна: свои треки снова могут попасться, первая пачка — без них.
@@ -4765,6 +4829,7 @@ impl App {
 
     /// Пора начинать переход к следующему треку: оба допускают сведение, трек играет и дошёл до окна затухания.
     fn cross_next(&self) -> Option<(usize, crossfade::FadeWindow)> {
+        if self.after_track.is_some() { return None; }
         if self.studio.pure || (!self.crossfade && !self.dj) || (self.repeat == Repeat::One && !self.wave_queue) || self.starting || self.seeking.is_some() || self.seeks.pending() || self.resume_seek.is_some() {
             return None;
         }
@@ -4812,6 +4877,7 @@ impl App {
     /// Как только трек заиграл, начинает качать следующий: переключение на него и переход
     /// тогда без ожидания. Ошибка не важна: при запуске файл просто запросится обычным путём.
     fn preload_next(&mut self) {
+        if self.after_track.as_ref().is_some_and(|a| a.phase != WaveBoundary::Ready) { return; }
         let Some(player) = self.player.clone() else { return };
         if !self.active || self.starting || (self.repeat == Repeat::One && !self.wave_queue) {
             return;
@@ -5166,6 +5232,7 @@ impl App {
             return self.notify(UNAVAILABLE.to_string());
         }
         self.leave_personal_wave();
+        self.cancel_after_track();
         self.queue = tracks;
         self.failures = 0;
         self.wave = None;
@@ -5501,6 +5568,16 @@ impl App {
     fn wave_load(&mut self, seeds: Vec<String>, title: Option<String>, autoplay: bool) -> Task<Message> {
         let Some(token) = self.token() else { return Task::none() };
         self.album_request = None;
+        let after = if autoplay && (self.active || self.starting || self.resume.is_some()) {
+            AfterTrack::request(&seeds, self.current_track())
+        } else { None };
+        if let (Some(old), Some(new)) = (&self.after_track, &after) {
+            if old.id == new.id { return self.notify_quick("Моя волна уже выбрана".into()); }
+        }
+        let notice = if after.is_some() {
+            self.notify_quick("Моя волна начнётся после этого трека".into())
+        } else { Task::none() };
+        self.after_track = after;
         self.wave_loading = true;
         self.error = None;
         self.retry = None;
@@ -5518,8 +5595,9 @@ impl App {
             }
         }
         let (base, name) = (seeds.clone(), title.clone());
+        let exclude = self.after_track.as_ref().map(|a| a.id.clone());
         let offline = self.offline.then(|| self.download_ids.clone());
-        Task::perform(background(move || {
+        let load = Task::perform(background(move || {
             let (resolved, mut wave) = artist_wave::load(base, name.as_deref(), asked.clone(), &token, |track| {
                 Self::is_track_playable(track) && offline.as_ref().is_none_or(|ids| ids.contains(&track.id))
             })?;
@@ -5536,8 +5614,27 @@ impl App {
                 (Err(_), Some(original)) if !original.is_empty() => original,
                 (other, _) => other?,
             };
+            if let Some(id) = exclude {
+                let allowed = |t: &Track| t.id != id && Self::is_track_playable(t) &&
+                    offline.as_ref().is_none_or(|ids| ids.contains(&t.id));
+                wave.tracks.retain(allowed);
+                if wave.tracks.is_empty() && !wave.session.is_empty() {
+                    wave.tracks = api::wave_more(&wave.session, std::slice::from_ref(&id), &token)?;
+                    wave.tracks.retain(allowed);
+                }
+            }
             Ok((resolved, wave, asked))
-        }), move |r| Message::WaveStarted(request, autoplay, seeds.clone(), title.clone(), r))
+        }), move |r| Message::WaveStarted(request, autoplay, seeds.clone(), title.clone(), r));
+        Task::batch([notice, load])
+    }
+
+    fn cancel_after_track(&mut self) {
+        if let Some(after) = self.after_track.take() {
+            if after.phase != WaveBoundary::Ready {
+                self.wave_wanted = self.wave_wanted.wrapping_add(1);
+                self.wave_loading = false;
+            }
+        }
     }
 
     fn cancel_album_request(&mut self) {
@@ -6215,6 +6312,10 @@ impl App {
             return self.close_song_form();
         }
         let save_flac=matches!(&message,Message::SaveFlac(_));
+        if matches!(&message, Message::QueuePlay(_) | Message::PlayNext(_) |
+            Message::PlayLast(_) | Message::QueueRemove(_) | Message::ShuffleToggle) {
+            self.cancel_after_track();
+        }
         if matches!(&message, Message::Toggle | Message::Seek(_) | Message::SeekDone | Message::Previous
             | Message::Next | Message::QueuePlay(_) | Message::PinPlay(_) | Message::PlayNext(_) |
             Message::PlayLast(_) | Message::QueueRemove(_)) {
@@ -8494,6 +8595,53 @@ impl App {
             Message::WaveStarted(request, ..) if request != self.wave_wanted || !self.wave_loading => {}
             Message::WaveStarted(request, autoplay, seeds, title, result) => {
                 self.wave_loading = false;
+                if let Some(mut after) = self.after_track.take() {
+                    let Some(index) = self.current.filter(|&i| self.queue.get(i).is_some_and(|t| t.id == after.id)) else {
+                        return Task::none();
+                    };
+                    let outcome = result.and_then(|(base, mut wave, _)| {
+                        after.filter(&mut wave.tracks);
+                        if wave.tracks.is_empty() { Err("Нет новых рекомендаций по этому треку".to_owned()) }
+                        else { Ok((base, wave)) }
+                    });
+                    match outcome {
+                        Err(error) => {
+                            let fallback = if after.phase == WaveBoundary::Finished {
+                                if self.repeat == Repeat::One && !self.wave_queue { self.play(index) }
+                                else if let Some(next) = self.next_index() { self.play(next) }
+                                else { self.continue_album(false) }
+                            } else { Task::none() };
+                            return Task::batch([fallback, self.fail_retry(error, Message::WaveStartSeeds(seeds, title))]);
+                        }
+                        Ok((base, wave)) => {
+                            self.wave = None;
+                            self.wave_pending = (!wave.session.is_empty()).then_some(wave.session);
+                            self.wave_repelled_artists.borrow_mut().clear();
+                            self.wave_repelled_genres.borrow_mut().clear();
+                            self.wave_fetching = false;
+                            self.wave_return = None;
+                            self.wave_queue = true;
+                            self.wave_title = title;
+                            self.wave_base = base;
+                            self.queue_title = None;
+                            self.queue_from = QueueFrom::Unknown;
+                            self.queue_order = Default::default();
+                            AfterTrack::attach(&mut self.queue, index, wave.tracks);
+                            self.prune_covers();
+                            self.save_session();
+                            match after.phase {
+                                WaveBoundary::Finished => return self.play(index + 1),
+                                WaveBoundary::Skip => return self.handle(Message::Next),
+                                _ => {
+                                    after.phase = WaveBoundary::Ready;
+                                    self.after_track = Some(after);
+                                    self.preload_next();
+                                    return self.fetch_wave_covers(&self.queue[index + 1..]);
+                                }
+                            }
+                        }
+                    }
+                }
                 let album = self.album_request.take();
                 if let Some(request) = &album {
                     if self.album_end(request.manual).as_ref() != Some(request) { return Task::none(); }
@@ -10633,6 +10781,12 @@ impl App {
                 self.save_session();
             }
             Message::Next => {
+                if let Some(after) = self.after_track.as_mut() {
+                    if after.phase != WaveBoundary::Ready {
+                        if after.phase != WaveBoundary::Finished { after.phase = WaveBoundary::Skip; }
+                        return self.notify_quick("Загружаем первый трек волны".into());
+                    }
+                }
                 if self.active && self.dj && !self.studio.pure && !self.muted {
                     if let Some(player) = self.player.as_ref().filter(|p| !p.is_paused()) {
                         self.dj_learning.react(player.position().as_secs_f32(), true);
@@ -10707,6 +10861,13 @@ impl App {
                             self.feedback("trackFinished", Some(&track), Some(track.duration.as_secs_f32()));
                         }
                         self.change_reason = Some("finish");
+                        if let Some(after) = self.after_track.as_mut() {
+                            if after.phase != WaveBoundary::Ready {
+                                after.phase = WaveBoundary::Finished;
+                                self.listen_finish();
+                                return dl_sync;
+                            }
+                        }
                         if self.album_request.is_some() {
                             self.listen_finish();
                             return dl_sync;

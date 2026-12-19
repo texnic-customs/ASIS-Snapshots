@@ -20,54 +20,56 @@ pub struct Adjustment {
     // Independent output attenuation in tenths of a decibel. Zero means unity.
     pub trim: [u8; 2],
     // Independent LC/RC steering amounts, negative left and positive right.
-    pub shift: [i8; 2],
+    pub shift: [i16; 2],
 }
 impl Adjustment {
     pub const MAX_TRIM: u8 = 120;
 
+    pub const MAX_SHIFT: i16 = 300;
+
+    // Live, single atomic snapshot: position 12, delay 16, trims 8+8, shifts 10+10.
+    // Persistent profiles are JSON. Legacy binary records keep their own layout.
     fn packed(self) -> u64 {
         self.position as u64
-            | ((self.delay as u16 as u64) << 16)
-            | ((self.trim[0] as u64) << 32)
-            | ((self.trim[1] as u64) << 40)
-            | ((self.shift[0] as u8 as u64) << 48)
-            | ((self.shift[1] as u8 as u64) << 56)
+            | ((self.delay as u16 as u64) << 12)
+            | ((self.trim[0] as u64) << 28)
+            | ((self.trim[1] as u64) << 36)
+            | ((self.shift[0] as u64 & 0x3ff) << 44)
+            | ((self.shift[1] as u64 & 0x3ff) << 54)
+    }
+    fn valid(self) -> bool {
+        self.position <= 2001 && (-1000..=1000).contains(&self.delay)
+            && self.shift.iter().all(|n| (-Self::MAX_SHIFT..=Self::MAX_SHIFT).contains(n))
+            && self.trim.iter().all(|&n| n <= Self::MAX_TRIM)
     }
     fn unpack(v: u64) -> Self {
+        let signed10 = |bits: u64| ((bits as i16) << 6) >> 6;
         let out = Self {
-            position: v as u16,
-            delay: (v >> 16) as i16,
-            trim: [(v >> 32) as u8, (v >> 40) as u8],
-            shift: [(v >> 48) as i8, (v >> 56) as i8],
+            position: (v & 0xfff) as u16,
+            delay: (v >> 12) as i16,
+            trim: [(v >> 28) as u8, (v >> 36) as u8],
+            shift: [signed10(v >> 44), signed10(v >> 54)],
         };
-        if out.position > 2001
-            || !(-1000..=1000).contains(&out.delay)
-            || out.shift.iter().any(|&n| !(-100..=100).contains(&n))
-            || out.trim.iter().any(|&n| n > Self::MAX_TRIM)
-        {
-            Self::default()
-        } else {
-            out
-        }
+        if out.valid() { out } else { Self::default() }
     }
-    // Only for old-format fixtures. Production profiles are JSON.
     #[cfg(test)]
     fn record(self) -> [u8; 8] {
-        let mut bytes = self.packed().to_le_bytes();
-        bytes[6..].copy_from_slice(b"S2");
-        bytes
+        let [a,b] = self.position.to_le_bytes();
+        let [c,d] = self.delay.to_le_bytes();
+        [a,b,c,d,self.trim[0],self.trim[1],b'S',b'2']
     }
     fn from_record(raw: &[u8]) -> Option<Self> {
-        // Four-byte records predate output trims. Do not rewrite until explicitly saved.
-        let mut bytes = [0u8; 8];
-        match raw.len() {
-            4 => bytes[..4].copy_from_slice(raw),
-            8 if &raw[6..] == b"S2" => bytes[..6].copy_from_slice(&raw[..6]),
+        let trim = match raw {
+            [_,_,_,_] => [0,0],
+            [_,_,_,_,l,r,b'S',b'2'] => [*l,*r],
             _ => return None,
-        }
-        let packed = u64::from_le_bytes(bytes);
-        let scene = Self::unpack(packed);
-        (scene.packed() == packed).then_some(scene)
+        };
+        let scene = Self {
+            position: u16::from_le_bytes([raw[0],raw[1]]),
+            delay: i16::from_le_bytes([raw[2],raw[3]]),
+            trim, shift: [0,0],
+        };
+        scene.valid().then_some(scene)
     }
     pub fn slider(self) -> u16 {
         if self.position == 0 {
@@ -368,7 +370,7 @@ mod tests {
             }
             data.extend_from_slice(&[l,r]);
         }
-        for shift in [[0,0],[60,0],[0,-60],[60,-60],[-60,60]] {
+        for shift in [[0,0],[60,0],[0,-60],[60,-60],[-60,60],[300,-300],[-300,300]] {
             let control=Control::default();
             let adj=Adjustment{shift,..Default::default()};
             assert_eq!(Adjustment::unpack(adj.packed()),adj);
@@ -387,7 +389,14 @@ mod tests {
             }
             for (k,s) in [0,shift[0],0,shift[1],0].iter().enumerate(){
                 let d=projection[k]/4096./0.09;
-                assert!((d-0.00075*(*s as f32)*(1.+QUIET)).abs()<0.003,"{shift:?} k={k} d={d}");
+                let expected = match (*s,k) {
+                    (300,1) => (1.-QUIET)*0.5,
+                    (-300,3) => -(1.-QUIET)*0.5,
+                    (-300,1) => -QUIET,
+                    (300,3) => QUIET,
+                    _ => 0.00075*(*s as f32)*(1.+QUIET),
+                };
+                assert!((d-expected).abs()<0.003,"{shift:?} k={k} d={d}");
             }
         }
     }
@@ -536,6 +545,15 @@ mod tests {
             prev = l;
         }
         assert!((prev - 0.25118864).abs() < 0.000001);
+    }
+    #[test]
+    fn extended_shifts_do_not_overlap_position_delay_or_trim() {
+        for n in -300..=300 {
+            let a = Adjustment {position:2001, delay:-999, trim:[120,97], shift:[n,-n]};
+            assert_eq!(Adjustment::unpack(a.packed()),a);
+        }
+        let a = Adjustment {shift:[301,0], ..Default::default()};
+        assert_eq!(Adjustment::unpack(a.packed()),Adjustment::default());
     }
     #[test]
     fn old_scene_files_have_unity_levels_and_damaged_records_fail_closed() {

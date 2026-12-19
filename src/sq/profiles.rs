@@ -24,8 +24,14 @@ impl Profile {
     }
     fn encode(&self)->Value {
         let v=self.scene;
-        json!({"name":self.name,"delay":v.delay,"lcShift":v.shift[0],"rcShift":v.shift[1],"left":-(v.trim[0] as i16),"right":-(v.trim[1] as i16),
-            "enabled":self.enabled,"anchors":self.anchors,"eq":self.eq.map(|e|json!({"enabled":e.enabled,"gains":e.gains,"preamp":e.preamp}))})
+        let mut out=json!({"name":self.name,"delay":v.delay,"left":-(v.trim[0] as i16),"right":-(v.trim[1] as i16),
+            "enabled":self.enabled,"anchors":self.anchors,"eq":self.eq.map(|e|json!({"enabled":e.enabled,"gains":e.gains,"preamp":e.preamp}))});
+        for (i,key) in ["lcShift","rcShift"].iter().enumerate() {
+            let base=v.shift[i].clamp(-100,100);
+            out[*key]=json!(base);
+            if base!=v.shift[i] { out[format!("{key}Wide")]=json!(v.shift[i]); }
+        }
+        out
     }
     fn decode(data:&Value)->Option<Self>{
         let mut p=Self::new(0);
@@ -34,8 +40,17 @@ impl Profile {
         p.enabled=data["enabled"].as_bool()?;
         p.scene.delay=int(&data["delay"],-1000,1000)? as i16;
         // Pre-steering v3 profiles have neither key. Never accept a partial pair.
-        if data.get("lcShift").is_some() || data.get("rcShift").is_some() {
-            p.scene.shift=[int(&data["lcShift"],-100,100)? as i8,int(&data["rcShift"],-100,100)? as i8];
+        if ["lcShift","rcShift","lcShiftWide","rcShiftWide"].iter().any(|k| data.get(*k).is_some()) {
+            let max=Adjustment::MAX_SHIFT as i64;
+            for (i,key) in ["lcShift","rcShift"].iter().enumerate() {
+                let base=int(&data[*key],-100,100)?;
+                let n=if let Some(value)=data.get(format!("{key}Wide")) {
+                    let wide=int(value,-max,max)?;
+                    if wide==base || wide.clamp(-100,100)!=base {return None}
+                    wide
+                } else {base};
+                p.scene.shift[i]=n as i16;
+            }
         }
         p.scene.trim=[(-int(&data["left"],-120,0)?) as u8,(-int(&data["right"],-120,0)?) as u8];
         for i in 0..5{p.anchors[i]=int(&data["anchors"][i],-1000,1000)? as i16;}
@@ -337,6 +352,12 @@ mod tests {
         let mut old=p.encode();
         for key in ["lcShift","rcShift"] {old.as_object_mut().unwrap().remove(key);}
         assert_eq!(Profile::decode(&old),Some(p.clone()));
+        p.scene.shift=[-300,249];
+        let mut wide=p.encode();
+        assert_eq!(Profile::decode(&wide),Some(p.clone()));
+        assert_eq!(wide["lcShift"],json!(-100));
+        wide["lcShiftWide"]=json!(-301);
+        assert!(Profile::decode(&wide).is_none());
         p.scene.shift=[-17,32];
         let mut pair=p.encode();
         assert_eq!(Profile::decode(&pair),Some(p));

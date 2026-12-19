@@ -3,7 +3,7 @@
 set -euo pipefail
 candidate=$(realpath -- "$1")
 digest=$2
-version=2.4.0
+version=2.4.5
 case "$(uname -m)" in
   x86_64) arch=x64 ;;
   aarch64) arch=arm64 ;;
