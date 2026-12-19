@@ -3,6 +3,22 @@ package music.tune.android
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal object SqImageScale {
+    const val CENTER = 100
+    fun shift(progress: Int) = progress.coerceIn(0, CENTER * 2) - CENTER
+    fun progress(shift: Int) = shift.coerceIn(-CENTER, CENTER) + CENTER
+    fun label(shift: Int) = when {
+        shift < 0 -> "Левее на ${-shift}%"
+        shift > 0 -> "Правее на $shift%"
+        else -> "Без сдвига"
+    }
+
+    fun adjust(mix: SqMix, left: Boolean, shift: Int): SqMix {
+        val value = shift.coerceIn(-CENTER, CENTER)
+        return if (left) mix.copy(lcShift = value) else mix.copy(rcShift = value)
+    }
+}
+
 /** All delays are signed hundredths of a millisecond, positive delays the right side. */
 internal data class SqEqualizer(val gains: List<Float> = emptyList(), val preamp: Float = 1f) {
     val active get() = preamp != 1f || gains.any { it != 0f }

@@ -4,6 +4,10 @@ internal data class ReleaseSummary(val version: String, val phone: List<String>,
 
 // Entries follow the published builds, newest first. Keep local-only versions labelled.
 internal val releaseHistory = listOf(
+    ReleaseSummary("2.4.1", listOf(
+        "Если магнитола не сообщает аудиовыход, три профиля SQ сохраняются на самом устройстве. После перезапуска включается выбранный профиль.",
+        "В студии SQ у LC и RC отдельные шкалы с нулём посередине. Меняйте сдвиг ползунком или кнопками по 1%. Направление и процент видны над каждой шкалой."
+    )),
     ReleaseSummary("2.4.0", listOf(
         "В «Моей волне» обои видны за треком. Выбранные фильтры подсвечены, а подсказка о пустом выборе больше не занимает место.",
         "На раскрытом Fold поющаяся строка выровнена по шкале трека. Через пять секунд после прокрутки текст снова следует за песней.",

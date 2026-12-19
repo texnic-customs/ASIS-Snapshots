@@ -28,6 +28,10 @@ internal object SqRouteDisplay { @Volatile var value:SqDevice? = null }
 internal data class SqRoute(val id:String, val name:String, val manual:Boolean = false) {
     fun key(uid:String) = "sq3."+digest(uid)+"."+digest(id)
     companion object {
+        // A head unit may have a fixed amplifier but no selectable media route.
+        // Never alias the speaker, a named USB device or another account.
+        val local = SqRoute("local:unidentified", "Это устройство")
+
         fun named(type:Int,raw:String): SqRoute? {
             val label=raw.trim().take(80).takeIf{it.isNotBlank() && it.none(Char::isISOControl)} ?: return null
             return SqRoute("named:$type:$label",label,true)
@@ -35,7 +39,9 @@ internal data class SqRoute(val id:String, val name:String, val manual:Boolean =
     }
 }
 
-internal fun MusicStore.sqRoute(): SqRoute? = runCatching {
+internal fun MusicStore.sqRoute(): SqRoute = detectedSqRoute() ?: SqRoute.local
+
+private fun MusicStore.detectedSqRoute(): SqRoute? = runCatching {
         if(Build.VERSION.SDK_INT>=30) {
             val r=MediaRouter2.getInstance(context).systemController.selectedRoutes.singleOrNull() ?: return null
             val rid=when(r.type) {
@@ -105,7 +111,7 @@ private object SqBankReader {
 internal fun MusicStore.sqDevice(): SqDevice? {
     val uid=profile.value?.uid ?: return null
     if (localRole()==null) return null
-    val route=sqRoute() ?: return null
+    val route=sqRoute()
     val (id,name)=route
     val old="delay2."+digest("$uid:$id")
     val prefix="sq3."+digest(uid)+"."
@@ -194,7 +200,7 @@ internal fun MainActivity.editDelay(){
     root.addView(ui.text(d.name,20,bold=true))
     d.scene?.let { root.addView(ui.text("Сцена · " + it.describe() + if(it.invertRight) " · Инверсия R" else "",14,Palette.muted)) }
     d.scene?.takeIf { it.hasImages }?.let {
-        root.addView(ui.text("Образы · LC " + it.lcShift + "% · RC " + it.rcShift + "%",15,Palette.accent,true))
+        root.addView(ui.text("LC · " + SqImageScale.label(it.lcShift) + "\nRC · " + SqImageScale.label(it.rcShift),15,Palette.accent,true))
     }
     d.scene?.takeIf { it.hasLevels }?.let { root.addView(ui.text(it.levelsText(), 15, Palette.accent, true)) }
     if(d.pure) root.addView(ui.text("Pure Audio временно отключает обработку",14,Palette.muted))

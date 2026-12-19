@@ -1,7 +1,9 @@
 package music.tune.android
 
 import android.app.Dialog
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
@@ -33,7 +35,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private val prefs = host.store.preferences
     private val owner = host.store.profile.value?.uid
     private val originalRoute = host.store.sqRoute()
-    private val originalOutput = host.store.sqDevice()?.key
+    private val localOutput = originalRoute == SqRoute.local
     private var lastRouteCheck = 0L
     private val player get() = host.hqController()
     private val pure get() = !references && prefs.getBoolean("pureAudio", false)
@@ -60,6 +62,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private var hz = 1000
     private var source = SqSignal.TONE
     private var device = host.store.sqDevice()
+    private val originalOutput = device?.key
     private var bank = device?.bank ?: SqBank()
     private var profile = bank.active
     private var drafts = bank.slots.toMutableList()
@@ -83,7 +86,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
         setMix(drafts[profile].mix.copy(delay = 0))
     }
     private val imagePure = button("Выключить Pure Audio",::togglePure)
-    private val saveImages = button("Сохранить оба") { saveProfile() }
+    private val saveImages = button(if (localOutput) "Сохранить на устройстве" else "Сохранить профиль") { saveProfile() }
     private val leftImage = ImageControl(true)
     private val rightImage = ImageControl(false)
 
@@ -103,19 +106,50 @@ private class SqStudio(private val host: MainActivity, private val references: B
             maxLines = 1
             setAutoSizeTextTypeUniformWithConfiguration(10,15,1,TypedValue.COMPLEX_UNIT_DIP)
         }
-        private val bar = slider(200,100) { adjust(it-100) }.apply {
-            layoutDirection = View.LAYOUT_DIRECTION_LTR
-            keyProgressIncrement = 1
+        private val bar = object : SeekBar(host) {
+            private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
+            init {
+                layoutDirection = View.LAYOUT_DIRECTION_LTR
+                progressDrawable = null
+                thumbTintList = android.content.res.ColorStateList.valueOf(Palette.accent)
+                setPadding(ui.dp(12), 0, ui.dp(12), 0)
+                max = 2 * SqImageScale.CENTER
+                progress = SqImageScale.CENTER
+                keyProgressIncrement = 1
+                onUserChange { adjust(SqImageScale.shift(it)) }
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                val start = paddingLeft.toFloat()
+                val end = (width - paddingRight).toFloat()
+                val mid = (start + end) / 2f
+                val y = height / 2f
+                val x = start + (end - start) * progress / max
+                paint.strokeWidth = ui.dp(3).toFloat()
+                paint.color = Palette.muted
+                paint.alpha = 100
+                canvas.drawLine(start, y, end, y, paint)
+                paint.color = Palette.accent
+                canvas.drawLine(mid, y, x, y, paint)
+                paint.strokeWidth = ui.dp(2).toFloat()
+                paint.color = Palette.text
+                canvas.drawLine(mid, y - ui.dp(7), mid, y + ui.dp(7), paint)
+                super.onDraw(canvas)
+            }
         }
-        private val minus = button("←") { adjust(value-1) }.apply { contentDescription = "$name. Левее на 1%" }
-        private val plus = button("→") { adjust(value+1) }.apply { contentDescription = "$name. Правее на 1%" }
-        private val zero = button("В ноль") { adjust(0) }.apply { contentDescription = "$name. Убрать сдвиг" }
+        private val minus = button("← Левее") { adjust(value-1) }.apply {
+            maxLines = 1
+            contentDescription = "$name. Левее на 1%"
+        }
+        private val plus = button("Правее →") { adjust(value+1) }.apply {
+            maxLines = 1
+            contentDescription = "$name. Правее на 1%"
+        }
+        private val zero = button("Сброс") { adjust(0) }.apply { contentDescription = "$name. Убрать сдвиг" }
 
         private fun adjust(next: Int) {
             if (pure) return
-            val shift = next.coerceIn(-100,100)
-            val draft = drafts[profile].mix
-            setMix(if (left) draft.copy(lcShift = shift) else draft.copy(rcShift = shift))
+            setMix(SqImageScale.adjust(drafts[profile].mix, left, next))
         }
 
         fun attach() {
@@ -125,19 +159,22 @@ private class SqStudio(private val host: MainActivity, private val references: B
             },ui.full().apply { topMargin = ui.dp(8) })
             images.addView(ui.row().apply {
                 layoutDirection = View.LAYOUT_DIRECTION_LTR
-                addView(minus,LinearLayout.LayoutParams(ui.dp(48),ui.dp(48)))
+                addView(minus,LinearLayout.LayoutParams(ui.dp(72),ui.dp(48)))
                 addView(bar,LinearLayout.LayoutParams(0,ui.dp(48),1f))
-                addView(plus,LinearLayout.LayoutParams(ui.dp(48),ui.dp(48)))
-            },ui.full(48))
+                addView(plus,LinearLayout.LayoutParams(ui.dp(72),ui.dp(48)))
+            },ui.full(48).apply { topMargin = ui.dp(6) })
         }
 
         fun refresh() {
             val shift = value
-            label.text = name + "   " + (if (shift > 0) "+" else "") + shift + "%"
+            val direction = if (shift == 0) "0% · Без сдвига" else SqImageScale.label(shift)
+            label.text = "$name   $direction"
             label.setTextColor(if (shift == 0) Palette.text else Palette.accent)
-            bar.contentDescription = label.text
-            bar.progress = shift + 100
+            bar.contentDescription = name
+            ViewCompat.setStateDescription(bar, direction)
+            bar.progress = SqImageScale.progress(shift)
             bar.isEnabled = !pure
+            bar.alpha = if (pure) .45f else 1f
             minus.isEnabled = !pure && shift > -100
             plus.isEnabled = !pure && shift < 100
             zero.isEnabled = !pure && shift != 0
@@ -160,7 +197,10 @@ private class SqStudio(private val host: MainActivity, private val references: B
             pure -> "Pure Audio отключает коррекцию SQ."
             comparing -> "Сейчас для сравнения играет исходное стерео."
             !p.enabled -> "SQ выключен. Перемещение любого образа включит обработку."
-            device == null -> "Без постоянного аудиовыхода изменения действуют до закрытия студии."
+            device == null && originalRoute.manual -> "Привяжите выход ниже, чтобы сохранить профиль."
+            device == null -> "Не удалось открыть профиль SQ."
+            localOutput -> if (p != bank.selected) "Сохраните «${p.name}», чтобы слушать с этими настройками после перезапуска."
+                else "Профиль «${p.name}» на этом устройстве"
             p != bank.selected -> "Изменения слышны сразу. Сохраните оба образа в профиле «" + p.name + "»."
             else -> "Профиль «" + p.name + "» · " + device?.name.orEmpty()
         }
@@ -278,7 +318,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
             .setNegativeButton("Отмена", null).setPositiveButton("Сбросить") { _, _ ->
                 val data = if (all) SqBank() else bank.save(SqProfile.initial(profile))
                 if (persist(data, all)) {
-                    if (all && originalRoute?.manual == true) {
+                    if (all && originalRoute.manual) {
                         studio.dismiss()
                         host.showHqAudio(references)
                         return@setPositiveButton
@@ -647,6 +687,10 @@ private class SqStudio(private val host: MainActivity, private val references: B
         thumbTintList = android.content.res.ColorStateList.valueOf(Palette.accent)
         progressTintList = thumbTintList
         splitTrack = false
+        onUserChange(changed)
+    }
+
+    private fun SeekBar.onUserChange(changed: (Int) -> Unit) {
         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
                 if (fromUser) changed(progress)
@@ -756,7 +800,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
         },ui.full().apply { bottomMargin = ui.dp(6) })
         panel.addView(workspace(), LinearLayout.LayoutParams(-1, 0, 1f))
         images.apply {
-            note("Оба сдвига работают одновременно. Стрелки двигают образ на 1%, ползунок позволяет сдвинуть его дальше.")
+            note("В центре 0%. Кнопки сдвигают образ на 1%.")
             addView(imagePure,ui.full())
             leftImage.attach()
             rightImage.attach()
@@ -794,9 +838,10 @@ private class SqStudio(private val host: MainActivity, private val references: B
                     drafts[profile] = bank.selected
                     applyDraft()
                 })
-                note("Выход · " + device?.name.orEmpty() + ". Звёздочка означает несохранённые изменения. Нажмите активный профиль для переименования.")
-            } else if (originalRoute?.manual != true) note("Выберите один аудиовыход в настройках Android, чтобы сохранить профиль.")
-            originalRoute?.takeIf { it.manual }?.let { route ->
+                if (localOutput) note("Android не сообщил выход. Три профиля хранятся на устройстве. Для распознанных выходов действуют свои настройки.")
+                else note("Выход · " + device?.name.orEmpty() + ". Звёздочка означает несохранённые изменения. Нажмите активный профиль для переименования.")
+            }
+            originalRoute.takeIf { it.manual }?.let { route ->
                 group(button(if (device == null) "Привязать выход · " + route.name else "Отвязать выход SQ") {
                     toggleRouteLink(route)
                 })
