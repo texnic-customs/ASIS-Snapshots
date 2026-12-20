@@ -129,7 +129,7 @@ internal class HomeMixTile(private val ui: TuneUi, val item: WheelItem, index: I
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             letterSpacing = -.032f
-            breakStrategy = Layout.BREAK_STRATEGY_BALANCED
+            breakStrategy = android.graphics.text.LineBreaker.BREAK_STRATEGY_BALANCED
             hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
             setShadowLayer(ui.dp(3).toFloat(), 0f, 1f, 0x88000000.toInt())
             val short = title.length < 14 && ' ' !in title

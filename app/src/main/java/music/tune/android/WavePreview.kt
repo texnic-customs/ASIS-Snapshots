@@ -109,6 +109,7 @@ internal class WavePreview(
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (player === sample && !playWhenReady && !preparing) stop(false)
             }
+            @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
             override fun onPlayerError(error: PlaybackException) {
                 if (player !== sample) return
                 if (mayRestart && preparing && span.start > 0 && (error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||

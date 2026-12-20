@@ -1,0 +1,8 @@
+<resources>
+    <style name="AsisWidgetSurface" parent="AsisWidgetSurfaceBase">
+        <item name="android:clipToOutline">true</item>
+    </style>
+    <style name="AsisWidgetCover" parent="AsisWidgetCoverBase">
+        <item name="android:clipToOutline">true</item>
+    </style>
+</resources>

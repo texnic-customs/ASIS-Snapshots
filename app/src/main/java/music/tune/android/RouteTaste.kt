@@ -77,7 +77,14 @@ private fun MusicStore.resolveBluetoothOutput(): BluetoothOutput? {
     val system = if (Build.VERSION.SDK_INT >= 30) readRoute {
         val route = MediaRouter2.getInstance(context).systemController.selectedRoutes.singleOrNull()
             ?: return@readRoute null
-        if (!isBluetoothSink(route.type)) return@readRoute null
+        // getType only became public in API 34. On 30-33 require confirmation
+        // from our routed audio track or the legacy selected media route.
+        if (Build.VERSION.SDK_INT >= 34) {
+            if (!isBluetoothSink(route.type)) return@readRoute null
+        } else if (playing == null && context.getSystemService(MediaRouter::class.java)
+                ?.getSelectedRoute(MediaRouter.ROUTE_TYPE_LIVE_AUDIO)?.deviceType != MediaRouter.RouteInfo.DEVICE_TYPE_BLUETOOTH) {
+            return@readRoute null
+        }
         BluetoothOutput(outputLabel(route.name.toString()) ?: "Bluetooth", route.id, route.name.toString())
     } else null
     val selected = system ?: readRoute {

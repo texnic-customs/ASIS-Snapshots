@@ -238,10 +238,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) topAnimation?.cancel()
         return super.dispatchTouchEvent(ev)
     }
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        if (event.action == android.view.KeyEvent.ACTION_DOWN) topAnimation?.cancel()
-        return super.dispatchKeyEvent(event)
-    }
     override fun dispatchGenericMotionEvent(ev: android.view.MotionEvent): Boolean {
         if (ev.actionMasked == android.view.MotionEvent.ACTION_SCROLL) topAnimation?.cancel()
         return super.dispatchGenericMotionEvent(ev)
@@ -892,6 +888,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
             var remoteMode = false
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 val resumedPage = displayedRoute
+                checkForUpdates()
+                if (!store.offline) launch { store.refreshCatalogOnResume() }
                 launch { store.profile.collect { user -> showAccount(user) } }
                 launch {
                     val uid = store.profile.value?.uid
@@ -1014,6 +1012,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        topAnimation?.cancel()
         val handled = super.onKeyDown(keyCode, event)
         syncWaveVolumeKey(keyCode)
         return handled
@@ -7544,8 +7543,6 @@ class MainActivity : ComponentActivity(), Player.Listener {
     override fun onStart() {
         super.onStart()
         playbackMotion.start()
-        checkForUpdates()
-        if (!store.offline) lifecycleScope.launch { store.refreshCatalogOnResume() }
     }
 
     private val shakeGesture by lazy { WaveShake(this) {

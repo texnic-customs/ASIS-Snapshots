@@ -117,7 +117,7 @@ class LoginActivity : ComponentActivity() {
         val browser = WebView(this).apply {
             setBackgroundColor(Color.WHITE)
             isSaveEnabled = false
-            if (Build.VERSION.SDK_INT >= 29) {
+            if (Build.VERSION.SDK_INT >= 30) {
                 importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
             }
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)

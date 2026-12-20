@@ -61,6 +61,7 @@ internal fun Player.selectedAudio(trackId: String): Format? {
     return null
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal fun Player.decoderInfo(trackId: String): String? = selectedAudio(trackId)?.let {
     decoderLabel(it.sampleMimeType, it.sampleRate, it.channelCount, it.averageBitrate)
 }

@@ -47,7 +47,7 @@ internal data class SqRoute(val id:String, val name:String, val manual:Boolean =
 internal fun MusicStore.sqRoute(): SqRoute = detectedSqRoute() ?: SqRoute.local
 
 private fun MusicStore.detectedSqRoute(): SqRoute? = runCatching {
-        if(Build.VERSION.SDK_INT>=30) {
+        if(Build.VERSION.SDK_INT>=34) {
             val outputs = MediaRouter2.getInstance(context).systemController.selectedRoutes
             if (outputs.size > 1) return SqRoute.ambiguous
             val r=outputs.singleOrNull() ?: return null
@@ -244,6 +244,7 @@ internal fun MainActivity.currentMusicRoute():String? = runCatching {
         return "Режим звонка · качество может быть ограничено микрофоном"
     if(Build.VERSION.SDK_INT<30)return null
     val route=MediaRouter2.getInstance(this).systemController.selectedRoutes.singleOrNull() ?: return null
+    if (Build.VERSION.SDK_INT < 34) return "Выход · ${route.name}"
     when(route.type){
         MediaRoute2Info.TYPE_BLUETOOTH_A2DP -> "Выход · Bluetooth A2DP · ${route.name}"
         MediaRoute2Info.TYPE_BLE_HEADSET -> "Выход · Bluetooth LE · ${route.name}"

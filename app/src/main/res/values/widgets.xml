@@ -10,11 +10,11 @@
     <string name="widget_unlike">Убрать из «Мне нравится»</string>
     <string name="widget_time_zero" translatable="false">0:00</string>
 
-    <style name="AsisWidgetSurface">
+    <style name="AsisWidgetSurface" parent="AsisWidgetSurfaceBase" />
+    <style name="AsisWidgetSurfaceBase">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">match_parent</item>
         <item name="android:background">@drawable/widget_background</item>
-        <item name="android:clipToOutline">true</item>
         <item name="android:layoutDirection">locale</item>
     </style>
 
@@ -25,10 +25,10 @@
         <item name="android:scaleType">fitXY</item>
     </style>
 
-    <style name="AsisWidgetCover">
+    <style name="AsisWidgetCover" parent="AsisWidgetCoverBase" />
+    <style name="AsisWidgetCoverBase">
         <item name="android:src">@drawable/asis_mono</item>
         <item name="android:background">@drawable/widget_cover_background</item>
-        <item name="android:clipToOutline">true</item>
         <item name="android:scaleType">centerCrop</item>
         <item name="android:importantForAccessibility">no</item>
         <item name="android:layout_marginEnd">10dp</item>

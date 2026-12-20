@@ -844,6 +844,7 @@ internal class MusicFiles(private val store: MusicStore) {
 
     fun streamProof(uid: String, id: String) = synchronized(formats) { formats[uid to id]?.proof }
     fun playingFormat(id: String) = playing(id)?.let { it.proof.confirmed?.label ?: it.format }
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun formatReport(id: String, player: androidx.media3.common.Player?, remember: Boolean = false): ConfirmedStream? {
         if (player == null || player.currentMediaItem?.mediaId != id) return null
         val source = playing(id)

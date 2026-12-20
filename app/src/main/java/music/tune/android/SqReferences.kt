@@ -112,6 +112,7 @@ internal fun MainActivity.importSqZip(uri:Uri?) {
     }
 }
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal fun MainActivity.showSqReferences() {
     if(store.localRole()==null || referencePlayer!=null) return
     val owner=store.profile.value?.uid ?: return
