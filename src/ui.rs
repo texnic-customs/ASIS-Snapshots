@@ -320,13 +320,17 @@ thread_local! {
     static ADAPTED:std::cell::Cell<Option<Colors>>=const{std::cell::Cell::new(None)};
 }
 fn blend(a:Color,b:Color,k:f32)->Color{
+    if k >= 1.0 { return Color::from_rgba(b.r,b.g,b.b,a.a); }
     Color::from_rgba(a.r+(b.r-a.r)*k,a.g+(b.g-a.g)*k,a.b+(b.b-a.b)*k,a.a)
+}
+fn button_ink(c: Color) -> Color {
+    let linear = |v:f32| if v <= 0.04045 { v/12.92 } else { ((v+0.055)/1.055).powf(2.4) };
+    let luminance = 0.2126*linear(c.r) + 0.7152*linear(c.g) + 0.0722*linear(c.b);
+    if luminance > 0.179 { Color::BLACK } else { Color::WHITE }
 }
 fn adapted(mut base:Colors, tint:Color)->Colors {
     let light=base.content.r+base.content.g+base.content.b>1.5;
-    let high=tint.r.max(tint.g).max(tint.b);
-    let low=tint.r.min(tint.g).min(tint.b);
-    let strength=((high-low)*5.).min(1.)*tint.a;
+    let strength=tint.a;
     let goal=if light {Color::BLACK}else{Color::WHITE};
     let lum=|c:Color|0.2126*c.r+0.7152*c.g+0.0722*c.b;
     let mut accent=tint;
@@ -337,6 +341,10 @@ fn adapted(mut base:Colors, tint:Color)->Colors {
     }
     base.accent=blend(base.accent,accent,strength);
     base.accent_hover=blend(base.accent_hover,blend(accent,goal,0.18),strength);
+    if strength > 0. {
+        // The icon must stay readable even when the selected skin has white icons.
+        base.on_accent = button_ink(base.accent);
+    }
     for bg in [&mut base.content,&mut base.base,&mut base.player,&mut base.tile] {
         *bg=blend(*bg,tint,0.09*tint.a);
     }
@@ -357,7 +365,10 @@ pub fn c()->Colors{
 fn cover_tint_preserves_chrome_and_neutral_accents(){
     for base in [DARK,LIGHT,AKANE] {
         for shade in [Color::WHITE,Color::BLACK,Color::from_rgb(0.5,0.5,0.5)]{
-            assert_eq!(adapted(base,shade).accent,base.accent);
+            let c = adapted(base, shade).accent;
+            assert_eq!(c.r, c.g);
+            assert_eq!(c.g, c.b);
+            assert_eq!(adapted(base, Color::TRANSPARENT).accent, base.accent);
         }
         let theme=adapted(base,Color::from_rgb(0.,0.,1.));
         assert_ne!(base.accent,theme.accent);
@@ -636,10 +647,48 @@ pub fn secondary(_: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+// A light theme needs dark text accents but can still have an off-white Play button.
+pub fn transport_colors() -> Colors {
+    transport_palette(c(), TINT.get())
+}
+
+fn transport_palette(mut colors: Colors, tint: Option<Color>) -> Colors {
+    if colors.content.r + colors.content.g + colors.content.b <= 1.5 { return colors; }
+    if let Some(tint) = tint {
+        // Fade only at the monochrome end of the animation.
+        let span = tint.r.max(tint.g).max(tint.b) - tint.r.min(tint.g).min(tint.b);
+        let t = (1. - span * 255. / 8.).max(0.) * tint.a;
+        if t > 0. {
+            colors.accent = blend(colors.accent, color!(0xf2f2f2), t);
+            colors.accent_hover = blend(colors.accent_hover, color!(0xe3e3e3), t);
+            colors.on_accent = button_ink(colors.accent);
+        }
+    }
+    colors
+}
+
+#[test]
+fn monochrome_play_button_is_off_white_in_both_themes() {
+    let tint = color!(0xf2f2f2);
+    for base in [LIGHT, DARK, AKANE] {
+        let palette = adapted(base, tint);
+        let control = transport_palette(palette, Some(tint));
+        assert_eq!(control.accent, tint);
+        assert_eq!(control.on_accent, Color::BLACK);
+        assert_eq!(transport_palette(base, None).accent, base.accent);
+    }
+    assert!(adapted(LIGHT, tint).accent.r < 0.4);
+}
+
 /// Круглая кнопка запуска и паузы.
 pub fn round(_: &Theme, status: button::Status) -> button::Style {
     let active = matches!(status, button::Status::Pressed | button::Status::Hovered);
-    let mut style = flat(Some(if active { c().accent_hover } else { c().accent }), c().on_accent, 48.0);
+    let colors = transport_colors();
+    let mut style = flat(Some(if active { colors.accent_hover } else { colors.accent }), colors.on_accent, 48.0);
+    if is_light() && colors.accent != c().accent {
+        style.border.width = 1.;
+        style.border.color = Color::BLACK.scale_alpha(0.16);
+    }
     if !is_light() && !themed() {
         style.shadow = Shadow {
             color: c().accent.scale_alpha(if active { 0.35 } else { 0.18 }),

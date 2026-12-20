@@ -91,6 +91,7 @@ mod settings;
 mod stations;
 mod editions;
 mod settings_find;
+mod cover_accent;
 mod ui;
 mod vibe;
 mod wheel;
@@ -1835,6 +1836,8 @@ struct App {
     clip_feed: Option<api::ClipFeed>,
     /// Средний цвет крупной обложки трека: им окрашен фон плеера на всё окно.
     cover_tints: HashMap<String, iced::Color>,
+    // Cache the actual artwork, including album fallbacks and replacement thumbnails.
+    sampled_accent: std::cell::Cell<Option<(iced::advanced::image::Id, iced::Color)>>,
     /// Цвет фона плеера на всё окно сейчас: догоняет цвет обложки играющего трека.
     full_tint: iced::Color,
     notice_fade: Fade<(String, bool)>,
@@ -2818,6 +2821,7 @@ impl App {
             red_alert: None,
             clip_feed: None,
             cover_tints: HashMap::new(),
+            sampled_accent: std::cell::Cell::new(None),
             full_tint: ui::c().tile,
             notice_fade: Fade::new(NOTICE_OPEN, NOTICE_CLOSE),
             wave_title: None,
@@ -4605,8 +4609,20 @@ impl App {
     }
 
     fn palette_target(&self)->iced::Color {
-        self.current_track().and_then(|track|self.cover_tints.get(&track.id).copied())
-            .unwrap_or(iced::Color::TRANSPARENT)
+        let Some(track) = self.current_track() else { return iced::Color::TRANSPARENT };
+        let Some(art) = self.covers.get(&format!("{WAVE_BIG}{}", track.id))
+            .or_else(|| self.cached_track_art(track)) else { return iced::Color::TRANSPARENT };
+        if let Some((id, color)) = self.sampled_accent.get() {
+            if id == art.id() { return color; }
+        }
+        let color = match art {
+            image::Handle::Rgba { width, height, pixels, .. } =>
+                cover_accent::sample(pixels, *width as usize, *height as usize)
+                    .map(|[r,g,b]| iced::Color::from_rgb8(r,g,b)),
+            _ => None,
+        }.unwrap_or(iced::Color::TRANSPARENT);
+        self.sampled_accent.set(Some((art.id(), color)));
+        color
     }
 
     fn full_target(&self) -> iced::Color {
@@ -13180,7 +13196,7 @@ impl App {
                 button(text("Изменить фильтры")).style(ui::secondary).padding([8,18]).on_press(Message::DialogOpen(Dialog::WaveTune))
             ].spacing(12).padding(18).align_x(Alignment::Center));
         } else {
-            let start = shine(button(container(ui::icon(ui::PLAY, 54.0, ui::c().on_accent)).center(108))
+            let start = shine(button(container(ui::icon(ui::PLAY, 54.0, ui::transport_colors().on_accent)).center(108))
                 .padding(0).style(ui::round).on_press_maybe((!self.wave_loading).then_some(Message::WaveStart)), 54.0);
             let launch = column![start, text(if self.wave_loading { "Настраиваем волну…" } else { "Моя волна" })
                 .size(22).font(ui::font_headline()).color(ui::c().strong)].spacing(18).align_x(Alignment::Center);
@@ -13355,7 +13371,7 @@ impl App {
         };
         let play = if self.is_playing() { ui::PAUSE } else { ui::PLAY };
         let diameter = size(62.0,76.0);
-        let toggle = shine(button(container(ui::icon(play, diameter * 0.53, ui::c().on_accent)).center(diameter))
+        let toggle = shine(button(container(ui::icon(play, diameter * 0.53, ui::transport_colors().on_accent)).center(diameter))
             .padding(0).style(ui::round).on_press(Message::Toggle), diameter * 0.5);
         let mut transport = row![].spacing((line * 0.074).clamp(6.0, 40.0).min(((line - 190.0) / 4.0).max(0.0)))
             .align_y(Alignment::Center);
@@ -14669,7 +14685,7 @@ impl App {
         // Играет то, что на карточке: на обложке кнопка паузы, как в оригинале.
         let cover: Element<'a, Message> = if self.source_key().as_deref() == Some(key) {
             let icon = if self.is_playing() { ui::PAUSE } else { ui::PLAY };
-            let toggle = shine(button(container(ui::icon(icon, 22.0, ui::c().on_accent)).center(22)).padding(9).style(ui::round).on_press(Message::Toggle), 24.0);
+            let toggle = shine(button(container(ui::icon(icon, 22.0, ui::transport_colors().on_accent)).center(22)).padding(9).style(ui::round).on_press(Message::Toggle), 24.0);
             let toggle = hint(toggle, if self.is_playing() { "Пауза" } else { "Воспроизведение" });
             stack![cover, container(toggle).padding(10).width(side).height(side).align_right(side).align_bottom(side)].into()
         } else {
@@ -15746,7 +15762,7 @@ impl App {
     fn view_bar(&self) -> Option<Element<'_, Message>> {
         let track = self.current_track()?;
         let side = |icon, message, label| hint(glow(button(ui::icon(icon, 26.0, ui::c().strong)).padding(6).style(ui::ghost).on_press(message), 20.0), label);
-        let toggle = shine(button(container(ui::icon(if self.is_playing() { ui::PAUSE } else { ui::PLAY }, 26.0, ui::c().on_accent)).center(26)).padding(7).style(ui::round).on_press(Message::Toggle), 40.0);
+        let toggle = shine(button(container(ui::icon(if self.is_playing() { ui::PAUSE } else { ui::PLAY }, 26.0, ui::transport_colors().on_accent)).center(26)).padding(7).style(ui::round).on_press(Message::Toggle), 40.0);
         let toggle = hint(toggle, if self.is_playing() { "Пауза" } else { "Воспроизведение" });
         let mode = |icon, on: bool, message, label| hint(glow(button(ui::icon(icon, 22.0, if on { ui::c().accent } else { ui::c().muted })).padding(8).style(ui::ghost).on_press(message), 20.0), label);
         let (zone, _) = self.bar_layout();
