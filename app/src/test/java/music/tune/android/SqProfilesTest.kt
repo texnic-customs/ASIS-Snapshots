@@ -4,6 +4,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SqProfilesTest {
+    @Test fun quickSceneRoundTripsBothControlsForTheCurrentSeatOnly() {
+        val profile = SqProfile("Водитель", SqMix(leftLevel = -10, lcShift = 7, rcShift = -2),
+            anchors = listOf(940, 530, 0, -470, -890))
+        val before = SqBank(active = 1).save(profile)
+        val moved = before.withBalance(-50).withSpeaker(1000 - profile.anchors[1])
+        val after = SqBank.parse(moved.encode())!!
+        assertEquals(1, after.active)
+        assertEquals(profile.copy(mix = profile.mix.copy(balance = -50, delay = 530)), after.selected)
+        assertEquals(before.slots[0], after.slots[0])
+        assertEquals(before.slots[2], after.slots[2])
+        val finer = after.withSpeaker(after.selected.mix.speaker + 1)
+        assertEquals(529, finer.selected.mix.delay)
+        assertEquals(finer, SqBank.parse(finer.encode()))
+        assertEquals(-50, finer.withSpeaker(1000).selected.mix.balance)
+        assertEquals(529, finer.withBalance(0).selected.mix.delay)
+        assertEquals(before, finer.withSpeaker(1000).withBalance(0))
+    }
     @Test fun migratedProfileKeepsOnlyStereoEdits() {
         val old = SqMix(SqPoint.LC, -3, true, leftLevel = -28, rightLevel = -9)
         val bank = SqBank.migrate(old, 3, true)

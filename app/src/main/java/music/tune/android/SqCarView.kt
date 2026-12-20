@@ -19,7 +19,10 @@ import kotlin.math.roundToInt
 
 /** Dashboard viewBox 360 x 228. The end targets sit on the side mirrors. */
 internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false,
-    onPreset: (SqPoint) -> Unit = {}, select: (Int) -> Unit) : FrameLayout(ui.context) {
+    onPreset: (SqPoint) -> Unit = {},
+    private val beginDrag: () -> Unit = {},
+    private val endDrag: (Boolean) -> Unit = {},
+    select: (Int) -> Unit) : FrameLayout(ui.context) {
     private lateinit var dashboard: SqDashboard
     var anchors = listOf(1000, 500, 0, -500, -1000)
     private val labels = SqPoint.entries.map { point ->
@@ -85,6 +88,7 @@ internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false,
             if (!isEnabled) return false
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    beginDrag()
                     parent.requestDisallowInterceptTouchEvent(true)
                     val diff = e.x - dashboard.speakerX(progress)
                     dragOffset = if (kotlin.math.abs(diff) < height / 2f) diff else 0f
@@ -93,14 +97,20 @@ internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false,
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     isPressed = false
                     parent.requestDisallowInterceptTouchEvent(false)
-                    if (e.actionMasked == MotionEvent.ACTION_CANCEL) return true
+                    if (e.actionMasked == MotionEvent.ACTION_CANCEL) {
+                        endDrag(false)
+                        return true
+                    }
                 }
                 MotionEvent.ACTION_MOVE -> Unit
                 else -> return true
             }
             val value = dashboard.positionAt(e.x - dragOffset)
             if (value != progress || active < 0) select(value)
-            if (e.actionMasked == MotionEvent.ACTION_UP) performClick()
+            if (e.actionMasked == MotionEvent.ACTION_UP) {
+                endDrag(true)
+                performClick()
+            }
             invalidate()
             return true
         }
@@ -141,6 +151,8 @@ internal class SqCarView(private val ui: TuneUi, embedded: Boolean = false,
         background = ui.shape(if (embedded) 0x66000000 else 0xff121318.toInt(), 20)
         clipToOutline = true
     }
+
+    fun setStep(step: Int) { speaker.keyProgressIncrement = step }
 
     fun setPosition(position: Int?, label: String, editing: SqPoint? = null) {
         speaker.progress = position ?: 1000

@@ -107,7 +107,7 @@ internal class SqQuickLayout(width: Int, height: Int, density: Float) {
             val stacked = side && !compact
             val top = if (stacked) (height - button * 2 - gap) / 2 else stepY + leftStep.height + gap
             val free = (controls - button - gap).coerceAtLeast(0)
-            val sw = if (stacked) free else (free - gap).coerceAtLeast(0) * 4 / 9
+            val sw = if (stacked) free else (free - gap - button).coerceAtLeast(0)
             caption = SqBox(x, y + carH, carW, if (statusHeight >= dp(30)) statusHeight else 0)
             close = SqBox(left + controls - button, top, button, button)
             stereo = SqBox(left, top, sw, button)

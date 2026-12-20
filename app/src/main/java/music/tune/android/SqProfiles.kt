@@ -100,6 +100,7 @@ internal data class SqBank(
     init { require(active in 0..2 && slots.size == 3) }
     val selected get() = slots[active]
     fun withBalance(percent: Int) = save(selected.copy(mix = selected.mix.copy(balance = percent)))
+    fun withSpeaker(position: Int) = save(selected.copy(mix = selected.mix.stageAt(position)))
     fun save(p: SqProfile) = copy(slots = slots.mapIndexed { i, old -> if (i == active) p else old })
     fun encode() = JSONObject().put("version", 3).put("active", active)
         .put("slots", JSONArray(slots.map { it.encode() })).toString()

@@ -7406,6 +7406,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (tune && store.localRole() == null) return
         panel.dismiss()
         root.removeView(panel.view)
+        playerPanel = null
         mountPlayer(animate = false, lyrics = lyrics, tune = tune)
     }
 
@@ -7429,7 +7430,37 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun mountPlayer(animate: Boolean, lyrics: Boolean, tune: Boolean) {
         val geometry = measuredGeometry().let { if (tune) it.forScene() else it }
-        val panel = PlayerPanel(this, lyrics, geometry, tune)
+        if (!carMode) return attachPlayer(geometry, animate, lyrics, tune, simple = false)
+        // Some head units ship incomplete media/graphics frameworks. Only retry
+        // the initial view attachment, never playback commands or account work.
+        for (simple in listOf(false, true)) {
+            val failure = try {
+                attachPlayer(geometry, animate && !simple, lyrics, tune, simple)
+                if (simple) toast("Плеер открыт без эффектов")
+                return
+            } catch (e: LinkageError) {
+                e
+            } catch (e: RuntimeException) {
+                if (e is java.util.concurrent.CancellationException) throw e
+                e
+            }
+            val location = failure.stackTrace.firstOrNull { it.className.startsWith("music.tune.android.") }
+            val code = failure.javaClass.simpleName + (location?.let { " · " + it.fileName + " " + it.lineNumber } ?: "")
+            if (errorLog.size >= 50) errorLog.removeLast()
+            errorLog.addFirst("Открытие плеера · $code")
+            val partial = playerPanel
+            playerPanel = null
+            partial?.view?.animate()?.cancel()
+            partial?.dismiss()
+            partial?.view?.let { root.removeView(it) }
+        }
+        uncoverPlayerHost()
+        if (route.screen == Screen.HOME) waveHead?.resumeGlow()
+        toast("Не удалось открыть плеер. Музыкой можно управлять внизу экрана")
+    }
+
+    private fun attachPlayer(geometry: PlayerGeometry, animate: Boolean, lyrics: Boolean, tune: Boolean, simple: Boolean) {
+        val panel = PlayerPanel(this, lyrics, geometry, tune, simple)
         playerPanel = panel
         panel.let {
             content.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -7447,15 +7478,19 @@ class MainActivity : ComponentActivity(), Player.Listener {
         updateSystemBars()
     }
 
-    internal fun closePlayer(animate: Boolean = false) {
-        val panel = playerPanel ?: return
-        panel.dismiss()
-        playerPanel = null
+    private fun uncoverPlayerHost() {
         root.post { syncShake() }
         if (::miniPager.isInitialized) miniPager.covered = false
         scene?.covered = false
         content.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         bottomDock?.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+    }
+
+    internal fun closePlayer(animate: Boolean = false) {
+        val panel = playerPanel ?: return
+        panel.dismiss()
+        playerPanel = null
+        uncoverPlayerHost()
         if (animate) {
             closingPlayer = panel.view
             panel.view.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS

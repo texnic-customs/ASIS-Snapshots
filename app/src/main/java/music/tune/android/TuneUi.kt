@@ -362,7 +362,7 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
             image.setImageDrawable(null)
             tone?.invoke(Palette.lifted)
         } else image.load(source) {
-            preview?.key?.let { placeholderMemoryCacheKey(it) }
+            if (image.isHardwareAccelerated) preview?.key?.let { placeholderMemoryCacheKey(it) }
             crossfade(if (size > 200 && ValueAnimator.areAnimatorsEnabled()) 130 else 0)
             size(size)
             if (offline) networkCachePolicy(CachePolicy.DISABLED)
@@ -386,6 +386,7 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
                     loaded = false
                     pending = false
                     val thumbnail = preview?.key?.let { image.context.imageLoader.memoryCache?.get(it)?.bitmap }
+                        ?.takeUnless { it.isRecycled || (!image.isHardwareAccelerated && it.config == android.graphics.Bitmap.Config.HARDWARE) }
                     image.setImageBitmap(thumbnail)
                     onSample?.invoke(average)
                     placeholder.visibility = if (thumbnail == null && showPlaceholder) View.VISIBLE else View.GONE
@@ -401,11 +402,13 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
 
     private fun averageColor(drawable: BitmapDrawable?): Int? {
         val bitmap = drawable?.bitmap ?: return null
-        val sample = android.graphics.Bitmap.createScaledBitmap(bitmap, 12, 12, true)
-        val pixels = IntArray(144)
-        sample.getPixels(pixels, 0, 12, 0, 0, 12, 12)
+        if (bitmap.isRecycled || bitmap.config == android.graphics.Bitmap.Config.HARDWARE) return null
+        val size = 32
+        val sample = android.graphics.Bitmap.createScaledBitmap(bitmap, size, size, true)
+        val pixels = IntArray(size * size)
+        sample.getPixels(pixels, 0, size, 0, 0, size, size)
         if (sample !== bitmap) sample.recycle()
-        return CoverSwatch.mean(pixels)
+        return CoverSwatch.representative(pixels)
     }
 
     private fun coverTone(color: Int): Int {

@@ -5,6 +5,28 @@ import org.junit.Test
 import kotlin.math.pow
 
 class CoverSwatchTest {
+    @Test fun recoverColorFromDarkAndMulticolorCovers() {
+        assertNull(CoverSwatch.representative(intArrayOf(0x0000ff00)))
+        val gray = CoverSwatch.representative(intArrayOf(0xff111111.toInt(), 0xff555555.toInt()))
+        assertEquals(0xff333333.toInt(), gray)
+        val dark = IntArray(1024) { if (it < 50) 0xff321d12.toInt() else 0xff060606.toInt() }
+        val warm = CoverSwatch.representative(dark)!!
+        assertTrue((warm ushr 16 and 255) > 210)
+        assertTrue((warm ushr 8 and 255) > (warm and 255))
+        val opposite = CoverSwatch.representative(intArrayOf(0xffc86400.toInt(), 0xff0064c8.toInt()))!!
+        assertTrue(kotlin.math.abs((opposite ushr 16 and 255) - (opposite and 255)) > 160)
+    }
+    @Test fun monochromeButtonsStayOffWhiteWithDarkPaperLabels() {
+        for (shade in 0..255) {
+            val p = 0xff000000.toInt() or (shade * 0x010101)
+            val tone = CoverSwatch.representative(intArrayOf(p, 0x0000ff00))!!
+            assertEquals(0xfff2f2f2.toInt(), CoverSwatch.accent(tone, false))
+            assertEquals(0xff595959.toInt(), CoverSwatch.accent(tone, true))
+        }
+        val ink = CoverSwatch.representative(intArrayOf(0xff000000.toInt(), 0xffffffff.toInt()))!!
+        assertEquals(0xfff2f2f2.toInt(), CoverSwatch.accent(ink, false))
+    }
+
     @Test fun missingArtworkRestoresTheSelectedTheme() {
         assertNull(CoverSwatch.mean(intArrayOf()))
         assertNull(CoverSwatch.mean(intArrayOf(0x000000, 0x00ffffff)))

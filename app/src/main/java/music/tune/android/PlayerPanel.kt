@@ -63,17 +63,18 @@ internal fun lyricScrollTarget(top: Int, bottom: Int, viewportHeight: Int, conte
 
 internal class PlayerPanel(
     private val activity: MainActivity, startWithLyrics: Boolean, val geometry: PlayerGeometry,
-    val sceneOpen: Boolean = false
+    val sceneOpen: Boolean = false,
+    private val simple: Boolean = false
 ) {
     private val ui = TuneUi(activity)
     private val margin = ui.dp(geometry.inset)
     private val subdued = 0xcaffffff.toInt()
     private val carMode = geometry.car
-    private val carTop = if (carMode) CarDisplay.mode(activity.store.preferences) else CarDisplay.COVER
+    private val carTop = if (carMode && !simple) CarDisplay.mode(activity.store.preferences) else CarDisplay.COVER
     private val backgroundOnly = carTop == CarDisplay.BACKGROUND
     private val lyricsBeforeScene = startWithLyrics
     val returnToLyrics get() = if (sceneOpen) lyricsBeforeScene else lyricsVisible
-    private var restoreLyrics = !sceneOpen && (startWithLyrics || carTop == CarDisplay.LYRICS)
+    private var restoreLyrics = !simple && !sceneOpen && (startWithLyrics || carTop == CarDisplay.LYRICS)
     private var quickScene: SqQuickView? = null
     private val stage = object : FrameLayout(activity) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -279,13 +280,13 @@ internal class PlayerPanel(
         addView(ui.icon(Symbol.MORE, "Ещё") { showTrackActions() })
     }
 
-    private val outputLabel = PlayerOutputLabel(activity, ui, sourceKind)
+    private val outputLabel = if (simple) null else PlayerOutputLabel(activity, ui, sourceKind)
     private val heading = ui.column().apply {
         gravity = Gravity.CENTER
         addView(sourceKind)
         addView(ui.space(2))
         addView(source)
-        addView(outputLabel.line, LinearLayout.LayoutParams(-2, -2))
+        outputLabel?.let { addView(it.line, LinearLayout.LayoutParams(-2, -2)) }
         pressFeedback(.97f)
         setOnClickListener { if (pc != null) activity.pcRemotePanel() else activity.waveSettings() }
         isClickable = false
@@ -499,7 +500,7 @@ internal class PlayerPanel(
                         updateProfiles(store.sqDevice())
                     }
                 }
-            },ui.weight().apply { if(index>0) marginStart=ui.dp(5) })
+            },ui.weight().apply { height=ui.dp(32); if(index>0) marginStart=ui.dp(5) })
         }
     }
 
@@ -507,7 +508,7 @@ internal class PlayerPanel(
         clipChildren = false
         clipToPadding = false
         addView(ui.column().apply {
-            if (!sceneOpen || geometry.heightDp >= 376 || geometry.widthDp < 480) addView(toolbar, ui.full(48))
+            if (!sceneOpen || geometry.heightDp >= 420 || geometry.widthDp < 480) addView(toolbar, ui.full(48))
             addView(profileTabs,ui.full(40).apply { marginStart=ui.dp(8);marginEnd=ui.dp(8) })
             addView(layout, LinearLayout.LayoutParams(-1, 0, 1f))
         }, LinearLayout.LayoutParams(0, -1, 1f))
@@ -515,9 +516,9 @@ internal class PlayerPanel(
     }
 
     val view: FrameLayout = PlayerSurface().apply {
-        background = backdrop
+        if (simple) setBackgroundColor(0xff121217.toInt()) else background = backdrop
         isClickable = true
-        if (AsisThemes.selected(store.preferences) != AsisThemes.STANDARD) {
+        if (!simple && AsisThemes.selected(store.preferences) != AsisThemes.STANDARD) {
             addView(MusicBackdrop(activity, store.preferences).apply {
                 bottomSpace = ui.dp(if (geometry.short) 80 else 128)
             }, FrameLayout.LayoutParams(-1, -1))
@@ -530,7 +531,7 @@ internal class PlayerPanel(
     }
 
     private fun animateTone(target: Int) {
-        if (AsisThemes.selected(store.preferences) != AsisThemes.STANDARD) return
+        if (simple || AsisThemes.selected(store.preferences) != AsisThemes.STANDARD) return
         if (topTone == target) return
         toneAnimator?.cancel()
         if (!ValueAnimator.areAnimatorsEnabled() || !view.isAttachedToWindow) {
@@ -635,7 +636,7 @@ internal class PlayerPanel(
         val shortcut = remote != null || context.homeStation().settingsShortcut
         source.text = if (remote != null) "На компьютере" else if (shortcut) HOME_LABEL else context.name
         source.visibility = if (source.text.isBlank()) View.GONE else View.VISIBLE
-        outputLabel.update(remote)
+        outputLabel?.update(remote)
         val outlined = shortcut && store.waveTitleOutline
         if (heading.isClickable != shortcut || (heading.background != null) != outlined) {
             heading.isClickable = shortcut
@@ -651,7 +652,7 @@ internal class PlayerPanel(
         title.isFocusable = title.isClickable
         title.tooltipText = album?.let { "Открыть альбом «${it.title}»" }
         artistLink.bind(track)
-        if (changedTrack && view.isShown && ValueAnimator.areAnimatorsEnabled()) {
+        if (!simple && changedTrack && view.isShown && ValueAnimator.areAnimatorsEnabled()) {
             title.animate().cancel()
             title.translationY = ui.dp(6).toFloat()
             title.alpha = .45f
@@ -661,7 +662,8 @@ internal class PlayerPanel(
             QueueItems.track(player.getMediaItemAt(index)) else null
         val playing = remote?.playing ?: (player.isPlaying || player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
         bufferRing.buffering = remote == null && player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
-        if (remote == null) art.bind(neighbor(player.previousMediaItemIndex), track, neighbor(player.nextMediaItemIndex), playing)
+        if (simple) art.bind(null, track, null, false)
+        else if (remote == null) art.bind(neighbor(player.previousMediaItemIndex), track, neighbor(player.nextMediaItemIndex), playing)
         else art.bind(null, track, remote.upcoming.firstOrNull(), playing)
         like.visibility = if (remote?.canLike == false) View.INVISIBLE else View.VISIBLE
         dislike.visibility = if (remote?.canLike == false || remote?.supportsSelection == false) View.INVISIBLE else View.VISIBLE
@@ -851,7 +853,7 @@ internal class PlayerPanel(
     fun progress() {
         val player = player ?: return
         val remote = pc
-        outputLabel.update(remote)
+        outputLabel?.update(remote)
         val clockPosition = remote?.estimatedPosition(SystemClock.elapsedRealtime()) ?: player.currentPosition
         val running = remote?.playing ?: player.isPlaying
         val speed = if (remote != null) 1f else player.playbackParameters.speed

@@ -1200,6 +1200,10 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 // This reservoir is independent of the compressed network buffer.
                 .apply {
                     if (!BuildConfig.IS_WATCH) {
+                        setAudioTrackProvider { config, attributes, session ->
+                            DefaultAudioSink.AudioTrackProvider.DEFAULT
+                                .getAudioTrack(config, attributes, session).also(PlayingOutputs::register)
+                        }
                         val budget = DefaultAudioTrackBufferSizeProvider.Builder()
                             .setMinPcmBufferDurationUs(520_000)
                             .setMaxPcmBufferDurationUs(800_000).build()

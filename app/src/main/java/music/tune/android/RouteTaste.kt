@@ -1,8 +1,11 @@
 package music.tune.android
 
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.MediaRouter2
+import java.lang.ref.WeakReference
 import android.media.MediaRouter
-import android.media.MediaRoute2Info
 import android.os.Build
 
 // Use the route selected by the system, never scan neighbouring or paired devices.
@@ -18,22 +21,78 @@ internal fun outputLabel(text: String): String? = text.trim().take(80).takeIf {
     it.isNotBlank() && it.none(Char::isISOControl) && !hardwareAddress.containsMatchIn(text)
 }
 
+// A MediaRouter route can remain "Phone" on vendor builds even during A2DP playback.
+// Only observe tracks created by our own two decks. Never enumerate paired devices.
+internal object PlayingOutputs {
+    private val decks = mutableListOf<WeakReference<AudioTrack>>()
+
+    @Synchronized fun register(track: AudioTrack) {
+        decks.removeAll { it.get()?.state != AudioTrack.STATE_INITIALIZED }
+        decks.add(WeakReference(track))
+    }
+
+    fun current(): AudioDeviceInfo? {
+        val refs = synchronized(this) { decks.toList() }
+        return refs.asReversed().firstNotNullOfOrNull { ref ->
+            readRoute {
+                val track = ref.get() ?: return@readRoute null
+                if (track.playState == AudioTrack.PLAYSTATE_PLAYING) track.routedDevice else null
+            }
+        }
+    }
+}
+
+// Some head units advertise an Android SDK newer than their media framework.
+internal inline fun <T> readRoute(block: () -> T): T? = try {
+    optional(block)
+} catch (_: LinkageError) {
+    null
+}
+
+internal fun isBluetoothSink(type: Int) = when (type) {
+    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+    AudioDeviceInfo.TYPE_HEARING_AID, AudioDeviceInfo.TYPE_BLE_HEADSET,
+    AudioDeviceInfo.TYPE_BLE_SPEAKER, AudioDeviceInfo.TYPE_BLE_BROADCAST -> true
+    else -> false
+}
+
+internal fun selectBluetoothOutput(routedType: Int?, product: String?, system: BluetoothOutput?): BluetoothOutput? {
+    if (routedType == null) return system
+    if (!isBluetoothSink(routedType)) return null
+    val label = product?.let(::outputLabel)?.takeUnless {
+        it.equals("bluetooth", true) || it.equals("bluetooth a2dp", true) || it.equals("unknown", true)
+    }
+    // A framework port number is transient. Do not manufacture a persistent learning key.
+    return system?.copy(name = label ?: system.name) ?: BluetoothOutput(label ?: "Bluetooth", "", "")
+}
+
 internal fun MusicStore.bluetoothOutput(): BluetoothOutput? {
     if (BuildConfig.IS_WATCH) return null
-    // Older Android exposes the selected route type but no stable profile ID.
-    if (Build.VERSION.SDK_INT < 30) return optional {
+    return readRoute { resolveBluetoothOutput() }
+}
+
+private fun MusicStore.resolveBluetoothOutput(): BluetoothOutput? {
+    val playing = PlayingOutputs.current()
+    if (playing != null && !isBluetoothSink(playing.type)) return null
+    val system = if (Build.VERSION.SDK_INT >= 30) readRoute {
+        val route = MediaRouter2.getInstance(context).systemController.selectedRoutes.singleOrNull()
+            ?: return@readRoute null
+        if (!isBluetoothSink(route.type)) return@readRoute null
+        BluetoothOutput(outputLabel(route.name.toString()) ?: "Bluetooth", route.id, route.name.toString())
+    } else null
+    val selected = system ?: readRoute {
         val route = context.getSystemService(MediaRouter::class.java)
-            ?.getSelectedRoute(MediaRouter.ROUTE_TYPE_LIVE_AUDIO) ?: return@optional null
-        if (route.deviceType != MediaRouter.RouteInfo.DEVICE_TYPE_BLUETOOTH) return@optional null
+            ?.getSelectedRoute(MediaRouter.ROUTE_TYPE_LIVE_AUDIO) ?: return@readRoute null
+        if (route.deviceType != MediaRouter.RouteInfo.DEVICE_TYPE_BLUETOOTH) return@readRoute null
         BluetoothOutput(outputLabel(route.name.toString()) ?: "Bluetooth", "", "")
     }
-    return optional {
-        val route = MediaRouter2.getInstance(context).systemController.selectedRoutes.singleOrNull()
-            ?: return@optional null
-        if (route.type !in listOf(MediaRoute2Info.TYPE_BLUETOOTH_A2DP, MediaRoute2Info.TYPE_BLE_HEADSET,
-                MediaRoute2Info.TYPE_HEARING_AID)) return@optional null
-        BluetoothOutput(outputLabel(route.name.toString()) ?: "Bluetooth", route.id, route.name.toString())
-    }
+    val output = playing ?: if (Build.VERSION.SDK_INT >= 33) readRoute {
+        val music = android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC).build()
+        context.getSystemService(AudioManager::class.java)?.getAudioDevicesForAttributes(music)
+            ?.singleOrNull()?.takeIf { isBluetoothSink(it.type) }
+    } else null
+    return selectBluetoothOutput(output?.type, output?.productName?.toString(), selected)
 }
 
 internal fun MusicStore.tasteRoute(uid: String): String? {

@@ -5,6 +5,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlayerOutputTest {
+    @Test fun activeMediaPortTakesPriorityAndCannotInventAnIdentity() {
+        val route = BluetoothOutput("Bluetooth", "system:123", "Bluetooth")
+        val buds = selectBluetoothOutput(8, "Galaxy Buds4 Pro", route)!!
+        assertEquals("Galaxy Buds4 Pro", buds.name)
+        assertEquals(route.profileKey("a"), buds.profileKey("a"))
+        assertNull(selectBluetoothOutput(2, "Phone", route))
+        assertEquals(route, selectBluetoothOutput(null, null, route))
+        for (port in listOf(8, 23, 26, 27, 30)) {
+            val actual = selectBluetoothOutput(port, "Car", null)!!
+            assertEquals("Car", actual.name)
+            assertNull(actual.profileKey("a"))
+            assertEquals("Bluetooth", selectBluetoothOutput(port, "AA:BB:CC:DD:EE:FF", null)?.name)
+        }
+    }
+
+    @Test fun brokenOemRoutingDoesNotAbortPlayerCreation() {
+        assertNull(readRoute<String> { throw NoSuchMethodError("MediaRouter2") })
+        assertNull(readRoute<String> { throw SecurityException("permission") })
+        assertNull(readRoute<String> { throw NoClassDefFoundError("android.media.MediaRouter2") })
+        assertEquals("ok", readRoute { "ok" })
+    }
     @Test fun oldRemoteDoesNotSubstituteThePhonesOutput() {
         val packet = JSONObject().put("duration", 90).put("trackId", "7")
             .put("title", "Song").put("artist", "Artist").put("playing", true)
