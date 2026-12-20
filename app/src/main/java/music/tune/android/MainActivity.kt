@@ -21,7 +21,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
-import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -43,7 +42,6 @@ import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.Insets
 import androidx.core.widget.doAfterTextChanged
 import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -805,20 +803,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val colors = AppAccents.current
         theme.applyStyle(if (lightMode) colors.lightStyle else colors.style, true)
         super.onCreate(savedInstanceState)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        if (Build.VERSION.SDK_INT >= 28) {
-            window.attributes = window.attributes.apply {
-                layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= 30) {
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                } else {
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                }
-            }
-        }
-        if (Build.VERSION.SDK_INT >= 29) {
-            window.isStatusBarContrastEnforced = false
-            window.isNavigationBarContrastEnforced = false
-        }
+        configurePlayerWindow(window)
         updateSystemBars()
         tab = savedInstanceState?.getString("tab")?.let { optional { Tab.valueOf(it) } } ?: Tab.HOME
         returnToCarSettings = savedInstanceState?.getBoolean("returnToCarSettings") == true
@@ -1793,6 +1778,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 visibility = if (link.connected || link.connecting) View.VISIBLE else View.INVISIBLE
             }
             val heading = ui.line(HOME_IDLE_TITLE, 23, ui.palette.text, true).apply {
+                // A Bluetooth input can move focus here without a user tap.
+                setDefaultFocusHighlightEnabled(false)
                 gravity = Gravity.CENTER
                 typeface = ui.display
                 letterSpacing = -.018f
@@ -7592,9 +7579,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         if (lastSystemBarLight != light) {
             lastSystemBarLight = light
-            WindowCompat.getInsetsController(window, window.decorView).apply {
-                isAppearanceLightStatusBars = light
-                isAppearanceLightNavigationBars = light
+            webStep {
+                androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = light
+                    isAppearanceLightNavigationBars = light
+                }
             }
         }
     }

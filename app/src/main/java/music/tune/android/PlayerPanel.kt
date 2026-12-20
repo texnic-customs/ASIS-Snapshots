@@ -282,6 +282,7 @@ internal class PlayerPanel(
 
     private val outputLabel = if (simple) null else PlayerOutputLabel(activity, ui, sourceKind)
     private val heading = ui.column().apply {
+        setDefaultFocusHighlightEnabled(false)
         gravity = Gravity.CENTER
         addView(sourceKind)
         addView(ui.space(2))

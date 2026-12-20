@@ -17,20 +17,23 @@ internal fun loginLanding(
     openYandex: () -> Unit,
 ): View {
     val ui = TuneUi(context)
+    val screen = context.resources.configuration
+    val compact = screen.screenWidthDp > screen.screenHeightDp && screen.screenHeightDp <= 540
+    val mark = ui.dp(if (compact) 52 else 108)
     return ScrollView(context).apply {
         isFillViewport = true
         isVerticalScrollBarEnabled = false
         setBackgroundColor(Color.BLACK)
         val body = ui.column().apply {
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(ui.dp(24), ui.dp(20), ui.dp(24), ui.dp(if (cancel == null) 32 else 24))
+            setPadding(ui.dp(24), ui.dp(if (compact) 8 else 20), ui.dp(24), ui.dp(if (cancel == null) 32 else 24))
             addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
             addView(android.widget.ImageView(context).apply {
                 setImageResource(R.drawable.asis_mark)
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            }, LinearLayout.LayoutParams(ui.dp(108), ui.dp(108)))
+            }, LinearLayout.LayoutParams(mark, mark))
             addView(ui.space(4))
-            addView(ui.text(context.getString(R.string.app_name), 30).apply {
+            addView(ui.text(context.getString(R.string.app_name), if (compact) 22 else 30).apply {
                 gravity = Gravity.CENTER
                 typeface = ui.display
                 letterSpacing = .025f
@@ -40,12 +43,14 @@ internal fun loginLanding(
                 visibility = View.GONE
                 postDelayed({ if (isAttachedToWindow) visibility = View.VISIBLE },650L)
             },ui.full())
-            addView(ui.space(20))
-            addView(ui.text("Моя волна, поиск и свои версии треков", 16, ui.palette.muted).apply {
-                gravity = Gravity.CENTER
-            }, ui.full())
-            addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
-            addView(ui.space(20))
+            if (!compact) {
+                addView(ui.space(20))
+                addView(ui.text("Моя волна, поиск и свои версии треков", 16, ui.palette.muted).apply {
+                    gravity = Gravity.CENTER
+                }, ui.full())
+                addView(View(context), LinearLayout.LayoutParams(1, 0, 1f))
+                addView(ui.space(20))
+            } else addView(ui.space(8))
             if (cancel != null) {
                 addView(ui.text("Вход ещё одним аккаунтом", 13, ui.palette.muted).apply { gravity = Gravity.CENTER }, ui.full())
                 addView(ui.space(20))
@@ -55,6 +60,16 @@ internal fun loginLanding(
                     gravity = Gravity.CENTER
                 }, ui.full())
                 addView(ui.space(20))
+            }
+            val login = ui.button(if (connecting) "Проверяем вход…" else "Войти через Яндекс", primary = true, click = openYandex).apply {
+                isEnabled = !connecting
+                textSize = 17f
+                setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(14))
+                background = ui.touch(ui.palette.accent, 12)
+            }
+            if (compact) {
+                addView(login, ui.full())
+                addView(ui.space(12))
             }
             addView(ui.text("ASIS работает на основе открытого клиента Tune. Вход через Яндекс. Ключ доступа хранится на телефоне в зашифрованном виде.\n\nДля общих замен плеер обращается к GitHub. Сервис видит IP и ID записи. Отключить можно в настройках.", 13, ui.palette.muted).apply {
                 gravity = Gravity.CENTER
@@ -66,12 +81,7 @@ internal fun loginLanding(
                 isFocusable=true
                 setOnClickListener { context.showAsisLegal() }
             },ui.full())
-            addView(ui.button(if (connecting) "Проверяем вход…" else "Войти через Яндекс", primary = true, click = openYandex).apply {
-                isEnabled = !connecting
-                textSize = 17f
-                setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(14))
-                background = ui.touch(ui.palette.accent, 12)
-            }, ui.full())
+            if (!compact) addView(login, ui.full())
             if (cancel != null) {
                 addView(ui.space(4))
                 addView(ui.text("Отмена", 16).apply {

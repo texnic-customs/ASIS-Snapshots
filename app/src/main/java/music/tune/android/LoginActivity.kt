@@ -15,6 +15,7 @@ import android.view.View
 import android.view.WindowManager
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -29,7 +30,6 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import java.io.ByteArrayInputStream
 import java.util.UUID
@@ -40,25 +40,15 @@ class LoginActivity : ComponentActivity() {
     private val addingAccount by lazy { intent.getBooleanExtra(ADD_ACCOUNT, false) }
     private var state = ""
     private var finished = false
+    private val pendingStart = LoginWebStart()
+    private val startTimeout = Runnable {
+        if (pendingStart.waiting && !isFinishing && !isDestroyed) webUnavailable("WV-03")
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        WebView.setWebContentsDebuggingEnabled(false)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        if (Build.VERSION.SDK_INT >= 28) {
-            window.attributes = window.attributes.apply {
-                layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= 30) {
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                } else {
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                }
-            }
-        }
-        if (Build.VERSION.SDK_INT >= 29) {
-            window.isStatusBarContrastEnforced = false
-            window.isNavigationBarContrastEnforced = false
-        }
+        configurePlayerWindow(window)
         root = FrameLayout(this).apply {
             setBackgroundColor(Palette.background)
         }
@@ -86,11 +76,58 @@ class LoginActivity : ComponentActivity() {
     }
 
     private fun startLogin() {
-        // Only the sign-in flow uses the application's WebView cookie store.
-        WebStorage.getInstance().deleteAllData()
-        CookieManager.getInstance().removeAllCookies {
-            if (!isFinishing && !isDestroyed && web == null) showWeb()
+        if (isFinishing || isDestroyed || web != null) return
+        val attempt = pendingStart.begin() ?: return
+        root.removeAllViews()
+        root.addView(android.widget.ProgressBar(this), FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        root.postDelayed(startTimeout, 12_000L)
+        // Even a static WebView call can load the system provider and throw.
+        // Never start OAuth if clearing cookies failed.
+        val started = webStep {
+            WebView.setWebContentsDebuggingEnabled(false)
+            WebStorage.getInstance().deleteAllData()
+            CookieManager.getInstance().removeAllCookies {
+                if (!pendingStart.accept(attempt) || isFinishing || isDestroyed) return@removeAllCookies
+                root.removeCallbacks(startTimeout)
+                if (!webStep { showWeb() }) webUnavailable("WV-02")
+            }
         }
+        if (!started && pendingStart.accept(attempt)) webUnavailable("WV-01")
+    }
+
+    private fun webUnavailable(code: String, rendererGone: Boolean = false) {
+        closeWeb(rendererGone)
+        if (isFinishing || isDestroyed) return
+        val ui = TuneUi(this)
+        root.removeAllViews()
+        val body = ui.column().apply {
+            gravity = Gravity.CENTER
+            setPadding(ui.dp(24), ui.dp(20), ui.dp(24), ui.dp(20))
+            addView(ui.text("Не удалось открыть вход в Яндекс", 21, bold = true).apply {
+                gravity = Gravity.CENTER
+            }, ui.full())
+            addView(ui.space(12))
+            addView(ui.text("Проверьте, включён ли Android System WebView. Если доступно обновление, установите его и повторите вход.", 15, ui.palette.muted).apply {
+                gravity = Gravity.CENTER
+            }, ui.full())
+            addView(ui.space(8))
+            addView(ui.text("Код ошибки · $code", 13, ui.palette.muted).apply {
+                gravity = Gravity.CENTER
+            }, ui.full())
+            addView(ui.space(18))
+            addView(ui.button("Повторить вход", primary = true) { startLogin() }, ui.full(50))
+            addView(ui.space(8))
+            addView(ui.button("Настройки приложений") {
+                if (optional { startActivity(Intent(android.provider.Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS)) } == null) {
+                    Toast.makeText(this@LoginActivity, "Откройте настройки приложений устройства", Toast.LENGTH_LONG).show()
+                }
+            }, ui.full(48))
+            addView(ui.button("Закрыть") { finish() }, ui.full(48))
+        }
+        root.addView(android.widget.ScrollView(this).apply {
+            isFillViewport = true
+            addView(body, FrameLayout.LayoutParams(-1, -2))
+        }, FrameLayout.LayoutParams(-1, -1))
     }
 
     private fun showWeb() {
@@ -114,7 +151,9 @@ class LoginActivity : ComponentActivity() {
                 addView(android.view.View(this@LoginActivity), LinearLayout.LayoutParams(0, 1, 1f))
             }, ui.full())
         }
-        val browser = WebView(this).apply {
+        val browser = WebView(this)
+        web = browser
+        browser.apply {
             setBackgroundColor(Color.WHITE)
             isSaveEnabled = false
             if (Build.VERSION.SDK_INT >= 30) {
@@ -132,11 +171,19 @@ class LoginActivity : ComponentActivity() {
                 override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean = true
             }
             webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    if (view === web) {
+                        if (finished || isFinishing || isDestroyed) closeWeb(rendererGone = true)
+                        else webUnavailable("WV-04", rendererGone = true)
+                    }
+                    return true
+                }
+
                 override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                     // A redirect may not trigger a second shouldInterceptRequest.
                     if (view !== web || finished || url == "about:blank") return
                     if (!LoginSecurity.allowed(url, mainFrame = true)) {
-                        view.stopLoading()
+                        webStep { view.stopLoading() }
                         failedLogin(view)
                     }
                 }
@@ -165,13 +212,12 @@ class LoginActivity : ComponentActivity() {
                 }
 
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                    if (request.isForMainFrame && !finished) {
+                    if (view === web && request.isForMainFrame && !finished) {
                         Toast.makeText(this@LoginActivity, "Не удалось открыть Яндекс", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
         }
-        web = browser
         page.addView(browser, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(page, FrameLayout.LayoutParams(-1, -1))
         val authorization = Uri.parse("https://oauth.yandex.ru/authorize").buildUpon()
@@ -207,19 +253,24 @@ class LoginActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
     }
 
-    private fun closeWeb() {
+    private fun closeWeb(rendererGone: Boolean = false) {
+        pendingStart.cancel()
+        root.removeCallbacks(startTimeout)
+        finished = true
         state = ""
-        web?.let { browser ->
-            web = null
-            browser.stopLoading()
-            browser.clearHistory()
-            browser.clearCache(true)
-            (browser.parent as? LinearLayout)?.removeView(browser)
-            browser.destroy()
-            WebStorage.getInstance().deleteAllData()
-            CookieManager.getInstance().apply {
-                removeAllCookies { flush() }
-            }
+        val browser = web ?: return
+        web = null
+        webStep { (browser.parent as? LinearLayout)?.removeView(browser) }
+        if (!rendererGone) {
+            webStep { browser.stopLoading() }
+            webStep { browser.clearHistory() }
+            webStep { browser.clearCache(true) }
+        }
+        webStep { browser.destroy() }
+        webStep { WebStorage.getInstance().deleteAllData() }
+        webStep {
+            val cookies = CookieManager.getInstance()
+            cookies.removeAllCookies { webStep { cookies.flush() } }
         }
     }
 
