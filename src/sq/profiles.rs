@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 #[derive(Clone, Debug)]
 pub enum Command {
     Select(usize), Rename(String), Save, Cancel, Compare, Reset, ResetAll, Recall(usize), Anchor(usize), Eq, Bypass, Enable,
-    BindOutput(Option<String>),
+    BindOutput(Option<String>), Balance(i16, bool), StoreBalance,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
@@ -24,7 +24,7 @@ impl Profile {
     }
     fn encode(&self)->Value {
         let v=self.scene;
-        let mut out=json!({"name":self.name,"delay":v.delay,"left":-(v.trim[0] as i16),"right":-(v.trim[1] as i16),
+        let mut out=json!({"name":self.name,"balance":v.balance(),"delay":v.delay,"left":-(v.trim[0] as i16),"right":-(v.trim[1] as i16),
             "enabled":self.enabled,"anchors":self.anchors,"eq":self.eq.map(|e|json!({"enabled":e.enabled,"gains":e.gains,"preamp":e.preamp}))});
         for (i,key) in ["lcShift","rcShift"].iter().enumerate() {
             let base=v.shift[i].clamp(-100,100);
@@ -39,6 +39,9 @@ impl Profile {
         p.name=data["name"].as_str()?.chars().take(24).collect();
         p.enabled=data["enabled"].as_bool()?;
         p.scene.delay=int(&data["delay"],-1000,1000)? as i16;
+        if let Some(balance) = data.get("balance") {
+            p.scene = p.scene.with_balance(int(balance,-100,100)? as i16);
+        }
         // Pre-steering v3 profiles have neither key. Never accept a partial pair.
         if ["lcShift","rcShift","lcShiftWide","rcShiftWide"].iter().any(|k| data.get(*k).is_some()) {
             let max=Adjustment::MAX_SHIFT as i64;
@@ -303,6 +306,27 @@ impl SceneControl {
         }
         let mut b=r.bank.clone();
         let i=b.active;
+        if matches!(cmd, Command::Balance(..) | Command::StoreBalance) {
+            if b.comparing || !b.edit().enabled || !b.slots[i].enabled { return false; }
+            let (value,commit) = match cmd {
+                Command::Balance(n,commit) if (-100..=100).contains(&n) => (n,commit),
+                Command::StoreBalance => (b.edit().scene.balance(),true),
+                _ => return false,
+            };
+            b.drafts[i].scene = b.edit().scene.with_balance(value);
+            if commit {
+                b.slots[i].scene = b.slots[i].scene.with_balance(value);
+                if r.save(&b,false).is_none() {
+                    r.bank.drafts[i].scene.position = r.bank.slots[i].scene.position;
+                    self.apply(&r);
+                    return false
+                }
+                r.epoch = r.epoch.wrapping_add(1);
+            }
+            r.bank=b;
+            self.apply(&r);
+            return true
+        }
         let p=&mut b.drafts[i];
         let mut save=false;
         let mut reset=false;
@@ -375,6 +399,35 @@ mod tests {
         assert_eq!(p.anchor_range(3), Some(-954..=-1));
         assert_eq!(p.anchor_range(4), Some(-1000..=-298));
         assert_eq!(p.anchor_range(5), None);
+    }
+    #[test] fn stereo_balance_isolated_and_persistent() {
+        let root=std::env::temp_dir().join(format!("asis-level-{}-{}",std::process::id(),crate::random_seed()));
+        std::fs::create_dir(&root).unwrap();
+        let c=Control::default();c.route.lock().unwrap().test_root=Some(root.clone());
+        c.bind(Some("user-a"));c.output("car");
+        let run=|cmd|c.command(c.snapshot().0,cmd);
+        let before=Adjustment{delay:12,trim:[2,4],shift:[5,-7],..Default::default()};
+        assert!(c.adjust(c.snapshot().0,before,false));
+        assert!(run(Command::Balance(-43,false)));
+        assert!(run(Command::StoreBalance));
+        assert_eq!(c.get(),before.with_balance(-43));
+        assert!(run(Command::Select(1)));
+        assert_eq!(c.get(),Adjustment::default());
+        assert!(run(Command::Select(0)));
+        c.output("buds");
+        assert_eq!(c.get(),Adjustment::default());
+        c.output("car");
+        assert_eq!(c.get(),Adjustment::default().with_balance(-43));
+        assert!(!run(Command::Balance(101,true)));
+        for n in 0i16..=100 {
+            let [l,a,b,r]=matrix(before.with_balance(-n).position);
+            assert_eq!([l,a,b],[1.,0.,0.]);
+            assert!((0.0..=1.0).contains(&r));
+            assert_eq!(matrix(before.with_balance(n).position),[r,0.,0.,1.]);
+        }
+        assert!(run(Command::Balance(0,true)));
+        assert!(!c.has_correction());
+        std::fs::remove_dir_all(&root).unwrap();
     }
     #[test] fn draft_switch_save_isolation_and_reset_barrier(){
         let root=std::env::temp_dir().join(format!("asis-sq3-{}-{}",std::process::id(),crate::random_seed()));

@@ -74,36 +74,35 @@ impl Model {
     }
 }
 
-fn current_output(owner:&str)->Option<(String,String)> {
-    use rodio::cpal::{self, traits::{HostTrait, DeviceTrait}};
-    let device=cpal::default_host().default_output_device()?;
-    let info=device.description().ok()?;
-    if info.interface_type()!=cpal::InterfaceType::Bluetooth {return None;}
-    Some((tag(&format!("{owner}:{}",device.id().ok()?)), info.name().chars().take(48).collect()))
+// Follow the sink that actually passed the player's silent probe. No second
+// polling thread that can switch learning while the old deck still plays.
+static BT:Mutex<Option<(String,String)>>=Mutex::new(None);
+static SWITCHING:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+fn refresh(m:&mut Model) {
+    m.output=BT.lock().unwrap().as_ref().filter(|_|m.enabled && m.bluetooth)
+        .map(|(id,name)|(tag(&format!("{}:{id}",m.owner)),name.clone()));
 }
-
-fn monitor(){
-    static WATCH:OnceLock<()>=OnceLock::new();
-    WATCH.get_or_init(||{
-        std::thread::spawn(||loop {
-            let owner=LEARNING.lock().unwrap().as_ref().filter(|m|m.enabled && m.bluetooth).map(|m|m.owner.clone());
-            if let Some(owner)=owner {
-                // Enumeration can wait on a driver. Keep it away from UI and render callbacks.
-                let output=current_output(&owner);
-                if let Some(m)=LEARNING.lock().unwrap().as_mut().filter(|m|m.enabled && m.bluetooth && m.owner==owner) {
-                    m.output=output;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_secs(2));
-        });
-    });
+pub fn output(route:Option<(&str,&str)>,switching:bool) {
+    let mut learning=LEARNING.lock().unwrap();
+    *BT.lock().unwrap()=route.map(|(id,name)|(id.into(),name.into()));
+    SWITCHING.store(switching,std::sync::atomic::Ordering::Release);
+    if let Some(m)=learning.as_mut(){refresh(m);}
+}
+pub fn output_name()->Option<String>{BT.lock().unwrap().as_ref().map(|(_,name)|name.clone())}
+pub fn profile_label()->String {
+    let lock=LEARNING.lock().unwrap();
+    let Some(m)=lock.as_ref().filter(|m|m.enabled) else{return "Обучение выключено".into()};
+    if m.route().is_none(){return "Общий профиль".into()}
+    let p=m.profile();
+    let alias=p["alias"].as_str().filter(|s|!s.trim().is_empty()).unwrap_or("Профиль устройства");
+    if p["company"]==true {format!("{alias} · Для компании")}else{alias.to_owned()}
 }
 
 pub fn change(action:Route) {
     if let Some(m)=LEARNING.lock().unwrap().as_mut().filter(|m|m.enabled) {
         m.apply(action);
         persist(m);
-        if m.bluetooth {monitor();}
+        refresh(m);
     }
 }
 
@@ -165,15 +164,15 @@ pub fn bind(uid:Option<&str>){
     let path=path(&owner);
     let v:Value=fs::metadata(&path).ok().filter(|v|v.len()<1_000_000)
         .and_then(|_|fs::read(path).ok()).and_then(|b|serde_json::from_slice(&b).ok()).unwrap_or_default();
-    if v["on"]==true && v["bluetooth"]==true {monitor();}
     *slot=Some(Model{owner,enabled:v["on"]==true,bluetooth:v["bluetooth"]==true,
         profiles:v["profiles"].as_object().cloned().map(Value::Object).unwrap_or_default(),output:None,events:v["events"].as_array().into_iter()
-        .flatten().filter(|e|e.is_object()).take(MAX).cloned().collect()})
+        .flatten().filter(|e|e.is_object()).take(MAX).cloned().collect()});
+    if let Some(m)=slot.as_mut(){refresh(m);}
 }
 pub fn enabled()->bool{LEARNING.lock().unwrap().as_ref().is_some_and(|m|m.enabled)}
 pub fn toggle(reset:bool){
     if let Some(m)=LEARNING.lock().unwrap().as_mut(){
-        if reset{m.events.clear()}else{m.enabled=!m.enabled;m.output=None;if m.enabled&&m.bluetooth{monitor()}}
+        if reset{m.events.clear()}else{m.enabled=!m.enabled;refresh(m);}
         persist(m)
     }
 }
@@ -207,6 +206,7 @@ pub fn react(t:&Track,kind:&str,played:Option<f32>){
     if w==0.0||t.smart_preview||!enabled(){return}
     let mut e=features(t);e["w"]=json!(w);e["time"]=json!(now());e["period"]=json!(period());
     if let Some(m)=LEARNING.lock().unwrap().as_mut().filter(|m|m.enabled){
+        if SWITCHING.load(std::sync::atomic::Ordering::Acquire){return}
         if let Some(key)=m.route(){e["output"]=json!(key);}
         m.events.push_front(e);m.events.truncate(MAX);persist(m)
     }

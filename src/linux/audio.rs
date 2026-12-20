@@ -96,3 +96,15 @@ pub fn endpoint(base: String) -> String {
         format!("pulse:{route}")
     }
 }
+
+/// Match by sink ID, never by display name. Called only by the open worker.
+pub fn device_name(endpoint:&str)->Option<String>{
+    let id=endpoint.strip_prefix("pulse:")?;
+    let out=Command::new("/usr/bin/timeout")
+        .args(["0.35",PACTL,"--format=json","list","sinks"])
+        .env("LC_ALL","C").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+    let sinks:serde_json::Value=serde_json::from_slice(&out.stdout).ok()?;
+    let sink=sinks.as_array()?.iter().find(|s|s["name"]==id)?;
+    let name=sink["description"].as_str()?.trim();
+    (!name.is_empty() && name!=id).then(||name.to_owned())
+}

@@ -204,6 +204,29 @@ const FILTER_WIDTH_SMALL: f32 = 180.0;
 /// Уже этого заголовку нужно больше места, и поле поиска становится короче.
 const FILTER_WIDE: f32 = 800.0;
 const COVER_WORKERS: usize = 6;
+
+// Reserve one worker for player art across all lists. Idle workers exit.
+#[derive(Default)]
+struct CoverJobs {
+    waiting:VecDeque<Box<dyn FnOnce()+Send>>,
+    running:usize,
+}
+fn queue_cover(priority:bool,job:impl FnOnce()+Send+'static){
+    static JOBS:std::sync::OnceLock<Mutex<CoverJobs>>=std::sync::OnceLock::new();
+    let pool=JOBS.get_or_init(Default::default);
+    let mut jobs=pool.lock().unwrap();
+    if priority {jobs.waiting.push_front(Box::new(job));}
+    else {jobs.waiting.push_back(Box::new(job));}
+    if jobs.running>=COVER_WORKERS-usize::from(!priority){return}
+    jobs.running+=1;
+    drop(jobs);
+    std::thread::spawn(move||loop{
+        let mut jobs=pool.lock().unwrap();
+        let Some(next)=jobs.waiting.pop_front() else{jobs.running-=1;break};
+        drop(jobs);
+        next();
+    });
+}
 const LIKES_PAGE: usize = 100;
 /// Сколько треков до конца очереди оставить, прежде чем просить у волны новые.
 const WAVE_MARGIN: usize = 2;
@@ -924,6 +947,7 @@ struct UcPick {
 #[derive(Clone, Debug, PartialEq)]
 enum Dialog {
     StreamInfo,
+    OutputProfiles,
     Songs,
     Library,
     Spoof,
@@ -1663,6 +1687,8 @@ struct App {
     lyrics_sources: lyrics::Sources,
     lyrics_size: u8,
     skin: Skin,
+    cover_theme: bool,
+    palette_tint: iced::Color,
     themes: SkinPrefs,
     glass: GlassPrefs,
     /// Видео живого фона темы; `None` — фон неподвижный.
@@ -2084,6 +2110,7 @@ enum Message {
     WaveMoreGenres,
     WaveTuneReset,
     WaveSettings,
+    ProfileSettings(bool),
     Calibration(wave_calibration::Action),
     LyricsToggle,
     LyricsLoaded(String, lyrics::Sources, u64, Result<manual_lyrics::Found, String>),
@@ -2375,6 +2402,7 @@ enum Message {
     SpoofTrack(Result<Vec<Track>, String>),
     SpoofLists(String, Result<SpoofLists, String>),
     SkinSet(Skin),
+    CoverThemeToggle,
     ThemeToggle(ThemeSwitch),
     ThemeSet(ThemeKnob, f32),
     GlassToggle,
@@ -2666,6 +2694,8 @@ impl App {
             lyrics_sources: saved.lyrics,
             lyrics_size: saved.lyrics_size,
             skin: saved.skin,
+            cover_theme: saved.cover_theme,
+            palette_tint: iced::Color::TRANSPARENT,
             themes: saved.themes,
             glass: GlassPrefs { on: saved.glass.on || std::env::var_os("TUNE_GLASS").is_some(), ..saved.glass },
             backdrop: None,
@@ -2860,7 +2890,7 @@ impl App {
         if !caption::visible() {
             return false;
         }
-        if self.lyric_motion.busy() { return true; }
+        if self.lyric_motion.busy() || (self.cover_theme && self.palette_tint!=self.palette_target()) { return true; }
         self.splash.is_some() || self.pin_fade.busy() || self.drag.is_some() || self.queue_scroll.is_some() || self.page_veil > 0.0 || self.area_veil > 0.0 || self.track_veil > 0.0 || self.bar_top != self.bar_top_target() || !self.cover_fades.is_empty() || self.menu_fade.busy() || self.eq_fade.busy() || self.chips_shown < 1.0 || self.lyrics_closing.is_some() || self.page_menu_fade.busy() || self.dialog_fade.busy() || self.full_fade.busy() || self.vibe_moving() || (self.full_fade.item.is_some() && !same_color(self.full_tint, self.full_target())) || self.notice_fade.busy() || self.wheel_turn != self.wheel_target || self.wheel_reveal != if self.wheel_open { 1.0 } else { 0.0 }
             || (self.wheel_ready() && self.wheel_arrow < 1.0)
             || self.word_now() != self.word_for
@@ -3165,7 +3195,7 @@ impl App {
     }
 
     fn save_settings(&self) {
-        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, wave_mix: self.wave_mix, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, pure:self.studio.pure, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, track_style: self.track_style, menu_usage: self.menu_usage, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
+        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, wave_mix: self.wave_mix, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, pure:self.studio.pure, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, cover_theme:self.cover_theme, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, track_style: self.track_style, menu_usage: self.menu_usage, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
     }
 
     /// Куда идти дальше кнопкой или по концу трека. В волне повтора нет: она бесконечна.
@@ -3278,6 +3308,14 @@ impl App {
         self.fetch_cover_jobs(jobs, "100x100")
     }
 
+    fn track_art_uri(&self,t:&Track)->Option<String>{
+        if let Some(uri)=t.cover.as_ref().filter(|v|!v.is_empty()){return Some(uri.clone())}
+        let album=t.album.as_ref().filter(|v|!v.is_empty())?;
+        self.album.iter().find(|a|&a.id==album).and_then(|a|a.cover.clone())
+            .or_else(||self.found.albums.iter().chain(&self.liked_albums)
+                .chain(self.artist.iter().flat_map(|page|page.records.iter()))
+                .find(|a|&a.id==album).and_then(|a|a.cover.clone()))
+    }
     fn visible_covers(&self) -> Task<Message> {
         let list = self.list_covers(self.visible());
         let similar = if self.section == Section::Playlists { self.similar.iter().filter_map(|item| Some((home_item_key(item), home_item_cover(item)?))).collect() } else { Vec::new() };
@@ -3287,10 +3325,10 @@ impl App {
             _ => Vec::new(),
         };
         let similar = Task::batch([similar, self.fetch_cover_jobs(block, "200x200")]);
-        let big = self.current_track().filter(|_| self.player_full || matches!(self.section, Section::Wave | Section::Lyrics)).and_then(|t| Some((format!("{WAVE_BIG}{}", t.id), t.cover.clone()?)));
+        let big = self.current_track().filter(|_| self.player_full || matches!(self.section, Section::Wave | Section::Lyrics)).and_then(|t| Some((format!("{WAVE_BIG}{}", t.id), self.track_art_uri(t)?)));
         let big = self.fetch_cover_jobs(big.into_iter().collect(), "600x600");
         // Играющий трек показан и в плеере, и крупно на главной.
-        let current = self.current_track().and_then(|t| Some((t.id.clone(), t.cover.clone()?))).into_iter().collect();
+        let current = self.current_track().and_then(|t| Some((t.id.clone(), self.track_art_uri(t)?))).into_iter().collect();
         Task::batch([list, similar, self.home_covers(), self.fetch_cover_jobs(current, "300x300"), big])
     }
 
@@ -3852,13 +3890,12 @@ impl App {
             return Task::none();
         }
         let (tx, rx) = mpsc::unbounded();
-        let workers = COVER_WORKERS.min(jobs.len());
-        let jobs = Arc::new(Mutex::new(jobs));
-        for _ in 0..workers {
-            let uid = self.uid.clone();
-            let (tx, jobs) = (tx.clone(), jobs.clone());
-            std::thread::spawn(move || loop {
-                let Some((id, uri)) = jobs.lock().unwrap().pop() else { break };
+        for (id,uri) in jobs {
+            let uid=self.uid.clone();
+            let tx=tx.clone();
+            let priority=id.starts_with(WAVE_BIG)||self.current_track().is_some_and(|t|t.id==id);
+            queue_cover(priority,move||{
+                if tx.is_closed(){return}
                 // Скачанный трек берёт обложку с диска; закреплённое и аватарка — из сети, а без
                 // неё с диска, куда сохраняются при каждой загрузке.
                 let bytes = if personal_song::is_local(&uri) {
@@ -3881,10 +3918,8 @@ impl App {
                 let blur = id.starts_with(WHEEL_BLUR);
                 // Не скачалась — об этом тоже сообщаем: иначе обложка считалась бы запрошенной
                 // и больше не запрашивалась, и трек так и стоял бы без картинки.
-                let handle = bytes.and_then(|bytes| if blur { decoded_blurred(&bytes) } else { decoded(&bytes) });
-                if tx.unbounded_send((id, handle)).is_err() {
-                    break;
-                }
+                let handle = bytes.and_then(|bytes| if blur { decoded_blurred(&bytes) } else { decoded(&bytes,size) });
+                let _=tx.unbounded_send((id,handle));
             });
         }
         Task::stream(rx).map(|(id, handle)| match handle {
@@ -3925,6 +3960,8 @@ impl App {
         let wheel = self.wheel.iter().flat_map(|(_, items)| items);
         cards.extend(wheel.flat_map(|item| [format!("{WHEEL_COVER}{}", item.id), format!("{WHEEL_BLUR}{}", item.id)]));
         self.covers.retain(|id, _| id == AVATAR_COVER || id.starts_with(PLAYLIST_COVER) || id.starts_with(PIN_COVER_PREFIX) || cards.contains(id) || keep.contains(id));
+        self.cover_tints.retain(|id,_|keep.contains(id));
+        self.cover_failed.borrow_mut().retain(|_,at|at.elapsed()<COVER_RETRY);
         // Запросы в пути остаются помеченными до ответа, иначе очистка запускает их повторно.
     }
 
@@ -4567,9 +4604,14 @@ impl App {
         }
     }
 
+    fn palette_target(&self)->iced::Color {
+        self.current_track().and_then(|track|self.cover_tints.get(&track.id).copied())
+            .unwrap_or(iced::Color::TRANSPARENT)
+    }
+
     fn full_target(&self) -> iced::Color {
         let Some(track) = self.current_track() else { return ui::c().tile };
-        self.cover_tints.get(&track.id).copied().or_else(|| self.covers.get(&track.id).and_then(average_color)).unwrap_or(ui::c().tile)
+        self.cover_tints.get(&track.id).copied().unwrap_or(ui::c().tile)
     }
 
     fn current_track(&self) -> Option<&Track> {
@@ -5943,6 +5985,18 @@ impl App {
             self.dialog_fade.step(elapsed);
             self.full_fade.step(elapsed);
             self.lyric_motion.advance(elapsed);
+            if self.cover_theme {
+                let to=self.palette_target();
+                let from=self.palette_tint;
+                if from!=to {
+                    let step=if self.lite {1.}else{1.-(-elapsed*15.).exp()};
+                    let mix=|a:f32,b:f32| if (a-b).abs()<0.004 || step==1. {b}else{a+(b-a)*step};
+                    let rgb=if from.a==0. {to}else{from};
+                    self.palette_tint=iced::Color::from_rgba(mix(rgb.r,to.r),mix(rgb.g,to.g),
+                        mix(rgb.b,to.b),mix(from.a,to.a));
+                    ui::tint((self.palette_tint.a>0.).then_some(self.palette_tint));
+                }
+            }
             self.vibe_step(elapsed);
             self.wheel_arrow = if self.wheel_ready() { (self.wheel_arrow + elapsed / APPEAR).min(1.0) } else { 0.0 };
             let word = self.word_now();
@@ -6132,7 +6186,7 @@ impl App {
         self.dialog_fade.sync(self.dialog.clone());
         self.full_fade.sync(self.player_full.then_some(()));
         if self.player_full {
-            self.lyric_motion.target(self.full_lyrics, self.lite);
+            self.lyric_motion.target(self.full_lyrics, self.lite || !motion_allowed());
         }
         let notice = self.notice.as_ref().map(|(_, text, undo)| (text.clone(), *undo));
         if self.notice_quick && self.notice_fade.live && self.notice_fade.item.is_some() {
@@ -6356,7 +6410,7 @@ impl App {
             }
             Message::SmartWave(reset) => {
                 smart_wave::toggle(reset);
-                if reset {return self.notify("История эксперимента очищена".into())}
+                if reset {return self.notify("Обучение волны сброшено".into())}
                 return self.notify("Настройка применится к следующим подборкам Моей волны".into());
             }
             Message::Studio(action) => return self.studio_action(action),
@@ -7966,6 +8020,13 @@ impl App {
                 if let Some(resume) = self.resume_personal_wave() { return resume; }
                 return self.update(Message::WaveStart);
             }
+            Message::ProfileSettings(sound) => {
+                let close=self.handle(Message::MenuClose);
+                let full=if self.player_full {self.handle(Message::FullToggle)}else{Task::none()};
+                let open=self.handle(Message::Open(Section::Settings));
+                let tab=self.handle(Message::SettingsTabSet(if sound {SettingsTab::Sound} else {SettingsTab::Recommendations}));
+                return Task::batch([close,full,open,tab]);
+            }
             Message::WaveSettings => {
                 let open = self.handle(Message::Open(Section::Settings));
                 let tab = self.handle(Message::SettingsTabSet(SettingsTab::Recommendations));
@@ -8942,7 +9003,7 @@ impl App {
             }
             Message::FocusMove(forward) => return if forward { operation::focus_next() } else { operation::focus_previous() },
             Message::Enter => {
-                let confirmable = !matches!(self.dialog, None | Some(Dialog::StreamInfo | Dialog::WaveTune | Dialog::Calibration | Dialog::SourceChoice(..) | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::TrackReport(_) | Dialog::ShareTitle(_) | Dialog::Songs | Dialog::Library | Dialog::PersonalUpload(..)));
+                let confirmable = !matches!(self.dialog, None | Some(Dialog::OutputProfiles | Dialog::StreamInfo | Dialog::WaveTune | Dialog::Calibration | Dialog::SourceChoice(..) | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::TrackReport(_) | Dialog::ShareTitle(_) | Dialog::Songs | Dialog::Library | Dialog::PersonalUpload(..)));
                 if confirmable {
                     return self.handle(Message::DialogConfirm);
                 }
@@ -9043,7 +9104,7 @@ impl App {
                         move || api::track_details(&id, &token)
                     }), move |r| Message::TrackInfoLoaded(id.clone(), r));
                 }
-                let focus = !matches!(dialog, Dialog::StreamInfo | Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Calibration | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_) | Dialog::Songs | Dialog::Library | Dialog::PersonalUpload(..));
+                let focus = !matches!(dialog, Dialog::OutputProfiles | Dialog::StreamInfo | Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Calibration | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_) | Dialog::Songs | Dialog::Library | Dialog::PersonalUpload(..));
                 self.dialog = Some(dialog);
                 if matches!(self.dialog,Some(Dialog::WaveTune)){
                     self.wave_draft=self.wave_tuning;
@@ -9133,7 +9194,7 @@ impl App {
                         self.dialog = Some(Dialog::UcPick);
                         self.handle(Message::UcPickGo)
                     }
-                    Dialog::StreamInfo | Dialog::WaveTune | Dialog::Calibration | Dialog::SourceChoice(..) | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::News(_) | Dialog::ShareTitle(_) | Dialog::TrackReport(_) => Task::none(),
+                    Dialog::OutputProfiles | Dialog::StreamInfo | Dialog::WaveTune | Dialog::Calibration | Dialog::SourceChoice(..) | Dialog::TrackInfo(_) | Dialog::Account | Dialog::Wizard | Dialog::Unsafe(..) | Dialog::Vibe(_) | Dialog::News(_) | Dialog::ShareTitle(_) | Dialog::TrackReport(_) => Task::none(),
                     Dialog::Logout => self.handle(Message::Logout),
                     Dialog::ConcertCity => {
                         let _ = (uid, token);
@@ -9894,6 +9955,14 @@ impl App {
             }
             Message::KidsSaved(Ok(())) => {}
             Message::KidsSaved(Err(e)) => eprintln!("раздел «Детям» не сохранён в аккаунте: {e}"),
+            Message::CoverThemeToggle => {
+                self.cover_theme=!self.cover_theme;
+                if !self.cover_theme {
+                    self.palette_tint=iced::Color::TRANSPARENT;
+                    ui::tint(None);
+                }
+                self.save_settings();
+            }
             Message::SkinSet(skin) => {
                 self.skin = skin;
                 ui::set_skin(skin);
@@ -10615,14 +10684,15 @@ impl App {
             Message::Cover(id, handle) => {
                 self.requested.borrow_mut().remove(&id);
                 self.cover_failed.borrow_mut().remove(&id);
-                // Крупная обложка заменяет уже видную мелкую, ей проявляться не нужно.
-                if let Some(track) = id.strip_prefix(WAVE_BIG) {
-                    if let Some(tint) = average_color(&handle) {
-                        self.cover_tints.insert(track.to_string(), tint);
+                if let Some(track)=id.strip_prefix(WAVE_BIG) {
+                    if self.current_track().is_none_or(|t|t.id!=track){return Task::none()}
+                    if let Some(tint)=average_color(&handle){self.cover_tints.insert(track.into(),tint);}
+                } else if !id.contains(':') || self.current_track().is_some_and(|t|t.id==id) {
+                    if !self.cover_tints.contains_key(&id) {
+                        if let Some(tint)=average_color(&handle){self.cover_tints.insert(id.clone(),tint);}
                     }
-                } else {
-                    self.cover_fades.insert(handle.id(), 0.0);
                 }
+                if !self.lite {self.cover_fades.insert(handle.id(),0.);}
                 self.covers.insert(id, handle);
             }
             Message::Play(section, index) => {
@@ -11376,7 +11446,7 @@ impl App {
         }
         if !covered {
             if let Some(reason)=self.player.as_ref().and_then(Player::output_problem) {
-                let retry=button(text("Повторить").font(ui::font_medium()).size(14))
+                let retry=button(text("Повторить подключение").font(ui::font_medium()).size(14))
                     .padding([7,13]).style(ui::accent).on_press(Message::RetryOutput);
                 let line=row![ui::icon(ui::INFO,18.,ui::c().danger),
                     text(reason).size(14).color(ui::c().text).width(Length::Fill),retry]
@@ -11437,6 +11507,7 @@ impl App {
     /// Контекстное меню трека: те же пункты и названия, что в оригинале.
     fn view_dialog<'a>(&'a self, dialog: &'a Dialog) -> Element<'a, Message> {
         let (title, confirm, danger): (String, &str, bool) = match dialog {
+            Dialog::OutputProfiles => return self.view_profiles(),
             Dialog::StreamInfo => return self.stream_dialog(),
             Dialog::Songs => return self.view_songs(),
             Dialog::Library => return self.view_library(),
@@ -11946,11 +12017,7 @@ impl App {
             let Some(art) = lyric_pane::page_art(area.width, area.height) else {
                 return pane(LyricHeader::Track).into();
             };
-            let picture: Element<'_, Message> = match self.covers.get(&format!("{WAVE_BIG}{}", track.id)).or_else(|| self.covers.get(&track.id)) {
-                Some(handle) => image(handle.clone()).opacity(self.cover_alpha(handle) * alpha)
-                    .width(art).height(art).content_fit(iced::ContentFit::Cover).border_radius(18).into(),
-                None => container(ui::brand(art * 0.32)).center(art).style(ui::tile).into(),
-            };
+            let picture=self.sleeve_art(track,art,18.);
             let sleeve = column![
                 hint(button(picture).padding(0).style(ui::ghost).on_press(Message::FullToggle), OPEN_PLAYER_HINT),
                 Space::new().height(14),
@@ -12297,7 +12364,7 @@ impl App {
             }
         }
         if self.studio.admin() && studio_grant::library_api::Edition::new(track).is_some(){
-            actions.push((A::Library,ui::UPLOAD,"В библиотеку ASIS",library_editor::open(Some(track.clone()))));
+            actions.push((A::Library,ui::UPLOAD,"Изменить запись для всех",library_editor::open(Some(track.clone()))));
         }
         actions.sort_unstable_by_key(|(action, ..)| self.menu_usage.key(*action));
         let extent = actions.len() as f32 * MENU_ITEM;
@@ -12426,6 +12493,9 @@ impl App {
         let eq = self.eq;
         let tint = |color: iced::Color| color.scale_alpha(alpha);
         let mut body = column![container(text("Качество звука").size(16).font(ui::font_medium()).color(tint(ui::c().text))).padding([6, 8])].spacing(2);
+        if self.studio.unlocked() {
+            body = column![container(self.quick_balance()).padding([8,8]),body].spacing(5);
+        }
         for quality in Quality::ALL {
             let chosen = quality == self.playback_quality();
             let mark: Element<'_, Message> = if chosen { ui::icon(ui::CHECK, 20.0, tint(ui::c().accent)) } else { Space::new().width(20).into() };
@@ -13083,12 +13153,7 @@ impl App {
         let glow_art = canvas(ui::CoverLight { moving, tint }).width(stage_width).height(stage_height);
         let mut stage = stack![glow_art].width(stage_width).height(stage_height);
         if let Some(track) = active {
-            let fade = (1.0 - self.track_veil).clamp(0.0,1.0);
-            let art: Element<'_,Message> = match self.covers.get(&format!("{WAVE_BIG}{}", track.id)).or_else(|| self.covers.get(&track.id)) {
-                Some(handle) => image(handle.clone()).width(side).height(side).border_radius(18)
-                    .opacity(fade * self.cover_alpha(handle)).into(),
-                None => container(ui::brand(side * 0.4)).center(side).style(ui::tile).into()
-            };
+            let art=self.sleeve_art(track,side,18.);
             let cover = hint(button(art).padding(0).style(ui::bare).on_press(Message::FullToggle), OPEN_PLAYER_HINT);
             stage = stage.push(container(cover).width(stage_width).height(stage_height)
                 .align_x(Alignment::Center).align_y(Alignment::Center));
@@ -13223,7 +13288,7 @@ impl App {
     /// Большой плеер на всё окно: обложка, название, перемотка и кнопки. Новый трек
     /// проявляется прозрачностью: фон плеера — градиент, сплошная вуаль легла бы на него
     /// тёмным прямоугольником.
-    fn player_body<'a>(&'a self, track: &'a Track, art: f32, line: f32, gap: f32, wide: bool, compact: bool, pane_height: f32) -> Element<'a, Message> {
+    fn player_body<'a>(&'a self, track: &'a Track, art: f32, line: f32, gap: f32, wide: bool, compact: bool, pane_height: f32, original_art:f32) -> Element<'a, Message> {
         let pane_width = art;
         let sleeve = lyric_pane::full_art(line, pane_height);
         let showing = self.lyric_motion.mounted();
@@ -13232,11 +13297,7 @@ impl App {
         let alpha = anim::ease_out(1.0 - self.track_veil);
         let shift = 10.0 * (1.0 - alpha);
         let radius = (art * 0.045).clamp(12.0, 28.0);
-        let cover: Element<'a, Message> = match self.covers.get(&format!("{WAVE_BIG}{}", track.id)).or_else(|| self.covers.get(&track.id)) {
-            Some(handle) => image(handle.clone()).opacity(self.cover_alpha(handle) * alpha)
-                .width(art).height(art).content_fit(iced::ContentFit::Cover).border_radius(radius).into(),
-            None => container(ui::brand(art * 0.32)).center(art).into(),
-        };
+        let cover=self.sleeve_art(track,art,radius);
         let cover = container(cover).width(art).height(art).style(move |_| {
             container::Style::default().border(iced::border::rounded(radius))
                 .background(ui::c().tile.scale_alpha(alpha))
@@ -13247,8 +13308,9 @@ impl App {
                 })
         });
         let cover = reveal(cover).shift(0.0, shift).clip();
-        let small = compact || line < 400.0 || showing;
-        let name_size = (line * 0.079).clamp(24.0, if small { 32.0 } else { 46.0 });
+        let compactness=if compact {1.0}else{self.lyric_motion.shown().max(((420.-line)/40.).clamp(0.,1.))};
+        let size=|small:f32,normal:f32|normal+(small-normal)*compactness;
+        let name_size = (line * 0.079).clamp(24.0, size(32.0,46.0));
         let artist_size = (line * 0.043).clamp(16.0, 23.0);
         // Пара строк под длинные названия, у артистов сохраняется выбор каждого участника.
         let (explicit, unlocked) = title_badges(track, self.actual_replacement(track));
@@ -13274,25 +13336,25 @@ impl App {
         if unlocked {
             title_line = title_line.push(hint(container(ui::icon(ui::UNLOCKED, 12.0, ink)).center(16).style(ui::explicit), "Добавленная запись"));
         }
-        let about = column![title_line, names].spacing(if small { 5 } else { 8 }).width(Length::Fill);
+        let about = column![title_line, names].spacing(size(5.0,8.0)).width(Length::Fill);
         let mode = |icon, on: bool, message, label| {
             let color = if on { ui::c().accent } else { ui::c().text.scale_alpha(0.8) };
-            hint(glow(button(ui::icon(icon, if small { 21.0 } else { 24.0 }, color)).padding(6).style(ui::ghost).on_press(message), 20.0), label)
+            hint(glow(button(ui::icon(icon, size(21.0,24.0), color)).padding(6).style(ui::ghost).on_press(message), 20.0), label)
         };
         let disliked = self.disliked.contains(&track.id);
         let reactions = if personal_song::is_local(&track.id) {
             row![self.like_button(track, 25.0)]
         } else { row![
             mode(ui::DISLIKE, disliked, Message::Dislike(track.clone()), if disliked { "Убрать дизлайк" } else { "Не нравится" }),
-            self.like_button(track, if small { 26.0 } else { 29.0 }),
-        ].spacing(if small { 7 } else { 12 }).align_y(Alignment::Center) };
+            self.like_button(track, size(26.0,29.0)),
+        ].spacing(size(7.0,12.0)).align_y(Alignment::Center) };
         let info = row![about, reactions].spacing(12).align_y(Alignment::Center).width(line);
 
         let side = |icon, message, label| {
-            hint(glow(button(ui::icon(icon, if small { 29.0 } else { 34.0 }, ui::c().strong)).padding(7).style(ui::ghost).on_press(message), 24.0), label)
+            hint(glow(button(ui::icon(icon, size(29.0,34.0), ui::c().strong)).padding(7).style(ui::ghost).on_press(message), 24.0), label)
         };
         let play = if self.is_playing() { ui::PAUSE } else { ui::PLAY };
-        let diameter = if small { 62.0 } else { 76.0 };
+        let diameter = size(62.0,76.0);
         let toggle = shine(button(container(ui::icon(play, diameter * 0.53, ui::c().on_accent)).center(diameter))
             .padding(0).style(ui::round).on_press(Message::Toggle), diameter * 0.5);
         let mut transport = row![].spacing((line * 0.074).clamp(6.0, 40.0).min(((line - 190.0) / 4.0).max(0.0)))
@@ -13312,14 +13374,14 @@ impl App {
         // Если раздел уже открыт под плеером, достаточно убрать плеер.
         let lyrics = Message::LyricsToggle;
         let queue = if self.section == Section::Queue { Message::FullToggle } else { Message::QueueToggle };
-        let mut tools = row![].align_y(Alignment::Center).spacing(if small { 6 } else { 10 });
+        let mut tools = row![].align_y(Alignment::Center).spacing(size(6.0,10.0));
         if !track.remember || self.has_lyrics(track) {
             let color = if self.full_lyrics { ui::c().accent } else { ui::c().text };
             let face = row![ui::icon(ui::LYRICS, 19.0, color), text("Текст").size(14).font(ui::font_medium()).color(color)]
                 .spacing(7).align_y(Alignment::Center);
             tools = tools.push(shine(button(face).padding([9, 13]).style(ui::secondary).on_press(lyrics), 18.0));
         }
-        let tool_size = if small { 20.0 } else { 23.0 };
+        let tool_size = size(20.0,23.0);
         tools = tools.push(mode(ui::TUNE, matches!(self.playback_quality(), Quality::Lossless | Quality::PreferFlac | Quality::OnlyFlac) || self.eq.enabled, Message::EqOpen, "Настройки звука"));
         if let Some(speed) = self.speed_tool(tool_size) {
             tools = tools.push(speed);
@@ -13337,20 +13399,20 @@ impl App {
         }
         let controls = controls.push(column![
             reveal(info).shift(0.0, shift),
-            Space::new().height(if small { 12.0 } else { 20.0 }),
+            Space::new().height(size(12.0,20.0)),
             self.seek_line(track, Length::Fixed(line)),
             self.stream_controls(track, false),
-            Space::new().height(if small { 10.0 } else { 15.0 }),
+            Space::new().height(size(10.0,15.0)),
             transport,
-            Space::new().height(if small { 24.0 } else { 38.0 }),
+            Space::new().height(size(24.0,38.0)),
             tools,
         ].width(line).align_x(Alignment::Center));
         if showing && wide {
             let mut deck = column![].width(line).align_x(Alignment::Center).spacing(16);
             let edge=sleeve.unwrap_or(72.);
-            let original=pane_width.min(pane_height).min(FULL_COVER_MAX);
+            let original=original_art;
             let dx=-(gap+(line+pane_width)*0.5)*travel;
-            let dy=(pane_height-edge)*0.47*travel;
+            let dy=(pane_height-edge)*0.50*travel;
             let flight=reveal(cover).scale(1.+(original/edge-1.)*travel,0.5,0.5)
                 .shift(dx,dy).inert(true);
             deck=deck.push(flight);
@@ -13380,6 +13442,41 @@ impl App {
     }
 
     /// Обложка и управление занимают две колонки. В узком окне обложка поднимается над треком.
+    fn output_profiles(&self)->Option<(String,String,String)> {
+        let player=self.player.as_ref().filter(|p| !p.reconnecting())?;
+        let name=smart_wave::output_name()?;
+        let wave=smart_wave::profile_label();
+        let sq=if !self.studio.unlocked() {"Нет доступа".to_owned()}
+            else if self.studio.pure {"Чистый звук".into()}
+            else {
+                let (_,bank)=player.pan.snapshot();
+                if bank.comparing {"Обход эффектов".into()}
+                else if !bank.edit().enabled || !player.pan.has_correction() {"Выключено".into()}
+                else if player.pan.bindings().0.is_some() {format!("{} · Привязка",bank.edit().name)}
+                else {bank.edit().name.clone()}
+            };
+        (!player.reconnecting()).then(||(profile_text(&name),profile_text(&wave),profile_text(&sq)))
+    }
+
+    fn view_profiles(&self)->Element<'_,Message> {
+        let alpha=self.dialog_fade.shown();
+        let mut body=column![row![
+            text("Bluetooth").size(21).font(ui::font_headline()).width(Length::Fill),
+            button(ui::icon(ui::CLOSE,20.,ui::c().text)).padding(6).style(ui::ghost).on_press(Message::MenuClose)
+        ].align_y(Alignment::Center)].spacing(12);
+        if let Some((name,wave,sq))=self.output_profiles(){
+            let entry=|value:String,action:Option<Message>|button(text(value).size(16))
+                .width(Length::Fill).style(ui::secondary).padding(10).on_press_maybe(action);
+            body=body.push(entry(format!("Звук · {name}"),Some(Message::DialogOpen(Dialog::StreamInfo))))
+                .push(entry(format!("Моя волна · {wave}"),Some(Message::ProfileSettings(false))))
+                .push(entry(format!("SQ · {sq}"),self.studio.unlocked().then_some(Message::ProfileSettings(true))));
+        }else{body=body.push(text("Устройство отключено"));}
+        let window=reveal(container(body).width(TUNE_WIDTH).padding(24).style(ui::popover_faded(alpha)))
+            .scale(0.94+0.06*alpha,0.5,0.5);
+        let dim=iced::Color::BLACK.scale_alpha(0.6*alpha);
+        reveal(mouse_area(container(mouse_area(window).on_press(Message::DialogInput(self.dialog_text.clone()))).center(Length::Fill).style(move |_| container::Style::default().background(dim))).on_press(Message::MenuClose)).inert(!self.dialog_fade.live).into()
+    }
+
     fn view_full(&self) -> Option<Element<'_, Message>> {
         self.full_fade.item?;
         let track = self.current_track()?;
@@ -13395,7 +13492,9 @@ impl App {
         } else {
             (height - FULL_CHROME - 64.0).clamp(WAVE_COVER_MIN, FULL_COVER_MAX).min(available)
         };
-        let art = if wide && self.lyric_motion.mounted() { ((available - gap) * 0.51).min(740.) } else { original_art };
+        let art = if wide {
+            original_art+(((available-gap)*0.51).min(740.)-original_art)*self.lyric_motion.shown()
+        }else{original_art};
         let line = if wide { (available - art - gap).min(WAVE_COLUMN * 1.14) } else { available.min(WAVE_COLUMN) };
         let source = if self.wave_queue {
             self.wave_title.as_deref().unwrap_or("Моя волна")
@@ -13422,10 +13521,18 @@ impl App {
         if track.plus_only && !ui::HAS_PLUS.load(Ordering::Relaxed) {
             context = context.push(container(text("Плюс").size(11).font(ui::font_medium())).padding([1, 6]).style(ui::plus));
         }
-        let head = row![collapse, container(context).center_x(Length::Fill).clip(true), container(self.more_button(track, 25.0)).center(44)]
+        let mut header=column![context].align_x(Alignment::Center);
+        if let Some(name)=smart_wave::output_name().map(|name|profile_text(&name)){
+            let caption=if name.chars().count()>28 {format!("{}…",name.chars().take(27).collect::<String>())}else{name};
+            header=header.push(button(row![ui::icon(ui::BLUETOOTH,15.,ui::c().accent),
+                text(caption).size(13).color(ui::c().text).wrapping(Wrapping::None)]
+                .spacing(4).align_y(Alignment::Center)).style(ui::ghost).padding([2,8])
+                .on_press(Message::DialogOpen(Dialog::OutputProfiles)));
+        }
+        let head = row![collapse, container(header).center_x(Length::Fill).clip(true), container(self.more_button(track, 25.0)).center(44)]
             .spacing(12).align_y(Alignment::Center);
         let pane_height = (height - caption::HEIGHT - if compact { 98.0 } else { 118.0 }).max(270.0);
-        let body = self.player_body(track, art, line, gap, wide, compact, pane_height);
+        let body = self.player_body(track, art, line, gap, wide, compact, pane_height,original_art);
         // В коротком окне прокручивается только содержимое, шапка остаётся на месте.
         let body = ui::scroll(container(body).center_x(Length::Fill).padding([12, 0])).height(Length::Shrink);
         let page = column![head, container(body).center(Length::Fill)]
@@ -13832,12 +13939,12 @@ impl App {
             }
             SettingsTab::Recommendations => {
                 let mut wave = column![title("Моя волна"), self.wave_preferences(),
-                    toggle("Умная волна · эксперимент", "Учитывает реакции, время суток, близких артистов, жанры и звучание. Обучение хранится на этом компьютере.", Some(smart_wave::enabled()), self.uid.is_some().then_some(Message::SmartWave(false)))].spacing(8);
+                    toggle("Умная волна", "Подбирает музыку по вашим реакциям, времени суток и звучанию. История обучения хранится на этом компьютере.", Some(smart_wave::enabled()), self.uid.is_some().then_some(Message::SmartWave(false)))].spacing(8);
                 if smart_wave::enabled() {
                     use smart_wave::Route;
                     let bt=smart_wave::view(self.current_track());
                     wave=wave.push(toggle("Учитывать Bluetooth-устройство",
-                        "Отдельные предпочтения для каждого активного Bluetooth-выхода. Хранятся на этом компьютере.",
+                        "В машине и в наушниках волна учится отдельно. При отключении вернётся общий подбор.",
                         Some(bt.bluetooth),Some(Message::Bluetooth(Route::Toggle))));
                     if bt.bluetooth {
                         if bt.key.is_empty(){
@@ -13854,7 +13961,7 @@ impl App {
                                 .push(link("Сбросить профиль этого выхода",Message::Bluetooth(Route::Reset(bt.key))));
                         }
                     }
-                    wave = wave.push(self.mark("Сбросить обучение эксперимента",link("Сбросить обучение эксперимента",Message::SmartWave(true))));
+                    wave = wave.push(self.mark("Сбросить обучение волны",link("Сбросить обучение волны",Message::SmartWave(true))));
                 }
                 wave.extend(vec![
                     toggle("Свои треки в «Моей волне»", "Добавляет в волну загруженные вами треки из «Мне нравится».", Some(self.own_in_wave), Some(Message::OwnInWaveToggle)),
@@ -13980,7 +14087,9 @@ impl App {
             self.mark(label,container(line).padding(8))
         };
         let cards = Skin::ALL.into_iter().fold(row![].spacing(16), |cards, skin| cards.push(self.mark(skin.label(), self.skin_card(skin))));
-        let mut settings = column![].spacing(28);
+        let mut settings = column![toggle("Подстраивать цвета под обложку",
+            "Цвета приложения будут плавно меняться вместе с музыкой",
+            self.cover_theme,Some(Message::CoverThemeToggle))].spacing(28);
         if self.skin == Skin::Standard {
             let choice = |label, chosen, press| shine(button(text(label)).padding([9, 18]).style(if chosen { ui::accent } else { ui::secondary }).on_press(press), 20.0);
             let looks = Look::ALL.into_iter().fold(row![].spacing(8), |line, look| line.push(choice(look.label(), look == self.look, Message::LookSet(look))));
@@ -15547,6 +15656,26 @@ impl App {
         hint(glow(button(container(icon).center(LIKE)).padding(0).style(ui::ghost).on_press(Message::Like(track.clone())), 20.0), "Нравится")
     }
 
+    fn cached_track_art(&self,track:&Track)->Option<&image::Handle>{
+        self.covers.get(&track.id).or_else(||
+            track.album.as_ref().filter(|id|!id.is_empty())
+                .and_then(|id|self.covers.get(&format!("{ALBUM_COVER}{id}"))))
+    }
+
+    fn sleeve_art(&self,track:&Track,size:f32,radius:f32)->Element<'static,Message>{
+        let small=self.cached_track_art(track);
+        let big=self.covers.get(&format!("{WAVE_BIG}{}",track.id));
+        let draw=|handle:&image::Handle,alpha:f32|image(handle.clone()).width(size).height(size)
+            .content_fit(iced::ContentFit::Cover).border_radius(radius).opacity(alpha);
+        match (small,big){
+            (Some(lo),Some(hi)) if self.cover_alpha(hi)<1. =>
+                stack![draw(lo,1.),draw(hi,self.cover_alpha(hi))].into(),
+            (_,Some(hi))=>draw(hi,self.cover_alpha(hi)).into(),
+            (Some(lo),_)=>draw(lo,self.cover_alpha(lo)).into(),
+            _=>container(ui::brand(size*0.32)).center(size).style(ui::tile).into()
+        }
+    }
+
     fn cover_alpha(&self, handle: &image::Handle) -> f32 {
         self.cover_fades.get(&handle.id()).map_or(1.0, |level| anim::ease_out(*level))
     }
@@ -15583,7 +15712,7 @@ impl App {
 
     fn cover<'a>(&'a self, track: &Track, size: f32) -> Element<'a, Message> {
         let dim = if track.unavailable { UNAVAILABLE_COVER } else { 1.0 };
-        match self.covers.get(&track.id).or_else(|| self.covers.get(&format!("{WAVE_BIG}{}", track.id))) {
+        match self.cached_track_art(track).or_else(|| self.covers.get(&format!("{WAVE_BIG}{}", track.id))) {
             Some(handle) => image(handle.clone()).opacity(self.cover_alpha(handle) * dim).width(size).height(size).border_radius(6).into(),
             None => container(Space::new()).width(size).height(size).style(ui::tile).into(),
         }
@@ -15813,6 +15942,9 @@ fn landing_title(section: Section) -> &'static str {
 /// Ошибка словами для человека. Внутренний текст с кодами и сообщениями системы
 /// остаётся в журнале, а на экране — что случилось и что делать.
 fn human_error(error: &str) -> String {
+    if error.as_bytes().windows(b"asis-library".len()).any(|s| s.eq_ignore_ascii_case(b"asis-library")) {
+        return "Не удалось загрузить запись. Проверьте подключение и попробуйте ещё раз.".to_owned();
+    }
     const OFFLINE: &str = "Нет связи с Яндексом. Проверьте подключение к интернету";
     if api::network_error(error) {
         return OFFLINE.to_string();
@@ -16510,6 +16642,30 @@ impl PipeMedia for Subscription<Message> {
     }
 }
 
+#[test]
+fn profiles_never_expose_endpoint_ids() {
+    assert_eq!(profile_text("Galaxy Buds"),"Galaxy Buds");
+    for name in ["","Sound 11:22:33:44:55:66","pulse:bluez_output.AA_BB_CC_DD_EE_FF","{0.0.0.001}"]{
+        assert_eq!(profile_text(name),"Bluetooth");
+    }
+}
+#[test]
+fn transparent_pixels_do_not_tint_the_theme(){
+    let clear=image::Handle::from_rgba(1,1,vec![255u8,0,0,0]);
+    assert!(average_color(&clear).is_none());
+    let icon=image::Handle::from_rgba(2,1,vec![255u8,0,0,0,0,255,0,255]);
+    assert_eq!(average_color(&icon),Some(iced::Color::from_rgb(0.,1.,0.)));
+}
+
+fn profile_text(name:&str)->String{
+    let clean:String=name.chars().filter(|c|!c.is_control()).take(256).collect();
+    if clean.trim().is_empty() || clean.contains("bluez_") || clean.contains("{0.0.")
+        || clean.as_bytes().windows(17).any(|b|b.iter().enumerate().all(|(i,c)|
+            if i%3==2 {matches!(c,b':'|b'-'|b'_')}else{c.is_ascii_hexdigit()})) {
+        "Bluetooth".to_string()
+    }else{clean.chars().take(64).collect()}
+}
+
 /// Цвета неотличимы на глаз: переход можно закончить.
 fn same_color(a: iced::Color, b: iced::Color) -> bool {
     (a.r - b.r).abs().max((a.g - b.g).abs()).max((a.b - b.b).abs()) < 0.004
@@ -16520,15 +16676,16 @@ fn same_color(a: iced::Color, b: iced::Color) -> bool {
 fn average_color(handle: &image::Handle) -> Option<iced::Color> {
     let image::Handle::Rgba { pixels, .. } = handle else { return None };
     let (mut sum, mut weights) = ([0f32; 3], 0f32);
-    for pixel in pixels.chunks_exact(4).step_by(10) {
+    for pixel in pixels.chunks_exact(4).step_by((pixels.len()/16384).max(1)) {
+        if pixel[3]==0 {continue}
         let (high, low) = (pixel[..3].iter().max()?, pixel[..3].iter().min()?);
-        let weight = (high - low) as f32 / 255.0 + 0.08;
+        let weight = ((high - low) as f32 / 255.0 + 0.08) * (pixel[3] as f32 / 255.);
         for (total, value) in sum.iter_mut().zip(pixel) {
             *total += *value as f32 * weight;
         }
         weights += weight;
     }
-    let part = |total: f32| total / weights / 255.0;
+    let part = |total: f32| (total / weights / 255.0).clamp(0.0,1.0);
     (weights > 0.0).then(|| iced::Color::from_rgb(part(sum[0]), part(sum[1]), part(sum[2])))
 }
 
@@ -16542,8 +16699,13 @@ fn decoded_blurred(bytes: &[u8]) -> Option<image::Handle> {
 
 /// Готовые пиксели обложки. Сжатую картинку iced распаковал бы прямо во время кадра,
 /// и при смене страницы с десятком новых обложек анимация спотыкалась бы.
-fn decoded(bytes: &[u8]) -> Option<image::Handle> {
-    let picture = ::image::load_from_memory(bytes).ok()?.into_rgba8();
+fn decoded(bytes: &[u8],size:&str) -> Option<image::Handle> {
+    let picture=::image::load_from_memory(bytes).ok()?;
+    // Local MP3 images and library artwork can ignore CDN dimensions.
+    let max=match size {"100x100"=>100,"200x200"=>200,"300x300"=>300,"600x600"=>600,_=>u32::MAX};
+    let picture=if picture.width().max(picture.height())>max{
+        picture.thumbnail(max,max)
+    }else{picture}.into_rgba8();
     let (width, height) = picture.dimensions();
     Some(image::Handle::from_rgba(width, height, picture.into_raw()))
 }
@@ -17483,6 +17645,9 @@ mod tests {
     #[test]
     fn errors_read_like_words() {
         let offline = "Не удалось связаться с Яндексом: io: Подключение не установлено (os error 10061)";
+        for url in [crate::library::PREFIX, "https://raw.githubusercontent.com/texnic-customs/asis-library/main/index.json"] {
+            assert!(human_error(&format!("HTTP 404 {url}")).starts_with("Не удалось загрузить запись"));
+        }
         assert_eq!(human_error(offline), "Нет связи с Яндексом. Проверьте подключение к интернету");
         assert_eq!(human_error("Яндекс ответил 503: ошибка"), "Яндекс сейчас не отвечает. Попробуйте чуть позже");
         assert_eq!(human_error("Яндекс ответил 400: validate"), "Яндекс не смог выполнить запрос. Попробуйте ещё раз");

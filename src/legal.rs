@@ -73,6 +73,10 @@ impl App {
 
 #[test]
 fn public_legal_links_and_offline_licenses_are_present(){
+    for body in [POLICY, include_str!("../CHANGES.md")] {
+        let lower = body.to_lowercase();
+        assert!(!lower.contains("asis-library") && !lower.contains("библиотека asis"));
+    }
     assert_eq!(CREDIT, format!("ASIS {BYLINE}"));
     assert_eq!(CREDIT,"ASIS made by texnic customs");
     assert_eq!(PROJECT,"https://github.com/texnic-customs/ASIS");

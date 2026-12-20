@@ -15,6 +15,7 @@ use iced::{color, Background, Color, Element, Font, Length, Shadow, Theme};
 use crate::settings::Skin;
 
 /// Цвета активной темы окна.
+#[derive(Clone, Copy)]
 pub struct Colors {
     /// Фон окна и боковой панели.
     pub base: Color,
@@ -274,7 +275,7 @@ pub fn rim(skin: Skin) -> Color {
 static ACTIVE_SKIN: AtomicU8 = AtomicU8::new(0);
 
 pub fn set_skin(skin: Skin) {
-    ACTIVE_SKIN.store(skin.to_u8(), Ordering::Relaxed);
+    ACTIVE_SKIN.store(skin.to_u8(), Ordering::Relaxed); recolor();
 }
 
 pub fn skin() -> Skin {
@@ -290,7 +291,7 @@ pub fn themed() -> bool {
 static LIGHT_THEME: AtomicBool = AtomicBool::new(false);
 
 pub fn set_light(light: bool) {
-    LIGHT_THEME.store(light, Ordering::Relaxed);
+    LIGHT_THEME.store(light, Ordering::Relaxed); recolor();
 }
 
 pub fn is_light() -> bool {
@@ -301,16 +302,68 @@ pub fn is_light() -> bool {
 static FULL_DARK: AtomicBool = AtomicBool::new(false);
 
 pub fn set_full_dark(dark: bool) {
-    FULL_DARK.store(dark, Ordering::Relaxed);
+    if FULL_DARK.swap(dark, Ordering::Relaxed)!=dark {recolor();}
 }
 
 /// Цвета текущей темы.
-pub fn c() -> &'static Colors {
+fn base_colors() -> &'static Colors {
     let active = skin();
     if active.has_backdrop() {
         return palette(active);
     }
     if is_light() && !FULL_DARK.load(Ordering::Relaxed) { &LIGHT } else { &DARK }
+}
+
+// One computed palette on the UI thread, never allocate a palette per widget.
+thread_local! {
+    static TINT:std::cell::Cell<Option<Color>>=const{std::cell::Cell::new(None)};
+    static ADAPTED:std::cell::Cell<Option<Colors>>=const{std::cell::Cell::new(None)};
+}
+fn blend(a:Color,b:Color,k:f32)->Color{
+    Color::from_rgba(a.r+(b.r-a.r)*k,a.g+(b.g-a.g)*k,a.b+(b.b-a.b)*k,a.a)
+}
+fn adapted(mut base:Colors, tint:Color)->Colors {
+    let light=base.content.r+base.content.g+base.content.b>1.5;
+    let high=tint.r.max(tint.g).max(tint.b);
+    let low=tint.r.min(tint.g).min(tint.b);
+    let strength=((high-low)*5.).min(1.)*tint.a;
+    let goal=if light {Color::BLACK}else{Color::WHITE};
+    let lum=|c:Color|0.2126*c.r+0.7152*c.g+0.0722*c.b;
+    let mut accent=tint;
+    // Keep dark icons readable on bright buttons, and vice versa.
+    for _ in 0..12 {
+        if if light {lum(accent)<=0.36} else {lum(accent)>=0.64} {break}
+        accent=blend(accent,goal,0.12);
+    }
+    base.accent=blend(base.accent,accent,strength);
+    base.accent_hover=blend(base.accent_hover,blend(accent,goal,0.18),strength);
+    for bg in [&mut base.content,&mut base.base,&mut base.player,&mut base.tile] {
+        *bg=blend(*bg,tint,0.09*tint.a);
+    }
+    base
+}
+fn recolor(){
+    ADAPTED.set(TINT.get().map(|tint|adapted(*base_colors(),tint)));
+}
+pub fn tint(color:Option<Color>){
+    TINT.set(color);
+    recolor();
+}
+#[inline]
+pub fn c()->Colors{
+    ADAPTED.get().unwrap_or_else(||*base_colors())
+}
+#[test]
+fn cover_tint_preserves_chrome_and_neutral_accents(){
+    for base in [DARK,LIGHT,AKANE] {
+        for shade in [Color::WHITE,Color::BLACK,Color::from_rgb(0.5,0.5,0.5)]{
+            assert_eq!(adapted(base,shade).accent,base.accent);
+        }
+        let theme=adapted(base,Color::from_rgb(0.,0.,1.));
+        assert_ne!(base.accent,theme.accent);
+        assert_eq!(base.content.a,theme.content.a);
+        assert_eq!(base.text,theme.text);
+    }
 }
 
 /// У аккаунта есть Плюс: тогда значки «целиком с Плюсом» у треков не нужны. До ответа сервера считается, что есть.
@@ -447,6 +500,7 @@ pub const OFFLINE: Glyph = Glyph { path: "M23.64 7c-.45-.34-4.93-4-11.64-4-1.5 0
 pub const DOWNLOAD: Glyph = Glyph { path: "M5 20h14v-2H5v2zM19 9h-4V3H9v6H5l7 7 7-7z", original: "download_xxs", selected: "" };
 pub const DOWNLOAD_DONE: Glyph = Glyph { path: "M5 18h14v2H5v-2zm4.6-2.7L5 10.7l2-1.9 2.6 2.6L17 4l2 2-9.4 9.3z", original: "downloaded_xxs", selected: "" };
 pub const KIDS: Glyph = Glyph { path: "M9 11.75c-.69 0-1.25.56-1.25 1.25s.56 1.25 1.25 1.25 1.25-.56 1.25-1.25-.56-1.25-1.25-1.25zm6 0c-.69 0-1.25.56-1.25 1.25s.56 1.25 1.25 1.25 1.25-.56 1.25-1.25-.56-1.25-1.25-1.25zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8 0-.29.02-.58.05-.86 2.36-1.05 4.23-2.98 5.21-5.37C11.07 8.33 14.05 10 17.42 10c.78 0 1.53-.09 2.25-.26.21.71.33 1.47.33 2.26 0 4.41-3.59 8-8 8z", original: "navigationKids_xs", selected: "navigationKids_selected_xs" };
+pub const BLUETOOTH: Glyph = Glyph { path:"M11 1h1l6 6-5 5 5 5-6 6h-1v-9l-5 5-1.5-1.5L10 12 4.5 6.5 6 5l5 5z M13 5v4l2-2z M13 15v4l2-2z", original:"", selected:"" };
 pub const HEADPHONES: Glyph = Glyph { path: "M12 1c-4.97 0-9 4.03-9 9v7c0 1.66 1.34 3 3 3h3v-8H5v-2c0-3.87 3.13-7 7-7s7 3.13 7 7v2h-4v8h3c1.66 0 3-1.34 3-3v-7c0-4.97-4.03-9-9-9z", original: "navigationNonMusic_xs", selected: "navigationNonMusic_selected_xs" };
 pub const REPLAY: Glyph = Glyph { path: "M12 5V1L7 6l5 5V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8z", original: "", selected: "" };
 pub const FORWARD: Glyph = Glyph { path: "M12 5V1l5 5-5 5V7c-3.31 0-6 2.69-6 6s2.69 6 6 6 6-2.69 6-6h2c0 4.42-3.58 8-8 8s-8-3.58-8-8 3.58-8 8-8z", original: "", selected: "" };

@@ -415,6 +415,32 @@ impl App {
         }
         tabs.into()
     }
+    pub fn quick_balance(&self) -> Element<'static, Message> {
+        let Some(player) = &self.player else {return text("Нет аудиовыхода").into()};
+        let (epoch,bank) = player.pan.snapshot();
+        let pct = bank.edit().scene.balance();
+        let pos = match pct { 0=>"Центр".to_owned(), n if n<0=>format!("Влево {}%",-n), n=>format!("Вправо {n}%") };
+        let mut block=column![text(format!("Сцена · {pos}")).font(ui::font_medium()).size(15)].spacing(7);
+        let reason = if self.studio.pure {Some("Выключите Pure Audio для настройки сцены.")}
+            else if player.reconnecting(){Some("Подключаем аудиовыход…")}
+            else if bank.comparing {Some("Завершите сравнение в студии SQ.")}
+            else if !bank.edit().enabled || !bank.slots[bank.active].enabled {Some("Включите SQ и сохраните профиль в студии.")}
+            else {None};
+        if let Some(reason) = reason {return block.push(text(reason).size(13)).into()}
+        let mut keys=row![].spacing(5);
+        for (label,n) in [("L",-100),("LC",-50),("C",0),("RC",50),("R",100)] {
+            keys=keys.push(button(text(label).size(13).center().width(Length::Fill))
+                .style(ui::chip(n==pct)).width(Length::Fill).padding([7,3])
+                .on_press(msg(Action::Profile(epoch,Sq::Balance(n,true)))));
+        }
+        block=block.push(keys).push(iced::widget::slider(-100i16..=100,pct,
+            move|v|msg(Action::Profile(epoch,Sq::Balance(v,false))))
+            .step(1i16).on_release(msg(Action::Profile(epoch,Sq::StoreBalance)))
+            .style(ui::eq_slider(true,1.)))
+            .push(text(format!("Только громкость каналов. Сохраняется в «{}» для этого выхода.",bank.edit().name))
+                .size(12).color(ui::c().muted));
+        block.into()
+    }
     pub fn studio_sound(&self)->Element<'_,Message>{
         let mut panel=column![
             row![pill(if self.studio.pure {"Pure · включён"} else {"Pure"},self.studio.pure,Action::Pure),
@@ -438,6 +464,7 @@ impl App {
             else {"Профиль этого аудиовыхода"};
         panel=panel.push(self.mark("HQ Audio",text("HQ Audio · студия SQ").size(25).font(ui::font_headline()).color(ui::c().text).width(Length::Fill)))
             .push(self.sq_tabs())
+            .push(self.quick_balance())
             .push(row![text_input("Название профиля",&profile.name).on_input(move|s|msg(Action::Profile(epoch,Sq::Rename(s)))).padding(8),
                 pill(if profile.enabled {"SQ включён"}else{"SQ выключен"},profile.enabled,command(Sq::Enable))].spacing(8))
             .push(note(status));

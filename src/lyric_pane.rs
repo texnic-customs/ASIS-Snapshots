@@ -35,7 +35,7 @@ impl Motion {
     pub fn busy(&self) -> bool { if self.open { self.value < 1. } else { self.value > 0. } }
     pub fn mounted(&self) -> bool { self.open || self.value > 0. }
     pub fn advance(&mut self, elapsed: f32) {
-        self.value = (self.value + elapsed / if self.open { 0.34 } else { -0.26 }).clamp(0., 1.);
+        self.value = (self.value + elapsed / if self.open { 0.30 } else { -0.30 }).clamp(0., 1.);
     }
     pub fn shown(&self) -> f32 { self.value * self.value * (3. - 2. * self.value) }
 }
@@ -570,7 +570,7 @@ mod tests {
         let mut motion = Motion::default();
         motion.target(true, false);
         assert!(motion.busy() && motion.mounted());
-        motion.advance(0.17);
+        motion.advance(0.15);
         let half = motion.shown();
         assert!((half - 0.5).abs() < 1e-5);
         motion.target(false, false);
@@ -578,11 +578,11 @@ mod tests {
         motion.advance(0.08);
         assert!(motion.mounted() && motion.shown() < half);
         motion.target(true, false);
-        motion.advance(0.34);
+        motion.advance(0.30);
         assert!(!motion.busy() && motion.mounted());
         assert_eq!(motion.shown(), 1.);
         motion.target(false, false);
-        motion.advance(0.26);
+        motion.advance(0.30);
         assert!(!motion.busy() && !motion.mounted());
         motion.target(true, true);
         assert!(!motion.busy() && motion.mounted());

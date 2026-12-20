@@ -336,19 +336,32 @@ fn revision(body:&Value) -> Option<Revision> {
     Some(Revision {version,text})
 }
 
-pub fn issue_marks(uid:&str,grant:&str,action:&str,ids:&[u32]) -> Result<std::collections::BTreeMap<u32,(u64,bool)>,String> {
-    let payload=match (action,ids) {
+pub fn issue_marks(uid:&str,grant:&str,action:&str,ids:&[u32],updated:Option<&str>) -> Result<std::collections::BTreeMap<u32,(u64,bool)>,String> {
+    let mut payload=match (action,ids) {
         ("list",[])=>serde_json::json!({"action":"list"}),
         ("done"|"undo",[n]) if *n>0=>serde_json::json!({"action":action,"number":n}),
         ("clear",ids) if !ids.is_empty() && ids.iter().all(|n|*n>0)=>serde_json::json!({"action":"clear","numbers":ids}),
         _=>return Err("Проверьте номера заявок".into()),
     };
-    let session=Session::open(uid,grant)?;
+    if action=="done" {
+        if let Some(stamp)=updated.filter(|s|s.len()==20) {payload["updated"]=serde_json::json!(stamp);}
+    }
+    let session=Session::open(uid,grant).map_err(|_|"Не удалось подтвердить сеанс. Проверьте сеть и вход администратора.")?;
     if read_admin(uid,grant).is_none(){ return Err(failure(403)); }
-    let body=json(client().post(format!("{ORIGIN}/api/issue-status"))
+    let response=client().post(format!("{ORIGIN}/api/issue-status"))
         .header(header::ORIGIN,ORIGIN).header(header::AUTHORIZATION,session.0.clone())
-        .header(header::CONTENT_TYPE,"application/json").send(payload.to_string().as_str()))?;
-    body["items"].as_array().ok_or(NETWORK)?.iter().map(|item|{
+        .header(header::CONTENT_TYPE,"application/json").send(payload.to_string().as_str())
+        .map_err(|_| "Нет ответа от сервера обращений.")?;
+    let code=response.status().as_u16();
+    match code {
+        200 => (),
+        401 | 403 | 429 => return Err(failure(code)),
+        404 | 409 => return Err("Обращение закрыто или изменилось. Обновите список.".into()),
+        502..=504 => return Err("GitHub временно недоступен. Повторите позже.".into()),
+        _ => return Err(format!("Сервер обращений вернул ошибку {code}. Повторите позже.")),
+    }
+    let body=json(Ok(response)).map_err(|_|"Некорректный ответ сервера обращений.")?;
+    body["items"].as_array().ok_or("Не получен список отметок.")?.iter().map(|item|{
         let n=item["number"].as_u64().and_then(|v|u32::try_from(v).ok()).filter(|n|*n>0).ok_or(NETWORK)?;
         let at=item["doneAt"].as_u64().filter(|v|*v>0).ok_or(NETWORK)?;
         Ok((n,(at,item["dueNow"].as_bool().unwrap_or(false))))

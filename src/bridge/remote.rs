@@ -462,7 +462,9 @@ impl App {
         let upcoming: Vec<_> = self.current.into_iter().flat_map(|i| self.queue.iter().skip(i + 1))
             .take(8).map(|t| json!({"id":t.id.chars().take(96).collect::<String>(),
                 "title":t.title.chars().take(64).collect::<String>(), "artist":t.artists.chars().take(48).collect::<String>()})).collect();
+        let (device,wave,sq)=self.output_profiles().unwrap_or_default();
         json!({
+            "bluetoothName":device, "waveProfile":wave, "sqProfile":sq,
             "upcoming":upcoming,
             "shuffle":self.shuffle,"repeat":match self.repeat { Repeat::Off => 0, Repeat::One => 1, _ => 2 },
             "disliked":current.is_some_and(|t|self.disliked.contains(&t.id)),

@@ -96,7 +96,7 @@ impl Picture {
         if !(128..=2_097_152).contains(&bytes.len()) {
             return Err("После обработки обложка больше 2 МБ. Выберите другую.".into());
         }
-        let preview = decoded(&bytes).ok_or("Не удалось открыть обложку")?;
+        let preview = decoded(&bytes,"orig").ok_or("Не удалось открыть обложку")?;
         Ok(Self {
             preview,
             hash: library::checksum(&bytes),

@@ -23,6 +23,14 @@ pub struct Adjustment {
     pub shift: [i16; 2],
 }
 impl Adjustment {
+    // 0x800 distinguishes stereo attenuation from legacy mono calibration points.
+    pub fn balance(self) -> i16 {
+        if self.position >= 0x800 { self.position as i16 - 0x800 - 100 } else { 0 }
+    }
+    fn with_balance(mut self, percent: i16) -> Self {
+        self.position = if percent == 0 { 0 } else { (0x800 + 100 + percent) as u16 };
+        self
+    }
     pub const MAX_TRIM: u8 = 120;
 
     pub const MAX_SHIFT: i16 = 300;
@@ -38,7 +46,7 @@ impl Adjustment {
             | ((self.shift[1] as u64 & 0x3ff) << 54)
     }
     fn valid(self) -> bool {
-        self.position <= 2001 && (-1000..=1000).contains(&self.delay)
+        (self.position <= 2001 || (0x800..=0x8c8).contains(&self.position)) && (-1000..=1000).contains(&self.delay)
             && self.shift.iter().all(|n| (-Self::MAX_SHIFT..=Self::MAX_SHIFT).contains(n))
             && self.trim.iter().all(|&n| n <= Self::MAX_TRIM)
     }
@@ -69,7 +77,7 @@ impl Adjustment {
             delay: i16::from_le_bytes([raw[2],raw[3]]),
             trim, shift: [0,0],
         };
-        scene.valid().then_some(scene)
+        (scene.position <= 2001 && scene.valid()).then_some(scene)
     }
     pub fn slider(self) -> u16 {
         if self.position == 0 {
@@ -84,6 +92,12 @@ mod images;
 pub use profiles::{Command, SceneControl};
 const QUIET: f32 = 0.405041;
 pub fn matrix(position: u16) -> [f32; 4] {
+    if (0x800..=0x8c8).contains(&position) {
+        let percent = position as i16 - 0x800 - 100;
+        let s = percent.abs() as f32 / 50.;
+        let gain = if s <= 1. { 1. + (QUIET - 1.) * s } else { QUIET * (2. - s) };
+        return if percent < 0 { [1.,0.,0.,gain] } else { [gain,0.,0.,1.] }
+    }
     if !(1..=2001).contains(&position) {
         return [1., 0., 0., 1.];
     }
@@ -212,7 +226,7 @@ impl<S: Source> Iterator for Pan<S> {
             self.delay += (self.current.delay as f32 - self.delay) / self.remaining as f32;
             self.remaining -= 1;
         }
-        let shift=if channels==2 && next.position==0 { next.shift } else { [0, 0] };
+        let shift=if channels==2 && (next.position==0 || next.position>=0x800) { next.shift } else { [0, 0] };
         let [left,right] = self.images.apply([left,right],shift);
         let [a, b, c, d] = self.gains;
         let (mut l, mut r) = (a * left + b * right, c * left + d * right);

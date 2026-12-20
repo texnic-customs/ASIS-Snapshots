@@ -179,7 +179,15 @@ mod tests {
         let mut min_rms = 1.0_f32;
         let mut max_step = 0.0_f32;
         let mut last = [0.0;2];
+        // The real sink consumes one block every 20 ms. An unbounded loop
+        // drained the 2.4 s queue in less than a scheduler quantum in release
+        // mode. Keep 8x real-time pressure and never catch up in bursts.
+        let mut next=std::time::Instant::now();
         for i in 0..34*50 {
+            if i%10==0 {
+                std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
+                next=std::time::Instant::now()+Duration::from_millis(25);
+            }
             let mut energy = [0.;2];
             for _ in 0..960 {
                 for c in 0..2 {

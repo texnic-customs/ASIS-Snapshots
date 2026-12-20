@@ -20,6 +20,7 @@ pub struct Issue {
     body: String,
     owner: String,
     date: String,
+    updated: String,
     reason: String,
     track: Option<String>,
     album: Option<String>,
@@ -50,6 +51,7 @@ pub enum ResultPage {
 pub struct Board {
     pub open: bool,
     pending: Option<Instant>,
+    saving: bool,
     rows: Vec<Issue>,
     more: Option<u32>,
     selected: Option<u32>,
@@ -155,6 +157,7 @@ fn parse(value: &Value) -> Option<Issue> {
         body,
         owner,
         date,
+        updated: clean(&value["updated_at"], 20),
         reason,
         track,
         album,
@@ -323,13 +326,17 @@ impl App {
                 return Task::none();
             }
             board.pending = None;
+            let saving=std::mem::take(&mut board.saving);
             match result {
-                Err(note) => board.note = note,
+                Err(note) => {if saving {board.marks=None;} board.note = note;},
                 Ok(ResultPage::Issues(i, rows, more, marks)) => {
                     if i == 1 {
                         board.rows.clear();
-                        board.selected = None;
-                        board.comments.clear();
+                        if !rows.iter().any(|r|Some(r.n)==board.selected) {
+                            board.selected = None;
+                            board.comments.clear();
+                            board.next_comment=None;
+                        }
                     }
                     for issue in rows {
                         if !board.rows.iter().any(|r| r.n == issue.n) {
@@ -392,6 +399,11 @@ impl App {
             None
         };
         let stamp = Instant::now();
+        let updated=match &e {
+            Event::Change("done",ids)=>board.rows.iter().find(|r|Some(&r.n)==ids.first()).map(|r|r.updated.clone()),
+            _=>None,
+        };
+        board.saving=matches!(e,Event::Change(..));
         board.pending = Some(stamp);
         board.open = true;
         board.note.clear();
@@ -404,7 +416,7 @@ impl App {
                         i,
                         rows.iter().filter_map(parse).collect(),
                         more,
-                        library_api::issue_marks(&uid, &grant, "list", &[]),
+                        library_api::issue_marks(&uid, &grant, "list", &[],None),
                     ))
                 }
                 Event::Comments(n, i) => {
@@ -423,7 +435,9 @@ impl App {
                     Ok(ResultPage::Notes(n, i, replies, more))
                 }
                 Event::Change(action, ids) => {
-                    library_api::issue_marks(&uid, &grant, action, &ids).map(ResultPage::Marks)
+                    if action=="list" {return library_api::issue_marks(&uid,&grant,action,&ids,None).map(ResultPage::Marks)}
+                    let change=library_api::issue_marks(&uid,&grant,action,&ids,updated.as_deref());
+                    checked_change(action,&ids,change,||library_api::issue_marks(&uid,&grant,"list",&[],None)).map(ResultPage::Marks)
                 }
                 Event::Inspect(_) => {
                     let issue = request.ok_or(NETWORK)?;
@@ -442,6 +456,24 @@ impl App {
             }),
             move |result| event(Event::Loaded(stamp, result)),
         )
+    }
+}
+fn checked_change(action:&str, ids:&[u32], result:Result<Marks,String>, read:impl FnOnce()->Result<Marks,String>) -> Result<Marks,String> {
+    let confirmed=|m:&Marks| !ids.is_empty() && ids.iter().all(|n| match action {
+        "undo"=>!m.contains_key(n),
+        "done"=>m.contains_key(n),
+        "clear"=>m.get(n).is_some_and(|(_,due)|*due),
+        _=>false,
+    });
+    let why=match result {
+        Ok(m) if confirmed(&m) =>return Ok(m),
+        Ok(_)=>"Отметка не подтверждена.".to_owned(),
+        Err(e)=>e,
+    };
+    match read() {
+        Ok(m) if confirmed(&m)=>Ok(m),
+        Ok(_)=>Err(why),
+        Err(_)=>Err(format!("{why} Статус неизвестен.")),
     }
 }
 impl Board {
@@ -477,7 +509,9 @@ impl Board {
             list = list.push(text(&self.note).size(14));
         }
         if self.pending.is_some() {
-            list = list.push(text("Обновляем…").size(14));
+            list = list.push(text(if self.saving {"Сохраняем…"} else {"Обновляем…"}).size(14));
+        } else if self.marks.is_none() && !self.rows.is_empty() {
+            list=list.push(button_for("Проверить статус", Event::Change("list",vec![])));
         } else if self.rows.is_empty() && self.note.is_empty() {
             list = list.push(text("На этой странице нет открытых обращений."));
         }
@@ -503,12 +537,12 @@ impl Board {
             let mark = self.marks.as_ref().and_then(|m| m.get(&n));
             let (action, state) = match mark {
                 Some((t, due)) if *due || now() >= t.saturating_add(86400) => {
-                    (Some(("Отменить обработку", "undo")), "Ожидает закрытия".into())
+                    (Some(("Отменить обработку", "undo")), "Обработано · ожидает закрытия".into())
                 }
                 Some((t, _)) => (
                     Some(("Отменить обработку", "undo")),
                     format!(
-                        "Закрытие через {} ч",
+                        "Обработано · закрытие через {} ч",
                         t.saturating_add(86400).saturating_sub(now()).div_ceil(3600)
                     ),
                 ),
@@ -583,6 +617,15 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn verify_lost_reply_without_duplicate_or_false_success(){
+        let marks=Marks::from([(1,(123,false))]);
+        assert!(checked_change("done",&[1],Err("timeout".into()),||Ok(marks.clone())).is_ok());
+        assert!(checked_change("done",&[2],Ok(marks.clone()),||Ok(marks.clone())).is_err());
+        assert!(checked_change("undo",&[1],Err("timeout".into()),||Err("offline".into())).is_err());
+        assert!(checked_change("clear",&[1],Ok(marks.clone()),||Ok(marks.clone())).is_err());
+        assert!(checked_change("undo",&[1],Ok(Marks::new()),||panic!()).is_ok());
+    }
     #[test]
     fn only_open_reports_from_this_repo() {
         let mut v = serde_json::json!({"state":"open","number":17,"title":"[Текст] [T121A52] Demo","body":"    Момент: 01:23\n    Проблема: Нет текста","html_url":"https://example.invalid"});
