@@ -169,6 +169,8 @@ internal fun MusicStore.waveLearning(uid: String): WaveLearning = synchronized(l
 internal fun MusicStore.recordWaveSignal(uid: String, track: Track, signal: WaveSignal, generation: Long,
                                         djGroup: Int? = null) {
     val at = System.currentTimeMillis()
+    // A queued write must never follow the user onto another audio output.
+    val sourceRoute = tasteRoute(uid)
     scope.launch(Dispatchers.IO) {
         synchronized(learningGeneration) {
             if (generation != learningGeneration.get() || profile.value?.uid != uid || !learningEnabled()) return@synchronized
@@ -176,7 +178,7 @@ internal fun MusicStore.recordWaveSignal(uid: String, track: Track, signal: Wave
             val raw = preferences.getString(key, null) ?: "[]"
             val updated = WaveLearning.read(raw, System.currentTimeMillis()).append(track, signal, at)
             val editor = preferences.edit().putString(key, updated.encode())
-            if (wavePrefs().smart) tasteRoute(uid)?.let { route ->
+            if (wavePrefs().smart && sourceRoute != null && sourceRoute == tasteRoute(uid)) sourceRoute.let { route ->
                 editor.putString(route,routeHistory(route).append(track,signal,at).encode())
             }
             if (djGroup != null && djGroup in 0..3) {
@@ -189,10 +191,11 @@ internal fun MusicStore.recordWaveSignal(uid: String, track: Track, signal: Wave
     }
 }
 
-internal fun MusicStore.clearWaveLearning() = synchronized(learningGeneration) {
+internal fun MusicStore.clearWaveLearning(onlyRecommendations: Boolean = false) = synchronized(learningGeneration) {
     val uid = profile.value?.uid ?: return@synchronized
     learningGeneration.incrementAndGet()
     val editor = preferences.edit().remove(learningKey(uid))
+    if (onlyRecommendations) return@synchronized editor.apply()
     preferences.all.keys.filter { it.startsWith("routeTaste:"+digest(uid)+":") && it.count { c -> c == ':' } == 2 }.forEach { editor.remove(it) }
     for (group in 0..3) editor.remove(djKey(uid, group))
     editor.apply()

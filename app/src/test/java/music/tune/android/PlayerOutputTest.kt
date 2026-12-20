@@ -1,0 +1,47 @@
+package music.tune.android
+
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+
+class PlayerOutputTest {
+    @Test fun oldRemoteDoesNotSubstituteThePhonesOutput() {
+        val packet = JSONObject().put("duration", 90).put("trackId", "7")
+            .put("title", "Song").put("artist", "Artist").put("playing", true)
+            .put("liked", false).put("canLike", true).put("position", 0).put("volume", 42)
+        val old = PcRemoteProtocol.state(packet)
+        assertNull(old.bluetoothName)
+        assertNull(old.waveProfile)
+        assertNull(old.sqProfile)
+        val next = PcRemoteProtocol.state(packet.put("bluetoothName", "Buds")
+            .put("waveProfile", "Поездка").put("sqProfile", "Водитель"))
+        assertFalse(old.sameDisplay(next))
+        assertEquals("Buds", next.bluetoothName)
+        assertEquals("Поездка", next.waveProfile)
+        assertEquals("Водитель", next.sqProfile)
+        assertFalse(next.sameDisplay(next.copy(sqProfile = "Другой")))
+        assertNull(next.withSnapshot(old).bluetoothName)
+        assertNull(PcRemoteProtocol.state(packet.put("bluetoothName","BT 12:34:56:78:90:ab")).bluetoothName)
+        assertNull(PcRemoteProtocol.state(packet.put("bluetoothName",JSONObject.NULL)).bluetoothName)
+    }
+
+    @Test fun genericRouteIsNotBoundByNameAndLegacyKeysRemainStable() {
+        val device = BluetoothOutput("Buds", "bt:stable", "Buds")
+        val uid = "1"
+        assertEquals("routeTaste:"+digest(uid)+":"+digest("1:bt:stable:Buds"), device.profileKey(uid))
+        assertNotEquals(device.profileKey(uid), device.copy(id="bt:other").profileKey(uid))
+        assertNotEquals(device.profileKey(uid), device.profileKey("2"))
+        assertNull(device.copy(id="system:BLUETOOTH_ROUTE").profileKey(uid))
+        assertNull(outputLabel("AA-BB-CC-04-FE-F1"))
+        assertNull(outputLabel("Test\nSecond line"))
+    }
+
+    @Test fun learningStatePrecedesSavedName() {
+        val prefs = WavePreferences(smart = true)
+        assertEquals("Обучение отключено", prefs.copy(enabled=false).profileDescription("Машина"))
+        assertEquals("Реакции не учитываются", prefs.copy(learn=false).profileDescription("Машина"))
+        assertEquals("Общий профиль", prefs.copy(smart=false).profileDescription("Машина"))
+        assertEquals("Общий профиль", prefs.profileDescription(null))
+        assertEquals("Машина", prefs.profileDescription("Машина"))
+    }
+}

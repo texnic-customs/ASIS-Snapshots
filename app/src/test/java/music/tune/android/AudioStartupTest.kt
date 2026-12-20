@@ -8,6 +8,61 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AudioStartupTest {
+    @Test fun fastCarStreamStartsSoonerOnlyWithSustainedHeadroom() {
+        fun start(car: CarStreamStart?, rate: Long, bps: Long, retry: Boolean = false, speed: Float = 1f) =
+            (0L..3000L step 10).firstOrNull { ms ->
+                val us = ms * rate
+                canStartAudioEarly(us, speed, retry, bps) || car?.ready(ms, us, speed, retry, bps) == true
+            }
+        assertEquals(300L, start(null, 4000, 8_000_000))
+        assertEquals(200L, start(CarStreamStart(), 4000, 8_000_000))
+        assertEquals(400L, start(CarStreamStart(), 4000, 8_000_000, speed = 2f))
+        assertEquals(1200L, start(CarStreamStart(), 1000, 8_000_000))
+        assertEquals(450L, start(CarStreamStart(), 4000, 3_000_000))
+        assertNull(start(CarStreamStart(), 4000, 8_000_000, retry = true))
+        assertNull(start(CarStreamStart(), 4000, 0))
+        val gate = CarStreamStart()
+        assertFalse(gate.ready(0, 800_000, 1f, false, 8_000_000))
+        assertFalse(gate.ready(200, 800_000, 1f, false, 8_000_000))
+    }
+
+    @Test fun playbackAndDjShareOnlyAnActiveTransfer() {
+        val transfers = PlaybackTransfers()
+        val path = java.io.File("account-a/track-quality")
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val count = AtomicInteger()
+        val pool = Executors.newSingleThreadExecutor()
+        try {
+            val first = pool.submit<java.io.File> {
+                transfers.load(path, source) {
+                    count.incrementAndGet()
+                    entered.countDown()
+                    check(release.await(5, TimeUnit.SECONDS))
+                    path
+                }
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            val other = java.io.File("account-b/track-quality")
+            assertEquals(other, transfers.load(other, source) { other })
+            val waiter = java.util.concurrent.FutureTask<java.io.File> { transfers.load(path, source) { count.incrementAndGet(); path } }
+            val thread = Thread(waiter)
+            thread.start()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (thread.state != Thread.State.WAITING && !waiter.isDone && System.nanoTime() < deadline) Thread.sleep(1)
+            release.countDown()
+            assertEquals(path, first.get(5, TimeUnit.SECONDS))
+            assertEquals(path, waiter.get(5, TimeUnit.SECONDS))
+            assertEquals(1, count.get())
+            val error = java.io.IOException("network")
+            assertSame(error, runCatching { transfers.load(path, source) { throw error } }.exceptionOrNull())
+            assertEquals(path, transfers.load(path, source) { path })
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+        }
+    }
+
     private val source = Stream(listOf("https://example.invalid/audio"), codec = "flac-mp4")
 
     @Test fun startupKeepsSlowLinksRebufferingAndPlaybackSpeedSafe() {

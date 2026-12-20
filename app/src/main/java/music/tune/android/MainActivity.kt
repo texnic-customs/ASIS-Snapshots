@@ -1966,11 +1966,56 @@ class MainActivity : ComponentActivity(), Player.Listener {
             if (liked) "Убрать из коллекции" else "В коллекцию", if (liked) ui.palette.accent else ui.palette.text)
     }
 
+    private var coverMotion: ValueAnimator? = null
+    private var coverTarget: AppAccents.Option? = null
+    private var coverStrength = 0f
+
+    private fun applyCoverColor(average: Int?) {
+        val enabled = store.preferences.getBoolean(CoverSwatch.PREFERENCE, false)
+        val base = AppAccents.base
+        val target = if (enabled && average != null) base.copy(
+            color = CoverSwatch.accent(average, false), paper = CoverSwatch.accent(average, true)
+        ) else base
+        if (target == coverTarget) return
+        coverTarget = target
+        coverMotion?.cancel()
+        val start = AppAccents.current
+        val strength = coverStrength
+        fun paint(t: Float) {
+            AppAccents.show(if (t >= 1f) target else target.copy(
+                color = ColorUtils.blendARGB(start.color, target.color, t),
+                paper = ColorUtils.blendARGB(start.paper, target.paper, t)))
+            coverStrength = strength * (1f - t) + if (target == base) 0f else t
+            root.setBackgroundColor(ColorUtils.blendARGB(ui.palette.background, ui.palette.accentText, coverStrength * .09f))
+            dockTabs?.apply {
+                selectedTintColor = ui.palette.accentText
+                setSelectedQuietly(selectedIndex)
+            }
+            miniPager.retint()
+            waveHead?.retint()
+            playerPanel?.retintCoverControls(t >= 1f)
+        }
+        if (start == target && strength == 0f && target == base) return
+        if (!enabled || !playbackMotion.enabled || !root.isShown || start == target) paint(1f)
+        else coverMotion = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 220L
+            addUpdateListener { paint(it.animatedValue as Float) }
+            start()
+        }
+    }
+
     private fun addMini() {
         val miniUi = TuneUi(this, TuneColors(false))
         miniPager = MiniTrackPager(miniUi, openPlayer = ::openDisplayedPlayer, previous = { skipDisplayed(false) }, next = { skipDisplayed(true) },
             like = { displayedAction("like") { currentTrack()?.let { rate(it) } } },
             toggle = { displayedAction(if (displayedPc?.playing == true) "pause" else "play", ::toggle) }).apply { visibility = View.GONE }
+        val attachedPager = miniPager
+        miniPager.onSlide = { fraction, track ->
+            if (miniPager === attachedPager) waveHead?.slide(fraction, track)
+        }
+        if (!BuildConfig.IS_WATCH) miniPager.onAccent = { color ->
+            if (miniPager === attachedPager && !isDestroyed) applyCoverColor(color)
+        }
         mini = miniPager
         bottomDock!!.addView(miniPager, miniUi.full(if (carMode) 66 else 58).apply { bottomMargin = miniUi.dp(8) })
     }
@@ -2966,6 +3011,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     if (idx > 0) marginStart = ui.dp(6)
                 })
             }
+        }
+
+        fun slide(fraction: Float, neighbor: Track?) = deck.slide(fraction, neighbor)
+
+        fun retint() {
+            if (filterProblem == null) filterInfo.setTextColor(ui.palette.accentText)
+            signal.invalidate()
         }
 
         fun bindHero() {
@@ -4060,7 +4112,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 addView(ui.line(label, 13, ui.palette.muted).apply {
                     fontFeatureSettings = "tnum"
                 }, ui.weight())
-                addView(ui.text("Сбросить", 13, ui.palette.accentText, bold = true).apply {
+                addView(ui.text(if (filtered) "Сбросить фильтр" else "Сбросить порядок", 13, ui.palette.accentText, bold = true).apply {
+                    minHeight = ui.dp(48)
+                    gravity = Gravity.CENTER
                     setPadding(ui.dp(10), ui.dp(2), 0, ui.dp(2))
                     background = ui.touch()
                     isFocusable = true
@@ -4519,8 +4573,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         diskBytes: Long? = null,
     ) = ui.column().apply {
         val screen = route.screen
-        val isSystemList = screen in setOf(Screen.LIKES, Screen.DOWNLOADS, Screen.HISTORY, Screen.DISLIKES)
+        val isSystemList = screen in setOf(Screen.PERSONAL, Screen.LIKES, Screen.DOWNLOADS, Screen.HISTORY, Screen.DISLIKES)
         val kindLabel = when (screen) {
+            Screen.PERSONAL -> "На устройстве"
             Screen.LIKES -> "Плейлист"
             Screen.DOWNLOADS -> "На устройстве"
             Screen.HISTORY -> "Вы слушали"
@@ -5340,7 +5395,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val inPlayer = playerPanel != null
         val darkPill = inPlayer || !ui.palette.light
         val pill = TextView(this).apply {
-            this.text = text
+            this.text = publicPlaybackNotice(text)
             textSize = 15f
             setTextColor(if (darkPill) Color.WHITE else ui.palette.text)
             typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
@@ -5760,6 +5815,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     else -> "Реже на этом выходе · $name"
                 }
                 item(reason, Symbol.SPEAKER) {
+                    if (store.tasteRoute(userId.orEmpty()) != routeKey) {
+                        toast("Аудиовыход изменился. Откройте меню заново.")
+                        return@item
+                    }
                     prefs.edit().putStringSet(skipKey, if (track.id in ids) ids - track.id else ids + track.id).apply()
                     toast("Предпочтения обновлены")
                 }
@@ -5777,7 +5836,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         item("Добавить в плейлист", Symbol.PLAYLIST_ADD) { pickPlaylist(listOf(track)) }
         if (track.uploaded) item("Редактировать трек", Symbol.EDIT) { editUploadedTrack(track) }
         if (store.localRole()==LocalRole.ADMIN && (track.id==PersonalSongs.NOW || track.id.matches(Regex("[1-9][0-9]{0,9}"))))
-            item("Заменить в библиотеке ASIS",Symbol.EDIT){ showLibraryEditor(track) }
+            item("Изменить запись для всех",Symbol.EDIT){ showLibraryEditor(track) }
         item("Подменить трек", Symbol.EDIT) { openReplacement(ReplacementTarget("track", track.id, track.title, track)) }
         val migrated = store.personal.hasBundled(track.id)
         if (migrated || PersonalSongs.imported(track.id)) userId?.let { owner ->
@@ -5798,15 +5857,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val downloadStatus = store.files.status.value[track.id]
         if (store.files.has(track)) item(if(migrated) "Удалить загрузку" else "Удалить с устройства", Symbol.TRASH, true) { action { store.files.remove(track) } }
         else if (!track.unavailable && (downloadStatus == null || downloadStatus.error != null)) {
-            item(if (downloadStatus == null) "Скачать" else "Повторить загрузку", Symbol.DOWNLOAD) {
+            item(if (downloadStatus == null) "Скачать для офлайн" else "Повторить загрузку", Symbol.DOWNLOAD) {
                 action { store.files.enqueue(listOf(track)); toast("Трек добавлен в загрузки") }
             }
         }
         val ext = store.files.extension(track)?.lowercase(Locale.ROOT)?.takeIf { it in setOf("mp3","flac","m4a","aac","wav","ogg","opus") }
         if (!track.unavailable || ext != null || store.files.has(track)) {
-            val label = if (ext == null) "Скачать файлом" else "Скачать файлом .$ext"
+            val label = if (ext == null) "Сохранить в файл" else "Сохранить в файл .$ext"
             item(label, Symbol.FILE) { downloadFile(track) }
-            if (!track.isPodcastEpisode) item("Сохранить .flac", Symbol.DOWNLOAD_CIRCLE) { downloadFile(track, true) }
+            if (!track.isPodcastEpisode) item("Проверить и сохранить FLAC", Symbol.DOWNLOAD_CIRCLE) { downloadFile(track, true) }
         }
         if (store.canPlay(track) && (controller?.mediaItemCount ?: 0) > 0) {
             item("Играть следующим", Symbol.QUEUE_NEXT) { enqueue(track, next = true) }
@@ -6157,6 +6216,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
     }
 
+    internal fun openWavePreferences() {
+        openSettingsGroups.add("Моя волна")
+        push(Screen.SETTINGS)
+        root.post { if (route.screen == Screen.SETTINGS) settingsDirectory?.showSection("Моя волна") }
+    }
+
     private fun settings(loadAi: Boolean = true, force: Boolean = false) {
         val account = store.profile.value ?: return
         if (!force && lyricsMirrorField?.hasFocus() == true) {
@@ -6258,7 +6323,16 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         recreate()
                     }
                 }.also { themeDimSlider = it.dim }, "Темы", "фон анимация затемнение " + AsisThemes.all.joinToString(" ") { it.name })
-                line("Цвет приложения", AppAccents.current.name, icon = Symbol.CIRCLE,
+                if (!BuildConfig.IS_WATCH) toggle("Подстраивать цвета под обложку",
+                    prefs.getBoolean(CoverSwatch.PREFERENCE, false),
+                    "Цвета приложения будут плавно меняться вместе с музыкой",
+                    keywords = "динамическая тема палитра цвет обложки") { enabled ->
+                    prefs.edit().putBoolean(CoverSwatch.PREFERENCE, enabled).apply()
+                    if (enabled && ::miniPager.isInitialized) miniPager.refreshAccent()
+                    else applyCoverColor(null)
+                    settings(loadAi = false, force = true)
+                }
+                line("Цвет приложения", AppAccents.base.name, icon = Symbol.CIRCLE,
                     color = ui.palette.accentText, chevron = true, keywords = "акцент неон розовый жёлтый") {
                     chooseAccent { color ->
                         prefs.edit().putInt("appAccent", color).apply()
@@ -6308,10 +6382,16 @@ class MainActivity : ComponentActivity(), Player.Listener {
             })
             val tuning = store.wavePrefs()
             add(directory.section("Моя волна", Symbol.WAVE, "Подбор, формат и калибровка",
-                "Подбор на телефоне учитывает выбранные песни. При обучении дослушивания повышают шансы похожих треков, а ранний пропуск скрывает песню из новых подборок на 48 часов. Умная волна сравнивает темп, энергию, тембр, язык и год. Фильтр ИИ действует по известным меткам. «Меньше ИИ» меняет рекомендации аккаунта Яндекса. В режиме Pure Audio волна играет только FLAC.",
+                "Настройки применяются к следующим подборкам на этом устройстве. В режиме пульта музыку подбирает компьютер по своим настройкам.",
                 keywords = "жанры артисты рекомендации") {
+                fun heading(label: String) {
+                    add(ui.text(label, 15, ui.palette.accentText, bold = true).apply {
+                        setPadding(ui.dp(16), ui.dp(18), ui.dp(16), ui.dp(4))
+                    })
+                }
                 fun updateTuning(change: (WavePreferences) -> WavePreferences) {
                     if (store.profile.value?.uid != account.uid) return
+                    waveReturn.clear()
                     store.saveWavePrefs(change(store.wavePrefs()))
                     if (route.screen == Screen.SETTINGS) settings(loadAi = false, force = true)
                 }
@@ -6319,35 +6399,80 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     chevron = true, keywords = "друзья участники приглашение ссылка вместе общая волна") {
                     push(Screen.WAVE_ROOMS)
                 }
-                line("Калибровка", "${tuning.examples.size} / $WAVE_HINTS", icon = Symbol.NOTE,
-                    chevron = true, keywords = "выбрать песни треки ориентиры отрывки") { waveCalibration() }
-                toggle("Подбор на телефоне", tuning.enabled,
-                    if (tuning.enabled) "" else "Включите, чтобы учитывать выбранные песни и настраивать подбор",
-                    keywords = "локальная настройка рекомендаций умная волна обучение свежие релизы повторы".takeUnless { tuning.enabled }.orEmpty()) { value ->
+                toggle("Подбор ASIS", tuning.enabled,
+                    if (tuning.enabled) "На этом устройстве ASIS меняет порядок рекомендаций со следующей подборки."
+                    else "Включите, чтобы настроить новинки, повторы и учёт вкуса на этом устройстве.",
+                    keywords = "Подбор на телефоне локальная настройка рекомендаций умная волна обучение свежие релизы повторы калибровка Bluetooth") { value ->
                     updateTuning { it.copy(enabled = value) }
                 }
+                heading("Что включать чаще")
                 if (tuning.enabled) {
-                    toggle("Учитывать, как я слушаю", tuning.learn, keywords = "обучение пропуски дослушивания") { value ->
+                    toggle("Больше свежих релизов", tuning.freshReleases, "Выше в очереди будут новые песни.", keywords = "новинки") { value ->
+                        updateTuning { it.copy(freshReleases = value) }
+                    }
+                    toggle("Меньше повторов", tuning.spacing, "Недавние треки будут звучать реже.", keywords = "реже повторять") { value ->
+                        updateTuning { it.copy(spacing = value) }
+                    }
+                }
+                toggle("Личные записи", prefs.getBoolean("personalWave",true), "Добавлять песни с этого устройства.", keywords = "файлы с телефона личные локальные добавленные песни") {
+                    prefs.edit().putBoolean("personalWave",it).apply()
+                }
+                toggle("Мои загрузки в Яндексе", prefs.getBoolean("uploadsInWave", false),
+                    "Из плейлиста «Мне нравится»", keywords = "загруженные свои песни") {
+                    prefs.edit().putBoolean("uploadsInWave", it).apply()
+                }
+                toggle("Восстановленные треки", prefs.getBoolean("restoredInWave", true),
+                    "Из каталога «Без цензуры»", keywords = "удаленные песни") {
+                    prefs.edit().putBoolean("restoredInWave", it).apply()
+                }
+                toggle("Пропускать ИИ-треки", tuning.skipAi, "На этом устройстве исключать песни с известной меткой ИИ.", keywords = "фильтр нейросети ai") { value ->
+                    updateTuning { it.copy(skipAi = value) }
+                }
+                settingsPicker("Формат волны", store.waveFormatMode, waveFormatModes) {
+                    store.waveFormatMode = it
+                    settings(loadAi = false, force = true)
+                }
+                toggle("Меньше ИИ в аккаунте Яндекса", reduceAi == true,
+                    if (store.offline) "Для изменения нужен интернет." else "Яндекс будет рекомендовать меньше таких песен на всех устройствах аккаунта.", enabled = reduceAi != null && !store.offline) { enabled ->
+                    action(onError = { toast(it); settings(loadAi = false, force = true) }) {
+                        store.online { setReduceAi(enabled) }
+                        waveReturn.clear()
+                        reduceAi = enabled
+                        if (route.screen == Screen.SETTINGS) settings(loadAi = false, force = true)
+                    }
+                }
+                heading("Как учитывать мой вкус")
+                if (tuning.enabled) {
+                    line("Выбрать любимые песни", "${tuning.examples.size} / $WAVE_HINTS", icon = Symbol.NOTE,
+                        chevron = true, keywords = "калибровка выбрать песни треки ориентиры отрывки") { waveCalibration() }
+                    toggle("Учитывать, как я слушаю", tuning.learn, "Дослушивания повышают шанс похожих песен. Ранний пропуск скрывает песню на 48 часов.", keywords = "обучение пропуски дослушивания") { value ->
                         updateTuning { it.copy(learn = value) }
                     }
-                    toggle("Умная волна · эксперимент", tuning.smart, keywords = "подбор по звучанию темп жанры") { value ->
+                    toggle("Учитывать время и звучание", tuning.smart, "Учитывать время суток, темп и энергию песен. Для учёта истории включите «Учитывать, как я слушаю».", keywords = "умная волна эксперимент подбор по звучанию темп жанры") { value ->
                         updateTuning { it.withSmart(value) }
                     }
-                    if (tuning.smart && android.os.Build.VERSION.SDK_INT >= 30) {
+                } else {
+                    add(ui.text("Для выбора песен и обучения включите «Подбор ASIS».", 14, ui.palette.muted).apply { setPadding(ui.dp(16),0,ui.dp(16),ui.dp(8)) })
+                }
+                if (!BuildConfig.IS_WATCH && android.os.Build.VERSION.SDK_INT >= 30) {
+                    heading("В машине и наушниках")
+                    if (!tuning.enabled || !tuning.smart) {
+                        add(ui.text("Для профилей Bluetooth включите «Подбор ASIS» и «Учитывать время и звучание».", 14, ui.palette.muted).apply { setPadding(ui.dp(16),0,ui.dp(16),ui.dp(8)) })
+                    } else {
                         val accountId = userId.orEmpty()
                         val prefKey = "deviceTaste:"+digest(accountId)
                         toggle("Учитывать Bluetooth-устройство",prefs.getBoolean(prefKey,false),
-                            "Отдельные предпочтения для активного выхода. История остаётся на устройстве.") {
+                            "В машине и наушниках будут разные предпочтения. Подключите устройство, чтобы настроить его профиль.") {
                             prefs.edit().putBoolean(prefKey,it).apply()
                             settings(loadAi = false, force = true)
                         }
                         store.tasteRoute(accountId)?.let { routeKey ->
-                            val name = prefs.getString("$routeKey:name",null) ?: "Bluetooth"
+                            val name = prefs.getString("$routeKey:name",null) ?: store.tasteRouteName()
                             toggle("Для компании",prefs.getBoolean("$routeKey:company",false),
-                                "Меньше энергичных записей на этом выходе") {
+                                "В следующей подборке будет больше спокойных песен. Громкость не изменится.") {
                                 prefs.edit().putBoolean("$routeKey:company",it).apply()
                             }
-                            line("Название профиля",name) {
+                            line("Активный профиль",name, keywords = "Название профиля") {
                                 val input = EditText(this@MainActivity).apply { setText(name) }
                                 android.app.AlertDialog.Builder(this@MainActivity).setTitle("Профиль звука").setView(input)
                                     .setPositiveButton("Сохранить") { _,_ ->
@@ -6355,39 +6480,20 @@ class MainActivity : ComponentActivity(), Player.Listener {
                                         settings(loadAi=false,force=true)
                                     }.setNegativeButton("Отмена",null).show()
                             }
-                            line("Сбросить профиль", name) {
-                                prefs.edit().remove(routeKey).remove("$routeKey:skip").remove("$routeKey:company").apply()
-                                settings(loadAi=false,force=true)
+                            line("Сбросить профиль Bluetooth", name, color = destructive) {
+                                tuneConfirm("Сбросить профиль «$name»?", "Сбросить профиль",
+                                    "Удалятся история и пропуски этого выхода, выключится режим «Для компании». Название, лайки и другие профили сохранятся.", destructive = true) {
+                                    if (store.profile.value?.uid == account.uid) {
+                                        prefs.edit().remove(routeKey).remove("$routeKey:skip").remove("$routeKey:company").apply()
+                                        waveReturn.clear()
+                                        settings(loadAi=false,force=true)
+                                    }
+                                }
                             }
                         }
                     }
-                    toggle("Больше свежих релизов", tuning.freshReleases, keywords = "новинки") { value ->
-                        updateTuning { it.copy(freshReleases = value) }
-                    }
-                    toggle("Меньше повторов", tuning.spacing, keywords = "реже повторять") { value ->
-                        updateTuning { it.copy(spacing = value) }
-                    }
                 }
-                toggle("Пропускать ИИ-треки", tuning.skipAi, keywords = "фильтр нейросети ai") { value ->
-                    updateTuning { it.copy(skipAi = value) }
-                }
-                settingsPicker("Формат волны", store.waveFormatMode, waveFormatModes) {
-                    store.waveFormatMode = it
-                    settings(loadAi = false, force = true)
-                }
-                line("Сбросить обучение", color = destructive, keywords = "очистить историю подбора") {
-                    tuneConfirm("Сбросить обучение?", "Сбросить",
-                        "Удалятся сигналы за последние 14 дней на этом устройстве. Лайки и выбранные песни сохранятся.", destructive = true) {
-                        if (store.profile.value?.uid == account.uid) {
-                            waveReturn.clear()
-                            store.clearWaveLearning()
-                            toast("История обучения очищена")
-                        }
-                    }
-                }
-                toggle("Файлы с телефона", prefs.getBoolean("personalWave",true), keywords = "личные локальные добавленные песни") {
-                    prefs.edit().putBoolean("personalWave",it).apply()
-                }
+                heading("Главная")
                 toggle("Подборки на главной", prefs.getBoolean("waveWheel", true), "По настроению, жанрам и артистам") {
                     prefs.edit().putBoolean("waveWheel", it).apply()
                     cachedHomeWaveHead = null
@@ -6398,20 +6504,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     if (!it) store.waveExtras.stopWords()
                     updateWordCard()
                 }
-                toggle("Мои загрузки в Яндексе", prefs.getBoolean("uploadsInWave", false),
-                    "Из плейлиста «Мне нравится»", keywords = "загруженные свои песни") {
-                    prefs.edit().putBoolean("uploadsInWave", it).apply()
-                }
-                toggle("Восстановленные треки", prefs.getBoolean("restoredInWave", true),
-                    "Из каталога «Без цензуры»", keywords = "удаленные песни") {
-                    prefs.edit().putBoolean("restoredInWave", it).apply()
-                }
-                toggle("Меньше ИИ в аккаунте Яндекса", reduceAi == true, enabled = reduceAi != null && !store.offline) { enabled ->
-                    action(onError = { toast(it); settings(loadAi = false, force = true) }) {
-                        store.online { setReduceAi(enabled) }
-                        waveReturn.clear()
-                        reduceAi = enabled
-                        if (route.screen == Screen.SETTINGS) settings(loadAi = false, force = true)
+                heading("История и сброс")
+                line("Очистить историю подбора", color = destructive, keywords = "сбросить обучение") {
+                    tuneConfirm("Очистить историю подбора?", "Сбросить",
+                        "Удалятся сигналы за последние 14 дней на этом устройстве. Лайки, выбранные песни и профили Bluetooth сохранятся.", destructive = true) {
+                        if (store.profile.value?.uid == account.uid) {
+                            waveReturn.clear()
+                            store.clearWaveLearning(onlyRecommendations = true)
+                            toast("История обучения очищена")
+                        }
                     }
                 }
             })
@@ -7398,6 +7499,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     override fun onStop() {
+        if (coverMotion?.isRunning == true) coverMotion?.end()
         referencePlayer?.pause()
         playbackMotion.stop()
         videoPanel?.pause()
@@ -7557,6 +7659,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     override fun onDestroy() {
+        coverMotion?.cancel()
         pcRemoteSheet?.dismiss()
         bridgeScanResult = null
         personalForm.detach()
@@ -7728,7 +7831,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 label.visibility = View.VISIBLE
             }
             boundId = track.id
-            art.bind(track.cover, 200)
+            art.bind(track.artworkUri, 200)
             title.bind(track)
             val playing = displayedTrack()?.id == track.id
             val checked = selecting && track.id in selectedTracks

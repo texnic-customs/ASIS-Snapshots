@@ -31,6 +31,13 @@ internal class MiniTrackPager(
     private val like: () -> Unit,
     private val toggle: () -> Unit,
 ) : FrameLayout(ui.context) {
+    var onSlide: ((Float, Track?) -> Unit)? = null
+    var onAccent: ((Int?) -> Unit)? = null
+
+    fun refreshAccent() = pages[1].publishColor()
+
+    fun retint() = pages.forEach { it.retint() }
+
     private class Surface(ui: TuneUi) : LinearLayout(ui.context) {
         private var tint = 0xff292929.toInt()
         private var target = tint
@@ -57,6 +64,12 @@ internal class MiniTrackPager(
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             if (progress > 0f) canvas.drawRect(0f, 0f, width * progress, height.toFloat(), elapsed)
+        }
+
+        fun progressTint() {
+            elapsed.color = if (AppAccents.current == AppAccents.base) 0x1cffffff
+                else AppAccents.tint(0x55)
+            invalidate()
         }
 
         private fun paintTint(color: Int) {
@@ -91,7 +104,21 @@ internal class MiniTrackPager(
     private inner class Page {
         val view = Surface(ui)
         var track: Track? = null
-        private val art = ui.art(null, 200, corner = 6, tone = view::tone)
+        private val art = ui.art(null, 200, corner = 6, tone = view::tone).apply {
+            onSample = { if (pages[1] === this@Page) publishColor() }
+        }
+
+        fun publishColor() {
+            if (!art.pending || art.average != null) onAccent?.invoke(art.average)
+        }
+
+        fun retint() {
+            view.progressTint()
+            if (heart.symbol == Symbol.HEART_FILLED) {
+                heart.tint = ui.palette.accent
+                heart.invalidate()
+            }
+        }
         private val title = TrackTitle(ui, 15, badgeSize = 12, onDark = true).apply {
             label.setSingleLine(true)
             label.ellipsize = android.text.TextUtils.TruncateAt.MARQUEE
@@ -181,8 +208,7 @@ internal class MiniTrackPager(
         fun bind(item: Track?, active: Boolean, playing: Boolean, buffering: Boolean, liked: Boolean) {
             val same = item != null && track?.id == item.id
             val enabled = active && item != null
-            if (!same) view.progress = 0f
-            if (track?.cover != item?.cover) view.tone(ui.palette.lifted)
+            if (!same || !active) view.progress = 0f
             track = item
             view.visibility = if (item != null) VISIBLE else INVISIBLE
             view.importantForAccessibility = if (enabled) IMPORTANT_FOR_ACCESSIBILITY_AUTO
@@ -199,7 +225,7 @@ internal class MiniTrackPager(
             if (artist.text != subtitle) artist.text = subtitle
             selectLabel(enabled && !covered)
             artist.visibility = if (artist.text.isBlank()) GONE else VISIBLE
-            art.bind(item?.cover, 200)
+            art.bind(item?.artworkUri, 200)
             body.contentDescription = item?.let {
                 listOfNotNull(if (computer) "Пульт компьютера" else "Открыть плеер", it.title, it.artistText.takeIf(String::isNotBlank),
                     "Ненормативная лексика".takeIf { _ -> it.explicit },
@@ -275,11 +301,10 @@ internal class MiniTrackPager(
                 else -> pages
             }
         }
-        val tracks = listOf(before, current, after)
-        pages.forEachIndexed { i, page ->
-            val item = tracks[i]
-            page.bind(item, i == 1, playing, buffering, item != null && item.id in likes)
-        }
+        pages[1].bind(current, true, playing, buffering, current != null && current.id in likes)
+        pages[0].bind(before, false, playing, buffering, before != null && before.id in likes)
+        pages[2].bind(after, false, playing, buffering, after != null && after.id in likes)
+        refreshAccent()
         if (changed) {
             val animate = direction != 0 && width > 0 && isShown && ValueAnimator.areAnimatorsEnabled()
             place(if (animate) (offset + direction * stride()).coerceIn(-stride(), stride()) else 0f)
@@ -293,6 +318,7 @@ internal class MiniTrackPager(
         offset = x
         val step = stride()
         pages.forEachIndexed { i, page -> page.view.translationX = (i - 1) * step + x }
+        onSlide?.invoke(if (step > 0) x / step else 0f, pages[if (x > 0f) 0 else 2].track)
     }
 
     private fun settle(target: Float) {

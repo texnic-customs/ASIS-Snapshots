@@ -91,6 +91,34 @@ internal class HomeDeck(
         setOnClickListener { open() }
         isFocusable = true
     }
+    private val incoming = ui.art(null, 600, corner = 7).apply {
+        background = ui.shape(ui.palette.lifted, if (compact) 10 else 14)
+        visibility = INVISIBLE
+    }
+    private var sliding = false
+    private var previewTrack: Track? = null
+
+    fun slide(fraction: Float, neighbor: Track?) {
+        if (fraction == 0f || neighbor == null || track == null || !isShown || dragging) {
+            if (sliding) {
+                sliding = false
+                incoming.visibility = INVISIBLE
+                face.translationX = 0f
+            }
+            return
+        }
+        if (!sliding) face.animate().cancel()
+        sliding = true
+        if (neighbor !== previewTrack) {
+            previewTrack = neighbor
+            incoming.bind(neighbor.artworkUri, 600)
+        }
+        val step = song.width.toFloat()
+        face.translationX = fraction * step
+        incoming.translationX = face.translationX + if (fraction < 0f) step else -step
+        incoming.visibility = VISIBLE
+    }
+
     private val song = FrameLayout(context).apply {
         visibility = GONE
         fun place(v:View,y:Int,w:Int,h:Int) {
@@ -99,6 +127,7 @@ internal class HomeDeck(
             })
         }
         val textStart = at+side+gap
+        place(incoming,at,side,side)
         place(face,at,side,side)
         place(name,textStart,space,artistHeight)
         place(title,textStart+artistHeight+2,space,titleHeight)
@@ -186,8 +215,8 @@ internal class HomeDeck(
         name.contentDescription = if (item.artists.any { it.id.isNotBlank() }) artists
             else "$artists, открыть плеер"
         title.text = item.title + if(item.explicit) "  Ⓔ" else ""
-        face.bind(item.cover,600)
-        if (changed) {
+        face.bind(item.artworkUri,600)
+        if (changed && !sliding) {
             if (activity.playbackMotion.enabled && isShown) move(go * width * .19f)
             settle()
             go = 0

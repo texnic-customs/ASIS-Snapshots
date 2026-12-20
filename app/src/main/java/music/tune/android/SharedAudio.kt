@@ -193,3 +193,8 @@ internal fun MusicPage.withLibrarySongs(library:List<Track>,catalog:Map<String,S
     val sizes=if(disks.isEmpty() && parts.size==1)emptyList() else List(parts.lastKey()){parts[it+1]?.size ?: 0}
     return copy(card=album,tracks=updated,disks=sizes)
 }
+
+internal fun publicPlaybackNotice(message: String): String =
+    if (message.contains("ASIS-Library", ignoreCase = true))
+        "Не удалось загрузить запись. Проверьте подключение и попробуйте ещё раз."
+    else message

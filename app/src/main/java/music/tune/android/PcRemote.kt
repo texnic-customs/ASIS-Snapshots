@@ -16,7 +16,8 @@ internal data class PcRemoteState(
     val cover: String? = null, val mirror: Boolean = true,
     val supportsSelection: Boolean = false, val selection: String = "",
     val shuffle: Boolean = false, val repeat: Int = 0, val disliked: Boolean = false,
-    val receivedAt: Long = 0, val metadata: Track? = null, val upcoming: List<Track> = emptyList()
+    val receivedAt: Long = 0, val metadata: Track? = null, val upcoming: List<Track> = emptyList(),
+    val bluetoothName: String? = null, val waveProfile: String? = null, val sqProfile: String? = null
 ) {
     val hasTrack get() = connected && trackId.isNotBlank()
     val controlsPc get() = connected && mirror
@@ -39,6 +40,7 @@ internal data class PcRemoteState(
     }
 
     fun sameDisplay(other: PcRemoteState) = mirror == other.mirror &&
+        bluetoothName == other.bluetoothName && waveProfile == other.waveProfile && sqProfile == other.sqProfile &&
         metadata == other.metadata && upcoming == other.upcoming && shuffle == other.shuffle && repeat == other.repeat && disliked == other.disliked &&
         trackId == other.trackId && title == other.title &&
         artist == other.artist && connected == other.connected && cover == other.cover &&
@@ -90,9 +92,11 @@ internal object PcRemoteProtocol {
     fun read(pipe: BridgePipe) = JSONObject(pipe.read(16384).toString(Charsets.UTF_8))
 
     fun state(data: JSONObject): PcRemoteState {
+        fun label(key: String) = (data.opt(key) as? String)?.let(::outputLabel)
         val duration = data.getLong("duration").coerceIn(0L,86_400_000L)
         return PcRemoteState(
             connected = true,
+            bluetoothName = label("bluetoothName"), waveProfile = label("waveProfile"), sqProfile = label("sqProfile"),
             upcoming = buildList {
                 val rows = data.optJSONArray("upcoming") ?: return@buildList
                 for (i in 0 until minOf(8, rows.length())) {

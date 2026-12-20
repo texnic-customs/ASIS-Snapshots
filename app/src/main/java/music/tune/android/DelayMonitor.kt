@@ -15,11 +15,12 @@ internal data class SqDevice(val key:String,val name:String,val delay:Int?,val e
     fun effective():SqMix = if(!enabled || pure) SqMix() else
         (scene ?: SqMix()).copy(delay=delay ?: 0)
     fun label() = when {
-        !enabled -> if (scene?.hasLevels == true) "SQ выкл." else "Δ выкл."
-        pure -> if (scene?.hasLevels == true) "SQ пауза" else "Δ пауза"
+        !enabled -> if (scene?.hasLevels == true || (scene?.balance ?: 0) != 0) "SQ выкл." else "Δ выкл."
+        pure -> if (scene?.hasLevels == true || (scene?.balance ?: 0) != 0) "SQ пауза" else "Δ пауза"
         scene?.hasImages == true -> "SQ " + listOfNotNull("LC".takeIf { scene.lcShift != 0 },
             "RC".takeIf { scene.rcShift != 0 }).joinToString("/") + if ((delay ?: 0) == 0) "" else " · " + offsetText(delay ?: 0)
         scene?.hasLevels == true -> if ((delay ?: 0) == 0) "SQ L/R" else "L/R · " + offsetText(delay ?: 0)
+        scene != null && scene.balance != 0 -> "SQ · " + SqImageScale.label(scene.balance)
         scene?.active==true && delay==0 -> "SQ · EQ"
         else -> offsetText(delay ?: 0)
     }
@@ -34,6 +35,7 @@ internal data class SqRoute(val id:String, val name:String, val manual:Boolean =
         // A head unit may have a fixed amplifier but no selectable media route.
         // Never alias the speaker, a named USB device or another account.
         val local = SqRoute("local:unidentified", "Это устройство")
+        val ambiguous = SqRoute("multiple:outputs", "Несколько аудиовыходов")
 
         fun named(type:Int,raw:String): SqRoute? {
             val label=raw.trim().take(80).takeIf{it.isNotBlank() && it.none(Char::isISOControl)} ?: return null
@@ -46,7 +48,9 @@ internal fun MusicStore.sqRoute(): SqRoute = detectedSqRoute() ?: SqRoute.local
 
 private fun MusicStore.detectedSqRoute(): SqRoute? = runCatching {
         if(Build.VERSION.SDK_INT>=30) {
-            val r=MediaRouter2.getInstance(context).systemController.selectedRoutes.singleOrNull() ?: return null
+            val outputs = MediaRouter2.getInstance(context).systemController.selectedRoutes
+            if (outputs.size > 1) return SqRoute.ambiguous
+            val r=outputs.singleOrNull() ?: return null
             val rid=when(r.type) {
                 MediaRoute2Info.TYPE_BUILTIN_SPEAKER -> "speaker"
                 MediaRoute2Info.TYPE_WIRED_HEADPHONES, MediaRoute2Info.TYPE_WIRED_HEADSET -> "wired:" + r.type
@@ -71,6 +75,7 @@ private fun MusicStore.detectedSqRoute(): SqRoute? = runCatching {
                     AudioDeviceInfo.TYPE_WIRED_HEADPHONES,AudioDeviceInfo.TYPE_WIRED_HEADSET) ->
                     SqRoute("wired:" + external[0].type,"Проводной выход")
                 external.size==1 -> SqRoute.named(external[0].type,external[0].productName.toString())
+                external.size > 1 && external.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP } -> SqRoute.ambiguous
                 else -> return null
             }
         }
@@ -115,6 +120,7 @@ internal fun MusicStore.sqDevice(): SqDevice? {
     val uid=profile.value?.uid ?: return null
     if (localRole()==null) return null
     val route=sqRoute()
+    if (route == SqRoute.ambiguous) return null
     val (id,name)=route
     val old="delay2."+digest("$uid:$id")
     val prefix="sq3."+digest(uid)+"."
@@ -206,6 +212,7 @@ internal fun MainActivity.editDelay(){
         root.addView(ui.text("LC · " + SqImageScale.label(it.lcShift) + "\nRC · " + SqImageScale.label(it.rcShift),15,Palette.accent,true))
     }
     d.scene?.takeIf { it.hasLevels }?.let { root.addView(ui.text(it.levelsText(), 15, Palette.accent, true)) }
+    d.scene?.takeIf { it.balance != 0 }?.let { root.addView(ui.text("По громкости · " + SqImageScale.label(it.balance), 15, Palette.accent, true)) }
     if(d.pure) root.addView(ui.text("Pure Audio временно отключает обработку",14,Palette.muted))
     val label=ui.text(offsetText(value),22,Palette.accent,true).apply{gravity=Gravity.CENTER}
     root.addView(label,ui.full(56))

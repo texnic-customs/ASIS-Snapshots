@@ -87,7 +87,7 @@ internal fun MainActivity.findRecording(
             showLibraryEditor(original, pickAudio = true)
         }, dark.full())
         content.addView(dark.space(6))
-        content.addView(dark.text("После подтверждения файл будет доступен всем на GitHub в ASIS-Library.", 14, dark.palette.muted))
+        content.addView(dark.text("После подтверждения любой человек сможет скачать файл с GitHub.", 14, dark.palette.muted))
         content.addView(dark.space(8))
     }
     content.addView(dark.button(if (shared) "Только на этом устройстве" else "Привязать свой аудиофайл", primary = !remote && !shared) {

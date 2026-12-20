@@ -266,7 +266,7 @@ internal class ModerationSession internal constructor(
         call<Unit>("decide", body) { if (it.opt("ok") != true) invalid() }
     }
 
-    fun issues(action: String, numbers: List<Int>): Map<Int, IssueMark> {
+    fun issues(action: String, numbers: List<Int>, updated:String?=null): Map<Int, IssueMark> {
         val payload = JSONObject().put("action", action)
         require(numbers.all { it > 0 })
         when(action) {
@@ -274,6 +274,7 @@ internal class ModerationSession internal constructor(
             "clear" -> payload.put("numbers",org.json.JSONArray(numbers))
             else -> require(action=="list" && numbers.isEmpty())
         }
+        if(action=="done" && updated?.length==20)payload.put("updated",updated)
         return call("issue-status",payload) { result ->
             result.getJSONArray("items").objects().associate { row ->
                 val number = row.integer("number").takeIf { it in 1..Int.MAX_VALUE.toLong() } ?: invalid()

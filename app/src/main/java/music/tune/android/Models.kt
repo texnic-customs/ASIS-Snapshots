@@ -441,3 +441,6 @@ internal fun timeLabel(ms: Long): String {
     val seconds = ms.coerceAtLeast(0) / 1000
     return String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60)
 }
+
+internal val Track.artworkUri: String?
+    get() = cover?.takeIf { it.isNotBlank() } ?: album?.cover

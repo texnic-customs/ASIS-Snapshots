@@ -126,7 +126,7 @@ internal fun MainActivity.showLibraryEditor(initial:Track?,query:String?=null,ed
         inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
         contentDescription = "Слушать с, секунды"
     }
-    panel.note("Укажите секунды. Только для предпрослушивания. Трек загружается целиком.")
+    panel.note("Укажите в секундах, с какого места проверить звук. Файл загрузится целиком.")
     fun pos()=((stamp.text.toString().replace(',','.').toDoubleOrNull()?:0.0)*1000).toLong().coerceIn(0L,target.duration)
     val metadata=panel.note("Выберите MP3 или FLAC до 48 МБ. Файл вместе с его тегами станет общедоступным.")
     val agree=CheckBox(this).apply{ text="Имею право опубликовать выбранные материалы";setTextColor(ui.palette.text) }

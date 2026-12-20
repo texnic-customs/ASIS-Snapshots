@@ -279,11 +279,13 @@ internal class PlayerPanel(
         addView(ui.icon(Symbol.MORE, "Ещё") { showTrackActions() })
     }
 
+    private val outputLabel = PlayerOutputLabel(activity, ui, sourceKind)
     private val heading = ui.column().apply {
         gravity = Gravity.CENTER
         addView(sourceKind)
         addView(ui.space(2))
         addView(source)
+        addView(outputLabel.line, LinearLayout.LayoutParams(-2, -2))
         pressFeedback(.97f)
         setOnClickListener { if (pc != null) activity.pcRemotePanel() else activity.waveSettings() }
         isClickable = false
@@ -594,6 +596,20 @@ internal class PlayerPanel(
         })
     }
 
+    fun retintCoverControls(finished: Boolean) {
+        if (finished) toggle.background = ui.touch(Palette.accent, 40)
+        else (toggle.background as? android.graphics.drawable.GradientDrawable)?.setColor(Palette.accent)
+        if (like.symbol == Symbol.HEART_FILLED) {
+            like.tint = Palette.accent
+            like.invalidate()
+        }
+        if (showingLyrics) {
+            if (finished) lyricSwitch.background = ui.touch(Palette.accent, 9)
+            else (lyricSwitch.background as? android.graphics.drawable.GradientDrawable)?.setColor(Palette.accent)
+        }
+        seek.invalidate()
+    }
+
     fun update() {
         val track = activity.displayedTrack() ?: return
         val player = player ?: return
@@ -619,6 +635,7 @@ internal class PlayerPanel(
         val shortcut = remote != null || context.homeStation().settingsShortcut
         source.text = if (remote != null) "На компьютере" else if (shortcut) HOME_LABEL else context.name
         source.visibility = if (source.text.isBlank()) View.GONE else View.VISIBLE
+        outputLabel.update(remote)
         val outlined = shortcut && store.waveTitleOutline
         if (heading.isClickable != shortcut || (heading.background != null) != outlined) {
             heading.isClickable = shortcut
@@ -834,6 +851,7 @@ internal class PlayerPanel(
     fun progress() {
         val player = player ?: return
         val remote = pc
+        outputLabel.update(remote)
         val clockPosition = remote?.estimatedPosition(SystemClock.elapsedRealtime()) ?: player.currentPosition
         val running = remote?.playing ?: player.isPlaying
         val speed = if (remote != null) 1f else player.playbackParameters.speed

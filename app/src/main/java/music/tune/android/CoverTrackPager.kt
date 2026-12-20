@@ -25,10 +25,10 @@ internal class CoverTrackPager(private val ui: TuneUi, insetDp: Int, private val
 
         fun bind(value: Track?) {
             if (value == null) tone = Palette.lifted
-            else if (track?.cover != value.cover) tone = null
+            else if (track?.artworkUri != value.artworkUri) tone = null
             track = value
             cover.visibility = if (value == null) View.INVISIBLE else View.VISIBLE
-            cover.bind(value?.cover, 640)
+            cover.bind(value?.artworkUri, 640)
         }
     }
 
@@ -86,8 +86,8 @@ internal class CoverTrackPager(private val ui: TuneUi, insetDp: Int, private val
         if (change && direction != 0) {
             pages = if (direction > 0) listOf(pages[1], pages[2], pages[0]) else listOf(pages[2], pages[0], pages[1])
         }
-        pages[0].bind(previous)
         pages[1].bind(current)
+        pages[0].bind(previous)
         pages[2].bind(next)
         if (change) {
             pages[1].tone?.let(onTone)

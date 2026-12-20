@@ -110,4 +110,35 @@ class WatchTouchRingTest {
             ring.reset()
         }
     }
+
+    @Test fun shortContinuousFirstStrokeAtBothEdgesAndDensities() {
+        for (size in listOf(396,438,480)) for (dpi in listOf(220,320)) {
+            val px = (size * 160.0 / dpi).roundToInt() * dpi / 160
+            val bounds = RingSpace(px,px)
+            for (side in listOf(-1,1)) for (direction in listOf(-1,1)) repeat(20) { i ->
+                val a = side * (30.0 + 6.0*i)
+                val radius = listOf(.75,.90,.98)[i%3]
+                fun x(degrees:Double) = bounds.x((px*.5*(1+radius*cos(Math.toRadians(degrees)))).roundToInt().toFloat())
+                fun y(degrees:Double) = bounds.y((px*.5*(1+radius*sin(Math.toRadians(degrees)))).roundToInt().toFloat())
+                ring.begin(x(a),y(a),0)
+                val total = (1..5).sumOf { j ->
+                    val b = a + j*direction*(if(side<0) 2.1 else 1.65)
+                    ring.move(x(b),y(b),j*16L)
+                }
+                assertEquals(direction,total)
+                assertEquals(if (side<0) BezelRole.VOLUME else BezelRole.SEEK,ring.role)
+                assertNull(ring.rotaryRole(82))
+                assertTrue(ring.blocksFallback(82))
+                ring.finish(84,false)
+            }
+        }
+    }
+
+    @Test fun isolatedJitterDoesNotBecomeACommandAndHeldStartIsNotLost() {
+        begin(-90)
+        assertEquals(0,drag(-80))
+        begin(-90)
+        assertEquals(1,ring.move(.27,-.82,900))
+        assertEquals(BezelRole.VOLUME,ring.role)
+    }
 }

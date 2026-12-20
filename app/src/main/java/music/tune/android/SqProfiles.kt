@@ -54,6 +54,7 @@ internal data class SqProfile(
     }
     fun encode(): JSONObject {
         val out = JSONObject().put("name", name).put("delay", mix.delay).put("left", mix.leftLevel)
+            .put("balance", mix.balance)
             .put("right", mix.rightLevel).put("enabled", enabled).put("anchors", JSONArray(anchors))
         // Preserve the closest readable position if the app rolls back to 2.4.1.
         fun putShift(key: String, shift: Int) {
@@ -86,6 +87,7 @@ internal data class SqProfile(
                 return wide
             }
             return SqProfile(v.getString("name"), SqMix(delay = v.getInt("delay"), leftLevel = v.getInt("left"),
+                balance = if (v.has("balance")) v.get("balance") as Int else 0,
                 rightLevel = v.getInt("right"), eq = eq, lcShift = shift("lcShift"), rcShift = shift("rcShift")), v.getBoolean("enabled"), List(5) { v.getJSONArray("anchors").getInt(it) })
         }
     }
@@ -97,6 +99,7 @@ internal data class SqBank(
 ) {
     init { require(active in 0..2 && slots.size == 3) }
     val selected get() = slots[active]
+    fun withBalance(percent: Int) = save(selected.copy(mix = selected.mix.copy(balance = percent)))
     fun save(p: SqProfile) = copy(slots = slots.mapIndexed { i, old -> if (i == active) p else old })
     fun encode() = JSONObject().put("version", 3).put("active", active)
         .put("slots", JSONArray(slots.map { it.encode() })).toString()

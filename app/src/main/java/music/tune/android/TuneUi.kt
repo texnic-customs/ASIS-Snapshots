@@ -29,6 +29,7 @@ import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.TextView
 import coil.dispose
+import coil.imageLoader
 import coil.load
 import coil.request.CachePolicy
 import androidx.core.graphics.ColorUtils
@@ -250,7 +251,7 @@ private class PressFeedbackDrawable(
                 .scaleX(pressedScale)
                 .scaleY(pressedScale)
                 .alpha(restAlpha * .75f)
-                .setDuration(95)
+                .setDuration(105)
                 .setInterpolator(DecelerateInterpolator())
                 .withEndAction(null)
                 .start()
@@ -260,8 +261,8 @@ private class PressFeedbackDrawable(
             val anim = host.animate()
                 .scaleX(1f)
                 .scaleY(1f)
-                .setDuration(225)
-                .setInterpolator(OvershootInterpolator(.85f))
+                .setDuration(145)
+                .setInterpolator(OvershootInterpolator(.5f))
                 .withEndAction { releasing = false }
             if (enabled) anim.alpha(restAlpha)
             anim.start()
@@ -299,6 +300,17 @@ private object ButtonAccessibility : View.AccessibilityDelegate() {
 internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = null, private val showPlaceholder: Boolean = true) : FrameLayout(context) {
     private val image = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
     private val placeholder = IconView(context, Symbol.NOTE, Palette.muted)
+    private data class Preview(val key: coil.memory.MemoryCache.Key?, val average: Int?)
+    private companion object {
+        // Only keys, never hold on to the actual bitmap outside Coil.
+        val previews = android.util.LruCache<Pair<String, String>, Preview>(96)
+    }
+    var onSample: ((Int?) -> Unit)? = null
+    var average: Int? = null
+        private set
+    var pending = false
+        private set
+    private var lastAccount: String? = null
     private var lastOffline = false
     private var lastCover: String? = null
     private var lastSize: Int = 0
@@ -322,7 +334,6 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
 
     fun bind(cover: String?, size: Int) {
         lastCover = cover
-        lastSize = size
         val store = (context.applicationContext as? TuneApp)?.store
         val offline = store?.offline == true
         val downloaded = cover?.let { store?.files?.savedCover(it) }
@@ -333,7 +344,15 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
                 R.drawable.cover_circus else downloaded ?: coverUrl(cover, size)
             else -> MetadataOverrides.image(context, cover) ?: downloaded ?: coverUrl(cover, size)
         }
-        if (source == image.tag && lastOffline == offline) return
+        val account = store?.profile?.value?.uid.orEmpty()
+        if (source == null && image.tag == null && image.drawable == null && !loaded && !pending && average == null) return
+        if (source == image.tag && lastOffline == offline && lastAccount == account && lastSize == size) return
+        lastSize = size
+        lastAccount = account
+        val previewId = if (!BuildConfig.IS_WATCH && source is String && cover != null) account to cover else null
+        val preview = previewId?.let { previews.get(it) }
+        pending = source != null
+        average = preview?.average
         image.tag = source
         lastOffline = offline
         loaded = false
@@ -343,47 +362,55 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
             image.setImageDrawable(null)
             tone?.invoke(Palette.lifted)
         } else image.load(source) {
-            crossfade(130)
+            preview?.key?.let { placeholderMemoryCacheKey(it) }
+            crossfade(if (size > 200 && ValueAnimator.areAnimatorsEnabled()) 130 else 0)
             size(size)
             if (offline) networkCachePolicy(CachePolicy.DISABLED)
             if (tone != null) allowHardware(false)
             listener(onSuccess = { _, result ->
-                if (image.tag == source) {
+                if (image.tag == source && lastAccount == account && lastSize == size) {
                     loaded = true
                     placeholder.visibility = if (showPlaceholder) View.INVISIBLE else View.GONE
-                    tone?.invoke(coverTone(result.drawable as? BitmapDrawable))
+                    pending = false
+                    val previous = previewId?.let { previews.get(it) }
+                    if (tone != null && !BuildConfig.IS_WATCH) {
+                        average = previous?.average ?: averageColor(result.drawable as? BitmapDrawable)
+                        tone.invoke(average?.let(::coverTone) ?: Palette.lifted)
+                        onSample?.invoke(average)
+                    }
+                    if (previewId != null) previews.put(previewId, Preview(result.memoryCacheKey ?: previous?.key, average ?: previous?.average))
                 }
             }, onError = { _, _ ->
-                if (image.tag == source) {
+                if (image.tag == source && lastAccount == account && lastSize == size) {
                     image.tag = null
                     loaded = false
-                    image.setImageDrawable(null)
-                    placeholder.visibility = if (showPlaceholder) View.VISIBLE else View.GONE
-                    tone?.invoke(Palette.lifted)
+                    pending = false
+                    val thumbnail = preview?.key?.let { image.context.imageLoader.memoryCache?.get(it)?.bitmap }
+                    image.setImageBitmap(thumbnail)
+                    onSample?.invoke(average)
+                    placeholder.visibility = if (thumbnail == null && showPlaceholder) View.VISIBLE else View.GONE
+                    tone?.invoke(average?.let(::coverTone) ?: Palette.lifted)
                 }
             }, onCancel = { _ ->
-                if (image.tag == source && !loaded) {
+                if (image.tag == source && lastAccount == account && lastSize == size && !loaded) {
                     image.tag = null
                 }
             })
         }
     }
 
-    private fun coverTone(drawable: BitmapDrawable?): Int {
-        val bitmap = drawable?.bitmap ?: return Palette.lifted
-        val sample = android.graphics.Bitmap.createScaledBitmap(bitmap, 5, 5, true)
-        var red = 0
-        var green = 0
-        var blue = 0
-        for (y in 0 until 5) for (x in 0 until 5) {
-            val color = sample.getPixel(x, y)
-            red += Color.red(color)
-            green += Color.green(color)
-            blue += Color.blue(color)
-        }
+    private fun averageColor(drawable: BitmapDrawable?): Int? {
+        val bitmap = drawable?.bitmap ?: return null
+        val sample = android.graphics.Bitmap.createScaledBitmap(bitmap, 12, 12, true)
+        val pixels = IntArray(144)
+        sample.getPixels(pixels, 0, 12, 0, 0, 12, 12)
         if (sample !== bitmap) sample.recycle()
+        return CoverSwatch.mean(pixels)
+    }
+
+    private fun coverTone(color: Int): Int {
         val hsv = FloatArray(3)
-        Color.RGBToHSV(red / 25, green / 25, blue / 25, hsv)
+        Color.colorToHSV(color, hsv)
         hsv[1] = minOf(hsv[1] * 1.15f, .7f)
         hsv[2] = hsv[2].coerceIn(.3f, .46f)
         return Color.HSVToColor(hsv)

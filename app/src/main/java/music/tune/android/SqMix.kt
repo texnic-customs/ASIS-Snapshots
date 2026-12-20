@@ -9,6 +9,12 @@ import kotlin.random.Random
 // Gains are relative amplitudes, normalized for equal power. LC and RC
 // follow the reference recording's measured 7.85 dB channel difference.
 private val sideRatio = 10.0.pow(-7.85 / 20).toFloat()
+// The same LC/RC ratio as the reference sweep, without summing stereo to mono.
+private fun balanceGain(percent: Int): Float = when {
+    percent <= 0 -> 1f
+    percent < 50 -> 1f + (sideRatio - 1f) * (percent / 50f)
+    else -> sideRatio * ((100 - percent) / 50f)
+}
 private val dominant = 1f / sqrt(1f + sideRatio * sideRatio)
 private val middle = 1f / sqrt(2f)
 internal const val SQ_MIN_LEVEL = -120 // Tenths of a decibel. Never boost the source.
@@ -37,7 +43,8 @@ internal data class SqMix(
     val rightLevel: Int = 0,
     val eq: SqEqualizer? = null,
     val lcShift: Int = 0,
-    val rcShift: Int = 0
+    val rcShift: Int = 0,
+    val balance: Int = 0
 ) {
     // 0, 500, 1000, 1500, 2000 coincide exactly with the five measured points.
     val position = point?.let { it.ordinal * 500 } ?: fine
@@ -46,7 +53,7 @@ internal data class SqMix(
     val hasLevels get() = leftLevel != 0 || rightLevel != 0
     val calibration get() = position != null || delay != 0 || invertRight
     val hasImages get() = lcShift != 0 || rcShift != 0
-    val active get() = calibration || hasImages || hasLevels || eq?.active == true
+    val active get() = calibration || hasImages || hasLevels || balance != 0 || eq?.active == true
     val gainL: Float
     val gainR: Float
     val directL: Float
@@ -57,6 +64,7 @@ internal data class SqMix(
         val limit = SqImageScale.CENTER
         require(lcShift in -limit..limit && rcShift in -limit..limit)
         require(leftLevel in SQ_MIN_LEVEL..0 && rightLevel in SQ_MIN_LEVEL..0)
+        require(balance in -100..100)
         val pos = position ?: 1000
         val a = SqPoint.entries[pos / 500]
         val b = SqPoint.entries[(pos / 500 + 1).coerceAtMost(4)]
@@ -67,8 +75,8 @@ internal data class SqMix(
         gainL = l / norm
         gainR = r / norm
         // Apply each output trim after the pan law. A trim alone never folds stereo.
-        val left = amplitudes[-leftLevel]
-        val right = amplitudes[-rightLevel] * if (invertRight) -1f else 1f
+        val left = amplitudes[-leftLevel] * balanceGain(balance)
+        val right = amplitudes[-rightLevel] * balanceGain(-balance) * if (invertRight) -1f else 1f
         directL = if (position == null) left else 0f
         directR = if (position == null) right else 0f
         sumL = if (position == null) 0f else gainL * .5f * left

@@ -24,7 +24,13 @@ internal object AppAccents {
     )
     @Volatile var current = choices.first()
         private set
-    fun select(color: Int) { current = choices.firstOrNull { it.color == color } ?: choices.first() }
+    var base = current
+        private set
+    fun select(color: Int) {
+        base = choices.firstOrNull { it.color == color } ?: choices.first()
+        current = base
+    }
+    fun show(option: Option) { current = option }
     fun tint(alpha: Int) = ColorUtils.setAlphaComponent(current.color, alpha)
 }
 
@@ -38,7 +44,7 @@ internal fun MainActivity.chooseAccent(applyColor: (Int) -> Unit) {
     val title = ui.line("Цвет приложения", 22, bold = true)
     body.addView(title)
     body.addView(ui.space(16))
-    var draft = AppAccents.current
+    var draft = AppAccents.base
     val label = ui.line("", 20, Color.WHITE, true)
     val demo = IconView(this, Symbol.PLAY, Color.BLACK).apply { iconSize = 21 }
     val heart = IconView(this, Symbol.HEART_FILLED, draft.color).apply { iconSize = 26 }
@@ -62,7 +68,7 @@ internal fun MainActivity.chooseAccent(applyColor: (Int) -> Unit) {
         isFocusable = true
         setOnClickListener {
             sheet.dismiss()
-            if (draft != AppAccents.current) applyColor(draft.color)
+            if (draft != AppAccents.base) applyColor(draft.color)
         }
     }
     fun refresh() {

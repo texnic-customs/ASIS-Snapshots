@@ -90,6 +90,7 @@ internal fun MainActivity.showPublicIssues(account: String) {
     }
     fun update(action:String, numbers:List<Int> = emptyList()) {
         if (!allowed() || numbers.any { it in changing }) return
+        val updated=numbers.singleOrNull()?.let { issues[it]?.updated }
         changing.addAll(numbers)
         draw()
         lifecycleScope.launch {
@@ -98,7 +99,16 @@ internal fun MainActivity.showPublicIssues(account: String) {
                     if (!allowed()) return@withLock
                     val result=withContext(Dispatchers.IO) {
                         val session=ModerationApi.open(store,account,grant,true){ !store.offline }
-                        try { session.issues(action,numbers) }
+                        try {
+                            try { session.issues(action,numbers,updated).also { check(issueChangeConfirmed(action,numbers,it)) } }
+                            catch(e:CancellationException){throw e}
+                            catch(e:Exception) {
+                                if(action=="list")throw e
+                                val current=session.issues("list",emptyList())
+                                if(!issueChangeConfirmed(action,numbers,current))throw e
+                                current
+                            }
+                        }
                         finally { store.scope.launch(Dispatchers.IO) { runCatching { session.end() } } }
                     }
                     if (allowed()) {
@@ -107,8 +117,14 @@ internal fun MainActivity.showPublicIssues(account: String) {
                     }
                 }
             } catch (e:CancellationException) {throw e}
-            catch (_:Exception) {
-                statusError="Не удалось проверить отметки. Обновите список перед повтором."
+            catch (e:Exception) {
+                statusError=when((e as? ModerationFailure)?.status) {
+                    401,403->"Проверьте вход администратора."
+                    404,409->"Обращение закрыто или изменилось. Обновите список."
+                    429->"Слишком много запросов. Повторите позже."
+                    502,503,504->"GitHub временно недоступен. Повторите позже."
+                    else->"Сервер не подтвердил статус обращения."
+                }
                 marks=null
             } finally {
                 changing.removeAll(numbers.toSet())
@@ -189,7 +205,10 @@ internal fun MainActivity.showPublicIssues(account: String) {
         panel.row("Открыть на GitHub",icon=Symbol.LINK){github(TrackReport.ISSUES)}
         if(lastSuccess.isNotEmpty())panel.note("Обновлено в "+lastSuccess)
         if(error.isNotBlank())panel.note(error)
-        if(statusError.isNotBlank())panel.note(statusError)
+        if(statusError.isNotBlank()){
+            panel.note(statusError)
+            panel.row("Проверить статус",icon=Symbol.REPEAT){ update("list") }
+        }
         if(loading!=null)panel.note("Загружаем обращения…")
         else panel.row(if(error.isBlank())"Обновить список" else "Повторить",icon=Symbol.REPEAT){load(error.isBlank() || retryReset)}
         if(issues.isEmpty() && !more)panel.note("Открытых обращений нет.")
@@ -205,7 +224,8 @@ internal fun MainActivity.showPublicIssues(account: String) {
             val n=issue.number
             val mark=marks?.get(n)
             val state=when {
-                n in changing -> "Обновляем…"
+                n in changing -> "Сохраняем…"
+                marks==null && statusError.isNotBlank() -> "Статус неизвестен"
                 marks==null -> "Проверяем статус"
                 mark==null -> "Открыта"
                 mark.pending(now) -> "Ожидает закрытия на GitHub"
@@ -226,3 +246,13 @@ internal fun MainActivity.showPublicIssues(account: String) {
     observer=lifecycleScope.launch { store.profile.collect { if(!allowed())panel.sheet.dismiss() } }
     load(true)
 }
+
+internal fun issueChangeConfirmed(action:String, ids:List<Int>, marks:Map<Int,IssueMark>) =
+    if(action=="list")ids.isEmpty() else ids.isNotEmpty() && ids.all { id ->
+        when(action){
+            "done"->id in marks
+            "undo"->id !in marks
+            "clear"->marks[id]?.pending(0)==true
+            else->false
+        }
+    }

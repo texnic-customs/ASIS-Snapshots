@@ -125,7 +125,7 @@ internal class SettingsGroup(private val ui: TuneUi, title: String, footer: Stri
     }
 
     fun lineView() = ui.row().apply {
-        minimumHeight = ui.dp(46)
+        minimumHeight = ui.dp(48)
         gravity = Gravity.CENTER_VERTICAL
         setPadding(ui.dp(16), ui.dp(10), ui.dp(16), ui.dp(10))
     }

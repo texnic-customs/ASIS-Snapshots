@@ -20,7 +20,7 @@ internal object PublicIssues {
     }
     private val controls = Regex("""[\x00-\x09\x0B-\x1F\x7F\u202A-\u202E\u2066-\u2069]""")
 
-    data class Issue(val number: Int, val title: String, val body: String, val author:String="", val created:String="") {
+    data class Issue(val number: Int, val title: String, val body: String, val author:String="", val created:String="", val updated:String="") {
         init { require(number > 0) }
         private val marker=Regex("""\[T([1-9]\d{0,9})A(\d{1,9})\]""").find(title)?.groupValues
         val track=marker?.get(1) ?: Regex("""(?m)^\s*ID трека: *([1-9]\d{0,9})\s*$""").find(body)?.groupValues?.get(1)
@@ -58,7 +58,7 @@ internal object PublicIssues {
             if (number < 1 || issues.any { it.number == number }) continue
             val title = plain(item.opt("title"), 180).replace('\n', ' ').ifBlank { "Без заголовка" }
             issues += Issue(number, title, plain(item.opt("body"), 4096),
-                plain(item.optJSONObject("user")?.opt("login"), 50),plain(item.opt("created_at"),10).take(10))
+                plain(item.optJSONObject("user")?.opt("login"), 50),plain(item.opt("created_at"),10).take(10),plain(item.opt("updated_at"),20))
         }
         // A whole page may consist of pull requests. Never follow URLs from headers or issue content.
         val more = link.orEmpty().split(',').any { it.substringAfter(">;", "").trim() == "rel=\"next\"" }

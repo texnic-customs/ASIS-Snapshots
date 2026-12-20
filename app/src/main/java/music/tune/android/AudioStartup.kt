@@ -58,3 +58,53 @@ internal fun canStartAudioEarly(bufferedUs: Long, speed: Float, rebuffering: Boo
     val targetUs = if (bitsPerSecond >= 5_000_000L) 1_200_000L else 1_800_000L
     return bufferedUs >= targetUs * speed
 }
+
+/** Playback and DJ may resolve the same complete file. Never retain a completed
+ * file here: the disk cache owns eviction and the edition is checked on every open. */
+internal class PlaybackTransfers {
+    private data class Key(val path: java.io.File, val encrypted: Boolean, val codec: String?)
+    private val active = java.util.concurrent.ConcurrentHashMap<Key, FutureTask<java.io.File>>()
+
+    fun clear() = active.clear()
+
+    fun load(path: java.io.File, stream: Stream, fetch: () -> java.io.File): java.io.File {
+        val key = Key(path, stream.key != null, stream.codec)
+        val candidate = FutureTask<java.io.File> { fetch() }
+        val task = active.putIfAbsent(key, candidate) ?: candidate
+        try {
+            if (task === candidate) task.run()
+            return task.get()
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException("Ожидание записи прервано").apply { initCause(e) }
+        } catch (e: ExecutionException) {
+            throw e.cause ?: e
+        } finally {
+            if (task.isDone) active.remove(key, task)
+        }
+    }
+}
+
+/** Per deck. A high historical bandwidth estimate alone cannot justify an earlier start. */
+internal class CarStreamStart {
+    private var since = -1L
+    private var firstUs = 0L
+    private var lastUs = 0L
+
+    fun reset() { since = -1L }
+
+    fun ready(nowMs: Long, bufferedUs: Long, speed: Float, retry: Boolean, bps: Long): Boolean {
+        if (retry || bps < 5_000_000L || speed !in 0.5f..2f || bufferedUs <= 0L) {
+            reset()
+            return false
+        }
+        if (since < 0L || bufferedUs < lastUs || nowMs - since > 1_000L) {
+            since = nowMs
+            firstUs = bufferedUs
+        }
+        lastUs = bufferedUs
+        val elapsed = nowMs - since
+        return elapsed >= 100L && bufferedUs >= 800_000L * speed &&
+            bufferedUs - firstUs >= elapsed * 2_000L * speed
+    }
+}

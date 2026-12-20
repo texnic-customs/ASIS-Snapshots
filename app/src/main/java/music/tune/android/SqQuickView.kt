@@ -25,6 +25,33 @@ internal fun View.sqBounds(x: Int, y: Int, w: Int, h: Int) {
 
 /** Occupies only the artwork/lyrics region. Transport, queue and seek remain owned by PlayerPanel. */
 internal class SqQuickView(
+    host: MainActivity,
+    close: () -> Unit
+) : FrameLayout(host) {
+    init {
+        val ui = TuneUi(host)
+        val main = android.widget.ScrollView(host)
+        val balance = SqBalanceView(host)
+        main.addView(ui.column().apply {
+            addView(ui.row().apply {
+                addView(ui.button("Подстроить задержку") {
+                    main.visibility = GONE
+                    this@SqQuickView.addView(SqDelayQuickView(host) {
+                        this@SqQuickView.removeViewAt(1)
+                        balance.refresh()
+                        main.visibility = VISIBLE
+                    })
+                }, ui.weight())
+                addView(ui.glassCircleIcon(Symbol.CLOSE, "Закрыть настройку сцены", 48, 23) { close() })
+            })
+            addView(balance, ui.full())
+        })
+        addView(main)
+    }
+
+}
+
+private class SqDelayQuickView(
     private val host: MainActivity,
     private val close: () -> Unit
 ) : FrameLayout(host) {

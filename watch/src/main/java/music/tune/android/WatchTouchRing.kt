@@ -36,6 +36,7 @@ internal class WatchTouchRing {
     private var startRadius = 0.0
     private var lastTime = 0L
     private var native = false
+    private var steadySamples = 0
     private var handoff: BezelRole? = null
     private var handoffTime = 0L
     private var suppressUntil = 0L
@@ -46,6 +47,7 @@ internal class WatchTouchRing {
         captured = false
         native = false
         remainder = 0.0
+        steadySamples = 0
         handoff = null
         suppressUntil = 0L
     }
@@ -131,10 +133,14 @@ internal class WatchTouchRing {
         angle = next
         val pause = time-lastTime
         lastTime = time
-        if (pause > 650L) {
+        if (pause > 650L && (captured || abs(delta) > 30.0)) {
             // A pause or a late sample cannot turn into a sudden volume jump.
             remainder = 0.0
+            steadySamples = 0
             return 0
+        }
+        if (!captured && abs(delta) >= .5) {
+            steadySamples = if (delta * remainder < 0 || pause > 150L) 1 else steadySamples + 1
         }
         if (abs(delta) > 2.0 && delta * remainder < 0 && captured) remainder = 0.0
         remainder += delta
@@ -142,7 +148,11 @@ internal class WatchTouchRing {
         // Make a short intentional arc responsive. Following steps keep their
         // regular spacing and small reversals cannot trigger a second action.
         val trigger = if (captured) step else step * .60
-        if (abs(remainder) + 1e-8 < trigger) return 0
+        // A short deliberate arc has several aligned samples. Keep the normal
+        // threshold for a single jump, a tap or jitter, and keep the original
+        // detent spacing after the first step.
+        val first = if (!captured && steadySamples >= 3) step * .45 else trigger
+        if (abs(remainder) + 1e-8 < first) return 0
         val direction = if (remainder > 0) 1 else -1
         val extra = ((abs(remainder) + 1e-8 - trigger) / step).toInt()
         captured = true

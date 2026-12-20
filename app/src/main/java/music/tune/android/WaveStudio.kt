@@ -124,10 +124,17 @@ internal fun MainActivity.showWaveFilters(done: (String) -> Unit) {
                 if (genres.size>WAVE_GENRE_PREVIEW) body.addView(ui.button(if (expanded) "Свернуть" else "Ещё") { expanded=!expanded; fill() }.apply { background=ui.touch() },ui.full())
             }
         }
+        body.addView(ui.button("Постоянные настройки волны") {
+            sheet.dismiss()
+            openWavePreferences()
+        }, ui.full())
         body.addView(ui.button("Сбросить фильтры") {
-            blend = null
-            selected.clear()
-            fill()
+            tuneConfirm("Сбросить фильтры?", "Сбросить фильтры",
+                "Очистятся настроение, предпочтения, жанры и язык после нажатия «Применить». История и профили сохранятся.") {
+                blend = null
+                selected.clear()
+                fill()
+            }
         }.apply {
             background = ui.touch()
             setTextColor(ui.palette.muted)

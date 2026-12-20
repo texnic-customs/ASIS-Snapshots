@@ -98,6 +98,7 @@ internal class MusicFiles(private val store: MusicStore) {
     private val downloadAssets = Semaphore(2)
     private val activeAssets = mutableSetOf<Pair<String, String>>()
     private val forcedReplace = ConcurrentHashMap.newKeySet<String>()
+    private val playbackTransfers = PlaybackTransfers()
     private val streamCache = StreamLookup(SystemClock::elapsedRealtime)
     private data class PlayingSource(val format: String?, val edition: AudioEdition?, val label: String?,
                                      val proof: StreamProof = StreamProof())
@@ -324,6 +325,7 @@ internal class MusicFiles(private val store: MusicStore) {
     suspend fun streamCacheSize() = withContext(Dispatchers.IO) { streamCacheFiles().sumOf(File::length) }
 
     suspend fun clearStreamCache() = withContext(Dispatchers.IO) {
+        playbackTransfers.clear()
         streamCache.clear()
         streamCacheFiles().forEach { it.delete() }
     }
@@ -456,6 +458,7 @@ internal class MusicFiles(private val store: MusicStore) {
         synchronized(formats) { formats.clear() }
         pending.clear()
         forcedReplace.clear()
+        playbackTransfers.clear()
         streamCache.clear()
         _status.value = emptyMap()
         user = uid
@@ -986,7 +989,7 @@ internal class MusicFiles(private val store: MusicStore) {
                     if (url != null && source.key == null && !forceFile) {
                         return resolved(Uri.parse(url), recording,"Другое издание Яндекса",source.labelWithRate())
                     }
-                    val copy = existing(directory,id) ?: fetch(source,directory,id)
+                    val copy = playbackFile(uid, source, directory, id)
                     trim(directory,copy)
                     return resolved(Uri.fromFile(copy), recording, "Другое издание Яндекса")
                 } catch (error: IOException) {
@@ -1053,7 +1056,7 @@ internal class MusicFiles(private val store: MusicStore) {
                 val url = info.urls.firstOrNull { it.startsWith("https://") } ?: throw MusicError("Неверная ссылка на трек")
                 return resolved(Uri.parse(url), LyricsRecording.original, "поток", info.labelWithRate())
             }
-            val file = fetch(info, directory, originalId)
+            val file = playbackFile(uid, info, directory, originalId)
             trim(directory, file)
             return resolved(Uri.fromFile(file), LyricsRecording.original, "поток", inspectAudio(file)?.label ?: info.labelWithRate())
         }
@@ -1062,7 +1065,7 @@ internal class MusicFiles(private val store: MusicStore) {
         // a transport failure and must never enter the automatic fallback path below.
         val info = replacementStream(track, alternatives, limit)
         val file = try {
-            fetch(info, directory, alternateId)
+            playbackFile(uid, info, directory, alternateId)
         } catch (error: IOException) {
             if (preference != "auto" || store.versions.isSyntheticTrackId(track) || choice == AudioChoice.ALLOW_ONCE) throw error
             store.message("Замена недоступна. Играет версия Яндекса")
@@ -1135,7 +1138,7 @@ internal class MusicFiles(private val store: MusicStore) {
             val file = if (exportSource != null) {
                 fetch(source, requireNotNull(exportSource.parentFile), exportSource.name, connection.wifi) { checkAccount() }
             } else {
-                fetch(source, cache, id, connection.wifi) { checkAccount() }.also { trim(cache, it) }
+                playbackFile(uid, source, cache, id, reuseExisting = false).also { trim(cache, it) }
             }
             return verify(file) { recording }
         }
@@ -1213,6 +1216,20 @@ internal class MusicFiles(private val store: MusicStore) {
         return source
     }
 
+    private fun playbackFile(uid: String, source: Stream, directory: File, id: String, reuseExisting: Boolean = true): File {
+        fun checkAccount() {
+            if (store.profile.value?.uid != uid) throw MusicError("Аккаунт изменился", 401)
+        }
+        checkAccount()
+        val file = playbackTransfers.load(File(directory, id), source) {
+            // A failed FLAC probe must not reuse a rejected file on the next transport.
+            val cached = if (reuseExisting) existing(directory, id) else null
+            cached ?: fetch(source, directory, id) { checkAccount() }
+        }
+        checkAccount()
+        return file
+    }
+
     private fun fetch(source: Stream, directory: File, id: String, wifi: Network? = null, progress: (Int) -> Unit = {}): File {
         var last: IOException? = null
         for (address in source.urls) {
@@ -1250,7 +1267,9 @@ internal class MusicFiles(private val store: MusicStore) {
                     connection.disconnect()
                 }
             } catch (error: IOException) {
-                last = error
+                val reason = error.message
+                val notice = reason?.let(::publicPlaybackNotice)
+                last = if (notice != null && notice != reason) MusicError(notice, cause = error) else error
             }
         }
         throw last ?: MusicError("Не удалось получить файл трека")

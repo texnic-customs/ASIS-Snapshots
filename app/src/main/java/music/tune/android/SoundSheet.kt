@@ -81,6 +81,9 @@ internal class SoundSheet(private val activity: MainActivity, private val quickC
     private fun render() {
         val offset = scroll.scrollY
         rows.removeAllViews()
+        if (quickControls && !BuildConfig.IS_WATCH && activity.store.localRole() != null) {
+            rows.addView(SqBalanceView(activity), ui.full().apply { bottomMargin = ui.dp(10) })
+        }
         addEqualizer()
         if (quickControls) {
             addQuality()

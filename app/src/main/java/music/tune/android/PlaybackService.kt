@@ -236,7 +236,9 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     private val delayMonitor by lazy { DelayMonitor(store) }
-    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+    @Volatile private var carStartupEnabled = false
+    private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+        if (key == null || key == CarDisplay.ENABLED) carStartupEnabled = prefs.getBoolean(CarDisplay.ENABLED, false)
         if (key == PreviousPress.KEY) previousPress.reset()
         if (key == "pureAudio" || key?.startsWith("studio.") == true || key?.startsWith("delay2.") == true) delayMonitor.update(true)
         if (key == "pureAudio" || key == "waveFlac" || key == "alternate" || key == "catalog" ||
@@ -355,6 +357,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         })
         effects = SoundSettings.tuning(store.preferences)
         musicHaptics = MusicHaptics(this).apply { update(effects) }
+        carStartupEnabled = store.preferences.getBoolean(CarDisplay.ENABLED, false)
         val http = DefaultHttpDataSource.Factory().setConnectTimeoutMs(12_000).setReadTimeoutMs(20_000)
         val upstream = DefaultDataSource.Factory(this, http)
         val resolving = ResolvingDataSource.Factory(upstream) { spec ->
@@ -380,16 +383,29 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         fun makeDeck(active: Boolean): PlaybackDeck {
             val signals = DjBus().apply { foreground = active }
             val meter = DefaultBandwidthMeter.getSingletonInstance(this)
+            val carStart = CarStreamStart()
             val startup = object : DefaultLoadControl(
                 DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
                 15_000, 50_000, 3_000, 4_000, DefaultLoadControl.DEFAULT_TARGET_BUFFER_BYTES, true,
                 DefaultLoadControl.DEFAULT_BACK_BUFFER_DURATION_MS, DefaultLoadControl.DEFAULT_RETAIN_BACK_BUFFER_FROM_KEYFRAME
             ) {
                 override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
-                    if (super.shouldStartPlayback(parameters)) return true
-                    if (!parameters.playWhenReady) return false
-                    return canStartAudioEarly(parameters.bufferedDurationUs, parameters.playbackSpeed,
-                        parameters.rebuffering, meter.bitrateEstimate)
+                    val normal = super.shouldStartPlayback(parameters)
+                    if (normal || !parameters.playWhenReady) {
+                        carStart.reset()
+                        return normal
+                    }
+                    val estimate = meter.bitrateEstimate
+                    val early = canStartAudioEarly(parameters.bufferedDurationUs, parameters.playbackSpeed,
+                        parameters.rebuffering, estimate)
+                    if (!carStartupEnabled || early) {
+                        carStart.reset()
+                        return early
+                    }
+                    val ready = carStart.ready(SystemClock.elapsedRealtime(), parameters.bufferedDurationUs,
+                        parameters.playbackSpeed, parameters.rebuffering, estimate)
+                    if (ready) carStart.reset()
+                    return ready
                 }
             }
             val engine = ExoPlayer.Builder(this, soundRenderers(signals)).setMediaSourceFactory(mediaSources)

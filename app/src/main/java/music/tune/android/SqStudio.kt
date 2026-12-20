@@ -71,7 +71,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private val saveAnchor = button("") { editing?.let { saveProfile(it) } }
     private val tools = ScrollView(host)
     private enum class Tab(val title: String) {
-        IMAGES("Образы"), DELAY("Задержка"), LEVELS("Уровни"), TEST("Тесты"), PROFILES("Профили")
+        IMAGES("Образы"), BALANCE("По громкости"), DELAY("Задержка"), LEVELS("Уровни"), TEST("Тесты"), PROFILES("Профили")
     }
     private var tab = Tab.IMAGES
     private val tabs = Tab.entries.map { section ->
@@ -89,6 +89,13 @@ private class SqStudio(private val host: MainActivity, private val references: B
     private val account = ui.line("",12, Palette.muted, true)
     private val stage = ui.column()
     private val images = card()
+    private val balance = SqBalanceView(host, { drafts[profile] }) { updated ->
+        device = updated
+        bank = updated.bank
+        val draft = drafts[profile]
+        drafts[profile] = draft.copy(mix = draft.mix.copy(balance = bank.selected.mix.balance))
+        applyDraft()
+    }
     private val content = card()
     private val delayControls = card()
     private val advanced = card()
@@ -120,6 +127,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
         automatic = false
         editing = null
         tab = section
+        if (section == Tab.BALANCE && comparing) applyDraft()
         if (device != null && (tab == Tab.IMAGES || tab == Tab.PROFILES)) {
             val parent = if (tab == Tab.IMAGES) profileHome else manage
             if (profileStrip.parent != parent) {
@@ -220,6 +228,7 @@ private class SqStudio(private val host: MainActivity, private val references: B
     }
 
     private fun refreshMode(p: SqProfile) {
+        if (tab == Tab.BALANCE) balance.refresh()
         tabs.forEachIndexed { index, button ->
             val selected = index == tab.ordinal
             pages.getChildAt(index).visibility = if (selected) View.VISIBLE else View.GONE
@@ -880,6 +889,12 @@ private class SqStudio(private val host: MainActivity, private val references: B
             note("Убавьте громкость. Музыка на паузе, проверка от L до R за 10 с.")
         }
         page(profileHome,images)
+        page(balance, card().apply {
+            note("Сдвигает всю сцену за счёт громкости каналов. Задержки не меняются.")
+            note("Баланс сохраняется сразу для выбранного профиля. «В центр» отменяет только смещение по громкости.")
+            group(button("Коррекция образов LC и RC") { switchTo(Tab.IMAGES) })
+            group(button("Настроить профиль") { switchTo(Tab.PROFILES) })
+        })
         stage.apply {
             background = ui.shape(0xff19191f.toInt(),18)
             setPadding(ui.dp(8),0,ui.dp(8),ui.dp(8))
@@ -997,10 +1012,15 @@ private class SqStudio(private val host: MainActivity, private val references: B
             insets
         }
         panel.addView(header(),ui.full(56))
-        panel.addView(ui.row().apply {
-            background = ui.shape(0xff19191f.toInt(),14)
-            tabs.forEach { addView(it,ui.weight()) }
-        },ui.full(48).apply { topMargin = ui.dp(4); bottomMargin = ui.dp(10) })
+        val compact = host.resources.configuration.screenWidthDp < 540
+        tabs.chunked(if (compact) 3 else tabs.size).forEach { row ->
+            panel.addView(ui.row().apply {
+                background = ui.shape(0xff19191f.toInt(),14)
+                row.forEach { addView(it,ui.weight().apply {
+                    if (it === tabs[Tab.BALANCE.ordinal]) weight = 1.5f
+                }) }
+            },ui.full(48).apply { topMargin = ui.dp(4) })
+        }
         panel.addView(workspace(), LinearLayout.LayoutParams(-1, 0, 1f))
         host.lifecycle.addObserver(life)
         studio.setOnDismissListener {

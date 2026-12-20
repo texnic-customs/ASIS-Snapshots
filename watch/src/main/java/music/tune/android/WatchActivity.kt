@@ -59,6 +59,7 @@ class WatchActivity : ComponentActivity() {
     private var pairInterrupted = false
     private var phone = false
     private var remoteJob: Job? = null
+    private var readingPhone = false
     private var phoneArtwork: WatchArtwork? = null
     private var lastPhone: WatchPhoneState? = null
         set(value) {
@@ -327,6 +328,7 @@ class WatchActivity : ComponentActivity() {
             }
         }
         remoteJob = task
+        readingPhone = !interactive
         task.start()
     }
 
@@ -1045,7 +1047,9 @@ class WatchActivity : ComponentActivity() {
                 val now = SystemClock.elapsedRealtime()
                 if (now >= ringUntil) break
                 val wait = lastStep + (if (phone) 200L else 75L) - now
-                if (wait > 0 || scrub != null || sending || (phone && remoteJob?.isActive == true)) {
+                // A background state poll can take longer than the gesture.
+                // remote() cancels that poll, but keep real volume commands serialized.
+                if (wait > 0 || scrub != null || sending || (phone && !readingPhone && remoteJob?.isActive == true)) {
                     delay(wait.coerceIn(25L,200L))
                     continue
                 }

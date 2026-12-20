@@ -95,6 +95,8 @@ internal class SettingsDirectory(
         return true
     }
 
+    fun showSection(title: String) { index.firstOrNull { it.key.title == title && it.key.section.isEmpty() }?.show?.invoke() }
+
     fun begin() = index.clear()
     fun finish() { if (sheet.isShown) filter() }
 
@@ -215,8 +217,20 @@ internal class SettingsDirectory(
             body.visibility = if (value) View.VISIBLE else View.GONE
             heading.contentDescription = title + if (value) ", свернуть" else ", развернуть"
             val target = if (value) 90f else 0f
-            if (animated && ValueAnimator.areAnimatorsEnabled())
-                arrow.animate().rotation(target).setDuration(160).start() else arrow.rotation = target
+            arrow.animate().cancel()
+            body.animate().cancel()
+            if (animated && ValueAnimator.areAnimatorsEnabled()) {
+                arrow.animate().rotation(target).setDuration(160).start()
+                if (value) {
+                    body.alpha = .65f
+                    body.translationY = -ui.dp(5).toFloat()
+                    body.animate().alpha(1f).translationY(0f).setDuration(180).start()
+                }
+            } else {
+                arrow.rotation = target
+                body.alpha = 1f
+                body.translationY = 0f
+            }
         }
         heading.addView(arrow, LinearLayout.LayoutParams(ui.dp(22),ui.dp(24)))
         heading.setOnClickListener {
