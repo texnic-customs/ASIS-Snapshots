@@ -185,7 +185,13 @@ fn request(agent: &ureq::Agent, url: &str, from: u64) -> Result<(Box<dyn Read + 
         if resp.status() != 206 {
             return Err("Сервер не продолжил загрузку с места обрыва".into());
         }
-        header("content-range").and_then(|v| v.rsplit('/').next()?.parse().ok())
+        header("content-range").and_then(|v| {
+            let (range, total) = v.strip_prefix("bytes ")?.split_once('/')?;
+            let (start, end) = range.split_once('-')?;
+            let total = total.parse::<u64>().ok()?;
+            let end = end.parse::<u64>().ok()?;
+            (start.parse::<u64>().ok()? == from && end >= from && end < total).then_some(total)
+        })
     } else {
         header("content-length").and_then(|v| v.parse().ok())
     }
@@ -196,7 +202,7 @@ fn request(agent: &ureq::Agent, url: &str, from: u64) -> Result<(Box<dyn Read + 
 /// Перекачивает тело в файл, расшифровывая на ходу. Связь может оборваться посреди файла:
 /// тогда загрузка продолжается с того же байта, пока не дойдёт до конца или её не отменят.
 /// `written` растёт по мере записи. Вернёт ошибку, только если продолжить нельзя совсем.
-fn pump(agent: &ureq::Agent, url: &str, mut body: Box<dyn Read>, len: u64, cipher: &mut Cipher, out: &mut File, progress: &Progress) -> Result<(), String> {
+fn pump(agent: &ureq::Agent, url: &str, mut body: Box<dyn Read>, len: u64, cipher: &mut Cipher, out: &mut File, progress: &Progress, mut retries: Option<u8>) -> Result<(), String> {
     let (written, cancelled) = (&progress.written, &progress.cancelled);
     let mut buf = vec![0u8; 64 * 1024];
     let mut retry = RETRY;
@@ -224,9 +230,14 @@ fn pump(agent: &ureq::Agent, url: &str, mut body: Box<dyn Read>, len: u64, ciphe
             if cancelled.load(Ordering::Acquire) {
                 return Ok(());
             }
+            if let Some(left) = retries.as_mut() {
+                if *left == 0 { return Err("Исчерпаны попытки загрузки трека".into()); }
+                *left -= 1;
+            }
             std::thread::sleep(retry);
             retry = (retry * 2).min(RETRY_MAX);
             match request(agent, url, done) {
+                Ok((_, size)) if size != len => return Err("Размер файла изменился".into()),
                 Ok((rest, _)) => {
                     body = Box::new(rest);
                     break;
@@ -252,7 +263,7 @@ fn download(info: &FileInfo, path: &Path, progress: Arc<Progress>) -> Result<u64
     let mut out = File::create(path).map_err(|e| e.to_string())?;
     let url = info.url.clone();
     std::thread::spawn(move || {
-        let _ = pump(&agent, &url, Box::new(body) as Box<dyn Read>, len, &mut cipher, &mut out, &progress);
+        let _ = pump(&agent, &url, Box::new(body) as Box<dyn Read>, len, &mut cipher, &mut out, &progress, None);
         progress.finished.store(true, Ordering::Release);
         progress.wake();
     });
@@ -269,8 +280,11 @@ pub fn save_file(info: &FileInfo, path: &Path) -> Result<u64, String> {
     let (body, len) = request(&agent, &info.url, 0)?;
     let mut out = File::create(path).map_err(|e| e.to_string())?;
     let progress = Progress::default();
-    pump(&agent, &info.url, Box::new(body) as Box<dyn Read>, len, &mut cipher, &mut out, &progress)?;
-    Ok(progress.written.into_inner())
+    pump(&agent, &info.url, Box::new(body) as Box<dyn Read>, len, &mut cipher, &mut out, &progress, Some(3))?;
+    let actual = progress.written.into_inner();
+    if actual == 0 || actual != len { return Err("Файл трека загружен не полностью".into()); }
+    out.flush().map_err(|e| e.to_string())?;
+    Ok(actual)
 }
 
 /// Следующий трек, который уже начал качаться.
@@ -2380,6 +2394,34 @@ mod tests {
         assert_eq!(reader.read(&mut buf).unwrap(), 0);
         drop(reader);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn offline_stalled_transfer_gives_up_without_accepting_truncated_file() {
+        use std::{io::BufRead, net::TcpListener};
+        let listener=TcpListener::bind("127.0.0.1:0").unwrap();
+        let url=format!("http://{}/stalled",listener.local_addr().unwrap());
+        let server=std::thread::spawn(move || {
+            for n in 0..4 {
+                let (mut client,_)=listener.accept().unwrap();
+                let mut lines=io::BufReader::new(client.try_clone().unwrap()).lines();
+                let headers=lines.by_ref().map_while(Result::ok).take_while(|l|!l.is_empty()).collect::<Vec<_>>();
+                if n==0 {
+                    client.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nabc").unwrap();
+                } else {
+                    assert!(headers.iter().any(|h|h.to_lowercase()=="range: bytes=3-"));
+                    client.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 97\r\nContent-Range: bytes 3-99/100\r\nConnection: close\r\n\r\n").unwrap();
+                }
+            }
+        });
+        let path=std::env::temp_dir().join(format!("asis-stalled-{}",std::process::id()));
+        let info=FileInfo{original:false,url,key:None,codec:"mp3".into(),bitrate:0,quality:String::new()};
+        let result=save_file(&info,&path);
+        let partial=std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(result.is_err());
+        assert_eq!(partial,b"abc");
+        server.join().unwrap();
     }
 
     #[test]

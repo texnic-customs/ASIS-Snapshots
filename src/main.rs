@@ -80,6 +80,8 @@ mod sharing;
 mod crossfade;
 mod fit;
 mod offline;
+mod download_queue;
+mod shortcuts;
 mod stretch;
 use fit::{fit, fit_row};
 #[cfg_attr(target_os="linux",path="linux/pick.rs")]
@@ -131,7 +133,7 @@ const TICK_HIDDEN: Duration = Duration::from_secs(1);
 const CROSS_TICK: Duration = Duration::from_millis(50);
 const COVER: f32 = 40.0;
 const BAR_COVER: f32 = 52.0;
-const OPEN_PLAYER_HINT: &str = "Развернуть плеер на всё окно · W / Ц";
+const OPEN_PLAYER_HINT: &str = "Развернуть плеер на всё окно";
 /// Не скачавшуюся обложку просим снова через столько.
 const COVER_RETRY: Duration = Duration::from_secs(20);
 const BAR_HEIGHT: f32 = 68.0;
@@ -1492,6 +1494,7 @@ struct App {
     /// Версия списка FckCensor / Каталога Tune, для которой уже сверены скачанные треки.
     downloads_uncensor_version: u64,
     /// Что ждёт скачивания, что качается сейчас и итог текущей пачки: скачано и не вышло.
+    batch: download_queue::Batch,
     download_queue: VecDeque<Track>,
     download_now: Option<String>,
     download_done: usize,
@@ -1631,6 +1634,7 @@ struct App {
     queue_scroll: Option<(f32, f32)>,
     /// В очереди треки волны. В режиме просмотра они есть и без сессии.
     wave_queue: bool,
+    wave_repeat: bool,
     wave_loading: bool,
     wave_fetching: bool,
     /// Свои Мои волны на двоих и идёт ли запрос по ним.
@@ -1720,6 +1724,7 @@ struct App {
     keyboard_lyrics: Option<std::sync::Arc<keylight::LyricsSnap>>,
     keyboard_last_sync: Option<(String, bool, Instant, f32, bool, keylight::effects::Rgb, u16)>,
     /// Открытая вкладка настроек.
+    keys: shortcuts::Keys,
     settings_tab: SettingsTab,
     settings_find: settings_find::Find,
     /// Раскрыто ли колесо и насколько оно уже выехало, от 0 до 1.
@@ -1928,6 +1933,9 @@ impl std::fmt::Debug for RestoredLogin {
 
 #[derive(Clone, Debug)]
 enum Message {
+    KeyChord(String,bool),
+    EditKey(&'static str),
+    ResetKeys,
     PortraitOpen,
     PortraitList(String,Vec<String>),
     PortraitMove(i32),
@@ -2322,14 +2330,16 @@ enum Message {
     OnlineChecked(Result<(), String>),
     /// Скачать треки, итог одного трека, убрать скачанные по номерам, убрать всё.
     Download(Vec<Track>),
-    Downloaded(String, Result<offline::Saved, String>),
+    Downloaded(u64, String, Result<std::sync::Arc<offline::Staged>, String>),
     DownloadRemove(Vec<String>),
     DownloadsClear,
-    /// Не качать то, что ещё в очереди скачивания: текущий трек докачается.
+    /// Остановить очередь, сохранив оставшиеся номера.
     DownloadStop,
-    /// «Мне нравится» целиком: сначала сведения обо всех треках, потом скачивание.
+    /// Загружаем «Мне нравится» по одной странице.
     DownloadLikes,
-    LikesForDownload(Result<Vec<Track>, String>),
+    DownloadResume,
+    DismissDownloads,
+    LikesForDownload(u64,Vec<Track>),
     KidsToggle,
     BooksToggle,
     ConcertsToggle,
@@ -2585,6 +2595,7 @@ impl App {
 
             downloads_uncensor_version: 0,
             downloads,
+            batch: download_queue::Batch::default(),
             download_queue: VecDeque::new(),
             download_now: None,
             download_done: 0,
@@ -2654,6 +2665,7 @@ impl App {
             preview_end: false,
             queue_scroll: None,
             wave_queue: false,
+            wave_repeat: false,
             after_track: None,
             wave_loading: false,
             wave_fetching: false,
@@ -2720,6 +2732,7 @@ impl App {
             keyboard: None,
             keyboard_lyrics: None,
             keyboard_last_sync: None,
+            keys: shortcuts::Keys::load(),
             settings_tab: SettingsTab::Main,
             settings_find: Default::default(),
             wheel_open: false,
@@ -3204,6 +3217,15 @@ impl App {
 
     /// Куда идти дальше кнопкой или по концу трека. В волне повтора нет: она бесконечна.
     /// Недоступные треки пропускаются.
+    fn active_repeat(&self) -> Repeat {
+        if !self.wave_queue { self.repeat }
+        else if self.wave_repeat { Repeat::One } else { Repeat::Off }
+    }
+
+    fn active_shuffle(&self) -> bool {
+        if self.wave_queue { self.queue_order.ranks().is_some() } else { self.shuffle }
+    }
+
     fn next_index(&self) -> Option<usize> {
         let index = self.current?;
         let open = |i: &usize| self.queue.get(*i).is_some_and(Self::is_track_playable);
@@ -3466,6 +3488,7 @@ impl App {
         self.page_menu = None;
         self.pending = None;
         self.sound = None;
+        self.reset_downloads();
         self.uid = None;
         self.report_drafts=Default::default();
         self.wave_return = None;
@@ -4183,24 +4206,72 @@ impl App {
     }
 
     /// Скачивает следующий трек из очереди скачивания. Качается по одному, чтобы не мешать звуку.
-    fn download_next(&mut self) -> Task<Message> {
-        if self.download_now.is_some() {
-            return Task::none();
-        }
-        let (Some(token), Some(track)) = (self.token(), self.download_queue.pop_front()) else { return Task::none() };
-        self.download_now = Some(track.id.clone());
-        let (quality, id) = (self.playback_quality().code(), track.id.clone());
-        Task::perform(background(move || offline::download(&track, quality, &token)), move |result| Message::Downloaded(id.clone(), result))
+    fn reset_downloads(&mut self) {
+        self.batch.reset();
+        self.download_now = None;
+        self.download_queue.clear();
+        self.download_batch = 0;
+        self.download_done = 0;
+        self.download_failed = 0;
     }
 
-    /// Список скачанного поменялся: обновить номера, список для страницы и файл со списком.
+    fn pending_downloads(&self) -> Vec<String> {
+        self.download_now.iter().cloned()
+            .chain(self.download_queue.iter().map(|t|t.id.clone()))
+            .chain(self.batch.waiting.iter().cloned())
+            .chain(self.batch.retry.iter().cloned()).collect()
+    }
+
+    fn remember_downloads(&mut self) {
+        if let Some(uid) = &self.uid {
+            let ids = self.pending_downloads();
+            if download_queue::save(uid, &ids.iter().map(String::as_str).collect::<Vec<_>>()).is_err() {
+                self.error = Some("Не удалось сохранить очередь. Проверьте место на диске.".into());
+            }
+        }
+    }
+
+    fn finish_downloads(&mut self) -> Task<Message> {
+        let mut note = self.batch.status(self.download_done, self.download_batch, self.download_failed);
+        if let Some(reason) = &self.batch.reason { note += &format!(" · {reason}"); }
+        if self.download_done > 0 { self.downloads_changed(); }
+        if !self.batch.retry.is_empty() { note+=&format!(" · в очереди {}",self.batch.retry.len()); }
+        self.batch.summary = note.clone();
+        self.remember_downloads();
+        self.download_done = 0;
+        self.download_failed = 0;
+        self.download_batch = 0;
+        self.notify(note)
+    }
+
+    fn download_next(&mut self) -> Task<Message> {
+        if self.download_now.is_some() || self.batch.preparing { return Task::none(); }
+        if self.download_queue.is_empty() && self.batch.waiting.is_empty() {
+            return self.finish_downloads();
+        }
+        let Some(token) = self.token().filter(|_|!self.offline) else {
+            return self.update(Message::DownloadStop);
+        };
+        let generation = self.batch.generation;
+        if let Some(track) = self.download_queue.pop_front() {
+            self.download_now = Some(track.id.clone());
+            let (quality, id) = (self.playback_quality().code(), track.id.clone());
+            return Task::perform(background(move || offline::download(&track, quality, &token)),
+                move |result| Message::Downloaded(generation, id.clone(), result));
+        }
+        self.batch.preparing = true;
+        let ids = self.batch.waiting.iter().take(LIKES_PAGE).cloned().collect::<Vec<_>>();
+        Task::perform(background(move || download_queue::page(&ids, |page|api::tracks_by_ids(page,&token))),
+            move |rows| Message::LikesForDownload(generation,rows))
+    }
+
     fn downloads_changed(&mut self) {
         self.download_ids = self.downloads.iter().map(|saved| saved.track.id.clone()).collect();
         self.download_tracks = self.downloads.iter().map(|saved| saved.track.clone()).collect();
-        offline::save(&self.downloads);
+        if offline::save(&self.downloads).is_err() {
+            self.error = Some("Не удалось обновить список скачанного. Проверьте место на диске.".into());
+        }
     }
-
-
 
     fn sync_catalog_and_downloads(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
@@ -4671,6 +4742,7 @@ impl App {
         };
         self.queue_title = None;
         self.wave_title = Some(saved.title).filter(|title| !title.is_empty());
+        self.wave_repeat = false;
         self.wave_queue = true;
         self.wave_base = seeds.clone();
         self.wave_wanted = self.wave_wanted.wrapping_add(1);
@@ -4890,7 +4962,7 @@ impl App {
     /// Пора начинать переход к следующему треку: оба допускают сведение, трек играет и дошёл до окна затухания.
     fn cross_next(&self) -> Option<(usize, crossfade::FadeWindow)> {
         if self.after_track.is_some() { return None; }
-        if self.studio.pure || (!self.crossfade && !self.dj) || (self.repeat == Repeat::One && !self.wave_queue) || self.starting || self.seeking.is_some() || self.seeks.pending() || self.resume_seek.is_some() {
+        if self.studio.pure || (!self.crossfade && !self.dj) || (self.active_repeat() == Repeat::One) || self.starting || self.seeking.is_some() || self.seeks.pending() || self.resume_seek.is_some() {
             return None;
         }
         if self.player.as_ref().is_none_or(Player::is_paused) {
@@ -4916,7 +4988,7 @@ impl App {
     fn tick_interval(&self) -> Duration {
         if (self.crossfade || self.dj) && !self.studio.pure
             && self.active
-            && !(self.repeat == Repeat::One && !self.wave_queue)
+            && !(self.active_repeat() == Repeat::One)
             && !self.starting
             && self.seeking.is_none()
             && self.resume_seek.is_none()
@@ -4939,7 +5011,7 @@ impl App {
     fn preload_next(&mut self) {
         if self.after_track.as_ref().is_some_and(|a| a.phase != WaveBoundary::Ready) { return; }
         let Some(player) = self.player.clone() else { return };
-        if !self.active || self.starting || (self.repeat == Repeat::One && !self.wave_queue) {
+        if !self.active || self.starting || (self.active_repeat() == Repeat::One) {
             return;
         }
         // Начало следующего трека читаем из предзагрузки. К концу текущего
@@ -5922,7 +5994,45 @@ impl App {
         Task::batch([more, self.list_covers(entered)])
     }
 
+    fn player_hint<'a>(&self, content: impl Into<Element<'a, Message>>, label: &str, slots: &[&str]) -> Element<'a, Message> {
+        let keys=slots.iter().map(|s|self.keys.label(s)).collect::<Vec<_>>().join(" / ");
+        let title=if keys.is_empty() { label.to_owned() } else { format!("{label} · {keys}") };
+        let tip=container(text(title).size(13).color(ui::c().text))
+            .padding([6,10]).style(ui::tip);
+        tooltip(content,tip,tooltip::Position::Top).gap(6).delay(Duration::from_millis(180)).into()
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::EditKey(slot) => {
+                self.keys.editing = if self.keys.editing==Some(slot) {None} else {Some(slot)};
+                return Task::none();
+            }
+            Message::ResetKeys => {
+                return match self.keys.save(None) {
+                    Ok(())=> self.notify("Стандартные клавиши восстановлены".into()),
+                    Err(e)=> self.notify(e),
+                };
+            }
+            Message::KeyChord(ref chord,repeat) => {
+                if let Some(slot)=self.keys.editing {
+                    if self.section==Section::Settings && self.settings_tab==SettingsTab::Hotkeys {
+                        if repeat {return Task::none();}
+                        return match self.keys.save(Some((slot,chord.clone()))) {
+                            Ok(())=>self.notify("Сочетание сохранено".into()),
+                            Err(e)=>self.notify(e),
+                        };
+                    }
+                    self.keys.editing=None;
+                }
+                if let Some(action)=self.keys.resolve(chord,repeat) {return self.update(action);}
+                return Task::none();
+            }
+            Message::MenuClose if self.keys.editing.take().is_some()=>return Task::none(),
+            Message::WindowFocus(false) | Message::SettingsTabSet(_) | Message::FocusMove(_) | Message::Enter => self.keys.editing=None,
+            _ if self.section!=Section::Settings => self.keys.editing=None,
+            _=>{}
+        }
         // Прокрутка не меняет воспроизведение. Ожидающее восстановление позиции
         // оставляем общему пути, где после загрузки страницы выполняется scroll_to.
         if self.scroll_wait.is_none() {
@@ -6582,6 +6692,8 @@ impl App {
                     self.bridge.reset();
                     if self.uid.is_some() { self.studio_lock(); }
                     self.restore_studio(&profile.uid);
+                    self.reset_downloads();
+                    self.batch.retry=download_queue::restore(&profile.uid,&self.download_ids);
                 }
                 self.uid = Some(profile.uid.clone());
                 smart_wave::bind(self.uid.as_deref());
@@ -7919,12 +8031,25 @@ impl App {
                 self.clip_volume();
                 self.save_settings();
             }
+            Message::KeyChord(..) | Message::EditKey(_) | Message::ResetKeys => return self.update(message),
             Message::RepeatNext => {
-                self.repeat = self.repeat.next();
-                self.save_settings();
+                if self.wave_queue {
+                    self.wave_repeat = !self.wave_repeat;
+                } else {
+                    self.repeat = self.repeat.next();
+                    self.save_settings();
+                }
             }
             Message::ShuffleToggle => {
-                if self.wave_queue { return Task::none(); }
+                if self.wave_queue {
+                    let enable = !self.active_shuffle();
+                    if let Some(index) = self.current {
+                        self.queue_order.wave_order(&mut self.queue,index,enable,random_seed());
+                        self.save_session();
+                        return self.words_load(index);
+                    }
+                    return Task::none();
+                }
                 self.shuffle = !self.shuffle;
                 self.save_settings();
                 if let Some(index) = self.current.filter(|&index| index < self.queue.len()) {
@@ -8691,7 +8816,7 @@ impl App {
                     match outcome {
                         Err(error) => {
                             let fallback = if after.phase == WaveBoundary::Finished {
-                                if self.repeat == Repeat::One && !self.wave_queue { self.play(index) }
+                                if self.active_repeat() == Repeat::One { self.play(index) }
                                 else if let Some(next) = self.next_index() { self.play(next) }
                                 else { self.continue_album(false) }
                             } else { Task::none() };
@@ -8704,6 +8829,7 @@ impl App {
                             self.wave_repelled_genres.borrow_mut().clear();
                             self.wave_fetching = false;
                             self.wave_return = None;
+                            self.wave_repeat = false;
                             self.wave_queue = true;
                             self.wave_title = title;
                             self.wave_base = base;
@@ -8814,6 +8940,7 @@ impl App {
                             if self.dj && !self.studio.pure { dj::rank(&mut self.queue, None); }
                             taste::mark_played(&self.wave_base, self.queue.iter().filter(|t| t.ugc));
                         }
+                        self.wave_repeat = false;
                         self.wave_queue = true;
                         if matches_tuning { self.begin_wave_return(); } else { self.wave_return=None; }
                         self.queue_order = Default::default();
@@ -8881,6 +9008,9 @@ impl App {
                         if personal {smart_wave::filter(&mut fresh);}
                         let task = self.fetch_wave_covers(&fresh);
                         self.queue.extend(fresh);
+                        if self.wave_queue && self.active_shuffle() {
+                            self.queue_order.wave_order(&mut self.queue,self.current.unwrap_or(0),true,random_seed());
+                        }
                         return Task::batch([task, self.words_load(self.current.unwrap_or(0))]);
                     }
                     Ok(_) => {}
@@ -9876,90 +10006,134 @@ impl App {
             }
             Message::Download(tracks) => {
                 self.menu = None;
-                let fresh: Vec<Track> = tracks
-                    .into_iter()
-                    .filter(|track| !personal_song::is_local(&track.id) && !track.unavailable && !self.download_ids.contains(&track.id) && self.download_now.as_deref() != Some(track.id.as_str()) && !self.download_queue.iter().any(|queued| queued.id == track.id))
-                    .collect();
-                if fresh.is_empty() {
-                    return self.notify("Уже скачано".to_string());
+                let mut seen: HashSet<_> = self.download_queue.iter().map(|t|t.id.clone())
+                    .chain(self.batch.waiting.iter().cloned()).chain(self.download_now.iter().cloned()).collect();
+                let mut added = 0;
+                for track in tracks {
+                    if personal_song::is_local(&track.id) || self.download_ids.contains(&track.id)
+                        || !seen.insert(track.id.clone()) { continue; }
+                    if track.unavailable && uncensor::file(&track.id).is_none() { continue; }
+                    self.batch.retry.retain(|id| id != &track.id);
+                    self.download_queue.push_back(track);
+                    added += 1;
                 }
-                let count = fresh.len();
-                self.download_batch += count;
-                self.download_queue.extend(fresh);
-                let note = self.notify(if count == 1 { "Скачиваем трек".to_string() } else { format!("Скачиваем {count} {}", tracks_word(count)) });
-                return Task::batch([note, self.download_next()]);
+                if added==0 { return self.notify("Треки уже на устройстве, в очереди или недоступны".into()); }
+                if self.download_batch == 0 {
+                    self.batch.summary.clear();
+                    self.batch.already=0;
+                    self.batch.duplicates=0;
+                    self.batch.unavailable=0;
+                    self.batch.reason=None;
+                }
+                self.download_batch += added;
+                self.remember_downloads();
+                let note = self.notify(format!("Добавлено в очередь {added}"));
+                return Task::batch([note,self.download_next()]);
             }
-            Message::Downloaded(_id, result) => {
+            Message::Downloaded(generation, id, result) => {
+                if generation!=self.batch.generation || self.download_now.as_ref()!=Some(&id) {return Task::none();}
                 self.download_now = None;
-
-                let mut reason=None;
-                match result {
+                match result.and_then(|stage|stage.commit()) {
                     Ok(saved) => {
-                        if let Some(pos) = self.downloads.iter().position(|old| old.track.id == saved.track.id) {
-                            if self.downloads[pos].path() != saved.path() {
-                                offline::remove(&self.downloads[pos]);
-                            }
-                            self.downloads[pos] = saved;
-                        } else {
-                            self.downloads.insert(0, saved);
-                        }
-                        self.downloads_changed();
+                        self.download_ids.insert(id);
+                        self.download_tracks.insert(0,saved.track.clone());
+                        self.downloads.insert(0,saved);
                         self.download_done += 1;
                     }
                     Err(e) => {
-                        if e.contains("FLAC") || e.contains("кбит/с") {reason=Some(e);}
+                        self.batch.reason=Some(if e.contains("FLAC") || e.contains("кбит/с") { "Проверьте выбор качества".into() }
+                            else if e.contains("сохранить") || e.contains("записать") { "Проверьте место на диске".into() }
+                            else { "Проверьте сеть и доступность записей".into() });
+                        self.batch.retry.push(id);
                         self.download_failed += 1;
                     }
                 }
-                if !self.download_queue.is_empty() {
-                    return self.download_next();
-                }
-                let (done, failed) = (std::mem::take(&mut self.download_done), std::mem::take(&mut self.download_failed));
-                self.download_batch = 0;
-                let note = match (done, failed) {
-                    (_, 0) => format!("Скачано: {done} {}", tracks_word(done)),
-                    (0, _) => reason.unwrap_or_else(||"Не удалось скачать. Проверьте подключение к интернету".to_string()),
-                    _ => format!("Скачано: {done} {}, не удалось: {failed}", tracks_word(done)),
-                };
-                return self.notify(note);
+                return self.download_next();
             }
             Message::DownloadRemove(ids) => {
                 self.menu = None;
                 let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.downloads).into_iter().partition(|saved| ids.contains(&saved.track.id));
                 gone.iter().for_each(offline::remove);
                 self.downloads = keep;
+                let before=self.pending_downloads().len();
                 self.download_queue.retain(|track| !ids.contains(&track.id));
+                self.batch.retry.retain(|id|!ids.contains(id));
+                self.batch.waiting.retain(|id|!ids.contains(id));
+                if self.download_now.as_ref().is_some_and(|id|ids.contains(id)) { self.download_now=None; }
+                let removed=before-self.pending_downloads().len();
+                self.download_batch=self.download_batch.saturating_sub(removed);
                 self.downloads_changed();
-                return self.notify(if gone.len() == 1 { "Удалено из скачанного".to_string() } else { format!("Удалено из скачанного: {} {}", gone.len(), tracks_word(gone.len())) });
+                self.remember_downloads();
+                let note=self.notify(format!("Удалено из скачанного: {}",gone.len()));
+                if removed>0 && self.download_now.is_none() {
+                    self.batch.generation=self.batch.generation.wrapping_add(1);
+                    self.batch.preparing=false;
+                    return Task::batch([note,self.download_next()]);
+                }
+                return note;
+            }
+            Message::DismissDownloads => {
+                if self.download_now.is_none() && !self.batch.preparing {
+                    self.reset_downloads();
+                    self.remember_downloads();
+                }
             }
             Message::DownloadStop => {
-                let left = self.download_queue.len();
-                self.download_queue.clear();
-                self.download_batch = self.download_batch.saturating_sub(left);
-                return self.notify("Скачивание остановлено: текущий трек докачается".to_string());
+                let pending=self.pending_downloads();
+                if self.download_done>0 {self.downloads_changed();}
+                self.reset_downloads();
+                self.batch.retry=pending;
+                self.batch.summary=format!("Остановлено · осталось {}",self.batch.retry.len());
+                self.remember_downloads();
+                return self.notify("Очередь остановлена".into());
             }
-            Message::DownloadLikes => {
-                let Some(token) = self.token() else { return Task::none() };
-                let ids = self.liked_ids.clone();
-                // Сведения о треках просятся пачками: сотни номеров в одном запросе Яндекс не любит.
-                return Task::perform(
-                    background(move || {
-                        let mut tracks = Vec::new();
-                        for chunk in ids.chunks(LIKES_PAGE) {
-                            tracks.extend(api::tracks_by_ids(chunk, &token)?);
+            Message::DownloadLikes | Message::DownloadResume => {
+                if self.download_now.is_some() || self.batch.preparing || self.token().is_none() || self.offline {
+                    return Task::none();
+                }
+                let likes=matches!(message,Message::DownloadLikes);
+                let mut ids=if likes {self.liked_ids.clone()} else {Vec::new()};
+                let requested:HashSet<_>=ids.iter().cloned().collect();
+                let mut paused=std::mem::take(&mut self.batch.retry);
+                if likes {paused.retain(|id|!requested.contains(id));}
+                else {ids=std::mem::take(&mut paused);}
+                self.reset_downloads();
+                self.batch.plan(ids,&self.download_ids);
+                self.batch.retry=paused;
+                self.download_batch=self.batch.waiting.len();
+                self.remember_downloads();
+                return self.download_next();
+            }
+            Message::LikesForDownload(generation, tracks) => {
+                if self.batch.generation!=generation || !self.batch.preparing {return Task::none();}
+                self.batch.preparing=false;
+                let mut found:HashMap<_,_>=tracks.into_iter().map(|t|(t.id.clone(),t)).collect();
+                let take=LIKES_PAGE.min(self.batch.waiting.len());
+                for id in self.batch.waiting.drain(..take) {
+                    if self.download_ids.contains(&id) || self.download_queue.iter().any(|t|t.id==id) {
+                        self.download_batch=self.download_batch.saturating_sub(1);
+                        self.batch.already+=1;
+                        continue;
+                    }
+                    let row=found.remove(&id).or_else(||self.liked.iter().find(|t|t.id==id).cloned());
+                    match row {
+                        Some(t) if !t.unavailable || uncensor::file(&id).is_some() => self.download_queue.push_back(t),
+                        Some(_) => { self.batch.unavailable+=1; self.batch.retry.push(id); }
+                        None => {
+                            self.batch.reason=Some("Не получены сведения о части треков".into());
+                            self.download_failed+=1;
+                            self.batch.retry.push(id);
                         }
-                        Ok(tracks)
-                    }),
-                    Message::LikesForDownload,
-                );
+                    }
+                }
+                return self.download_next();
             }
-            Message::LikesForDownload(Ok(tracks)) => return self.update(Message::Download(tracks)),
-            Message::LikesForDownload(Err(e)) => return self.fail(e),
             Message::DownloadsClear => {
-                self.download_queue.clear();
+                self.reset_downloads();
+                self.remember_downloads();
                 std::mem::take(&mut self.downloads).iter().for_each(offline::remove);
                 self.downloads_changed();
-                return self.notify("Скачанное удалено".to_string());
+                return self.notify("Скачанное удалено".into());
             }
             Message::BooksToggle => {
                 self.books_tab = !self.books_tab;
@@ -10970,7 +11144,7 @@ impl App {
                             self.listen_finish();
                             return dl_sync;
                         }
-                        if let (Repeat::One, false, Some(index)) = (self.repeat, self.wave_queue, self.current) {
+                        if let (Repeat::One, Some(index)) = (self.active_repeat(), self.current) {
                             return Task::batch([self.play(index), dl_sync]);
                         }
                         if let Some(next) = self.next_index() {
@@ -11432,13 +11606,27 @@ impl App {
             let line = row![ui::icon(ui::UPLOAD, 20.0, ui::c().accent), text(label).color(ui::c().text).width(Length::Fill).wrapping(Wrapping::None)].spacing(12).align_y(Alignment::Center).clip(true);
             page = page.push(container(line).width(Length::Fill).padding([10, 16]).style(ui::tile));
         }
-        if self.download_now.is_some() && matches!(self.section, Section::Downloads | Section::Likes | Section::Playlists) {
-            let at = (self.download_done + self.download_failed + 1).min(self.download_batch.max(1));
-            let mut line = row![ui::icon(ui::DOWNLOAD, 20.0, ui::c().accent), text(format!("Скачиваем: {at} из {}", self.download_batch.max(at))).color(ui::c().text).width(Length::Fill)].spacing(12).align_y(Alignment::Center);
-            if !self.download_queue.is_empty() {
-                line = line.push(shine(button(text("Остановить").color(ui::c().text)).padding([6, 14]).style(ui::secondary).on_press(Message::DownloadStop), 24.0));
+        if matches!(self.section, Section::Downloads | Section::Likes | Section::Playlists) {
+            let busy = self.download_now.is_some() || self.batch.preparing;
+            if busy || !self.batch.summary.is_empty() || !self.batch.retry.is_empty() {
+                let info = if busy {
+                    let status = self.batch.status(self.download_done,self.download_batch,self.download_failed);
+                    if self.batch.preparing {format!("{status} · проверяем список")} else {status}
+                } else if self.batch.summary.is_empty() {
+                    format!("Осталось скачать {}",self.batch.retry.len())
+                } else {self.batch.summary.clone()};
+                let mut line = row![ui::icon(ui::DOWNLOAD, 20.0, ui::c().accent), text(info).color(ui::c().text).width(Length::Fill)].spacing(12).align_y(Alignment::Center);
+                if busy || !self.batch.retry.is_empty() {
+                    let (label, action) = if busy { ("Остановить",Some(Message::DownloadStop)) }
+                        else if self.offline { ("Нет сети",None) }
+                        else { ("Продолжить",Some(Message::DownloadResume)) };
+                    line = line.push(shine(button(text(label).color(ui::c().text)).padding([6,14]).style(ui::secondary).on_press_maybe(action),24.0));
+                }
+                if !busy {
+                    line = line.push(button(text(if self.batch.retry.is_empty() {"Закрыть"} else {"Отменить очередь"}).color(ui::c().text)).padding([6,10]).style(ui::secondary).on_press(Message::DismissDownloads));
+                }
+                page = page.push(container(line).width(Length::Fill).padding([10,16]).style(ui::tile));
             }
-            page = page.push(container(line).width(Length::Fill).padding([10, 16]).style(ui::tile));
         }
         if let Some(error) = self.error.as_ref().filter(|_| !missing) {
             // Плашка с понятным текстом: подробности ошибки нужны только в журнале.
@@ -11559,7 +11747,7 @@ impl App {
             Dialog::Logout => ("Выйти из аккаунта?".to_string(), "Выйти", true),
             Dialog::DownloadLikes => {
                 let left = self.liked_ids.iter().filter(|id| !self.download_ids.contains(*id)).count();
-                (format!("Скачать «Мне нравится»: {left} {}?", tracks_word(left)), "Скачать", false)
+                (format!("Скачать «Мне нравится»? Всего {} · уже скачано {} · осталось проверить {left}",self.liked_ids.len(),self.liked_ids.len()-left), "Скачать", false)
             }
             Dialog::ClearDownloads => (format!("Удалить всё скачанное ({})?", offline::size_label(self.downloads.iter().map(|saved| saved.bytes).sum())), "Удалить", true),
             Dialog::Create => ("Новый плейлист".to_string(), "Создать", false),
@@ -12047,7 +12235,7 @@ impl App {
             };
             let picture=self.sleeve_art(track,art,18.);
             let sleeve = column![
-                hint(button(picture).padding(0).style(ui::ghost).on_press(Message::FullToggle), OPEN_PLAYER_HINT),
+                self.player_hint(button(picture).padding(0).style(ui::ghost).on_press(Message::FullToggle), OPEN_PLAYER_HINT, &["W"]),
                 Space::new().height(14),
                 fit(&track.title).size(23).font(ui::font_headline()).lines(2).color(ui::c().strong),
                 fit(&track.artists).size(16).font(ui::font_medium()).color(ui::c().muted),
@@ -12609,7 +12797,7 @@ impl App {
             let open = self.section == Section::Lyrics;
             tools = tools.push(tool(ui::LYRICS, open, Message::LyricsToggle, if open { "Закрыть текст песни" } else { "Показать текст песни" }));
         }
-        tools.push(tool(ui::FULLSCREEN, false, Message::FullToggle, "Показать «Сейчас играет» · W / Ц")).into()
+        tools.push(self.player_hint(glow(button(ui::icon(ui::FULLSCREEN,size,ui::c().muted)).padding(4).style(ui::ghost).on_press(Message::FullToggle),20.0), "Показать «Сейчас играет»",&["W"])).into()
     }
 
     fn more_button<'a>(&self, track: &Track, size: f32) -> Element<'a, Message> {
@@ -13182,7 +13370,7 @@ impl App {
         let mut stage = stack![glow_art].width(stage_width).height(stage_height);
         if let Some(track) = active {
             let art=self.sleeve_art(track,side,18.);
-            let cover = hint(button(art).padding(0).style(ui::bare).on_press(Message::FullToggle), OPEN_PLAYER_HINT);
+            let cover = self.player_hint(button(art).padding(0).style(ui::bare).on_press(Message::FullToggle), OPEN_PLAYER_HINT, &["W"]);
             stage = stage.push(container(cover).width(stage_width).height(stage_height)
                 .align_x(Alignment::Center).align_y(Alignment::Center));
             let size = (room / (track.artists.chars().count().max(1) as f32 * 0.79))
@@ -13365,38 +13553,37 @@ impl App {
             title_line = title_line.push(hint(container(ui::icon(ui::UNLOCKED, 12.0, ink)).center(16).style(ui::explicit), "Добавленная запись"));
         }
         let about = column![title_line, names].spacing(size(5.0,8.0)).width(Length::Fill);
-        let mode = |icon, on: bool, message, label| {
+        let mode = |icon, on: bool, message, label, slot| {
             let color = if on { ui::c().accent } else { ui::c().text.scale_alpha(0.8) };
-            hint(glow(button(ui::icon(icon, size(21.0,24.0), color)).padding(6).style(ui::ghost).on_press(message), 20.0), label)
+            self.player_hint(glow(button(ui::icon(icon, size(21.0,24.0), color)).padding(6).style(ui::ghost).on_press(message), 20.0), label, &[slot])
         };
         let disliked = self.disliked.contains(&track.id);
         let reactions = if personal_song::is_local(&track.id) {
             row![self.like_button(track, 25.0)]
         } else { row![
-            mode(ui::DISLIKE, disliked, Message::Dislike(track.clone()), if disliked { "Убрать дизлайк" } else { "Не нравится" }),
+            mode(ui::DISLIKE, disliked, Message::Dislike(track.clone()), if disliked { "Убрать дизлайк" } else { "Не нравится" },"D"),
             self.like_button(track, size(26.0,29.0)),
         ].spacing(size(7.0,12.0)).align_y(Alignment::Center) };
         let info = row![about, reactions].spacing(12).align_y(Alignment::Center).width(line);
 
-        let side = |icon, message, label| {
-            hint(glow(button(ui::icon(icon, size(29.0,34.0), ui::c().strong)).padding(7).style(ui::ghost).on_press(message), 24.0), label)
+        let side = |icon, message, label, slot| {
+            self.player_hint(glow(button(ui::icon(icon, size(29.0,34.0), ui::c().strong)).padding(7).style(ui::ghost).on_press(message), 24.0), label, &[slot])
         };
         let play = if self.is_playing() { ui::PAUSE } else { ui::PLAY };
         let diameter = size(62.0,76.0);
         let toggle = shine(button(container(ui::icon(play, diameter * 0.53, ui::transport_colors().on_accent)).center(diameter))
             .padding(0).style(ui::round).on_press(Message::Toggle), diameter * 0.5);
-        let mut transport = row![].spacing((line * 0.074).clamp(6.0, 40.0).min(((line - 190.0) / 4.0).max(0.0)))
+        let controls_width = diameter + 2.0 * (size(29.0,34.0) + 14.0 + size(21.0,24.0) + 12.0);
+        let mut transport = row![].spacing((line * 0.074).clamp(6.0, 40.0).min(((line - controls_width) / 4.0).max(0.0)))
             .align_y(Alignment::Center);
-        if !self.wave_queue {
-            transport = transport.push(mode(ui::SHUFFLE, self.shuffle, Message::ShuffleToggle, "В случайном порядке"));
-        }
+        transport = transport.push(mode(ui::SHUFFLE, self.active_shuffle(), Message::ShuffleToggle, "В случайном порядке","S"));
         transport = transport
-            .push(side(ui::PREVIOUS, Message::Previous, "Предыдущая песня"))
-            .push(hint(toggle, if self.is_playing() { "Пауза" } else { "Воспроизведение" }))
-            .push(side(ui::NEXT, Message::Next, "Следующая песня"));
-        if !self.wave_queue {
-            let icon = if self.repeat == Repeat::One { ui::REPEAT_ONE } else { ui::REPEAT };
-            transport = transport.push(mode(icon, self.repeat != Repeat::Off, Message::RepeatNext, repeat_hint(self.repeat)));
+            .push(side(ui::PREVIOUS, Message::Previous, "Предыдущая песня","P"))
+            .push(self.player_hint(toggle, if self.is_playing() { "Пауза" } else { "Воспроизведение" }, &["Пробел","K"]))
+            .push(side(ui::NEXT, Message::Next, "Следующая песня","N"));
+        {
+            let icon = if self.active_repeat() == Repeat::One { ui::REPEAT_ONE } else { ui::REPEAT };
+            transport = transport.push(mode(icon, self.active_repeat() != Repeat::Off, Message::RepeatNext, repeat_hint(self.active_repeat()),"R"));
         }
 
         // Если раздел уже открыт под плеером, достаточно убрать плеер.
@@ -13410,11 +13597,11 @@ impl App {
             tools = tools.push(shine(button(face).padding([9, 13]).style(ui::secondary).on_press(lyrics), 18.0));
         }
         let tool_size = size(20.0,23.0);
-        tools = tools.push(mode(ui::TUNE, matches!(self.playback_quality(), Quality::Lossless | Quality::PreferFlac | Quality::OnlyFlac) || self.eq.enabled, Message::EqOpen, "Настройки звука"));
+        tools = tools.push(mode(ui::TUNE, matches!(self.playback_quality(), Quality::Lossless | Quality::PreferFlac | Quality::OnlyFlac) || self.eq.enabled, Message::EqOpen, "Настройки звука",""));
         if let Some(speed) = self.speed_tool(tool_size) {
             tools = tools.push(speed);
         }
-        tools = tools.push(mode(ui::QUEUE, self.section == Section::Queue, queue, "Открыть очередь"));
+        tools = tools.push(mode(ui::QUEUE, self.section == Section::Queue, queue, "Открыть очередь",""));
         let volume = self.view_volume(tool_size, (line >= 408.0).then(|| (line - 347.0).clamp(48.0, 138.0)));
         let tools: Element<'a, Message> = if line < 325.0 {
             column![tools.wrap(), volume].spacing(8).align_x(Alignment::Center).width(line).into()
@@ -13529,7 +13716,7 @@ impl App {
         } else {
             self.queue_title.as_deref().filter(|s| !s.is_empty()).unwrap_or("Сейчас играет")
         };
-        let collapse = hint(glow(button(ui::icon(ui::COLLAPSE, 30.0, ui::c().text)).padding(7).style(ui::ghost).on_press(Message::FullToggle), 22.0), "Свернуть плеер · W / Ц");
+        let collapse = self.player_hint(glow(button(ui::icon(ui::COLLAPSE, 30.0, ui::c().text)).padding(7).style(ui::ghost).on_press(Message::FullToggle), 22.0), "Свернуть плеер",&["W"]);
         let label = fit(source).size(16).font(ui::font_medium()).color(ui::c().text);
         let label: Element<'_, Message> = if self.wave_queue {
             hint(button(label).style(ui::ghost).padding(0).on_press(Message::DialogOpen(Dialog::WaveTune)), "Настроение, язык и характер")
@@ -13606,7 +13793,7 @@ impl App {
     fn view_volume<'a>(&self, icon: f32, width: Option<f32>) -> Element<'a, Message> {
         let shown = if self.muted { 0.0 } else { volume_scale::position(self.volume) };
         let mute = glow(button(ui::icon(if self.muted { ui::VOLUME_OFF } else { ui::VOLUME }, icon, ui::c().muted)).padding(4).style(ui::ghost).on_press(Message::ToggleMute), 20.0);
-        let mut line = row![hint(mute, if self.muted { "Включить звук" } else { "Выключить звук" })].spacing(6).align_y(Alignment::Center);
+        let mut line = row![self.player_hint(mute, if self.muted { "Включить звук" } else { "Выключить звук" },&["M"])].spacing(6).align_y(Alignment::Center);
         if let Some(width) = width {
             let rail=canvas(seek::Seek { value: shown, total: 1.0, on_change: |p| Message::Volume(volume_scale::gain(p)), on_done: None }).width(width).height(SEEK_HEIGHT);
             let tip=container(text(volume_scale::label(shown)).size(13).color(ui::c().text)).padding([6,10]).style(ui::tip);
@@ -14698,7 +14885,7 @@ impl App {
         let cover: Element<'a, Message> = if self.source_key().as_deref() == Some(key) {
             let icon = if self.is_playing() { ui::PAUSE } else { ui::PLAY };
             let toggle = shine(button(container(ui::icon(icon, 22.0, ui::transport_colors().on_accent)).center(22)).padding(9).style(ui::round).on_press(Message::Toggle), 24.0);
-            let toggle = hint(toggle, if self.is_playing() { "Пауза" } else { "Воспроизведение" });
+            let toggle = self.player_hint(toggle, if self.is_playing() { "Пауза" } else { "Воспроизведение" }, &["Пробел","K"]);
             stack![cover, container(toggle).padding(10).width(side).height(side).align_right(side).align_bottom(side)].into()
         } else {
             cover
@@ -14764,7 +14951,7 @@ impl App {
     /// Скачать «Мне нравится» целиком. Всё уже скачано — значок отмечен и не нажимается.
     fn view_likes_download<'a>(&self) -> Element<'a, Message> {
         let all = !self.liked_ids.is_empty() && self.liked_ids.iter().all(|id| self.download_ids.contains(id));
-        let busy = self.download_now.is_some();
+        let busy = self.download_now.is_some() || self.batch.preparing;
         let (icon, tint) = if all { (ui::DOWNLOAD_DONE, ui::c().accent) } else { (ui::DOWNLOAD, ui::c().text) };
         let press = (!all && !busy && !self.offline && !self.liked_ids.is_empty()).then_some(Message::DialogOpen(Dialog::DownloadLikes));
         hint(shine(button(container(ui::icon(icon, 20.0, tint)).center(20)).padding(7).style(ui::secondary).on_press_maybe(press), 20.0), if all { "Скачано" } else { "Скачать" })
@@ -15681,7 +15868,9 @@ impl App {
         }
         let liked = self.liked_set.contains(&track.id);
         let icon = if liked { ui::icon(ui::HEART, size, ui::c().accent) } else { ui::icon(ui::HEART_OUTLINE, size, ui::c().muted) };
-        hint(glow(button(container(icon).center(LIKE)).padding(0).style(ui::ghost).on_press(Message::Like(track.clone())), 20.0), "Нравится")
+        let heart=glow(button(container(icon).center(LIKE)).padding(0).style(ui::ghost).on_press(Message::Like(track.clone())), 20.0);
+        let label=if liked {"Убрать лайк"} else {"Нравится"};
+        if self.current_track().is_some_and(|t|t.id==track.id) { self.player_hint(heart,label,&["F"]) } else {hint(heart,label)}
     }
 
     fn cached_track_art(&self,track:&Track)->Option<&image::Handle>{
@@ -15755,7 +15944,7 @@ impl App {
     fn bar_layout(&self) -> (f32, bool) {
         let inner = self.main_width() - 16.0;
         let core = 2.0 * BAR_SIDE + BAR_TOGGLE + 2.0 * BAR_GAP;
-        let transport = if self.wave_queue { core } else { core + 2.0 * (BAR_MODE + BAR_GAP) };
+        let transport = core + 2.0 * (BAR_MODE + BAR_GAP);
         let zone = ((inner - transport) / 2.0 - 16.0).max(0.0);
         let room = zone - BAR_COVER - 12.0 - 2.0 * (LIKE + 12.0);
         (zone, room < BAR_TITLE_ROOM)
@@ -15773,10 +15962,10 @@ impl App {
     /// и громкость плавно переезжают в тонкую строку сверху; не поместится и там — многоточие.
     fn view_bar(&self) -> Option<Element<'_, Message>> {
         let track = self.current_track()?;
-        let side = |icon, message, label| hint(glow(button(ui::icon(icon, 26.0, ui::c().strong)).padding(6).style(ui::ghost).on_press(message), 20.0), label);
+        let side = |icon, message, label, slot| self.player_hint(glow(button(ui::icon(icon, 26.0, ui::c().strong)).padding(6).style(ui::ghost).on_press(message), 20.0), label, &[slot]);
         let toggle = shine(button(container(ui::icon(if self.is_playing() { ui::PAUSE } else { ui::PLAY }, 26.0, ui::transport_colors().on_accent)).center(26)).padding(7).style(ui::round).on_press(Message::Toggle), 40.0);
-        let toggle = hint(toggle, if self.is_playing() { "Пауза" } else { "Воспроизведение" });
-        let mode = |icon, on: bool, message, label| hint(glow(button(ui::icon(icon, 22.0, if on { ui::c().accent } else { ui::c().muted })).padding(8).style(ui::ghost).on_press(message), 20.0), label);
+        let toggle = self.player_hint(toggle, if self.is_playing() { "Пауза" } else { "Воспроизведение" }, &["Пробел","K"]);
+        let mode = |icon, on: bool, message, label, slot| self.player_hint(glow(button(ui::icon(icon, 22.0, if on { ui::c().accent } else { ui::c().muted })).padding(8).style(ui::ghost).on_press(message), 20.0), label, &[slot]);
         let (zone, _) = self.bar_layout();
 
         let names = |size: f32, alpha: f32| -> Element<'_, Message> {
@@ -15793,7 +15982,7 @@ impl App {
         };
         // Насколько название и громкость уже переехали в верхнюю строку: всё движется вместе с ней.
         let shown = anim::ease_out(self.bar_top);
-        let cover = hint(button(self.cover(track, BAR_COVER)).padding(0).style(ui::ghost).on_press(Message::FullToggle), OPEN_PLAYER_HINT);
+        let cover = self.player_hint(button(self.cover(track, BAR_COVER)).padding(0).style(ui::ghost).on_press(Message::FullToggle), OPEN_PLAYER_HINT, &["W"]);
         let mut about = row![cover].spacing(12).align_y(Alignment::Center);
         if shown < 1.0 {
             // Пока строка сверху выезжает, название внизу сужается и гаснет, а не исчезает разом.
@@ -15805,7 +15994,6 @@ impl App {
         about = about.push(self.like_button(track, 22.0)).push(self.more_button(track, 20.0));
         let about = mouse_area(container(about).width(zone).clip(true)).on_right_press(Message::MenuOpen(track.clone()));
 
-        // В волне порядок задаёт она сама, поэтому этих кнопок там нет.
         let mut buttons = row![].spacing(BAR_GAP).align_y(Alignment::Center);
         // У выпусков и книг вместо перемешивания и повтора — шаг на 15 секунд, как в оригинале.
         let jump = |icon, step: f32| {
@@ -15814,15 +16002,15 @@ impl App {
         };
         if track.remember {
             buttons = buttons.push(jump(ui::REPLAY, -PODCAST_STEP));
-        } else if !self.wave_queue {
-            buttons = buttons.push(mode(ui::SHUFFLE, self.shuffle, Message::ShuffleToggle, "В случайном порядке"));
+        } else {
+            buttons = buttons.push(mode(ui::SHUFFLE, self.active_shuffle(), Message::ShuffleToggle, "В случайном порядке","S"));
         }
-        buttons = buttons.push(side(ui::PREVIOUS, Message::Previous, "Предыдущая песня")).push(toggle).push(side(ui::NEXT, Message::Next, "Следующая песня"));
+        buttons = buttons.push(side(ui::PREVIOUS, Message::Previous, "Предыдущая песня","P")).push(toggle).push(side(ui::NEXT, Message::Next, "Следующая песня","N"));
         if track.remember {
             buttons = buttons.push(jump(ui::FORWARD, PODCAST_STEP));
-        } else if !self.wave_queue {
-            let icon = if self.repeat == Repeat::One { ui::REPEAT_ONE } else { ui::REPEAT };
-            buttons = buttons.push(mode(icon, self.repeat != Repeat::Off, Message::RepeatNext, repeat_hint(self.repeat)));
+        } else {
+            let icon = if self.active_repeat() == Repeat::One { ui::REPEAT_ONE } else { ui::REPEAT };
+            buttons = buttons.push(mode(icon, self.active_repeat() != Repeat::Off, Message::RepeatNext, repeat_hint(self.active_repeat()),"R"));
         }
 
         let has_lyrics = self.has_lyrics(track);
@@ -16663,7 +16851,7 @@ impl PipeMedia for Subscription<Message> {
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Enter), .. }) if status == event::Status::Ignored => Some(Message::Enter),
             // Text fields and editors capture their own keystrokes first.
             Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, repeat, .. }) if status == event::Status::Ignored =>
-                hotkey(&key, physical_key, modifiers, repeat),
+                shortcuts::chord(&key,physical_key,modifiers).map(|name| Message::KeyChord(name,repeat)),
             _ => None,
         });
         Subscription::batch([self, back, Subscription::run(media::events).map(Message::Media), Subscription::run(pipe::links).map(Message::LinkFromOutside), Subscription::run(tray::events).map(Message::Tray), Subscription::run(caption::events).map(|()| Message::CaptionRefresh), Subscription::run(ynison::events).map(|()| Message::YnisonTick)])
@@ -16740,40 +16928,10 @@ fn decoded(bytes: &[u8],size:&str) -> Option<image::Handle> {
 
 /// Клавиши как в официальном клиенте. Буквы берутся по месту на клавиатуре,
 /// поэтому работают и в русской раскладке.
+#[cfg(test)]
 fn hotkey(key: &keyboard::Key, physical: keyboard::key::Physical, modifiers: keyboard::Modifiers, repeat: bool) -> Option<Message> {
-    use keyboard::key::{Code, Named, Physical};
-    if modifiers.control() && !repeat && !modifiers.alt() && physical == Physical::Code(Code::KeyF) {
-        return Some(Message::FocusSettingsSearch);
-    }
-    if modifiers.control() || modifiers.alt() || modifiers.logo() {
-        return None;
-    }
-    if let keyboard::Key::Named(named) = key {
-        let message = match named {
-            Named::Space => Message::Toggle,
-            Named::ArrowRight => Message::SeekBy(SEEK_STEP),
-            Named::ArrowLeft => Message::SeekBy(-SEEK_STEP),
-            Named::ArrowUp => Message::VolumeBy(1.0),
-            Named::ArrowDown => Message::VolumeBy(-1.0),
-            _ => return None,
-        };
-        return Some(message);
-    }
-    let Physical::Code(code) = physical else { return None };
-    Some(match code {
-        Code::KeyK => Message::Toggle,
-        Code::KeyL => Message::SeekBy(SEEK_STEP),
-        Code::KeyJ => Message::SeekBy(-SEEK_STEP),
-        Code::KeyN => Message::Next,
-        Code::KeyP => Message::Previous,
-        Code::KeyM => Message::ToggleMute,
-        Code::KeyF => Message::LikeCurrent,
-        Code::KeyD => Message::DislikeCurrent,
-        Code::KeyR => Message::RepeatNext,
-        Code::KeyS => Message::ShuffleToggle,
-        Code::KeyW if !repeat => Message::FullToggle,
-        _ => return None,
-    })
+    let chord=shortcuts::chord(key,physical,modifiers)?;
+    shortcuts::Keys::default().resolve(&chord,repeat)
 }
 
 /// Список для настроек: группа, действие и клавиши.
@@ -16791,7 +16949,7 @@ const HOTKEYS: [(&str, &[(&str, &[&str])]); 4] = [
     ("Оценки", &[("Лайк играющему треку", &["F"]), ("Дизлайк играющему треку", &["D"])]),
     ("Окна и страницы", &[
         ("Поиск по настройкам", &["Ctrl+F"]),
-        ("Развернуть или свернуть плеер", &["W", "Ц"]),
+        ("Развернуть или свернуть плеер", &["W"]),
         ("Предыдущая страница", &["Мышь: боковая «назад»"]),
         ("Следующая страница", &["Мышь: боковая «вперёд»"]),
         ("Закрыть меню, окно, текст песни или очередь", &["Esc"]),
@@ -16811,11 +16969,21 @@ fn view_hotkeys<'a>(app: &App) -> Element<'a, Message> {
     let line = || container(Space::new()).width(Length::Fill).height(1).style(|_| container::Style::default().background(ui::c().text.scale_alpha(0.06)));
     HOTKEYS
         .iter()
-        .fold(column![text("Горячие клавиши").size(20).font(ui::font_medium()).color(ui::c().text)].spacing(12), |page, (group, items)| {
+        .fold(column![
+            row![text("Горячие клавиши").size(20).font(ui::font_medium()).color(ui::c().text).width(Length::Fill),
+                 button(text("Сбросить клавиши").size(14)).style(ui::secondary).padding([7,12]).on_press(Message::ResetKeys)].align_y(Alignment::Center),
+            text(if app.keys.editing.is_some() {"Нажмите букву, цифру, стрелку, пробел или F1-F24. Можно с Ctrl, Alt или Shift. Esc отменяет ввод."}
+                 else {"Нажмите на клавишу, чтобы заменить её. Раскладка не влияет на управление."}).size(14).color(ui::c().muted)
+        ].spacing(12), |page, (group, items)| {
             let rows = items.iter().enumerate().fold(column![], |rows, (index, (action, keys))| {
                 let caps = keys.iter().enumerate().fold(row![].spacing(6).align_y(Alignment::Center), |caps, (at, key)| {
                     let caps = if at > 0 { caps.push(text("или").size(12).color(ui::c().muted)) } else { caps };
-                    caps.push(keycap(key))
+                    if shortcuts::command(key,false).is_some() {
+                        let editing=app.keys.editing==Some(*key);
+                        let name=if editing { "Нажмите…" } else { app.keys.label(key) };
+                        caps.push(button(text(name.to_owned()).size(14)).style(ui::chip(editing))
+                            .padding([6,12]).on_press(Message::EditKey(key)))
+                    } else { caps.push(keycap(key)) }
                 });
                 let rows = if index > 0 { rows.push(line()) } else { rows };
                 rows.push(app.mark(action,container(row![text(*action).color(ui::c().text).width(Length::Fill), caps].spacing(16).align_y(Alignment::Center)).padding([9, 16])))

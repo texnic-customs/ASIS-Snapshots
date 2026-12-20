@@ -466,7 +466,7 @@ impl App {
         json!({
             "bluetoothName":device, "waveProfile":wave, "sqProfile":sq,
             "upcoming":upcoming,
-            "shuffle":self.shuffle,"repeat":match self.repeat { Repeat::Off => 0, Repeat::One => 1, _ => 2 },
+            "shuffle":self.active_shuffle(),"repeat":match self.active_repeat() { Repeat::Off => 0, Repeat::One => 1, _ => 2 },
             "disliked":current.is_some_and(|t|self.disliked.contains(&t.id)),
             "select":true,"selection":self.bridge.remote.selection_status,
             "trackId":current.map_or("",|t|t.id.as_str()),

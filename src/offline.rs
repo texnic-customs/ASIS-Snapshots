@@ -97,27 +97,92 @@ fn from(v: &Value) -> Option<Saved> {
     })
 }
 
-/// Скачанное, у чего файл на месте. Новые первыми.
-pub fn load() -> Vec<Saved> {
-    let Some(list) = fs::read(dir().join(INDEX)).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()) else { return Vec::new() };
-    list.as_array().into_iter().flatten().filter_map(from).filter(|saved| saved.path().exists()).collect()
+const RECENT: &str = "recent.jsonl";
+
+fn complete(path: &std::path::Path, expected: u64) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0 && (expected == 0 || m.len() == expected))
 }
 
-/// Сбой посреди записи не должен портить прошлый список.
-pub fn save(list: &[Saved]) {
-    let dir = dir();
-    if fs::create_dir_all(&dir).is_err() {
-        return;
+impl Saved {
+    pub fn intact(&self) -> bool { complete(&self.path(), self.bytes) }
+}
+
+fn read_index(root: &std::path::Path) -> Vec<Saved> {
+    let mut list = Vec::new();
+    if let Ok(bytes) = fs::read(root.join(RECENT)) {
+        // A crash mid-write must not invalidate earlier records.
+        list.extend(bytes.split(|b|*b == b'\n').rev()
+            .filter_map(|line|serde_json::from_slice::<Value>(line).ok())
+            .filter_map(|v|from(&v)));
     }
-    let draft = dir.join(format!("{INDEX}.tmp"));
-    let body = Value::Array(list.iter().map(value).collect()).to_string();
-    if fs::write(&draft, body).is_ok() {
-        let _ = fs::rename(&draft, dir.join(INDEX));
+    if let Some(Value::Array(rows)) = fs::read(root.join(INDEX)).ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok()) {
+        list.extend(rows.iter().filter_map(from));
+    }
+    let mut ids = std::collections::HashSet::new();
+    list.retain(|s|complete(&root.join(format!("{}.{}", safe(&s.track.id),safe(&s.codec))), s.bytes)
+        && ids.insert(s.track.id.clone()));
+    list
+}
+
+pub fn load() -> Vec<Saved> { read_index(&dir()) }
+
+fn snapshot(root: &std::path::Path, list: &[Saved]) -> std::io::Result<()> {
+    fs::create_dir_all(root)?;
+    let draft = root.join(format!("{INDEX}.tmp"));
+    let mut out = std::io::BufWriter::new(fs::File::create(&draft)?);
+    use std::io::Write;
+    out.write_all(b"[")?;
+    for (i,s) in list.iter().enumerate() {
+        if i!=0 { out.write_all(b",")?; }
+        serde_json::to_writer(&mut out,&value(s))?;
+    }
+    out.write_all(b"]")?;
+    out.flush()?;
+    out.get_ref().sync_all()?;
+    drop(out);
+    fs::rename(draft, root.join(INDEX))?;
+    match fs::remove_file(root.join(RECENT)) {
+        Err(e) if e.kind()!=std::io::ErrorKind::NotFound => Err(e),
+        _=>Ok(())
+    }
+}
+
+pub fn save(list: &[Saved]) -> std::io::Result<()> { snapshot(&dir(),list) }
+
+fn journal(root: &std::path::Path, saved: &Saved) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut out = fs::OpenOptions::new().create(true).append(true).open(root.join(RECENT))?;
+    writeln!(out, "\n{}", value(saved))?;
+    out.sync_data()
+}
+
+// Only commit the result of the active job. Dropping a late event after
+// clearing a queue, stopping a job or logging out discards its temporary file.
+#[derive(Debug)]
+pub struct Staged {
+    part: PathBuf,
+    saved: Saved,
+    cover: Option<Vec<u8>>,
+}
+impl Drop for Staged {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.part); }
+}
+impl Staged {
+    pub fn commit(&self) -> Result<Saved,String> {
+        if !complete(&self.part,self.saved.bytes) { return Err("Неполный файл трека".into()); }
+        let target = self.saved.path();
+        fs::rename(&self.part, &target).map_err(|_|"Не удалось сохранить файл трека")?;
+        journal(&dir(), &self.saved).map_err(|_|"Не удалось записать список скачанного")?;
+        if let Some(picture) = &self.cover {
+            let _ = fs::write(cover_path(&self.saved.track.id), picture);
+        }
+        Ok(self.saved.clone())
     }
 }
 
 /// Качает трек целиком в выбранном качестве вместе с обложкой. Блокирует поток.
-pub fn download(track: &Track, quality: &str, token: &str) -> Result<Saved, String> {
+pub fn download(track: &Track, quality: &str, token: &str) -> Result<std::sync::Arc<Staged>, String> {
     fs::create_dir_all(dir()).map_err(|_| "Не удалось создать папку для скачанного".to_string())?;
     let refreshed = crate::uncensor::refresh_track_metadata(track);
     let info = api::file_info(&refreshed.id, quality, token)?;
@@ -137,7 +202,9 @@ pub fn download(track: &Track, quality: &str, token: &str) -> Result<Saved, Stri
         audio_rev,
         audio_duration_ms,
     };
-    let part = dir().join(format!("{}.part", safe(&refreshed.id)));
+    static JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = JOB.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+    let part = dir().join(format!("{}-{}-{seq}.part",safe(&refreshed.id),std::process::id()));
     let bytes = match crate::player::save_file(&info, &part) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -156,11 +223,8 @@ pub fn download(track: &Track, quality: &str, token: &str) -> Result<Saved, Stri
             return Err(problem.err().unwrap_or_else(|| crate::hires::NO_FLAC.into()));
         }
     }
-    fs::rename(&part, saved.path()).map_err(|_| "Не удалось сохранить файл трека".to_string())?;
-    if let Some(picture) = refreshed.cover.as_deref().and_then(|uri| api::cover(uri, COVER_SIZE)) {
-        let _ = fs::write(cover_path(&refreshed.id), picture);
-    }
-    Ok(Saved { bytes, ..saved })
+    let cover = refreshed.cover.as_deref().and_then(|uri| api::cover(uri, COVER_SIZE));
+    Ok(std::sync::Arc::new(Staged { part, saved: Saved { bytes, ..saved }, cover }))
 }
 
 pub fn remove(saved: &Saved) {
@@ -358,5 +422,38 @@ mod tests {
         assert_eq!(size_label(13_002_342), "12,4 МБ");
         assert_eq!(size_label(1_288_490_189), "1,2 ГБ");
         assert!(is_track("123:456") && !is_track("pin:album:5") && !is_track(""));
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn offline_recovery_accepts_only_complete_unique_files() {
+        let root = std::env::temp_dir().join(format!("asis-offline-{}-{:?}",std::process::id(),std::thread::current().id()));
+        fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup { fn drop(&mut self) { let _=fs::remove_dir_all(&self.0); } }
+        let _dir = Cleanup(root.clone());
+        let make = |id:&str|Saved {
+            track:api::parse_track(&json!({"id":id,"title":"Test","available":true})).unwrap(),
+            codec:"mp3".into(), bitrate:320, quality:"high".into(), bytes:4, original:true,
+            source_url:None, audio_rev:None, audio_duration_ms:None,
+        };
+        let one=make("100");
+        snapshot(&root,&[one.clone(),make("102"),make("103"),make("104")]).unwrap();
+        fs::write(root.join("100.mp3"),[1;4]).unwrap();
+        fs::write(root.join("101.mp3"),[1;4]).unwrap();
+        fs::write(root.join("102.mp3"),[1;2]).unwrap();
+        fs::write(root.join("103.mp3"),[]).unwrap();
+        journal(&root,&one).unwrap();
+        journal(&root,&make("101")).unwrap();
+        use std::io::Write;
+        fs::OpenOptions::new().append(true).open(root.join(RECENT)).unwrap().write_all(b"{").unwrap();
+        let recovered=read_index(&root);
+        assert_eq!(recovered.iter().map(|t|t.track.id.as_str()).collect::<Vec<_>>(),["101","100"]);
+        snapshot(&root,&recovered).unwrap();
+        assert!(!root.join(RECENT).exists());
+        assert_eq!(read_index(&root).len(),2);
     }
 }

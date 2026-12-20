@@ -198,7 +198,7 @@ impl Plan {
             let q=if self.cap.is_some() {Quality::Normal} else {self.quality};
             return Ok(song_editor::play_local(player,generation,track,owner,q)?);
         }
-        if self.saved.as_ref().is_some_and(|s|!s.path().is_file()){self.saved=None;}
+        if self.saved.as_ref().is_some_and(|s|!s.intact()){self.saved=None;}
         let mut route=self.route()?;
         if route==Route::CachedFull {
             let s=self.saved.as_ref().unwrap();

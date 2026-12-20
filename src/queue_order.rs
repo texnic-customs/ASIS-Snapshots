@@ -80,6 +80,28 @@ impl Order {
         }
     }
 
+    // Radio only randomises future recommendations. Keep history and "play
+    // next" requests fixed, and extend ranks when a new page arrives.
+    pub fn wave_order<T>(&mut self, queue: &mut Vec<T>, current: usize, enable: bool, seed: u64) {
+        let start = current.saturating_add(1).saturating_add(self.pending).min(queue.len());
+        let mut ranks = self.original.take().unwrap_or_default();
+        if ranks.len() > queue.len() { return; }
+        ranks.extend(ranks.len()..queue.len());
+        let mut tail: Vec<_> = ranks.drain(start..).zip(queue.drain(start..)).collect();
+        if enable {
+            if tail.len() > 1 {
+                // Pick a different first item even when there are only two choices.
+                let first = 1 + (seed % (tail.len() - 1) as u64) as usize;
+                crate::shuffled(&mut tail, first, seed);
+            }
+            ranks.extend(tail.iter().map(|(i,_)|*i));
+            self.original = Some(ranks);
+        } else {
+            tail.sort_by_key(|(i,_)|*i);
+        }
+        queue.extend(tail.into_iter().map(|(_,track)|track));
+    }
+
     pub fn shuffle<T>(&mut self, queue: &mut Vec<T>, current: usize, seed: u64) {
         if current >= queue.len() || self.original.is_some() { return; }
         let mut entries: Vec<_> = queue.drain(..).enumerate().collect();
@@ -108,6 +130,22 @@ impl Order {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wave_preserves_history_requests_and_new_recommendations() {
+        let mut order=Order::default();
+        let mut queue=vec!["past","now","a","b"];
+        order.insert(&mut queue,Some(1),"requested",true);
+        order.wave_order(&mut queue,1,true,2);
+        assert_eq!(queue,["past","now","requested","b","a"]);
+        queue.extend(["c","d"]);
+        order.wave_order(&mut queue,1,true,17);
+        assert_eq!(&queue[..3],["past","now","requested"]);
+        assert_eq!(order.ranks().unwrap().len(),queue.len());
+        order.wave_order(&mut queue,1,false,0);
+        assert_eq!(queue,["past","now","requested","a","b","c","d"]);
+        assert!(order.ranks().is_none());
+    }
 
     #[test]
     fn requests_keep_order_through_advances_repeat_wave_extensions_and_manual_tail() {
