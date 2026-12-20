@@ -6,7 +6,7 @@ use std::hash::{Hash,Hasher};
 
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Choice { Auto, FullOnce, Service, ServiceOnce, Skip }
+pub enum Choice { Auto, FullOnce, Service, ServiceOnce, Skip, PinService, Restore }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Conflict {
     FullFlac, FullLimit(u64,Option<u64>), Limit(u64), Offline, Unavailable,
@@ -62,7 +62,7 @@ pub struct Plan {
     preview:bool,
     offline:bool,
     cap:Option<u64>,
-    choice:Choice,
+    pub(super) choice:Choice,
     full:Option<Replacement>,
     edition:Option<String>,
     saved:Option<offline::Saved>,
@@ -71,9 +71,22 @@ pub struct Plan {
 // and the global catalogue switch when the user toggles one song.
 const SERVICE_AUDIO: &str = "useServiceAudio";
 
-fn prefer_service(choice: Choice, preview: bool, pinned: bool) -> bool {
-    preview || matches!(choice, Choice::Service | Choice::ServiceOnce)
-        || (choice == Choice::Auto && pinned)
+fn original_available(track: &Track, restored: &[Track]) -> bool {
+    !track.original_unavailable && !track.unavailable && !uncensor::is_synthetic_track_id(&track.id)
+        && !restored.iter().any(|r| r.id == track.id && r.original_unavailable)
+}
+
+// PinService is an attempt, not a saved preference. Never bypass format or traffic limits.
+fn playback_choice(choice: Choice, track: &Track, pinned: bool, restored: &[Track]) -> Choice {
+    if choice == Choice::Auto && pinned && !track.smart_preview && original_available(track, restored) {
+        Choice::PinService
+    } else {
+        choice
+    }
+}
+
+fn prefer_service(choice: Choice, preview: bool) -> bool {
+    preview || matches!(choice, Choice::Service | Choice::ServiceOnce | Choice::PinService)
 }
 
 impl Plan {
@@ -82,15 +95,15 @@ impl Plan {
         let preview=track.smart_preview;
         let explicit=matches!(choice,Choice::ServiceOnce|Choice::FullOnce);
         let cap=app.traffic.cap().filter(|_|!explicit);
-        let pinned = !track.unavailable && !uncensor::is_synthetic_track_id(&id)
-            && uncensor::own(uncensor::Kind::Track, &id).get(SERVICE_AUDIO)
-                .and_then(serde_json::Value::as_bool) == Some(true);
-        let full = if prefer_service(choice, preview, pinned) { None }
+        let pinned = choice == Choice::Auto && uncensor::own(uncensor::Kind::Track, &id)
+            .get(SERVICE_AUDIO).and_then(serde_json::Value::as_bool) == Some(true);
+        let choice = playback_choice(choice, track, pinned, &app.restored_wave);
+        let full = if prefer_service(choice, preview) { None }
             else { Replacement::lookup(&id).filter(|x|!x.url.starts_with(crate::library::PREFIX) ||
                 crate::library::item(&id).is_some_and(|e|track.album.as_ref().is_none_or(|a|*a==e.album) && (track.duration.is_zero()||e.ms.abs_diff(track.duration.as_millis() as u64)<2500))) };
         let saved=app.downloads.iter().find(|saved| !preview && saved.track.id==id).cloned();
-        let edition=if app.uncensor && !app.offline && !preview && !track.ugc && !track.remember && !pinned
-            && choice==Choice::Auto && full.is_none() && app.playback_quality()!=Quality::OnlyFlac {
+        let edition=if app.uncensor && !app.offline && !preview && !track.ugc && !track.remember
+            && matches!(choice,Choice::Auto | Choice::Restore) && full.is_none() && app.playback_quality()!=Quality::OnlyFlac {
             editions::refresh();
             editions::alternate(&id)
         }else{None};
@@ -229,13 +242,16 @@ impl App {
         if let Some(player)=&self.player {player.invalidate_preload();}
     }
     pub fn restart_audio(&mut self) -> Task<Message> {
+        self.restart_with(Choice::Auto)
+    }
+    fn restart_with(&mut self, choice: Choice) -> Task<Message> {
         let restart=quality_restart(self.starting.then_some(self.starting_paused), self.active,
             self.player.as_ref().is_some_and(Player::is_paused),self.unhold);
         if let (Some(paused), Some(index))=(restart,self.current) {
             self.restart=Some(paused);
             self.resume=Some(self.position);
             self.resume_for=self.current_track().map(|t|t.id.clone());
-            return self.play(index);
+            return self.play_with_choice(index, choice);
         }
         Task::none()
     }
@@ -304,8 +320,8 @@ impl App {
     }
     pub fn version_toggle_available(&self, track: &Track) -> bool {
         self.active && !self.starting && self.sound.is_some() && !track.smart_preview
-            && !track.unavailable && !track.remember && !personal_song::is_local(&track.id)
-            && !uncensor::is_synthetic_track_id(&track.id)
+            && !track.remember && !personal_song::is_local(&track.id)
+            && original_available(track, &self.restored_wave)
             && self.current_track().is_some_and(|t| t.id == track.id)
             && (uncensor::file(&track.id).is_some() || (self.uncensor && !self.offline && editions::alternate(&track.id).is_some()))
             && (!uncensor::is_catalog_track(&track.id) || self.actual_replacement(track))
@@ -315,29 +331,48 @@ impl App {
         let Some(track) = self.current_track().filter(|t| self.version_toggle_available(t)) else {
             return Task::none();
         };
-        let id = track.id.clone();
-        let service = self.actual_replacement(track);
-        // Preflight the alternate path before interrupting an offline song.
+        let choice = if self.actual_replacement(track) { Choice::PinService } else { Choice::Restore };
         if self.offline {
-            let mut probe = Plan::new(self, track, Choice::Auto);
-            probe.full = if service { None } else { Replacement::lookup(&id).filter(|x|!x.url.starts_with(crate::library::PREFIX) ||
-                crate::library::item(&id).is_some_and(|e|track.album.as_ref().is_none_or(|a|*a==e.album) && (track.duration.is_zero()||e.ms.abs_diff(track.duration.as_millis() as u64)<2500))) };
+            let mut probe = Plan::new(self, track, choice);
             if probe.saved.as_ref().is_some_and(|s| !s.path().is_file()) { probe.saved = None; }
             if probe.route().is_err() {
                 return self.notify("Для другой версии нужно подключение к интернету".into());
             }
         }
-        let mut fields = uncensor::own(uncensor::Kind::Track, &id);
-        if service {
-            fields.insert(SERVICE_AUDIO.into(), serde_json::Value::Bool(true));
-        } else {
-            fields.remove(SERVICE_AUDIO);
+        self.invalidate_source();
+        self.restart_with(choice)
+    }
+
+    // Called only for a matching playback generation. Restore cannot trigger another retry.
+    pub(super) fn retry_replacement(&mut self) -> Option<Task<Message>> {
+        let track = self.current_track()?;
+        let plan = Plan::new(self, track, Choice::Restore);
+        if plan.full.is_none() && plan.edition.is_none() { return None; }
+        self.invalidate_source();
+        Some(Task::batch([
+            self.notify("Версию Яндекса запустить не удалось. Возвращаем другую запись".into()),
+            self.restart_with(Choice::Restore),
+        ]))
+    }
+
+    pub(super) fn confirm_version(&mut self, choice: Choice, sound: &api::Sound) -> Task<Message> {
+        if !matches!(choice, Choice::PinService | Choice::Restore) { return Task::none(); }
+        let Some(track) = self.current_track() else { return Task::none(); };
+        let service = choice == Choice::PinService;
+        if service && (sound.replacement || !original_available(track, &self.restored_wave)) {
+            return Task::none();
         }
-        if let Err(error) = uncensor::set_own(uncensor::Kind::Track, &id, fields) {
+        let mut fields = uncensor::own(uncensor::Kind::Track, &track.id);
+        if service {
+            if fields.get(SERVICE_AUDIO).and_then(serde_json::Value::as_bool) == Some(true) { return Task::none(); }
+            fields.insert(SERVICE_AUDIO.into(), serde_json::Value::Bool(true));
+        } else if fields.remove(SERVICE_AUDIO).is_none() {
+            return Task::none();
+        }
+        if let Err(error) = uncensor::set_own(uncensor::Kind::Track, &track.id, fields) {
             return self.notify(error);
         }
-        self.invalidate_source();
-        self.restart_audio()
+        Task::none()
     }
 
     pub fn source_pick(&mut self,generation:u64,choice:Choice)->Task<Message> {
@@ -355,7 +390,7 @@ impl App {
     pub fn source_dialog(&self,generation:u64,problem:Conflict)->Element<'_,Message> {
         use Conflict::*;
         let alpha=self.dialog_fade.shown();
-        let available=self.current_track().is_some_and(|t| !uncensor::is_synthetic_track_id(&t.id));
+        let available=self.current_track().is_some_and(|t| original_available(t, &self.restored_wave));
         let description=match problem {
             FullFlac=>"Полная запись в другом формате. Для неё можно один раз сделать исключение из «Только FLAC». Настройки сохранятся.".into(),
             FullLimit(limit,rate)=>match rate {
@@ -391,7 +426,7 @@ impl App {
         }
         if matches!(problem,FullLimit(..)|FullFlac) {
             body=body.push(press("Полная запись один раз",Choice::FullOnce,!available));
-        } else if matches!(problem,Limit(_)) {
+        } else if available && matches!(problem,Limit(_)) {
             body=body.push(press("Без лимита один раз",Choice::ServiceOnce,false));
         }
         body=body.push(press("Пропустить трек",Choice::Skip,false));
@@ -407,12 +442,53 @@ impl App {
 mod tests {
     use super::*;
     #[test]
+    fn deleted_original_does_not_disable_monetka_or_reactivate_a_saved_lock() {
+        let id = "34972337";
+        let db: serde_json::Value = serde_json::from_str(include_str!("../assets/fc.json")).unwrap();
+        let entry = &db["sources"][0]["tracksStorages"][0]["tracks"][id];
+        let pin = audio_pin::lookup(entry["url"].as_str().unwrap()).unwrap();
+        assert_eq!(pin.id, id);
+        let mut track = api::parse_track(&serde_json::json!({
+            "id": id, "title": "Монетка", "available": false, "artists":[{"name":"ЛСП"}]
+        })).unwrap();
+        assert!(track.original_unavailable);
+        // Attaching the replacement only restores track playback.
+        track.unavailable = false;
+        let restored = session::track_from(&session::track_value(&track)).unwrap();
+        assert!(App::is_track_playable(&restored));
+        assert!(!original_available(&restored, &[]));
+        assert_eq!(playback_choice(Choice::Auto, &restored, true, &[]), Choice::Auto);
+        let mut old = session::track_value(&restored);
+        old.as_object_mut().unwrap().remove("originalUnavailable");
+        let legacy = session::track_from(&old).unwrap();
+        assert!(!original_available(&legacy, std::slice::from_ref(&track)));
+        assert_eq!(playback_choice(Choice::Auto, &legacy, true, &[track]), Choice::Auto);
+    }
+
+    #[test]
+    fn restore_is_not_an_unlimited_retry_or_a_format_exception() {
+        let track = Track {id: "123".into(), ..Track::default()};
+        let mut p = plan(Quality::OnlyFlac);
+        p.choice = playback_choice(Choice::Restore, &track, true, &[]);
+        assert_eq!(p.choice, Choice::Restore);
+        assert!(!prefer_service(p.choice, false));
+        assert!(matches!(p.route(), Err(Failure::Conflict(Conflict::FullFlac))));
+        p.cap = Some(64);
+        assert!(matches!(p.route(), Err(Failure::Conflict(Conflict::FullLimit(64, _)))));
+        p.offline = true;
+        assert!(matches!(p.route(), Err(Failure::Conflict(Conflict::Offline))));
+        p.saved = Some(saved(p.full.as_ref().unwrap(), false));
+        assert_eq!(p.route().unwrap(), Route::CachedFull);
+    }
+
+    #[test]
     fn version_lock_is_per_track_and_respects_one_time_overrides() {
-        assert!(!prefer_service(Choice::Auto, false, false));
-        assert!(prefer_service(Choice::Auto, false, true));
-        assert!(!prefer_service(Choice::FullOnce, false, true));
-        assert!(prefer_service(Choice::Service, false, false));
-        assert!(prefer_service(Choice::Auto, true, false));
+        let t = Track {id: "123".into(), ..Track::default()};
+        assert!(!prefer_service(playback_choice(Choice::Auto, &t, false, &[]), false));
+        assert!(prefer_service(playback_choice(Choice::Auto, &t, true, &[]), false));
+        assert!(!prefer_service(playback_choice(Choice::FullOnce, &t, true, &[]), false));
+        assert!(prefer_service(Choice::Service, false));
+        assert!(prefer_service(Choice::Auto, true));
         let full = plan(Quality::Lossless);
         let mut service = plan(Quality::Lossless);
         service.full = None;

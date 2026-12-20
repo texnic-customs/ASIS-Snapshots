@@ -61,7 +61,9 @@ pub struct Track {
     pub lyrics: bool,
     /// Пачка волны, из которой пришёл трек.
     pub batch: Option<String>,
-    /// Яндекс не даёт его слушать: нет прав или трек убран.
+    /// Availability of the service recording before applying any replacement.
+    pub original_unavailable: bool,
+    /// Availability of the resulting track, including local and catalog audio.
     pub unavailable: bool,
     /// Точки плавного перехода в секундах: нарастание и затухание. Есть только у музыки.
     pub fade: Option<Fade>,
@@ -537,6 +539,7 @@ fn parse_track_artists(v: &Value) -> Vec<(String, String)> {
 }
 
 pub(crate) fn parse_track(v: &Value) -> Option<Track> {
+    let original_unavailable = v["available"].as_bool() == Some(false) || !v["error"].is_null();
     let patched = crate::uncensor::patch_track(v);
     let v = patched.as_ref().unwrap_or(v);
     let id = match &v["id"] {
@@ -586,6 +589,7 @@ pub(crate) fn parse_track(v: &Value) -> Option<Track> {
         explicit: v["contentWarning"].as_str() == Some("explicit"),
         lyrics: v["lyricsInfo"]["hasAvailableSyncLyrics"].as_bool() == Some(true) || v["lyricsInfo"]["hasAvailableTextLyrics"].as_bool() == Some(true),
         batch: None,
+        original_unavailable,
         unavailable: v["available"].as_bool() == Some(false),
         plus_only: v["availableFullWithoutPermission"].as_bool() == Some(false),
         loudness: v["r128"]["i"].as_f64().zip(v["r128"]["tp"].as_f64()).map(|(i, tp)| (i as f32, tp as f32)),
@@ -4835,10 +4839,10 @@ pub fn after_track(from: &str, types: &str, prev: &str, next: &str, token: &str)
 pub fn availability(ids: &[String], token: &str) -> Result<Vec<(String, bool)>, String> {
     let mut found = Vec::new();
     let mut remote_ids = Vec::new();
+    // The local file says nothing about availability in the service. Only
+    // check numeric service IDs here, never local or synthetic identifiers.
     for id in ids {
-        if crate::uncensor::file(id).is_some() {
-            found.push((id.clone(), true));
-        } else if !crate::uncensor::is_synthetic_track_id(id) {
+        if id.parse::<u64>().is_ok() && !crate::uncensor::is_synthetic_track_id(id) {
             remote_ids.push(id.as_str());
         }
     }

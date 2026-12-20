@@ -2445,7 +2445,7 @@ enum Message {
     Tray(tray::Event),
     Media(media::Event),
     Play(Section, usize),
-    Started(u64, Result<api::Sound, source_plan::Failure>),
+    Started(u64, source_plan::Choice, Result<api::Sound, source_plan::Failure>),
     SourcePick(u64,source_plan::Choice),
     Traffic(traffic::Action),
     Toggle,
@@ -4655,6 +4655,7 @@ impl App {
         self.queue = saved.tracks;
         for track in &mut self.queue {
             if uncensor::file(&track.id).is_some() {
+                track.original_unavailable |= track.unavailable;
                 track.unavailable = false;
             }
         }
@@ -4835,12 +4836,13 @@ impl App {
             self.feedback("trackStarted", Some(&track), None);
         }
         let plan=source_plan::Plan::new(self,&track,choice);
+        let requested = plan.choice;
         if self.preloaded.take().is_some_and(|key|key!=plan.key()) {player.invalidate_preload();}
         player.set_strict(plan.strict());
         let local_owner=self.uid.clone();
         let start=Task::perform(
             background(move || plan.play(&player,generation,&track,&token,local_owner.as_deref())),
-            move |result| Message::Started(generation,result),
+            move |result| Message::Started(generation,requested,result),
         );
         // Reserve the first network round trip for audio. Secondary requests
         // are dispatched by Started after checking the playback generation.
@@ -5147,6 +5149,9 @@ impl App {
                 for chunk in gone.chunks(RESTORED_CHUNK) {
                     tracks.extend(api::tracks_by_ids(chunk, &token)?);
                 }
+                // These IDs came from the unmodified unavailable list, even
+                // when the second request returned only catalog metadata.
+                for track in &mut tracks { track.original_unavailable = true; }
                 Ok(tracks)
             }),
             Message::RestoredWave,
@@ -6322,11 +6327,13 @@ impl App {
         }
         for track in &mut self.queue {
             if uncensor::file(&track.id).is_some() {
+                track.original_unavailable |= track.unavailable;
                 track.unavailable = false;
             }
         }
         for track in &mut self.liked {
             if uncensor::file(&track.id).is_some() {
+                track.original_unavailable |= track.unavailable;
                 track.unavailable = false;
             }
         }
@@ -10311,6 +10318,7 @@ impl App {
                 let found: HashMap<String, bool> = found.into_iter().collect();
                 for track in &mut self.queue {
                     if let Some(&open) = found.get(&track.id) {
+                        track.original_unavailable = !open;
                         track.unavailable = !open && uncensor::file(&track.id).is_none();
                     }
                 }
@@ -10754,14 +10762,18 @@ impl App {
             Message::Traffic(action)=>return self.traffic_change(action),
             Message::ToggleVersion => return self.toggle_version(),
             Message::SourcePick(generation,action)=>return self.source_pick(generation,action),
-            Message::Started(generation, result) => {
+            Message::Started(generation, requested, result) => {
                 // Пока трек запускался, могли включить другой.
                 if generation != self.play_id {
                     return Task::none();
                 }
+                if result.is_err() && requested == source_plan::Choice::PinService {
+                    if let Some(recovery) = self.retry_replacement() { return recovery; }
+                }
                 self.starting = false;
                 match result {
                     Ok(sound) => {
+                        let preference = self.confirm_version(requested, &sound);
                         self.dj_learning.confirm(self.player.as_ref().is_some_and(Player::fading));
                         self.sound = Some(sound);
                         self.active = true;
@@ -10790,7 +10802,7 @@ impl App {
                             let covers = self.fetch_wave_covers(&self.queue[index.min(end)..end]);
                             Task::batch([covers, self.wave_refill(), self.wheel_load()])
                         } else { Task::none() };
-                        return Task::batch([resume, wave, self.words_load(index)]);
+                        return Task::batch([preference, resume, wave, self.words_load(index)]);
                     }
                     Err(source_plan::Failure::Conflict(problem)) => {
                         self.unhold=false;

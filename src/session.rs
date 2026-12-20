@@ -42,6 +42,7 @@ pub fn track_value(track: &Track) -> Value {
         "artistList": track.artist_list,
         "explicit": track.explicit,
         "lyrics": track.lyrics,
+        "originalUnavailable": track.original_unavailable,
         "unavailable": track.unavailable,
         "remember": track.remember,
         "progress": track.progress,
@@ -69,6 +70,8 @@ pub fn track_from(v: &Value) -> Option<Track> {
         explicit: v["explicit"].as_bool().unwrap_or(false),
         lyrics: v["lyrics"].as_bool().unwrap_or(false),
         batch: None,
+        original_unavailable: v["originalUnavailable"].as_bool()
+            .unwrap_or_else(|| v["unavailable"].as_bool().unwrap_or(false)),
         unavailable: v["unavailable"].as_bool().unwrap_or(false),
         fade: api::Fade::parse(&v["fade"]),
         mix_fade: api::Fade::parse(&v["mixFade"]),

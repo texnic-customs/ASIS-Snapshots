@@ -1228,6 +1228,7 @@ pub fn refresh_track_metadata(track: &crate::api::Track) -> crate::api::Track {
         }
     }
     if file(&track.id).is_some() {
+        out.original_unavailable |= out.unavailable;
         out.unavailable = false;
     }
     out
