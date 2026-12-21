@@ -43,6 +43,35 @@ class LibraryCreditsTest {
         180_000L,artist=credits.by,title="Track $id",release=album.title,
         artists=by,disc=2,position=1)
 
+    @Test fun warnForMatchingEditionButNotTheSameIdOrDifferentArtist() {
+        val same = entry("45").copy(title="  ЗАПИСЬ  ")
+        val catalog = mapOf("45" to same)
+        assertEquals("45",credits.possibleDuplicate("46",catalog))
+        assertNull(credits.possibleDuplicate("45",catalog))
+        assertNull(credits.copy(song="Другой трек").possibleDuplicate("46",catalog))
+        assertNull(credits.copy(artists=listOf(by[0].copy(id="24"))).possibleDuplicate("46",catalog))
+        assertNull(credits.copy(artists=listOf(Card(Kind.ARTIST,"","Другой"))).possibleDuplicate("46",catalog))
+        assertEquals("45",credits.possibleDuplicate("46",
+            mapOf("45" to same.copy(artists=emptyList(),artist=by.first().title.lowercase()))))
+    }
+
+    @Test fun playbackStaysBeforeFilesAndAdminStaysAboveRemoval() {
+        val order = TrackAction.entries.sortedBy { it.group }
+        assertTrue(order.indexOf(TrackAction.NEXT)<order.indexOf(TrackAction.ALBUM))
+        assertTrue(order.indexOf(TrackAction.ARTIST)<order.indexOf(TrackAction.FILE))
+        assertEquals(listOf(TrackAction.ADMIN,TrackAction.REMOVE),order.takeLast(2))
+    }
+
+    @Test fun onlyKnownLegacySongGetsMappedToPublicEdition() {
+        val now = PersonalSongs.now
+        assertEquals(PersonalSongs.SHARED_NOW,now.publicEdition().id)
+        assertTrue(RecordingFinder.sharedTarget(now.publicEdition(), LocalRole.ADMIN))
+        val privateTrack=now.copy(id="820000000000033")
+        assertSame(privateTrack,privateTrack.publicEdition())
+        assertFalse(RecordingFinder.sharedTarget(privateTrack.publicEdition(), LocalRole.ADMIN))
+        assertFalse(RecordingFinder.sharedTarget(now.publicEdition(), null))
+    }
+
     @Test fun stableDiscPlacementOnlyInTheRightEditionWithoutDuplicatingOfficialTracks() {
         val catalog=mapOf("77" to entry("77"),"88" to entry("88"),
             "99" to entry("99").copy(disc=3,position=5))

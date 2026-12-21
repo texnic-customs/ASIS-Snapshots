@@ -5,6 +5,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
+// Only this migrated built-in track has a corresponding public identifier.
+internal fun Track.publicEdition() = if (id == PersonalSongs.NOW) copy(id = PersonalSongs.SHARED_NOW) else this
+
 /** Match editions, not covers or remixes. No automatic substitution based on a name. */
 internal object RecordingFinder {
     fun query(track: Track): String? {
@@ -73,7 +76,7 @@ internal fun MainActivity.findRecording(
     }
     val shared = ModerationAccess.enabled && RecordingFinder.sharedTarget(original, store.localRole())
     if (shared) {
-        content.addView(dark.button("Привязать для всех", primary = true) {
+        content.addView(dark.button("Заменить трек", primary = true) {
             if (!active()) return@button
             if (store.offline) {
                 message.text = "Для публикации в ASIS подключитесь к сети и выключите офлайн-режим."

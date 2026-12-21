@@ -75,13 +75,18 @@ internal class SettingsGroup(private val ui: TuneUi, title: String, footer: Stri
 
     private fun toggleRow(title: String, checked: Boolean, subtitle: String, enabled: Boolean, change: (Boolean) -> Unit) =
         lineView().apply {
-            val toggle = Switch(ui.context).apply {
+            val toggle = object : Switch(ui.context), AppAccents.Listener {
+                private val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
+                override fun paletteChanged() {
+                    trackTintList = ColorStateList(states, intArrayOf(ui.palette.accent, ui.palette.lifted))
+                }
+            }.apply {
                 isChecked = checked
                 isEnabled = enabled
                 contentDescription = title
-                val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
                 thumbTintList = ColorStateList.valueOf(android.graphics.Color.WHITE)
-                trackTintList = ColorStateList(states, intArrayOf(ui.palette.accent, ui.palette.lifted))
+                paletteChanged()
+                AppAccents.observe(this)
                 setOnCheckedChangeListener { _, value -> change(value) }
             }
             addView(ui.column().apply {

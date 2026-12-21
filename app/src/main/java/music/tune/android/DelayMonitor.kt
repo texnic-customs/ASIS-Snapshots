@@ -47,10 +47,19 @@ internal data class SqRoute(val id:String, val name:String, val manual:Boolean =
 internal fun MusicStore.sqRoute(): SqRoute = detectedSqRoute() ?: SqRoute.local
 
 private fun MusicStore.detectedSqRoute(): SqRoute? = runCatching {
+        val playing = PlayingOutputs.current()
+        if (playing?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) return SqRoute("speaker","Встроенный выход")
         if(Build.VERSION.SDK_INT>=34) {
             val outputs = MediaRouter2.getInstance(context).systemController.selectedRoutes
             if (outputs.size > 1) return SqRoute.ambiguous
             val r=outputs.singleOrNull() ?: return null
+            if (playing != null && isBluetoothSink(playing.type) != isBluetoothSink(r.type))
+                return SqRoute.ambiguous
+            if (playing != null && isBluetoothSink(playing.type)) {
+                val resolved = selectBluetoothOutput(playing.type, playing.productName?.toString(),
+                    BluetoothOutput(r.name.toString(), r.id, r.name.toString()))
+                if (resolved?.id != r.id) return SqRoute.ambiguous
+            }
             val rid=when(r.type) {
                 MediaRoute2Info.TYPE_BUILTIN_SPEAKER -> "speaker"
                 MediaRoute2Info.TYPE_WIRED_HEADPHONES, MediaRoute2Info.TYPE_WIRED_HEADSET -> "wired:" + r.type
@@ -65,9 +74,10 @@ private fun MusicStore.detectedSqRoute(): SqRoute? = runCatching {
             SqRoute(rid,r.name.toString())
         } else {
             val outs=context.getSystemService(AudioManager::class.java)?.getDevices(AudioManager.GET_DEVICES_OUTPUTS) ?: return null
-            val external = outs.filter { it.type !in listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+            val external = outs.filter { (playing == null || it.id == playing.id) && it.type !in listOf(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
                 AudioDeviceInfo.TYPE_BUILTIN_EARPIECE,AudioDeviceInfo.TYPE_TELEPHONY) }
             when {
+                playing != null && isBluetoothSink(playing.type) && external.isEmpty() -> SqRoute.ambiguous
                 external.isEmpty() && outs.any { it.type==AudioDeviceInfo.TYPE_BUILTIN_SPEAKER } ->
                     SqRoute("speaker","Встроенный выход")
                 external.size==1 && external[0].type in listOf(AudioDeviceInfo.TYPE_BUS,
@@ -183,8 +193,12 @@ internal class DelayMonitor(private val store:MusicStore):AudioDeviceCallback(),
         running=false; manager?.unregisterAudioDeviceCallback(this); handler.removeCallbacks(this)
         SqScene.restore(SqMix(),true); SqRouteDisplay.value=null
     }
-    override fun onAudioDevicesAdded(addedDevices:Array<out AudioDeviceInfo>)=update()
-    override fun onAudioDevicesRemoved(removedDevices:Array<out AudioDeviceInfo>)=update()
+    override fun onAudioDevicesAdded(addedDevices:Array<out AudioDeviceInfo>) = devicesChanged()
+    override fun onAudioDevicesRemoved(removedDevices:Array<out AudioDeviceInfo>) = devicesChanged()
+    private fun devicesChanged() {
+        update()
+        if (!BuildConfig.IS_WATCH) PlayingOutputs.changes.value += 1
+    }
     override fun run(){
         if (!running) return
         update()

@@ -8,6 +8,15 @@ class WaveMoodTest {
     private val center = WaveBlend.center
     private val home = listOf(HOME_SEED)
 
+    @Test fun fastDarkAndSlowBrightTracksCanMatchBothAxes() {
+        for (fast in listOf(true,false)) {
+            val p = (if (fast) high else low).copy(brightness=if (fast) 0f else 1f)
+            val scores = WaveMoodRank(center) { p }.bias(a)!!
+            assertEquals(fast, scores[0] > scores[2])
+            assertEquals(!fast, scores[1] > scores[3])
+        }
+    }
+
     @Test fun exactCoordinatesSurviveRoundingAndOldNeutralZoneIsGone() {
         assertArrayEquals(intArrayOf(21,9,21,49),point.percentages())
         assertArrayEquals(intArrayOf(25,25,25,25),center.percentages())

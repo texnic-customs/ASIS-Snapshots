@@ -18,18 +18,25 @@ internal fun WavePreferences.profileDescription(name: String?) = when {
     else -> name
 }
 
-internal class PlayerOutputLabel(private val host: MainActivity, private val ui: TuneUi, private val kind: View) {
+internal class PlayerOutputLabel(private val host: MainActivity, private val ui: TuneUi, private val kind: View? = null) : AppAccents.Listener {
     private val store = host.store
     private var nextRead = 0L
     private var local: BluetoothOutput? = null
     private var lastPc: PcRemoteState? = null
     private var dialog: Dialog? = null
     private var detail: (() -> Unit)? = null
-    val line = ui.line("", 12, Palette.accent, true).apply {
+    private var fixedColor = 0
+    private val mark = BluetoothMark().apply { setBounds(0,0,ui.dp(12),ui.dp(16)) }
+    val line = android.widget.TextView(host).apply {
+        maxLines = 1
+        ellipsize = android.text.TextUtils.TruncateAt.END
+        textSize = 12f
+        includeFontPadding = false
+        typeface = ui.strong
         visibility = View.GONE
         gravity = Gravity.CENTER
         compoundDrawablePadding = ui.dp(3)
-        setCompoundDrawables(BluetoothMark().apply { setBounds(0,0,ui.dp(12),ui.dp(16)) }, null, null, null)
+        setCompoundDrawables(mark, null, null, null)
         setOnClickListener { show() }
         addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) = Unit
@@ -37,9 +44,20 @@ internal class PlayerOutputLabel(private val host: MainActivity, private val ui:
         })
     }
 
-    fun update(remote: PcRemoteState?) {
+    init {
+        AppAccents.observe(this)
+        paletteChanged()
+    }
+
+    override fun paletteChanged() {
+        val color = fixedColor.takeIf { it != 0 } ?: ui.palette.accentText
+        if (line.currentTextColor != color) line.setTextColor(color)
+        mark.tint(color)
+    }
+
+    fun update(remote: PcRemoteState?, force: Boolean = false) {
         val now = SystemClock.elapsedRealtime()
-        if (now < nextRead && lastPc?.bluetoothName == remote?.bluetoothName &&
+        if (!force && now < nextRead && lastPc?.bluetoothName == remote?.bluetoothName &&
             lastPc?.waveProfile == remote?.waveProfile && lastPc?.sqProfile == remote?.sqProfile &&
             (lastPc == null) == (remote == null)) return
         nextRead = now + 1000
@@ -48,7 +66,10 @@ internal class PlayerOutputLabel(private val host: MainActivity, private val ui:
         local = device
         lastPc = remote
         val name = device?.name ?: remote?.bluetoothName?.let { "ПК · $it" }
-        kind.visibility = if (name == null) View.VISIBLE else View.GONE
+        val key = store.profile.value?.uid?.let { device?.profileKey(it) }
+        fixedColor = key?.let { store.preferences.getInt("$it:color", 0) } ?: 0
+        paletteChanged()
+        kind?.visibility = if (name == null) View.VISIBLE else View.GONE
         line.visibility = if (name == null) View.GONE else View.VISIBLE
         if (name != null && line.text != name) line.text = name
         detail?.invoke()
@@ -74,6 +95,14 @@ internal class PlayerOutputLabel(private val host: MainActivity, private val ui:
         }
         row("Звук · $name") {
             if (remote == null) SoundSheet(host).show { } else host.pcRemotePanel()
+        }
+        val owner = store.profile.value?.uid
+        val colorKey = owner?.let { device?.profileKey(it) }
+        if (colorKey != null) row("Цвет устройства") {
+            host.chooseAccent(colorKey) { color ->
+                if (owner == store.profile.value?.uid && store.bluetoothOutput() == device)
+                    store.preferences.edit().putInt("$colorKey:color", color).apply()
+            }
         }
         val wave = row("", if (remote == null) ({ host.closePlayer(); host.openWavePreferences() }) else null)
         val access = remote == null && store.localRole() != null
@@ -117,6 +146,11 @@ internal class PlayerOutputLabel(private val host: MainActivity, private val ui:
         private val path = Path().apply {
             moveTo(1f, 4f); lineTo(10f, 11f); lineTo(6f, 15f)
             lineTo(6f, 1f); lineTo(10f, 5f); lineTo(1f, 12f)
+        }
+        fun tint(color: Int) {
+            if (paint.color == color) return
+            paint.color = color
+            invalidateSelf()
         }
         override fun draw(canvas: Canvas) {
             canvas.save()

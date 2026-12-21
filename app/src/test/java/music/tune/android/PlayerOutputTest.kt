@@ -5,6 +5,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlayerOutputTest {
+    @Test fun staleDeviceIdentityCannotColorTheNewSink() {
+        val old = BluetoothOutput("Buds", "bt:1", "Buds")
+        val changed = selectBluetoothOutput(8, "Car", old)!!
+        assertEquals("Car", changed.name)
+        assertNull(changed.profileKey("owner"))
+        val synced = selectBluetoothOutput(8, "Car", BluetoothOutput("Car", "bt:2", "Car"))!!
+        assertNotNull(synced.profileKey("owner"))
+        assertNotEquals(old.profileKey("owner"), synced.profileKey("owner"))
+        assertNull(selectBluetoothOutput(2, "Phone", synced))
+    }
+
     @Test fun activeMediaPortTakesPriorityAndCannotInventAnIdentity() {
         val route = BluetoothOutput("Bluetooth", "system:123", "Bluetooth")
         val buds = selectBluetoothOutput(8, "Galaxy Buds4 Pro", route)!!

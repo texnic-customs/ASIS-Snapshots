@@ -212,6 +212,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var activeFilters:Pair<String?,String>?=null
     private var playRequest = 0L
     private var homeReturn: IconView? = null
+    private var homeSpinner: ProgressBar? = null
+    private var homeOutput: PlayerOutputLabel? = null
+    private var settingsOutput: BluetoothOutput? = null
+    private var homePhase = HomeReturnPhase.IDLE
+    private val returningHome get() = homePhase != HomeReturnPhase.IDLE
     private var loginJob: Job? = null
     private var loginFailed = false
     private var userId: String? = null
@@ -423,6 +428,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private lateinit var root: FrameLayout
     private var scene: MusicBackdrop? = null
     private val widgetStyleObserver = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key?.startsWith("routeTaste:") == true || key?.startsWith("deviceTaste:") == true) {
+            if (key.endsWith(":color") || key.endsWith(":name") || key.startsWith("deviceTaste:")) {
+                homeOutput?.update(displayedPc, force = true)
+                playerPanel?.refreshOutput()
+            }
+        }
         if (key == AsisThemes.KEY || key == AsisThemes.KEY_DIM || key == "appAccent" || key == "appearance")
             NowPlayingWidget.refresh(this)
     }
@@ -920,6 +931,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 } }
                 launch { store.waveExtras.cards.collect { updateWordCard() } }
                 launch { store.waveExtras.wheel.collect { waveHead?.bindWheel() } }
+                if (!BuildConfig.IS_WATCH) launch {
+                    PlayingOutputs.changes.collect {
+                        homeOutput?.update(displayedPc, force = true)
+                        playerPanel?.refreshOutput()
+                        if (route.screen == Screen.SETTINGS && store.bluetoothOutput() != settingsOutput)
+                            settings(loadAi = false)
+                    }
+                }
                 launch {
                     store.pcRemote.state.collect { state ->
                         if (state.selection == "missing" && previousSelection != state.selection) toast("Трек недоступен на компьютере")
@@ -1101,6 +1120,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 controllerFuture = null
                 incomingLyrics = null
                 pendingPlayback = null
+                if (returningHome) homeFailed("Не удалось подключить плеер")
                 if(requestedFilters!=null) {
                     cancelWaveRequest()
                     filterProblem="Не удалось подключить плеер. Нажмите и примените настройки ещё раз."
@@ -1488,6 +1508,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         homeHeader = null
         pcShortcut = null
         homeReturn = null
+        homeSpinner = null
+        homeOutput = null
         detailTone = null
         detailChrome = Color.TRANSPARENT
         statsClearButton = null
@@ -1811,19 +1833,33 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 visibility = View.GONE
             }
             homeReturn = back
+            val spinner = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleSmall).apply {
+                indeterminateTintList = android.content.res.ColorStateList.valueOf(ui.palette.accentText)
+                visibility = View.GONE
+            }
+            homeSpinner = spinner
+            val output = if (BuildConfig.IS_WATCH) null else PlayerOutputLabel(this@MainActivity, ui)
+            homeOutput = output
+            output?.update(displayedPc)
+            heading.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             toolbarTitle = heading
             // A centered label and a fixed action follow its real width, even on a narrow cover screen.
             addView(object : FrameLayout(this@MainActivity) {
                 init {
                     addView(heading, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
                     addView(back, FrameLayout.LayoutParams(ui.dp(36), ui.dp(36), Gravity.END or Gravity.CENTER_VERTICAL))
+                    addView(spinner, FrameLayout.LayoutParams(ui.dp(18), ui.dp(18), Gravity.END or Gravity.CENTER_VERTICAL))
+                    output?.let {
+                        addView(it.line, FrameLayout.LayoutParams(-1, ui.dp(19), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+                    }
                 }
                 override fun onMeasure(w: Int, h: Int) {
-                    val inset = if (back.visibility == VISIBLE) ui.dp(36) else 0
+                    val inset = if (back.visibility == VISIBLE) ui.dp(36) else if (spinner.visibility == VISIBLE) ui.dp(20) else 0
                     val lp = heading.layoutParams as FrameLayout.LayoutParams
                     lp.width = if (heading.isActivated) minOf(MeasureSpec.getSize(w), ui.dp(184)) else -1
                     lp.leftMargin = inset
                     lp.rightMargin = inset
+                    lp.bottomMargin = if (output?.line?.visibility == VISIBLE) ui.dp(19) else 0
                     super.onMeasure(w, h)
                 }
                 override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
@@ -1992,6 +2028,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
             miniPager.retint()
             waveHead?.retint()
+            if (t >= 1f) {
+                homeSpinner?.indeterminateTintList = android.content.res.ColorStateList.valueOf(ui.palette.accentText)
+                toolbarTitle?.takeIf { homeHeader != null && it.isActivated && store.waveTitleOutline }
+                    ?.background = ui.waveTitleButton(5)
+            }
             playerPanel?.retintCoverControls(t >= 1f)
         }
         if (start == target && strength == 0f && target == base) return
@@ -2597,12 +2638,18 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val item = controller?.currentMediaItem
         val station = QueueItems.context(item).homeStation(hasTrack = QueueItems.track(item) != null)
         val local = !trending && !controlsPc
-        val title = if (trending) "Тренды" else if (!local) "Моя волна · ПК" else station.title
-        val custom = local && station.canReturn
-        val shortcut = local && station.settingsShortcut
+        val loading = local && returningHome
+        val title = when {
+            loading -> "Загружаем Мою волну…"
+            trending -> "Тренды"
+            !local -> "Моя волна · ПК"
+            else -> station.title
+        }
+        val custom = local && !loading && station.canReturn
+        val shortcut = local && !loading && station.settingsShortcut
         toolbarTitle?.let {
             val label = stationHeading(title, custom && resources.configuration.screenWidthDp < 540)
-            val lines = if (custom && title.length > 10) 2 else 1
+            val lines = if (loading || custom && title.length > 10) 2 else 1
             if (it.maxLines != lines) it.maxLines = lines
             if (it.text != label) it.text = label
             val hint = if (shortcut) "Настроить Мою волну" else title
@@ -2617,6 +2664,20 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
         }
         homeReturn?.visibility = if (custom) View.VISIBLE else View.GONE
+        homeSpinner?.visibility = if (loading) View.VISIBLE else View.GONE
+    }
+
+    private fun finishHomeReturn() {
+        homePhase = HomeReturnPhase.IDLE
+        syncHomeTitle()
+    }
+
+    private fun homeFailed(message: String) {
+        finishHomeReturn()
+        val failed = playRequest
+        confirm("Не удалось включить Мою волну", "Повторить", message) {
+            if (failed == playRequest) returnToWave()
+        }
     }
 
     private fun returnToWave() {
@@ -5643,8 +5704,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         if (card.kind == Kind.ARTIST) item("Добавить свою песню", Symbol.ADD) { openPersonalEditor(card) }
         if (card.kind != Kind.ARTIST) item("Сортировка и фильтры", Symbol.SORT) { trackListMenu(page, anchor) }
-        if (card.kind == Kind.ALBUM && !card.isPodcast && store.localRole()==LocalRole.ADMIN)
-            item("Добавить трек",Symbol.NOTE) { createSharedRecord(page) }
+        if (card.kind == Kind.ALBUM && !card.isPodcast && ModerationAccess.enabled &&
+            store.localRole()==LocalRole.ADMIN && card.id.matches(Regex("[1-9][0-9]{0,8}")))
+            item("Добавить трек в библиотеку ASIS",Symbol.NOTE) { createSharedRecord(page) }
         if (card.kind == Kind.ALBUM && !card.isPodcast) item("Волна по альбому", Symbol.WAVE) {
             startWave(listOf("album:${card.id}"), "Волна по альбому «${card.title}»")
         }
@@ -5833,10 +5895,18 @@ class MainActivity : ComponentActivity(), Player.Listener {
             reportTrack(track, playerPanel != null)
         }
         item("Добавить в плейлист", Symbol.PLAYLIST_ADD) { pickPlaylist(listOf(track)) }
-        if (track.uploaded) item("Редактировать трек", Symbol.EDIT) { editUploadedTrack(track) }
-        if (store.localRole()==LocalRole.ADMIN && (track.id==PersonalSongs.NOW || track.id.matches(Regex("[1-9][0-9]{0,9}"))))
-            item("Изменить запись для всех",Symbol.EDIT){ showLibraryEditor(track) }
-        item("Подменить трек", Symbol.EDIT) { openReplacement(ReplacementTarget("track", track.id, track.title, track)) }
+        if (track.uploaded) item("Изменить данные в Яндексе", Symbol.EDIT) { editUploadedTrack(track) }
+        val publicTrack = track.publicEdition()
+        val adminUid = userId
+        if (adminUid != null && ModerationAccess.enabled && RecordingFinder.sharedTarget(publicTrack, store.localRole()))
+            item("Заменить трек",Symbol.EDIT, usage = TrackAction.ADMIN) {
+                if (adminUid == store.profile.value?.uid && RecordingFinder.sharedTarget(publicTrack, store.localRole()))
+                    showLibraryEditor(publicTrack)
+                else toast("Нет доступа к изменению этой записи")
+            }
+        item("Изменить данные и аудио у себя", Symbol.EDIT, usage = TrackAction.LOCAL) {
+            openReplacement(ReplacementTarget("track", track.id, track.title, track))
+        }
         val migrated = store.personal.hasBundled(track.id)
         if (migrated || PersonalSongs.imported(track.id)) userId?.let { owner ->
             item("Удалить из моих треков", Symbol.TRASH, true) {
@@ -5854,7 +5924,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
         }
         val downloadStatus = store.files.status.value[track.id]
-        if (store.files.has(track)) item(if(migrated) "Удалить загрузку" else "Удалить с устройства", Symbol.TRASH, true) { action { store.files.remove(track) } }
+        if (store.files.has(track)) item("Удалить офлайн-копию", Symbol.TRASH, true) { action { store.files.remove(track) } }
         else if (!track.unavailable && (downloadStatus == null || downloadStatus.error != null)) {
             item(if (downloadStatus == null) "Скачать для офлайн" else "Повторить загрузку", Symbol.DOWNLOAD) {
                 action { store.files.enqueue(listOf(track)); toast("Трек добавлен в загрузки") }
@@ -5870,7 +5940,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             item("Играть следующим", Symbol.QUEUE_NEXT) { enqueue(track, next = true) }
         }
         if (track.album != null) item("Перейти к альбому", Symbol.LIBRARY) { openTrackAlbum(track) }
-        track.artists.filter { it.id.isNotBlank() }.take(3).forEach { artist ->
+        track.artists.filter { it.id.isNotBlank() }.distinctBy { it.id }.take(3).forEach { artist ->
             options += MenuAction(artist.title, Symbol.MIC_MUSIC, artist = artist, usage = TrackAction.ARTIST) { openCard(artist) }
         }
         if (QueueItems.context(controller?.currentMediaItem)?.kind == "radio") track.artists.firstOrNull { it.id.isNotBlank() }?.let { artist ->
@@ -5920,25 +5990,28 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
         }
         item("Поделиться", Symbol.SHARE) { shareTrack(track) }
-        item(if (store.hasOwnLyrics(track)) "Изменить свой текст" else if (canPublishLyrics(track)) "Текст и синхронизация" else "Вставить текст", Symbol.LYRICS) {
-            editLyrics(track, fromPlayer = currentTrack()?.id == track.id)
-        }
-        if (playerPanel?.hasSyncControls(track) == true) {
-            item("Настроить синхронизацию", Symbol.LYRICS) { playerPanel?.showSyncControls(track) }
-        }
-        item("Добавить текст из LRC или TXT", Symbol.LYRICS) { chooseLyrics(track) }
-        geniusSearchUrl(track)?.takeUnless { store.offline }?.let { url ->
-            item("Найти текст на Genius", Symbol.LYRICS) { browser(url) }
-        }
-        if (store.hasOwnLyrics(track)) item("Убрать свой текст",Symbol.CLOSE) {
-            confirm("Убрать свой текст?", "Убрать", "Оригинальный файл останется на телефоне.") {
-                store.removeOwnLyrics(track)
-                playerPanel?.refreshLyrics(track)
+        item("Текст песни и синхронизация", Symbol.LYRICS) {
+            val lyrics = mutableListOf<MenuAction>()
+            lyrics += MenuAction(if (store.hasOwnLyrics(track)) "Изменить свой текст" else if (canPublishLyrics(track))
+                "Открыть редактор" else "Вставить текст", Symbol.LYRICS) {
+                editLyrics(track, fromPlayer = currentTrack()?.id == track.id)
             }
+            if (playerPanel?.hasSyncControls(track) == true)
+                lyrics += MenuAction("Настроить синхронизацию", Symbol.LYRICS) { playerPanel?.showSyncControls(track) }
+            lyrics += MenuAction("Добавить из LRC или TXT", Symbol.FILE) { chooseLyrics(track) }
+            geniusSearchUrl(track)?.takeUnless { store.offline }?.let { url ->
+                lyrics += MenuAction("Найти текст на Genius", Symbol.SEARCH) { browser(url) }
+            }
+            if (store.hasOwnLyrics(track)) lyrics += MenuAction("Убрать свой текст", Symbol.TRASH, true) {
+                confirm("Убрать свой текст?", "Убрать", "Оригинальный файл останется на телефоне.") {
+                    store.removeOwnLyrics(track)
+                    playerPanel?.refreshLyrics(track)
+                }
+            }
+            trackActionsSheet(track, lyrics)
         }
         if (!track.isPodcastEpisode && !unavailable) otherEditions()
-        item("Подменить аудиофайл", Symbol.NOTE) { attachRecording(track) }
-        if (store.files.hasReplacement(track) && (!PersonalSongs.personalId(track.id) || track.id == PersonalSongs.NOW)) item("Удалить подмену", Symbol.TRASH, true) {
+        if (store.files.hasReplacement(track) && (!PersonalSongs.personalId(track.id) || track.id == PersonalSongs.NOW)) item("Убрать свой аудиофайл", Symbol.TRASH, true) {
             action { store.files.removeReplacement(track); toast("Подмена удалена") }
         }
         if (playlist != null) item("Убрать из плейлиста", Symbol.MINUS_CIRCLE, true) {
@@ -6233,6 +6306,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val scroll = settingsScroll ?: return
         val body = settingsBody ?: return
         val directory = settingsDirectory ?: return
+        settingsOutput = store.bluetoothOutput()
         directory.begin()
         val prefs = store.preferences
         val qualities = soundQualityOptions
@@ -6470,20 +6544,31 @@ class MainActivity : ComponentActivity(), Player.Listener {
                             val name = prefs.getString("$routeKey:name",null) ?: store.tasteRouteName()
                             toggle("Для компании",prefs.getBoolean("$routeKey:company",false),
                                 "В следующей подборке будет больше спокойных песен. Громкость не изменится.") {
-                                prefs.edit().putBoolean("$routeKey:company",it).apply()
+                                if (store.tasteRoute(accountId) == routeKey)
+                                    prefs.edit().putBoolean("$routeKey:company",it).apply()
+                            }
+                            val fixed = prefs.getInt("$routeKey:color", 0)
+                            line("Цвет устройства", AppAccents.choices.firstOrNull { it.color == fixed }?.name ?: "Как в приложении") {
+                                chooseAccent(routeKey) { color ->
+                                    if (store.tasteRoute(accountId) == routeKey) {
+                                        prefs.edit().putInt("$routeKey:color",color).apply()
+                                        settings(loadAi = false)
+                                    }
+                                }
                             }
                             line("Активный профиль",name, keywords = "Название профиля") {
                                 val input = EditText(this@MainActivity).apply { setText(name) }
                                 android.app.AlertDialog.Builder(this@MainActivity).setTitle("Профиль звука").setView(input)
                                     .setPositiveButton("Сохранить") { _,_ ->
-                                        prefs.edit().putString("$routeKey:name",input.text.toString().trim().take(32).ifBlank { "Bluetooth" }).apply()
+                                        if (store.tasteRoute(accountId) == routeKey)
+                                            prefs.edit().putString("$routeKey:name",input.text.toString().trim().take(32).ifBlank { "Bluetooth" }).apply()
                                         settings(loadAi=false,force=true)
                                     }.setNegativeButton("Отмена",null).show()
                             }
                             line("Сбросить профиль Bluetooth", name, color = destructive) {
                                 tuneConfirm("Сбросить профиль «$name»?", "Сбросить профиль",
                                     "Удалятся история и пропуски этого выхода, выключится режим «Для компании». Название, лайки и другие профили сохранятся.", destructive = true) {
-                                    if (store.profile.value?.uid == account.uid) {
+                                    if (store.profile.value?.uid == account.uid && store.tasteRoute(accountId) == routeKey) {
                                         prefs.edit().remove(routeKey).remove("$routeKey:skip").remove("$routeKey:company").apply()
                                         waveReturn.clear()
                                         settings(loadAi=false,force=true)
@@ -7132,6 +7217,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         playRequest++
         waveJob?.cancel()
         waveJob = null
+        if (returningHome) finishHomeReturn()
         if(requestedFilters!=null || filterProblem!=null) {
             requestedFilters=null
             filterProblem=null
@@ -7141,6 +7227,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     private fun startWave(seeds: List<String>, name: String, color: String? = null, lookupArtist: Boolean = false,
                           resumeHome: Boolean = false, applied:String?=null) {
+        if (resumeHome && returningHome) return
         cancelWaveRequest()
         if (controlsPc) {
             playOnComputer(PcRemoteProtocol.wave(seeds))
@@ -7149,6 +7236,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val request = playRequest
         val account = userId ?: return
         val artist = lookupArtist || ArtistStation.artistId(seeds) != null
+        if (resumeHome) {
+            homePhase = HomeReturnPhase.REQUESTING
+            syncHomeTitle()
+        }
         if(applied!=null) {
             requestedFilters=applied
             if(applied.isBlank())activeFilters=null
@@ -7162,7 +7253,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     filterProblem=HomeWaveFilters.failure(message,applied)
                     waveHead?.bindHero()
                 }
-                if (artist) confirm("Не удалось включить «$name»", "Повторить", message) {
+                if (resumeHome) homeFailed(message)
+                else if (artist) confirm("Не удалось включить «$name»", "Повторить", message) {
                     if (current()) startWave(seeds, name, color, lookupArtist)
                 } else toast(message)
             }
@@ -7272,6 +7364,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
             }
             if (shuffle != null) shuffleModeEnabled = shuffle
+            if (returningHome) homePhase = HomeReturnPhase.BUFFERING
             setMediaItems(items, start, 0)
             prepare()
             play()
@@ -7347,7 +7440,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             pcCommand(if (displayedPc?.playing == true) "pause" else "play")
             return
         }
-        if(requestedFilters!=null)cancelWaveRequest()
+        if (returningHome || requestedFilters != null) cancelWaveRequest()
         controller?.let {
             if (it.isPlaying || it.playWhenReady && it.playbackState == Player.STATE_BUFFERING) it.pause()
             else {
@@ -7359,7 +7452,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     internal fun previous() {
-        if(requestedFilters!=null)cancelWaveRequest()
+        if (returningHome || requestedFilters != null) cancelWaveRequest()
         controller?.let {
             root.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
             it.seekToPrevious()
@@ -7367,14 +7460,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     internal fun previousTrack() {
-        if(requestedFilters!=null)cancelWaveRequest()
+        if (returningHome || requestedFilters != null) cancelWaveRequest()
         controller?.let { player ->
             root.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
             player.sendCustomCommand(androidx.media3.session.SessionCommand(QueueItems.SWIPE_PREVIOUS, Bundle.EMPTY), Bundle.EMPTY)
         }
     }
     internal fun next() {
-        if(requestedFilters!=null)cancelWaveRequest()
+        if (returningHome || requestedFilters != null) cancelWaveRequest()
         controller?.let { player ->
             root.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
             if (player.hasNextMediaItem()) player.seekToNextMediaItem()
@@ -7618,6 +7711,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     override fun onEvents(player: Player, events: Player.Events) {
         if (events.size() == 1 && events.contains(Player.EVENT_VOLUME_CHANGED)) return
+        if (returningHome && player === controller) {
+            when (homePhase.audioEvent(events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION),
+                player.isPlaying || player.playbackState == Player.STATE_READY, player.playerError != null)) {
+                HomeReturnPhase.Event.FAILED -> homeFailed("Не удалось воспроизвести трек")
+                HomeReturnPhase.Event.READY -> finishHomeReturn()
+                HomeReturnPhase.Event.SUPERSEDED -> cancelWaveRequest()
+                HomeReturnPhase.Event.WAIT -> Unit
+            }
+        }
         if (events.contains(Player.EVENT_MEDIA_ITEM_TRANSITION) ||
             (events.contains(Player.EVENT_IS_PLAYING_CHANGED) && player.isPlaying)) {
             player.currentMediaItem?.mediaId?.let(waveReturn::played)
@@ -7646,6 +7748,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (!::mini.isInitialized || userId == null) return
         val pc = store.pcRemote.state.value.takeIf { it.onPhone }
         displayedPc = pc
+        homeOutput?.update(pc)
         miniPager.computer = pc != null
         miniPager.canLike = pc?.canLike ?: true
         val track = displayedTrack()
@@ -7686,6 +7789,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val position = player.currentPosition
         val length = player.duration
         val pc = displayedPc
+        if (playerPanel == null) homeOutput?.update(pc)
         if (::miniPager.isInitialized && mini.isShown) {
             if (pc == null) miniPager.progress(position, length)
             else miniPager.progress(pc.estimatedPosition(SystemClock.elapsedRealtime()), pc.duration)

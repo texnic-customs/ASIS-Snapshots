@@ -4,6 +4,12 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MiniSwipeTest {
+    @Test fun aDelayedForwardSwipeCannotAnimateTheWrongCoverOnBack() {
+        assertEquals(-1, MiniSwipe.rotation("prev", "now", "next", "prev", 1, -1, -1))
+        assertEquals(0, MiniSwipe.rotation("prev", "now", "next", "other", 1, -1, -1))
+        assertEquals(1, MiniSwipe.rotation("prev", "now", "next", "next", -1, -1, -1))
+    }
+
     @Test fun adjacentEdgesStayVisibleOnCompactAndUnfoldedScreens() {
         for (width in listOf(280, 360, 412, 768, 1024)) {
             val step = MiniSwipe.stride(width, 16, 8)

@@ -598,7 +598,10 @@ internal class PlayerPanel(
         })
     }
 
+    fun refreshOutput() { outputLabel?.update(pc, force = true) }
+
     fun retintCoverControls(finished: Boolean) {
+        if (finished && heading.isClickable && store.waveTitleOutline) heading.background = ui.waveTitleButton(3)
         val fill = AppAccents.current.fill
         if (finished) toggle.background = ui.touch(fill, 40)
         else (toggle.background as? android.graphics.drawable.GradientDrawable)?.setColor(fill)
@@ -2148,6 +2151,11 @@ internal class PlayerPanel(
                             running = player.isPlaying || (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING)
                         },
                             LinearLayout.LayoutParams(ui.dp(18), ui.dp(18)).apply { marginStart = ui.dp(6) })
+                        addView(ui.icon(Symbol.MORE, "Действия с треком «${track.title}»") {
+                            if (position in 0 until player.mediaItemCount && player.getMediaItemAt(position).mediaId == track.id)
+                                activity.trackMenu(track)
+                            else activity.toast("Очередь обновилась")
+                        }, LinearLayout.LayoutParams(ui.dp(48), ui.dp(48)))
                         setOnClickListener { player.seekToDefaultPosition(position); player.play() }
                         setOnLongClickListener { queueMenu(position); true }
                     }

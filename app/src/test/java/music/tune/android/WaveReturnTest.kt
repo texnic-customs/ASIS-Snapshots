@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WaveReturnTest {
+    @Test fun delayedHomeKeepsPlayingTheOldSongAndNeverOverwritesANewSelection() {
+        val request = HomeReturnPhase.REQUESTING
+        assertEquals(HomeReturnPhase.Event.WAIT, request.audioEvent(false, true, false))
+        assertEquals(HomeReturnPhase.Event.SUPERSEDED, request.audioEvent(true, true, false))
+        val next = HomeReturnPhase.BUFFERING
+        assertEquals(HomeReturnPhase.Event.WAIT, next.audioEvent(true, false, false))
+        assertEquals(HomeReturnPhase.Event.READY, next.audioEvent(false, true, false))
+        assertEquals(HomeReturnPhase.Event.FAILED, next.audioEvent(false, false, true))
+        assertEquals(HomeReturnPhase.Event.WAIT, HomeReturnPhase.IDLE.audioEvent(true, true, true))
+    }
+
     private val source = PlayContext("radio", HOME_SEED, HOME_LABEL, "initial")
     private val key = WaveReturn.Key("account", setOf("mood:calm"), "profile", null, false,
         emptySet(), personal=true, restored=true, uploads=false, catalog="one")

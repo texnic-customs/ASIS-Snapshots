@@ -1,5 +1,18 @@
 package music.tune.android
 
+// Before the new queue is installed, READY/playing belongs to the old track.
+internal enum class HomeReturnPhase {
+    IDLE, REQUESTING, BUFFERING;
+    enum class Event { WAIT, READY, FAILED, SUPERSEDED }
+    fun audioEvent(trackChanged: Boolean, ready: Boolean, failed: Boolean) = when {
+        this == REQUESTING && trackChanged -> Event.SUPERSEDED
+        this != BUFFERING -> Event.WAIT
+        failed -> Event.FAILED
+        ready -> Event.READY
+        else -> Event.WAIT
+    }
+}
+
 /** Only a recently interrupted home session can supply a ready-to-play queue.
  * Store metadata in memory only. The media service resolves quality and audio again. */
 internal class WaveReturn {

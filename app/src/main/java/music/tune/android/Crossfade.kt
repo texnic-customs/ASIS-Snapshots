@@ -138,7 +138,7 @@ internal class Crossfade(
     private val allowEarlyIntro: () -> Boolean = { false },
     private val manualEnabled: () -> Boolean = { false },
     private val manualCues: suspend (Track, Track, Long, DjLiveGrid) -> QuickDj = { a,b,pos,_ -> quickDjCues(a,b,pos,null,null) },
-    private val manualFallback: (Int, Boolean) -> Unit = { _,_ -> },
+    private val manualFallback: (Int) -> Unit = {},
     private val warm: suspend (MediaItem, Boolean?, Boolean, () -> Boolean) -> Unit = { _,_,_,_ -> },
     private val analyzeEdges: (Track, Track) -> Boolean = { _, _ -> false },
     private val sleepAtEnd: () -> Boolean = { false },
@@ -171,11 +171,12 @@ internal class Crossfade(
     var manualTransition: Boolean = false
         private set
 
-    var backwardTransition: Boolean = false
-        private set
+    // Cancel a pending preroll as well as an audible overlap. A seek to 0
+    // at position 0 need not generate a discontinuity on every controller.
+    fun interruptForPrevious() = cancel()
 
     // All controllers enter here. Keep the audible deck until the new PCM is ready.
-    fun skip(backward: Boolean = false): Boolean {
+    fun skipForward(): Boolean {
         if (released || !main.isPlaying || !manualEnabled() || sleepAtEnd() ||
             main.repeatMode==Player.REPEAT_MODE_ONE) return false
         val from = main.currentMediaItem ?: return false
@@ -183,8 +184,7 @@ internal class Crossfade(
         val origin = old ?: main.currentMediaItemIndex
         if (origin !in 0 until main.mediaItemCount) return false
         val timeline = main.currentTimeline
-        val target = if (backward) timeline.getPreviousWindowIndex(origin,main.repeatMode,main.shuffleModeEnabled)
-            else timeline.getNextWindowIndex(origin,main.repeatMode,main.shuffleModeEnabled)
+        val target = timeline.getNextWindowIndex(origin,main.repeatMode,main.shuffleModeEnabled)
         if (target !in 0 until main.mediaItemCount) return false
         if (target == main.currentMediaItemIndex) {
             if (old == null) return false
@@ -205,13 +205,13 @@ internal class Crossfade(
             if (request!=revision || released) return@launch
             attempted=null
             if (running===last) running=null
-            if (main.isPlaying && main.currentMediaItem==from) schedule(target,backward)
+            if (main.isPlaying && main.currentMediaItem==from) schedule(target)
             if (running==null && request==revision) requestedIndex=null
         }
         return true
     }
 
-    fun schedule(manualIndex: Int? = null, backward: Boolean = false) {
+    fun schedule(manualIndex: Int? = null) {
         val manual = manualIndex!=null
         if (!manual && requestedIndex!=null) return
         if (released || !main.isPlaying || (!manual && setting() == 0) || running != null || main.repeatMode == Player.REPEAT_MODE_ONE) return
@@ -378,10 +378,8 @@ internal class Crossfade(
                 incoming.addListener(this@Crossfade)
                 if (manual) requestedIndex=null
                 manualTransition=manual
-                backwardTransition=backward
                 try { promote(previous, prepared) } finally {
                     manualTransition=false
-                    backwardTransition=false
                 }
                 handingOff = false
                 transitioning = false
@@ -463,7 +461,7 @@ internal class Crossfade(
                     attempted = null
                     // Hand off a failed preroll once through the same command path
                     // as a plain skip. A pause, queue edit or newer request wins.
-                    if (advance) manualFallback(nextIndex,backward)
+                    if (advance) manualFallback(nextIndex)
                     reschedule = main.isPlaying
                 }
                 if (running === job) running = null

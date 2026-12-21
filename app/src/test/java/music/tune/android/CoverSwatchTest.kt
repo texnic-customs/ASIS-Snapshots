@@ -5,6 +5,28 @@ import org.junit.Test
 import kotlin.math.pow
 
 class CoverSwatchTest {
+    @Test fun openControlsResolveTheirColorFromTheCurrentAccent() {
+        val original = AppAccents.current
+        val dark = AccentRole.of(original.color)!!
+        val light = AccentRole.of(original.paper)!!
+        val next = AppAccents.choices.first { it != original }
+        var updates = 0
+        val observer = object : AppAccents.Listener {
+            override fun paletteChanged() { updates++ }
+        }
+        try {
+            AppAccents.observe(observer)
+            AppAccents.show(next)
+            AppAccents.show(next)
+            org.junit.Assert.assertEquals(next.color, dark.value)
+            org.junit.Assert.assertEquals(next.paper, light.value)
+            org.junit.Assert.assertNull(AccentRole.of(0))
+            org.junit.Assert.assertEquals(1, updates)
+        } finally {
+            AppAccents.show(original)
+        }
+    }
+
     @Test fun deepPigmentKeepsItsOwnFillAndChangesInk() {
         val n = CoverSwatch.SIDE
         val dark = IntArray(n*n) { i ->

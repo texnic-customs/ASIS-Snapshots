@@ -15,6 +15,10 @@ import android.widget.ScrollView
 internal data class MenuAction(val title: String, val icon: Symbol, val destructive: Boolean = false,
     val artist: Card? = null, val usage: TrackAction = TrackAction.OTHER, val run: () -> Unit)
 
+private fun TuneUi.adminLabel() = text("Администратор", 13, palette.accentText, true).apply {
+    setPadding(dp(16), dp(12), dp(16), dp(4))
+}
+
 private fun TuneUi.actionRow(action: MenuAction, sheet: Boolean, click: () -> Unit) = row().apply {
     minimumHeight = dp(if ((context as? MainActivity)?.carMode == true) 56 else if (sheet) 49 else 45)
     setPadding(dp(if (sheet) 20 else 15), dp(8), dp(if (sheet) 20 else 14), dp(8))
@@ -76,6 +80,7 @@ internal fun MainActivity.actionMenu(anchor: View, actions: List<MenuAction>) {
         if (action.destructive && index > 0 && !actions[index - 1].destructive) {
             list.addView(ui.divider(), ui.full(1))
         }
+        if (action.usage == TrackAction.ADMIN) list.addView(ui.adminLabel(), ui.full())
         list.addView(ui.actionRow(action, sheet = false) { popup.dismiss(); action.run() }, ui.full())
     }
     scroll.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
@@ -152,6 +157,7 @@ internal fun MainActivity.trackActionsSheet(track: Track, actions: List<MenuActi
         if (action.destructive && index > 0 && !actions[index - 1].destructive) {
             body.addView(dark.divider(), dark.full(1).apply { marginStart = dark.dp(20) })
         }
+        if (action.usage == TrackAction.ADMIN) body.addView(dark.adminLabel(), dark.full())
         body.addView(dark.actionRow(action, sheet = true) { sheet.dismiss(); action.run() }, dark.full())
     }
     body.addView(dark.space(14))

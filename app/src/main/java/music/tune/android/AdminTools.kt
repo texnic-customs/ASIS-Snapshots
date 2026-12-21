@@ -91,7 +91,10 @@ internal fun MainActivity.showAdminTools(refresh:()->Unit) {
         panel.row("Обращения на GitHub","Открытые заявки и комментарии",Symbol.BALLOON) {
             if(permitted())showPublicIssues(account)
         }
-        panel.row("Библиотека ASIS","Добавить запись, изменить трек или опубликовать текст",Symbol.NOTE) {
+        panel.row("Добавить запись","Выберите MP3 или FLAC до 48 МБ. Проверьте карточку перед публикацией.",Symbol.NOTE) {
+            if(permitted())createSharedRecord()
+        }
+        panel.row("Библиотека ASIS","Найти запись, заменить трек или опубликовать текст",Symbol.SEARCH) {
             if(permitted())showLibraryEditor(null)
         }
     }

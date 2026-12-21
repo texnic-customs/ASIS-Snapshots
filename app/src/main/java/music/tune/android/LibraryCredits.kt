@@ -9,6 +9,19 @@ internal data class LibraryCredits(val song:String, val artists:List<Card>, val 
     val by get()=artists.joinToString(", "){it.title}
     val title get()=("$by · $song").take(240)
 
+    fun possibleDuplicate(targetId:String, entries:Map<String,SharedAudio.Entry>):String? {
+        val lead = artists.firstOrNull() ?: return null
+        val titleKey = creditKey(song)
+        val name = creditKey(lead.title)
+        return entries.entries.firstOrNull { (id, row) ->
+            if (id == targetId || creditKey(row.title) != titleKey) return@firstOrNull false
+            val first = row.artists.firstOrNull()
+            val otherId = first?.id.orEmpty().ifBlank { row.artistId }
+            if (lead.id.isNotBlank() && otherId.isNotBlank()) lead.id == otherId
+            else creditKey(first?.title ?: row.artist) == name
+        }?.key
+    }
+
     fun check(album:String):String? {
         val ids=artists.map { it.id }.filter { it.isNotBlank() }
         return when {

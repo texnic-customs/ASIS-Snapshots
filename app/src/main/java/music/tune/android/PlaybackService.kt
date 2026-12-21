@@ -283,10 +283,12 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
 
     private val previousPress = PreviousPress()
 
-    private fun skipPrevious() {
-        previousPress.reset()
-        if (!player.hasPreviousMediaItem()) player.seekTo(0)
-        else if (crossfade?.skip(backward = true) != true) player.seekToPreviousMediaItem()
+    private fun skipPrevious(restart: Boolean = false) {
+        previousPress.dispatch(restart, SystemClock.elapsedRealtime(),
+            session?.controllerForCurrentRequest?.packageName, player.hasPreviousMediaItem(),
+            stopMix = { crossfade?.interruptForPrevious() },
+            seekStart = { player.seekTo(0) },
+            previous = { player.seekToPreviousMediaItem() })
     }
 
     private fun controlsFor(engine: ExoPlayer): Player = object : ForwardingPlayer(engine) {
@@ -310,10 +312,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         override fun seekToPrevious() {
             val restart = !BuildConfig.IS_WATCH && player.isCurrentMediaItemSeekable &&
                 store.preferences.getBoolean(PreviousPress.KEY, false)
-            if (previousPress.restart(restart, SystemClock.elapsedRealtime(), session?.controllerForCurrentRequest?.packageName)) {
-                player.seekTo(0)
-            } else if (player.hasPreviousMediaItem()) skipPrevious()
-            else super.seekToPrevious()
+            skipPrevious(restart)
         }
         override fun seekToNextMediaItem() = skipForward(mediaItem = true)
         override fun seekToNext() = skipForward(mediaItem = false)
@@ -433,9 +432,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             masterGain = { masterGain },
             allowEarlyIntro = { !localDjOnly() },
             manualEnabled = { afterTrack == null && !pureAudio && manualBlendEnabled(store.preferences) },
-            manualFallback = { index, backward ->
-                if (backward) player.seekToDefaultPosition(index)
-                else forwardCommand(nextTap()) { player.seekToDefaultPosition(index) }
+            manualFallback = { index ->
+                forwardCommand(nextTap()) { player.seekToDefaultPosition(index) }
             },
             manualCues = { from,to,cursor,live ->
                 withContext(Dispatchers.IO) {
@@ -503,6 +501,9 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             }).build()
         store.preferences.registerOnSharedPreferenceChangeListener(settingsListener)
         delayMonitor.start()
+        if (!BuildConfig.IS_WATCH) scope.launch {
+            PlayingOutputs.changes.collectLatest { delayMonitor.update() }
+        }
         optional { connectivity.registerDefaultNetworkCallback(networkCallback) }
         speed()
         store.ynison.bind(player, store.profile.value?.uid)
@@ -907,9 +908,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         val automatic = !manualFade && (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
             reason == Player.MEDIA_ITEM_TRANSITION_REASON_REPEAT ||
             crossfade?.transitioning == true)
-        val manual = if (manualFade) {
-            if (crossfade?.backwardTransition == true) null else nextTap()
-        } else nextCommand?.takeIf {
+        val manual = if (manualFade) nextTap() else nextCommand?.takeIf {
             reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK && mediaItem != null &&
                 mediaItem.mediaId != listen?.track?.id && QueueItems.context(mediaItem) == listen?.source
         }
@@ -1368,7 +1367,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     private fun skipForward(mediaItem: Boolean) {
         if (afterTrack?.requestNext() == true) return
         if (!player.hasNextMediaItem() && continueAlbum(manual = true)) return
-        if (crossfade?.skip()==true) return
+        if (crossfade?.skipForward()==true) return
         forwardCommand(nextTap()) {
             if (mediaItem) player.seekToNextMediaItem() else player.seekToNext()
         }
@@ -1485,7 +1484,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                     }
                     if (!current()) return@launch
                     if (request.playNext || player.playbackState == Player.STATE_ENDED && player.playWhenReady) {
-                        if (!request.playNext || crossfade?.skip() != true)
+                        if (!request.playNext || crossfade?.skipForward() != true)
                             forwardCommand(request.manual) { player.seekToNextMediaItem() }
                         if (current() && player.playbackState == Player.STATE_IDLE) player.prepare()
                         if (current()) player.play()

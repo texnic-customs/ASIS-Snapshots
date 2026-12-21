@@ -49,6 +49,40 @@ internal class TuneColors(val light: Boolean) {
 
 internal val Palette = TuneColors(false)
 
+internal enum class AccentRole {
+    NORMAL, PAPER;
+    val value get() = if (this == PAPER) AppAccents.current.paper else AppAccents.current.color
+    companion object {
+        fun of(color: Int): AccentRole? = when (color) {
+            AppAccents.current.color -> NORMAL
+            AppAccents.current.paper -> PAPER
+            else -> null
+        }
+    }
+}
+
+private class AccentLabel(context: Context) : TextView(context), AppAccents.Listener {
+    private var role: AccentRole? = null
+    override fun setTextColor(color: Int) {
+        val next = AccentRole.of(color)
+        if (next != null && role == null) AppAccents.observe(this)
+        role = next
+        super.setTextColor(color)
+    }
+    override fun paletteChanged() { role?.let { super.setTextColor(it.value) } }
+}
+
+private class AccentShape(private val role: AccentRole, private val opacity: Int) :
+    GradientDrawable(), AppAccents.Listener {
+    var paintStates: ((Int) -> ColorStateList)? = null
+    init { AppAccents.observe(this) }
+    override fun paletteChanged() {
+        val color = ColorUtils.setAlphaComponent(role.value, opacity)
+        val states = paintStates
+        if (states == null) setColor(color) else setColor(states(color))
+    }
+}
+
 internal class TuneUi(val context: Context, val palette: TuneColors = Palette) {
     val display by lazy { context.resources.getFont(R.font.display) }
     val lyrics by lazy { context.resources.getFont(R.font.lyrics) }
@@ -59,7 +93,12 @@ internal class TuneUi(val context: Context, val palette: TuneColors = Palette) {
     fun row() = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
     fun full(height: Int = -2) = LinearLayout.LayoutParams(-1, if (height < 0) height else dp(height))
     fun weight() = LinearLayout.LayoutParams(0, -2, 1f)
-    fun shape(color: Int, radius: Int = 8) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
+    fun shape(color: Int, radius: Int = 8, followAccent: Boolean = true): GradientDrawable {
+        val role = if (followAccent && color != palette.panel && color != Color.TRANSPARENT)
+            AccentRole.of(color or Color.BLACK) else null
+        val shape = if (role == null) GradientDrawable() else AccentShape(role, Color.alpha(color))
+        return shape.apply { setColor(color); cornerRadius = dp(radius).toFloat() }
+    }
     fun glassSurface(radius: Int = 22, panel: Boolean = false, tint: Int? = null) = GradientDrawable().apply {
         val fill = tint ?: if (panel) {
             if (palette.light) 0xe2f5f5f5.toInt() else 0xff1f1f1f.toInt()
@@ -118,20 +157,25 @@ internal class TuneUi(val context: Context, val palette: TuneColors = Palette) {
     }
 
     fun touch(color: Int = Color.TRANSPARENT, radius: Int = 8, showSelection: Boolean = false,
-              focusHighlight: Boolean = true) = shape(color, radius).apply {
+              focusHighlight: Boolean = true, followAccent: Boolean = true) = shape(color, radius, followAccent).apply {
+        if (this is AccentShape) paintStates = { touchStates(it, showSelection, focusHighlight) }
+        setColor(touchStates(color, showSelection, focusHighlight))
+    }
+
+    private fun touchStates(color: Int, showSelection: Boolean, focusHighlight: Boolean): ColorStateList {
         val opaque = color != Color.TRANSPARENT
         val overlay = if (palette.light || color == palette.accent) 0x15000000 else 0x17ffffff
         val highlight = if (opaque) ColorUtils.compositeColors(overlay, color) else Color.TRANSPARENT
         val selected = if (showSelection) ColorUtils.compositeColors(AppAccents.tint(0x1c), color) else color
-        setColor(ColorStateList(arrayOf(
+        return ColorStateList(arrayOf(
             intArrayOf(android.R.attr.state_pressed, android.R.attr.state_enabled),
             intArrayOf(android.R.attr.state_focused, android.R.attr.state_enabled),
             intArrayOf(android.R.attr.state_selected),
             intArrayOf(),
-        ), intArrayOf(highlight, if (opaque && focusHighlight) highlight else color, selected, color)))
+        ), intArrayOf(highlight, if (opaque && focusHighlight) highlight else color, selected, color))
     }
 
-    fun text(label: String, size: Int, color: Int = palette.text, bold: Boolean = false): TextView = TextView(context).apply {
+    fun text(label: String, size: Int, color: Int = palette.text, bold: Boolean = false): TextView = AccentLabel(context).apply {
         text = label
         textSize = size.toFloat()
         setTextColor(color)
@@ -304,6 +348,9 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
     private companion object {
         // Only keys, never hold on to the actual bitmap outside Coil.
         val previews = android.util.LruCache<Pair<String, String>, Preview>(96)
+        // Full-size panning views may start their request before the mini-player.
+        // Hand off only a matching thumbnail while their larger request continues.
+        val waiting = java.util.WeakHashMap<CoverView, Pair<String, String>>()
     }
     var onSample: ((Int?) -> Unit)? = null
     var average: Int? = null
@@ -315,6 +362,14 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
     private var lastCover: String? = null
     private var lastSize: Int = 0
     private var loaded = false
+    private var revision = 0L
+
+    private fun showPreview(bitmap: android.graphics.Bitmap) {
+        if (!pending || loaded || bitmap.isRecycled ||
+            (!image.isHardwareAccelerated && bitmap.config == android.graphics.Bitmap.Config.HARDWARE)) return
+        image.setImageBitmap(bitmap)
+        placeholder.visibility = View.GONE
+    }
 
     init {
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -347,10 +402,14 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
         val account = store?.profile?.value?.uid.orEmpty()
         if (source == null && image.tag == null && image.drawable == null && !loaded && !pending && average == null) return
         if (source == image.tag && lastOffline == offline && lastAccount == account && lastSize == size) return
+        val request = ++revision
+        waiting.remove(this)
         lastSize = size
         lastAccount = account
         val previewId = if (!BuildConfig.IS_WATCH && source is String && cover != null) account to cover else null
         val preview = previewId?.let { previews.get(it) }
+        if (previewId != null && size > 200 && tone != null && preview?.key == null)
+            waiting[this] = previewId
         pending = source != null
         average = preview?.average
         image.tag = source
@@ -363,12 +422,13 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
             tone?.invoke(Palette.lifted)
         } else image.load(source) {
             if (image.isHardwareAccelerated) preview?.key?.let { placeholderMemoryCacheKey(it) }
-            crossfade(if (size > 200 && ValueAnimator.areAnimatorsEnabled()) 130 else 0)
+            crossfade(if (size > 200 && preview?.key == null && ValueAnimator.areAnimatorsEnabled()) 130 else 0)
             size(size)
             if (offline) networkCachePolicy(CachePolicy.DISABLED)
             if (tone != null) allowHardware(false)
             listener(onSuccess = { _, result ->
-                if (image.tag == source && lastAccount == account && lastSize == size) {
+                if (request == revision && image.tag == source && lastAccount == account && lastSize == size) {
+                    waiting.remove(this@CoverView)
                     loaded = true
                     placeholder.visibility = if (showPlaceholder) View.INVISIBLE else View.GONE
                     pending = false
@@ -379,13 +439,19 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
                         onSample?.invoke(average)
                     }
                     if (previewId != null) previews.put(previewId, Preview(result.memoryCacheKey ?: previous?.key, average ?: previous?.average))
+                    if (previewId != null && size <= 200 && tone != null && waiting.isNotEmpty()) {
+                        (result.drawable as? BitmapDrawable)?.bitmap?.let { bitmap ->
+                            for ((view, key) in waiting) if (key == previewId) view.showPreview(bitmap)
+                        }
+                    }
                 }
             }, onError = { _, _ ->
-                if (image.tag == source && lastAccount == account && lastSize == size) {
+                if (request == revision && image.tag == source && lastAccount == account && lastSize == size) {
+                    waiting.remove(this@CoverView)
                     image.tag = null
                     loaded = false
                     pending = false
-                    val thumbnail = preview?.key?.let { image.context.imageLoader.memoryCache?.get(it)?.bitmap }
+                    val thumbnail = previewId?.let { previews.get(it) }?.key?.let { image.context.imageLoader.memoryCache?.get(it)?.bitmap }
                         ?.takeUnless { it.isRecycled || (!image.isHardwareAccelerated && it.config == android.graphics.Bitmap.Config.HARDWARE) }
                     image.setImageBitmap(thumbnail)
                     onSample?.invoke(average)
@@ -393,7 +459,8 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
                     tone?.invoke(average?.let(::coverTone) ?: Palette.lifted)
                 }
             }, onCancel = { _ ->
-                if (image.tag == source && lastAccount == account && lastSize == size && !loaded) {
+                if (request == revision && image.tag == source && lastAccount == account && lastSize == size && !loaded) {
+                    waiting.remove(this@CoverView)
                     image.tag = null
                 }
             })
@@ -431,7 +498,22 @@ internal enum class Symbol {
     FILE, DOWNLOAD_CIRCLE, LOCK, UNLOCK, EYE_OFF, WIFI_OFF, MIC_MUSIC, MIC, BOOK, BALLOON, GRID, CHEVRON_RIGHT
 }
 
-internal class IconView(context: Context, var symbol: Symbol, var tint: Int) : View(context) {
+internal class IconView(context: Context, var symbol: Symbol, tint: Int, private val followAccent: Boolean = true) :
+    View(context), AppAccents.Listener {
+    private var role = if (followAccent) AccentRole.of(tint) else null
+    init { if (role != null) AppAccents.observe(this) }
+    private var ink = tint
+    var tint: Int
+        get() = ink
+        set(value) {
+            val next = if (followAccent) AccentRole.of(value) else null
+            if (next != null && role == null) AppAccents.observe(this)
+            role = next
+            ink = value
+        }
+    override fun paletteChanged() {
+        role?.let { ink = it.value; invalidate() }
+    }
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         strokeWidth = 1.8f
         strokeCap = Paint.Cap.ROUND

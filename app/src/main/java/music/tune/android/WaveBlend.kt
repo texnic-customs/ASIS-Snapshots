@@ -135,7 +135,13 @@ internal class WaveMoodRank(private val blend: WaveBlend, private val profile: (
             AudioProfile(track.waveEnergy ?: .5f,.5f,.5f,track.waveBpm ?: 125f,.5f,AudioMood.CALM)
         else return null
         val confidence = if (local == null) .5 else 1.0
-        val scores = DoubleArray(4) { value.moodAffinity(AudioMood.entries[it]).toDouble() - .5 }
+        // Match desktop scoring, keeping tempo and brightness independent.
+        val tempo = ((value.tempo - 95f) / 60f).coerceIn(0f,1f)
+        val drive = if (local != null) .45 * value.energy + .20 * value.pulse + .10 * value.bass + .25 * tempo
+                    else .65 * value.energy + .35 * tempo
+        val light = if (local != null) .60 * value.brightness + .20 * value.pulse + .10 * value.energy + .10 * tempo
+                    else .5 + .55 * (drive - .5)
+        val scores = doubleArrayOf(drive - .5, light - .5, .5 - drive, .5 - light)
         if (scores.any { !it.isFinite() }) return null
         val average = scores.indices.sumOf { scores[it] * blend.weights[it] / WaveBlend.TOTAL }
         return DoubleArray(4) { confidence * (2 * scores[it] + average) }

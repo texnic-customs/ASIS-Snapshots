@@ -25,10 +25,18 @@ internal fun outputLabel(text: String): String? = text.trim().take(80).takeIf {
 // Only observe tracks created by our own two decks. Never enumerate paired devices.
 internal object PlayingOutputs {
     private val decks = mutableListOf<WeakReference<AudioTrack>>()
+    // AudioDeviceCallback only reports connection changes. Switching between
+    // two already connected sinks also changes the audible AudioTrack route.
+    val changes = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    private val handler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+    private val listener by lazy { android.media.AudioRouting.OnRoutingChangedListener { changes.value += 1 } }
 
     @Synchronized fun register(track: AudioTrack) {
         decks.removeAll { it.get()?.state != AudioTrack.STATE_INITIALIZED }
         decks.add(WeakReference(track))
+        if (!BuildConfig.IS_WATCH) readRoute {
+            track.addOnRoutingChangedListener(listener, handler)
+        }
     }
 
     fun current(): AudioDeviceInfo? {
@@ -63,7 +71,12 @@ internal fun selectBluetoothOutput(routedType: Int?, product: String?, system: B
         it.equals("bluetooth", true) || it.equals("bluetooth a2dp", true) || it.equals("unknown", true)
     }
     // A framework port number is transient. Do not manufacture a persistent learning key.
-    return system?.copy(name = label ?: system.name) ?: BluetoothOutput(label ?: "Bluetooth", "", "")
+    // A previous device may still be selected in MediaRouter while the new
+    // port is already playing. Never apply the previous profile to it.
+    val selected = system?.takeIf {
+        label == null || it.name.equals(label, true) || it.name.equals("Bluetooth", true)
+    }
+    return selected?.copy(name = label ?: selected.name) ?: BluetoothOutput(label ?: "Bluetooth", "", "")
 }
 
 internal fun MusicStore.bluetoothOutput(): BluetoothOutput? {

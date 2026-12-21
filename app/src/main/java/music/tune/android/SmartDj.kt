@@ -140,12 +140,12 @@ internal fun SettingsGroup.mixOptions(prefs: SharedPreferences, activity: MainAc
         prefs.edit().putBoolean(MANUAL_BLEND, manual).putBoolean("smartDj", it).apply()
         refresh()
     }
-    if (!BuildConfig.IS_WATCH) toggle("Плавно при переключении", manual && !pure,
+    if (!BuildConfig.IS_WATCH) toggle("Плавно при переходе вперёд", manual && !pure,
         when {
             pure -> "Недоступно в Pure Audio"
-            !manual -> "Назад и вперёд без перехода"
-            smart -> "Назад и вперёд с коротким DJ-переходом"
-            else -> "Назад и вперёд с плавной сменой громкости"
+            !manual -> "Обе кнопки переключают сразу"
+            smart -> "Вперёд с коротким DJ-переходом. Назад сразу"
+            else -> "Вперёд с плавной сменой громкости. Назад сразу"
         }, enabled = !pure, keywords = "плавный переход вручную далее назад вперед вперёд переключение трека") {
         prefs.edit().putBoolean(MANUAL_BLEND, it).apply()
         refresh()

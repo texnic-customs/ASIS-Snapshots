@@ -73,11 +73,8 @@ internal class CoverTrackPager(private val ui: TuneUi, insetDp: Int, private val
     fun bind(previous: Track?, current: Track, next: Track?, playing: Boolean) {
         val before = pages[1].track?.id
         val change = before != current.id
-        val direction = if (!change || before == null) 0 else pendingDirection.takeIf { it != 0 } ?: when (current.id) {
-            pages[0].track?.id -> -1
-            pages[2].track?.id -> 1
-            else -> 0
-        }
+        val direction = MiniSwipe.rotation(pages[0].track?.id, before, pages[2].track?.id,
+            current.id, pendingDirection, -1, -1)
         if (change) {
             pendingDirection = 0
             removeCallbacks(pendingSettle)
@@ -92,7 +89,7 @@ internal class CoverTrackPager(private val ui: TuneUi, insetDp: Int, private val
         if (change) {
             pages[1].tone?.let(onTone)
             if (direction != 0 && isShown && width > 0 && ValueAnimator.areAnimatorsEnabled()) {
-                place(offset + direction * step())
+                place((offset + direction * step()).coerceIn(-step(), step()))
                 settle()
             } else {
                 place(0f)
