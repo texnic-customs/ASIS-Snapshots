@@ -332,13 +332,9 @@ fn adapted(mut base:Colors, tint:Color)->Colors {
     let light=base.content.r+base.content.g+base.content.b>1.5;
     let strength=tint.a;
     let goal=if light {Color::BLACK}else{Color::WHITE};
-    let lum=|c:Color|0.2126*c.r+0.7152*c.g+0.0722*c.b;
-    let mut accent=tint;
-    // Keep dark icons readable on bright buttons, and vice versa.
-    for _ in 0..12 {
-        if if light {lum(accent)<=0.36} else {lum(accent)>=0.64} {break}
-        accent=blend(accent,goal,0.12);
-    }
+    let raw = [tint.r, tint.g, tint.b].map(|v| (v * 255.).round() as u8);
+    let [r, g, b] = crate::cover_accent::readable(raw, light);
+    let accent = Color::from_rgb8(r, g, b);
     base.accent=blend(base.accent,accent,strength);
     base.accent_hover=blend(base.accent_hover,blend(accent,goal,0.18),strength);
     if strength > 0. {
@@ -653,18 +649,28 @@ pub fn transport_colors() -> Colors {
 }
 
 fn transport_palette(mut colors: Colors, tint: Option<Color>) -> Colors {
-    if colors.content.r + colors.content.g + colors.content.b <= 1.5 { return colors; }
     if let Some(tint) = tint {
-        // Fade only at the monochrome end of the animation.
+        // Filled controls can keep the actual pigment, unlike thin text on a
+        // fixed background. Switch the icon ink instead of whitening the fill.
         let span = tint.r.max(tint.g).max(tint.b) - tint.r.min(tint.g).min(tint.b);
-        let t = (1. - span * 255. / 8.).max(0.) * tint.a;
-        if t > 0. {
-            colors.accent = blend(colors.accent, color!(0xf2f2f2), t);
-            colors.accent_hover = blend(colors.accent_hover, color!(0xe3e3e3), t);
-            colors.on_accent = button_ink(colors.accent);
-        }
+        let pigment = blend(tint, color!(0xf2f2f2), (1. - span * 255. / 8.).max(0.));
+        colors.accent = blend(colors.accent, pigment, tint.a);
+        colors.on_accent = button_ink(colors.accent);
+        let away = if colors.on_accent == Color::WHITE { Color::BLACK } else { Color::WHITE };
+        colors.accent_hover = blend(colors.accent, away, 0.12);
     }
     colors
+}
+
+#[test]
+fn keep_dark_pigment_with_light_ink() {
+    let tint = Color::from_rgb8(82, 26, 47);
+    for base in [LIGHT, DARK, AKANE] {
+        let c = transport_palette(adapted(base,tint),Some(tint));
+        assert_eq!(c.accent,tint);
+        assert_eq!(c.on_accent, Color::WHITE);
+        assert_eq!(button_ink(c.accent_hover), c.on_accent);
+    }
 }
 
 #[test]

@@ -788,40 +788,108 @@ fn driver_call<T:Send+'static>(calls:&Arc<AtomicUsize>, limit:usize, wait:Durati
     });
     rx.recv_timeout(wait).ok()
 }
-fn output_id()->Option<Endpoint>{
-    use rodio::cpal::traits::{HostTrait,DeviceTrait};
-    let device=rodio::cpal::default_host().default_output_device()?;
-    let config=device.default_output_config().ok()?;
+// WASAPI uses a virtual "default" handle. During a Bluetooth handover its
+// metadata, mix format and stream can otherwise belong to different endpoints.
+#[cfg(windows)]
+fn fresh_windows_id() -> Option<rodio::cpal::DeviceId> {
+    use windows::Win32::Media::Audio::{eConsole, eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED};
+    // Called on a bounded worker, after CPAL tried its cached enumerator.
+    // Only Windows playback defaults are eligible. Never pick an arbitrary
+    // speaker, monitor or communications endpoint by enumeration order.
+    unsafe {
+        let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let id = (|| {
+            let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+            let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)
+                .or_else(|_| devices.GetDefaultAudioEndpoint(eRender, eMultimedia)).ok()?;
+            let ptr = device.GetId().ok()?;
+            let value = ptr.to_string().ok();
+            CoTaskMemFree(Some(ptr.0.cast()));
+            value.filter(|s| !s.is_empty()).map(|s| rodio::cpal::DeviceId::new(rodio::cpal::HostId::Wasapi, s))
+        })();
+        if initialized { CoUninitialize(); }
+        id
+    }
+}
+
+#[cfg(test)]
+static SIMULATE_NO_SINK: AtomicBool = AtomicBool::new(false);
+
+fn system_output(pin:bool)->Option<rodio::cpal::Device> {
+    #[cfg(test)]
+    if SIMULATE_NO_SINK.load(Ordering::Acquire) {return None}
+    use rodio::cpal::traits::HostTrait;
+    let host=rodio::cpal::default_host();
+    let default=host.default_output_device();
+    #[cfg(windows)]
+    {
+        use rodio::cpal::traits::DeviceTrait;
+        if let Some(raw)=default {
+            if !pin {return Some(raw)}
+            if let Ok(id)=raw.id() {
+                if let Some(fixed)=host.device_by_id(&id) {return Some(fixed)}
+                // Some drivers expose the default stream before enumeration.
+                return (raw.id().ok().as_ref()==Some(&id)).then_some(raw)
+            }
+        }
+        host.device_by_id(&fresh_windows_id()?)
+    }
+    #[cfg(not(windows))]
+    { let _=pin; default }
+}
+
+fn route_key(device:&rodio::cpal::Device)->Endpoint {
+    use rodio::cpal::traits::DeviceTrait;
     let id=device.id().map(|id|id.to_string()).unwrap_or_else(|_|{
         format!("unnamed:{}",device.description().ok().map(|d|d.name().to_owned()).unwrap_or_default())
     });
     #[cfg(target_os="linux")]
     let id=crate::linux::audio::endpoint(id);
-    Some((id,config.channels(),config.sample_rate()))
+    // Format negotiation can temporarily fail while the route already exists.
+    // (0,0) is for comparison only, never passed to the mixer.
+    let (channels,rate)=device.default_output_config().map(|c|(c.channels(),c.sample_rate())).unwrap_or_default();
+    (id,channels,rate)
 }
-fn open_device(lost:Sender<()>,live:Arc<AtomicBool>)->Result<(MixerDeviceSink,Endpoint,String,bool),String>{
-    use rodio::cpal::traits::{HostTrait,DeviceTrait};
-    let raw=rodio::cpal::default_host().default_output_device().ok_or("Нет выхода")?;
+
+fn output_id()->Option<Endpoint>{
+    system_output(false).map(|d|route_key(&d))
+}
+
+fn same_route(a:&Endpoint,b:&Endpoint)->bool{
+    a.0==b.0 && (a.1==0 || b.1==0 || (a.1,a.2)==(b.1,b.2))
+}
+
+#[derive(Clone,Copy)]
+struct OutputKind { bluetooth:bool, headphones:bool }
+
+fn open_device(lost:Sender<()>,live:Arc<AtomicBool>)->Result<(MixerDeviceSink,Endpoint,String,OutputKind),String>{
+    use rodio::cpal::{traits::DeviceTrait,DeviceType};
+    let raw=system_output(true).ok_or("Нет выхода")?;
     let description=raw.description().ok();
     let bluetooth=description.as_ref().is_some_and(|d|d.interface_type()==rodio::cpal::InterfaceType::Bluetooth);
+    let headphones=description.as_ref().is_some_and(|d| matches!(d.device_type(),DeviceType::Headphones|DeviceType::Headset));
     let name=description.map(|d|d.name().to_owned()).unwrap_or_default();
-    let id=raw.id().map(|id|id.to_string()).unwrap_or_else(|_|format!("unnamed:{name}"));
-    #[cfg(target_os="linux")]
-    let id=crate::linux::audio::endpoint(id);
-    // Compare like with like. The stream may use a fallback sample rate that
-    // differs from the endpoint default even while the route is perfectly healthy.
-    let config=raw.default_output_config().map_err(|e|e.to_string())?;
-    let mut device=DeviceSinkBuilder::from_device(raw).map_err(|e|e.to_string())?
-        .with_error_callback(move |_e:rodio::cpal::Error|{
+    let endpoint=route_key(&raw);
+    // A missing mix format must not prevent rodio from trying supported
+    // configurations on this very device. Never retry through another sink.
+    let builder=DeviceSinkBuilder::from_device(raw.clone())
+        .unwrap_or_else(|_| DeviceSinkBuilder::default().with_device(raw));
+    let mut device=builder.with_error_callback(move |_e:rodio::cpal::Error|{
             if live.swap(false,Ordering::AcqRel){let _=lost.send(());}
         }).open_sink_or_fallback().map_err(|e|e.to_string())?;
     device.log_on_drop(false);
-    let endpoint=(id,config.channels(),config.sample_rate());
     #[cfg(target_os="linux")]
     let (name,bluetooth)=if endpoint.0.starts_with("pulse:bluez_") {
         (crate::linux::audio::device_name(&endpoint.0).unwrap_or_else(||"Bluetooth".into()),true)
     }else{(name,bluetooth)};
-    Ok((device,endpoint,name,bluetooth))
+    Ok((device,endpoint,name,OutputKind{bluetooth,headphones}))
+}
+
+fn probe_due(old:&Option<Endpoint>,next:&Option<Endpoint>,elapsed:Duration,workers:usize)->bool{
+    // Stable endpoint IDs can outlive a Bluetooth profile negotiation or sleep.
+    // Bound the *rate* of attempts, not the lifetime of the user's session.
+    resume_after_idle(old,next) || (next.is_some() && workers<2 && elapsed>=Duration::from_secs(5))
 }
 
 fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Receiver<()>, signal:Sender<()>,
@@ -842,7 +910,11 @@ fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Re
                 last=now;
                 if endpoint.is_some() && misses<3 && live.load(Ordering::Acquire) {
                     let current=bounded_driver(&probes, Duration::from_millis(650),output_id);
-                    if current.is_none() || current.as_ref()==Some(&endpoint){continue}
+                    match current {
+                        None => continue, // A slow probe alone is not a disconnect.
+                        Some(Some(ref id)) if endpoint.as_ref().is_some_and(|old|same_route(old,id)) => continue,
+                        _ => {}
+                    }
                 }
             }
             let intent=play_request.lock().unwrap();
@@ -865,7 +937,6 @@ fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Re
             let mut started=std::time::Instant::now();
             let mut attempts=0u32;
             let mut manually_requested=false;
-            let mut settled_retry=false;
             loop {
                 if slot.strong_count()==0{return}
                 // Discard callbacks from a previous failed candidate before issuing
@@ -891,17 +962,17 @@ fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Re
                         if !lease.load(Ordering::Acquire){return None}
                         if ready.load(Ordering::Acquire){
                             // A second switch can finish while the first device is still opening.
-                            if output_id().as_ref()!=Some(&id) || !lease.load(Ordering::Acquire){return None}
+                            if !output_id().as_ref().is_some_and(|now|same_route(now,&id)) || !lease.load(Ordering::Acquire){return None}
                             return Some((SendDevice(device),id,name,bt))
                         }
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     None
                 }).flatten();
-                if let Some((device,id,name,bt))=opened{
+                if let Some((device,id,name,kind))=opened{
                     let Some(slot)=slot.upgrade() else{return};
                     pan.output_named(&id.0,&name);
-                    crate::smart_wave::output(bt.then_some((id.0.as_str(),name.as_str())),false);
+                    crate::smart_wave::output(kind.bluetooth.then_some((id.0.as_str(),name.as_str())),false);
                     device.0.mixer().add(LiveRelay{relay:relay.clone(),live:live.clone()});
                     *slot.lock().unwrap()=Some(device);
                     let same=endpoint.as_ref().is_some_and(|old|old.0==id.0);
@@ -911,7 +982,7 @@ fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Re
                     let mut intent=play_request.lock().unwrap();
                     let play=std::mem::take(&mut *intent);
                     if let Some(outputs)=decks.upgrade(){
-                        for (i,d) in outputs.iter().enumerate(){if play.play(same || bt,resume[i]){d.play()} else if play==PlayIntent::Pause {d.pause()}}
+                        for (i,d) in outputs.iter().enumerate(){if play.play(same || kind.bluetooth || kind.headphones || manually_requested,resume[i]){d.play()} else if play==PlayIntent::Pause {d.pause()}}
                     }
                     reconnecting.store(false,Ordering::Release);
                     drop(intent);
@@ -947,12 +1018,7 @@ fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Re
                         break
                     }
                     if let Some(next)=bounded_driver(&probes,Duration::from_millis(650),output_id) {
-                        // Bluetooth sometimes reports a stable endpoint before it can stream.
-                        // Allow one extra recovery window after it settles, never retry forever.
-                        let settled=!settled_retry && next.is_some() && parked.elapsed()>=Duration::from_secs(4)
-                            && opens.load(Ordering::Acquire)==0;
-                        if resume_after_idle(&last_seen,&next) || settled {
-                            settled_retry=settled;
+                        if probe_due(&last_seen,&next,parked.elapsed(),opens.load(Ordering::Acquire)) {
                             manually_requested=false;
                             break
                         }
@@ -1285,7 +1351,7 @@ impl Player {
         };
         let endpoint=opened.as_ref().map(|(_,id,_,_)|id.clone());
         let label=opened.as_ref().map(|(_,_,name,_)|name.clone()).unwrap_or_default();
-        crate::smart_wave::output(opened.as_ref().filter(|v|v.3).map(|v|(v.1.0.as_str(),label.as_str())),opened.is_none());
+        crate::smart_wave::output(opened.as_ref().filter(|v|v.3.bluetooth).map(|v|(v.1.0.as_str(),label.as_str())),opened.is_none());
         let slot=Arc::new(Mutex::new(opened.map(|(device,_,_,_)|{
             device.0.mixer().add(LiveRelay{relay:relay.clone(),live:live.clone()});device
         })));
@@ -1795,9 +1861,9 @@ impl Player {
 
     pub fn output_problem(&self)->Option<&'static str>{
         match self.output_fault.load(Ordering::Acquire) {
-            OUTPUT_MISSING => Some("Нет аудиовыхода. Подключите устройство и повторите."),
-            OUTPUT_BUSY => Some("Не удалось открыть аудиовыход. Проверьте устройство в настройках звука."),
-            OUTPUT_STALLED => Some("Аудиодрайвер не отвечает. Проверьте подключение устройства."),
+            OUTPUT_MISSING => Some("Ждём аудиовыход. Подключимся автоматически."),
+            OUTPUT_BUSY => Some("Аудиовыход пока занят. Повторим подключение автоматически."),
+            OUTPUT_STALLED => Some("Аудиодрайвер не отвечает. Пробуем подключиться снова."),
             _ => None,
         }
     }
@@ -1991,6 +2057,49 @@ mod tests {
         assert!(!resume_after_idle(&buds,&None));
         assert!(resume_after_idle(&None,&buds));
         assert!(resume_after_idle(&buds,&desk));
+    }
+
+    #[test]
+    #[ignore = "requires a Windows playback endpoint"]
+    fn reconnect_after_long_loss_silently() {
+        // Run alone. Simulate an empty device list without touching Windows settings.
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {SIMULATE_NO_SINK.store(false,Ordering::Release);}
+        }
+        let _guard=Guard;
+        let wait=|seconds,check:&dyn Fn()->bool| {
+            let until=std::time::Instant::now()+Duration::from_secs(seconds);
+            while !check() && std::time::Instant::now()<until {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            assert!(check(),"audio route timed out after {seconds}s");
+        };
+        let p=Player::new().unwrap();
+        wait(8,&||!p.reconnecting());
+        p.output().append(rodio::source::SineWave::new(440.).amplify(0.0));
+        p.output().play();
+        wait(3,&||p.output().get_pos()>Duration::ZERO);
+        for manual in [true,false] {
+            SIMULATE_NO_SINK.store(true,Ordering::Release);
+            p.device_lost.send(()).unwrap();
+            wait(15,&||p.output_fault.load(Ordering::Acquire)==OUTPUT_MISSING);
+            let held=p.output().get_pos();
+            assert!(p.reconnecting());
+            SIMULATE_NO_SINK.store(false,Ordering::Release);
+            if manual {p.retry_output();}
+            wait(8,&||!p.reconnecting() && p.output().get_pos()>held);
+            assert!(p.output_problem().is_none());
+        }
+        p.toggle();
+        assert!(p.is_paused());
+        SIMULATE_NO_SINK.store(true,Ordering::Release);
+        p.device_lost.send(()).unwrap();
+        wait(3,&||p.reconnecting());
+        SIMULATE_NO_SINK.store(false,Ordering::Release);
+        wait(8,&||!p.reconnecting());
+        assert!(p.is_paused());
+        p.stop();
     }
 
     #[test]
@@ -2565,6 +2674,22 @@ Content-Length: 1000
 #[cfg(test)]
 mod endpoint_regression {
     use super::*;
+    #[test] fn route_same_id_can_become_available_after_every_retry_window() {
+        let buds=Some(("buds".to_string(),2,48000));
+        assert!(!probe_due(&buds,&buds,Duration::from_secs(2),0));
+        for _ in 0..5 {assert!(probe_due(&buds,&buds,Duration::from_secs(6),0));}
+        assert!(!probe_due(&buds,&buds,Duration::from_secs(30),2));
+        assert!(!probe_due(&buds,&None,Duration::from_secs(30),0));
+        assert!(probe_due(&None,&buds,Duration::ZERO,0));
+    }
+    #[test] fn route_unknown_format_is_not_a_missing_device() {
+        let unknown=("bt".into(),0,0);
+        let stereo=("bt".into(),2,48000);
+        assert!(same_route(&stereo,&unknown));
+        assert!(same_route(&unknown,&stereo));
+        assert!(!same_route(&stereo,&("bt".into(),1,16000)));
+        assert!(!same_route(&unknown,&("other".into(),0,0)));
+    }
     #[test] fn route_never_spills_on_speakers_and_pause_wins() {
         for _ in 0..10 {
             assert!(PlayIntent::Follow.play(true,true));

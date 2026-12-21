@@ -6120,7 +6120,9 @@ impl App {
                 let to=self.palette_target();
                 let from=self.palette_tint;
                 if from!=to {
-                    let step=if self.lite {1.}else{1.-(-elapsed*15.).exp()};
+                    // Settings recompose several independent panels. Commit the
+                    // same final swatch in one frame, keep the player transition.
+                    let step=if self.lite || matches!(self.section,Section::Settings|Section::Customize) {1.}else{1.-(-elapsed*15.).exp()};
                     let mix=|a:f32,b:f32| if (a-b).abs()<0.004 || step==1. {b}else{a+(b-a)*step};
                     let rgb=if from.a==0. {to}else{from};
                     self.palette_tint=iced::Color::from_rgba(mix(rgb.r,to.r),mix(rgb.g,to.g),
@@ -10154,10 +10156,8 @@ impl App {
             Message::KidsSaved(Err(e)) => eprintln!("раздел «Детям» не сохранён в аккаунте: {e}"),
             Message::CoverThemeToggle => {
                 self.cover_theme=!self.cover_theme;
-                if !self.cover_theme {
-                    self.palette_tint=iced::Color::TRANSPARENT;
-                    ui::tint(None);
-                }
+                self.palette_tint=if self.cover_theme {self.palette_target()} else {iced::Color::TRANSPARENT};
+                ui::tint((self.palette_tint.a>0.).then_some(self.palette_tint));
                 self.save_settings();
             }
             Message::SkinSet(skin) => {
