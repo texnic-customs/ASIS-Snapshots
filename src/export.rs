@@ -139,6 +139,9 @@ impl Offer {
     pub fn valid(&self,id:&str,quality:&str)->bool{
         id==self.id && quality==self.quality && self.requested.elapsed().as_secs()<45
     }
+    pub fn is_flac(&self) -> bool {
+        matches!(self.info.codec.as_str(), "flac" | "flac-mp4")
+    }
     pub fn label(&self)->&'static str{
         match self.info.codec.as_str() {
             "mp3"=>"Скачать файлом .mp3",
@@ -160,8 +163,10 @@ fn export_offer_is_track_specific_and_redacted(){
     assert!(!offer.valid("44","lossless"));
     assert!(!offer.valid("42","normal"));
     assert!(offer.label().ends_with(".flac"));
+    assert!(offer.is_flac());
     assert!(!format!("{offer:?}").contains("secret"));
     offer.info.codec="aac-mp4".into();
+    assert!(!offer.is_flac());
     assert!(offer.label().ends_with(".m4a"));
     offer.requested-=std::time::Duration::from_secs(46);
     assert!(!offer.valid("42","lossless"));

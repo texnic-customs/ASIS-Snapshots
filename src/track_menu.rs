@@ -42,14 +42,19 @@ impl Usage {
         self.0[action as usize] += 1;
     }
 
-    /// Move only after repeated use. Keep ratings and removals below shortcuts.
+    /// Personalization never moves file, moderation or destructive commands above playback.
     pub fn key(&self, action: Action) -> (u8, Reverse<u16>, usize) {
+        use Action::*;
         let index = action as usize;
-        let group = if index <= Action::Report as usize { 0 }
-            else if index <= Action::Embed as usize || action==Action::Library { 1 }
-            else if index <= Action::Dislike as usize { 2 }
-            else { 3 };
-        let uses = if group == 3 { 0 } else { self.0[index] / 3 };
+        let group = match action {
+            Wave | Next | Last | Playlist | Lyrics | Like | Dislike | Finished => 0,
+            Album | Artist | Info | Link | Embed => 1,
+            Download | File | Flac | Upload | Edit | Spoof => 2,
+            Complaint | Report => 3,
+            Library => 4,
+            RemoveSaved | RemoveQueue | RemovePlaylist => 5,
+        };
+        let uses = if group >= 3 { 0 } else { self.0[index] / 3 };
         (group, Reverse(uses), index)
     }
 }
@@ -92,10 +97,13 @@ mod tests {
         let mut menu = [Like, Last, Complaint, Album, Report, Next, Wave, Lyrics, Download, Link];
         usage.record(Next);
         menu.sort_by_key(|&id| usage.key(id));
-        assert_eq!(&menu[..6], &[Wave, Album, Download, Next, Last, Report]);
+        assert_eq!(&menu[..6], &[Wave, Next, Last, Lyrics, Like, Album]);
         for _ in 0..3 { usage.record(Next); usage.record(Link); }
         for _ in 0..50 { usage.record(Like); usage.record(Complaint); }
         menu.sort_by_key(|&id| usage.key(id));
-        assert_eq!(menu, [Next, Wave, Album, Download, Last, Report, Link, Lyrics, Like, Complaint]);
+        assert_eq!(menu, [Like, Next, Wave, Last, Lyrics, Link, Album, Download, Report, Complaint]);
+        for _ in 0..50 { usage.record(Library); usage.record(RemoveQueue); }
+        assert!(usage.key(Library) > usage.key(Download));
+        assert!(usage.key(RemoveQueue) > usage.key(Library));
     }
 }

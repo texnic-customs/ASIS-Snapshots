@@ -272,6 +272,25 @@ pub fn matches_edition(id: &str, album: Option<&str>) -> bool {
 pub fn item(id: &str) -> Option<Item> {
     LIB.read().ok()?.tracks.get(id).cloned()
 }
+fn duplicate_in(lib: &Library, title: &str, artist: &str, hash: &str) -> Option<(String, bool)> {
+    let title = title.trim().to_lowercase();
+    let artist = artist.trim().to_lowercase();
+    let mut similar = None;
+    for (id, item) in &lib.tracks {
+        if !hash.is_empty() && item.pin.hash == hash {
+            return Some((id.clone(), true));
+        }
+        if !artist.is_empty() && !title.is_empty() && item.title.trim().to_lowercase() == title
+            && item.artist.trim().to_lowercase() == artist {
+            similar = Some((id.clone(), false));
+        }
+    }
+    similar
+}
+pub(crate) fn duplicate(title: &str, artist: &str, hash: &str) -> Option<(String, bool)> {
+    let lib = LIB.read().ok()?;
+    duplicate_in(&lib, title, artist, hash)
+}
 pub(crate) fn at_version(id:&str,version:u64)->Option<Item>{
     let lib=LIB.read().ok()?;
     if lib.version!=version{return None}
@@ -641,6 +660,18 @@ mod search_tests {
 mod art_tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn duplicate_check_distinguishes_artists_and_audio() {
+        let mut lib = Library::default();
+        let mut item = item(NOW).unwrap();
+        item.title = "Огонь".into();
+        item.artist = "Река".into();
+        let hash = item.pin.hash.clone();
+        lib.tracks.insert(NOW.into(), item);
+        assert_eq!(duplicate_in(&lib, " огонь ", "РЕКА", "different"), Some((NOW.into(), false)));
+        assert_eq!(duplicate_in(&lib, "Огонь", "Другой", "different"), None);
+        assert_eq!(duplicate_in(&lib, "Другое", "Другой", &hash), Some((NOW.into(), true)));
+    }
     #[test]
     fn album_paths_require_the_exact_edition() {
         let path = legacy_cover("26642964").unwrap();

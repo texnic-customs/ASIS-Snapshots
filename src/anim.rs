@@ -151,7 +151,9 @@ impl Widget<Message, Theme, Renderer> for Reveal<'_> {
     fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
         let bounds = layout.bounds();
         if self.clip {
-            renderer.with_layer(bounds, |renderer| self.draw_moved(tree, renderer, theme, style, layout, cursor, viewport));
+            // A nested image layer must stay inside the scrolled parent's viewport too.
+            let Some(seen) = bounds.intersection(viewport) else { return };
+            renderer.with_layer(seen, |renderer| self.draw_moved(tree, renderer, theme, style, layout, cursor, &seen));
         } else {
             self.draw_moved(tree, renderer, theme, style, layout, cursor, viewport);
         }
@@ -181,7 +183,7 @@ impl Reveal<'_> {
         // а обрезку снаружи не наследует. Поэтому видимая область — наше место, если мы
         // обрезаем, — передаётся внутрь всегда, а под сдвигом пересчитывается обратно:
         // после сдвига и масштаба она ляжет ровно туда, где её видно, и слои не вылезут.
-        let seen = if self.clip { bounds.intersection(viewport).unwrap_or(Rectangle::new(bounds.position(), Size::ZERO)) } else { *viewport };
+        let seen = *viewport;
         if self.shift == Vector::ZERO && self.scale == 1.0 {
             self.content.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, &seen);
         } else {
@@ -192,7 +194,7 @@ impl Reveal<'_> {
             });
         }
         if self.veil.a > 0.0 {
-            renderer.with_layer(bounds, |renderer| {
+            renderer.with_layer(if self.clip { seen } else { bounds }, |renderer| {
                 renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, self.veil);
             });
         }
@@ -548,6 +550,27 @@ impl<'a> From<HoverLine<'a>> for Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipped_art_does_not_paint_over_scroll_header() {
+        use iced::advanced::renderer::Headless;
+        use iced::futures::FutureExt;
+        let mut renderer = <Renderer as Headless>::new(iced::Font::default(), iced::Pixels(16.), Some("tiny-skia"))
+            .now_or_never().flatten().unwrap();
+        let size = Size::new(32., 32.);
+        let viewport = Rectangle { x: 0., y: 12., width: 32., height: 20. };
+        let art = iced::widget::container(iced::widget::Space::new()).width(32).height(32)
+            .style(|_| iced::widget::container::Style::default().background(Color::WHITE));
+        let mut element: Element<'_, Message> = reveal(art).clip().into();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+        renderer.reset(Rectangle::with_size(size));
+        element.as_widget().draw(&tree, &mut renderer, &Theme::Dark, &renderer::Style::default(),
+            Layout::new(&node), mouse::Cursor::Unavailable, &viewport);
+        let pixels = renderer.screenshot(Size::new(32, 32), 1., Color::BLACK);
+        assert_eq!(pixels[(6 * 32 + 16) * 4], 0);
+        assert_eq!(pixels[(18 * 32 + 16) * 4], 255);
+    }
 
     #[test]
     fn closing_keeps_value_until_faded() {

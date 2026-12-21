@@ -371,6 +371,7 @@ pub struct Settings {
     pub eq: EqSettings,
     /// Плавные переходы между треками. В оригинале включены с самого начала.
     pub crossfade: bool,
+    pub forward_blend: bool,
     /// Одинаковая громкость треков. В оригинале её нет, поэтому выключена.
     pub normalize: bool,
     pub pure: bool,
@@ -517,6 +518,7 @@ fn parse(v: &Value) -> Settings {
         wave,
         quality: Quality::ALL.into_iter().find(|q| v["quality"].as_str() == Some(q.code())).unwrap_or(Quality::Lossless),
         eq: parse_eq(&v["equalizer"]),
+        forward_blend: v["forwardBlend"].as_bool().unwrap_or(true),
         crossfade: v["crossfade"].as_bool().unwrap_or(true),
         pure: v["pure"].as_bool().unwrap_or(false),
         normalize: v["normalize"].as_bool().unwrap_or(false),
@@ -685,12 +687,25 @@ fn as_json(settings: Settings) -> Value {
         Skin::Orbit.code(): theme_json(settings.themes.orbit),
         Skin::Winter.code(): theme_json(settings.themes.winter),
     });
-    json!({ "volume": settings.volume, "muted": settings.muted, "repeat": repeat, "shuffle": settings.shuffle, "quality": settings.quality.code(), "wave": settings.wave, "waveMix": settings.wave_mix.as_json(), "equalizer": equalizer, "crossfade": settings.crossfade, "normalize": settings.normalize, "pure": settings.pure, "lite": settings.lite, "kids": settings.kids, "books": settings.books, "concerts": settings.concerts, "words": settings.words, "wheel": settings.wheel, "speed": settings.speed, "theme": settings.look.code(), "skin": settings.skin.code(), "coverTheme": settings.cover_theme, "aquarium": { "live": aq.live, "bubbles": aq.particles, "dim": aq.dim, "backdropBlur": aq.backdrop_blur, "panelBlur": aq.panel_blur, "panelDensity": aq.panel_density }, "themes": themes, "liquidGlass": { "on": settings.glass.on, "strength": settings.glass.strength }, "keepTrack": settings.keep_track, "uncensor": settings.uncensor, "catalog": settings.catalog, "ownInWave": settings.own_in_wave, "restoredInWave": settings.restored_in_wave, "window": window, "volumeWheel": settings.volume_wheel, "volumeStep": settings.volume_step, "progressMotion": settings.track_style.code(), "trackMenuCounts": settings.menu_usage.0, "speedControl": settings.speed_control, "speedStep": settings.speed_step, "pitchWithSpeed": settings.pitch, "reverb": settings.reverb, "eightD": eight_d, "lyrics": lyrics, "lyricsSize": settings.lyrics_size })
+    let mut value = json!({ "volume": settings.volume, "muted": settings.muted, "repeat": repeat, "shuffle": settings.shuffle, "quality": settings.quality.code(), "wave": settings.wave, "waveMix": settings.wave_mix.as_json(), "equalizer": equalizer, "crossfade": settings.crossfade, "normalize": settings.normalize, "pure": settings.pure, "lite": settings.lite, "kids": settings.kids, "books": settings.books, "concerts": settings.concerts, "words": settings.words, "wheel": settings.wheel, "speed": settings.speed, "theme": settings.look.code(), "skin": settings.skin.code(), "coverTheme": settings.cover_theme, "aquarium": { "live": aq.live, "bubbles": aq.particles, "dim": aq.dim, "backdropBlur": aq.backdrop_blur, "panelBlur": aq.panel_blur, "panelDensity": aq.panel_density }, "themes": themes, "liquidGlass": { "on": settings.glass.on, "strength": settings.glass.strength }, "keepTrack": settings.keep_track, "uncensor": settings.uncensor, "catalog": settings.catalog, "ownInWave": settings.own_in_wave, "restoredInWave": settings.restored_in_wave, "window": window, "volumeWheel": settings.volume_wheel, "volumeStep": settings.volume_step, "progressMotion": settings.track_style.code(), "trackMenuCounts": settings.menu_usage.0, "speedControl": settings.speed_control, "speedStep": settings.speed_step, "pitchWithSpeed": settings.pitch, "reverb": settings.reverb, "eightD": eight_d, "lyrics": lyrics, "lyricsSize": settings.lyrics_size });
+    value["forwardBlend"] = Value::Bool(settings.forward_blend);
+    value
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forward_blend_is_independent_of_automatic_fades() {
+        for forward in [true, false] {
+            for automatic in [false, true] {
+                let loaded = parse(&as_json(parse(&json!({"forwardBlend":forward,"crossfade":automatic}))));
+                assert_eq!((loaded.forward_blend,loaded.crossfade),(forward,automatic));
+            }
+        }
+        assert!(parse(&json!({})).forward_blend);
+    }
 
     #[test]
     fn wave_mood_does_not_replace_language_activity_or_diversity() {
@@ -787,9 +802,9 @@ mod tests {
     #[test]
     fn reads_saved_and_broken_values() {
         let saved = parse(&json!({ "volume": 0.25, "muted": true, "repeat": "one", "shuffle": true, "quality": "lossless", "normalize": true }));
-        assert_eq!(saved, Settings { volume: 0.25, muted: true, repeat: Repeat::One, shuffle: true, wave: [0; 4], wave_mix: Default::default(), quality: Quality::Lossless, eq: EqSettings::default(), crossfade: true, normalize: true, pure:false, lite: false, kids: true, books: true, concerts: true, words: false, wheel: true, speed: 1.0, look: Look::Dark, skin: Skin::Standard, cover_theme:false, themes: SkinPrefs::default(), glass: GlassPrefs::default(), keep_track: true, uncensor: true, catalog: true, own_in_wave: true, restored_in_wave: true, window: WindowPrefs::default(), volume_wheel: true, volume_step: 5, track_style: TrackStyle::Ribbon, menu_usage: Default::default(), speed_control: false, speed_step: 0.25, pitch: false, reverb: 0, eight_d: EightDSettings::default(), lyrics: crate::lyrics::Sources::default(), lyrics_size: 26 });
+        assert_eq!(saved, Settings { volume: 0.25, muted: true, repeat: Repeat::One, shuffle: true, wave: [0; 4], wave_mix: Default::default(), quality: Quality::Lossless, eq: EqSettings::default(), crossfade: true, forward_blend: true, normalize: true, pure:false, lite: false, kids: true, books: true, concerts: true, words: false, wheel: true, speed: 1.0, look: Look::Dark, skin: Skin::Standard, cover_theme:false, themes: SkinPrefs::default(), glass: GlassPrefs::default(), keep_track: true, uncensor: true, catalog: true, own_in_wave: true, restored_in_wave: true, window: WindowPrefs::default(), volume_wheel: true, volume_step: 5, track_style: TrackStyle::Ribbon, menu_usage: Default::default(), speed_control: false, speed_step: 0.25, pitch: false, reverb: 0, eight_d: EightDSettings::default(), lyrics: crate::lyrics::Sources::default(), lyrics_size: 26 });
         let empty = parse(&Value::Null);
-        assert_eq!(empty, Settings { volume: 1.0, muted: false, repeat: Repeat::Off, shuffle: false, wave: [0; 4], wave_mix: Default::default(), quality: Quality::Lossless, eq: EqSettings::default(), crossfade: true, normalize: false, pure:false, lite: false, kids: true, books: true, concerts: true, words: false, wheel: true, speed: 1.0, look: Look::Dark, skin: Skin::Standard, cover_theme:false, themes: SkinPrefs::default(), glass: GlassPrefs::default(), keep_track: true, uncensor: true, catalog: true, own_in_wave: true, restored_in_wave: true, window: WindowPrefs::default(), volume_wheel: true, volume_step: 5, track_style: TrackStyle::Ribbon, menu_usage: Default::default(), speed_control: false, speed_step: 0.25, pitch: false, reverb: 0, eight_d: EightDSettings::default(), lyrics: crate::lyrics::Sources::default(), lyrics_size: 26 });
+        assert_eq!(empty, Settings { volume: 1.0, muted: false, repeat: Repeat::Off, shuffle: false, wave: [0; 4], wave_mix: Default::default(), quality: Quality::Lossless, eq: EqSettings::default(), crossfade: true, forward_blend: true, normalize: false, pure:false, lite: false, kids: true, books: true, concerts: true, words: false, wheel: true, speed: 1.0, look: Look::Dark, skin: Skin::Standard, cover_theme:false, themes: SkinPrefs::default(), glass: GlassPrefs::default(), keep_track: true, uncensor: true, catalog: true, own_in_wave: true, restored_in_wave: true, window: WindowPrefs::default(), volume_wheel: true, volume_step: 5, track_style: TrackStyle::Ribbon, menu_usage: Default::default(), speed_control: false, speed_step: 0.25, pitch: false, reverb: 0, eight_d: EightDSettings::default(), lyrics: crate::lyrics::Sources::default(), lyrics_size: 26 });
         assert_eq!(parse(&json!({"volume": 0.8})).volume, 0.8);
         assert_eq!(parse(&json!({"volume": 0})).volume, 0.0);
         assert!(!parse(&json!({ "catalog": false })).catalog);

@@ -73,6 +73,8 @@ mod dj;
 mod monitor;
 mod seek;
 mod queue_order;
+mod wave_home;
+use wave_home::{WaveLayout, WaveViewport, sidebar_width};
 mod wave_return;
 mod track_menu;
 mod session;
@@ -194,7 +196,6 @@ const AVATAR_SIZE: f32 = 42.0;
 const ACCOUNT_AVATAR: f32 = 72.0;
 const ACCOUNT_LINK: &str = "https://id.yandex.ru/";
 const PLUS_LINK: &str = "https://plus.yandex.ru/my";
-const SIDEBAR: f32 = 224.0;
 /// Самое низкое окно: ниже не помещаются боковая панель и плеер.
 const MIN_HEIGHT: f32 = 600.0;
 const LIKE: f32 = 32.0;
@@ -260,7 +261,7 @@ const HISTORY_HEAD: f32 = 40.0;
 const ROW_MARGIN: usize = 6;
 const LIST: &str = "list";
 const WAVE_SCROLL: &str = "wave-home";
-const PICKS_SCROLL: &str = "wave-picks";
+const WAVE_QUEUE: &str = "wave-up-next";
 /// Ширина окна настроек волны.
 const TUNE_WIDTH: f32 = 560.0;
 /// Страница текста: размер строк и как быстро она догоняет звучащую строку.
@@ -1582,6 +1583,7 @@ struct App {
     /// Сколько лайков уже запрошено и прокрутка открытого списка.
     likes_from: usize,
     list_offset: f32,
+    wave_viewport: Option<WaveViewport>,
     /// Что повторить кнопкой под ошибкой.
     retry: Option<Message>,
     media: Option<Media>,
@@ -1591,6 +1593,7 @@ struct App {
     eq: equalizer::EqSettings,
     /// Плавные переходы между треками.
     crossfade: bool,
+    forward_blend: bool,
     fade_seconds: u8,
     dj: bool,
     dj_learning: dj::Learning,
@@ -1729,6 +1732,7 @@ struct App {
     settings_find: settings_find::Find,
     /// Раскрыто ли колесо и насколько оно уже выехало, от 0 до 1.
     wheel_open: bool,
+    wave_drawer: Fade<()>,
     station_group:usize,
     station_query:String,
     station_loaded:bool,
@@ -1842,7 +1846,7 @@ struct App {
     /// Средний цвет крупной обложки трека: им окрашен фон плеера на всё окно.
     cover_tints: HashMap<String, iced::Color>,
     // Cache the actual artwork, including album fallbacks and replacement thumbnails.
-    sampled_accent: std::cell::Cell<Option<(iced::advanced::image::Id, iced::Color)>>,
+    sampled_accents: HashMap<iced::advanced::image::Id, iced::Color>,
     /// Цвет фона плеера на всё окно сейчас: догоняет цвет обложки играющего трека.
     full_tint: iced::Color,
     notice_fade: Fade<(String, bool)>,
@@ -2079,6 +2083,8 @@ enum Message {
     LikesMore,
     LikesPage(usize, Result<Vec<Track>, String>),
     Scrolled(f32),
+    WaveScrolled(WaveViewport),
+    WaveDrawer(bool),
     Retry,
     ListReload,
     AlbumOpen(String, String),
@@ -2218,7 +2224,7 @@ enum Message {
     /// Оценка карточки трека: `like` или `dislike`.
     WordRate(String, &'static str),
     WordRated(String, String, Result<(), String>),
-    Cover(String, image::Handle),
+    Cover(String, image::Handle, Option<iced::Color>),
     /// Обложка не скачалась: её можно будет запросить снова чуть позже.
     CoverFailed(String),
     PlaylistsLoaded(String, Result<Vec<Playlist>, String>),
@@ -2319,6 +2325,7 @@ enum Message {
     CollectionTop,
     StopScroll,
     CrossfadeToggle,
+    ForwardBlendToggle,
     FadeSeconds(u8),
     PersistFade,
     DjToggle,
@@ -2652,6 +2659,7 @@ impl App {
             requested: RefCell::new(HashSet::new()),
             likes_from: 0,
             list_offset: 0.0,
+            wave_viewport: None,
             retry: None,
             media: None,
             failures: 0,
@@ -2736,6 +2744,7 @@ impl App {
             settings_tab: SettingsTab::Main,
             settings_find: Default::default(),
             wheel_open: false,
+            wave_drawer: Fade::new(0.20, 0.15),
             station_group:0,
             station_query:String::new(),
             station_loaded:false,
@@ -2769,6 +2778,7 @@ impl App {
             quality: saved.quality,
             eq: saved.eq,
             crossfade: saved.crossfade,
+            forward_blend: saved.forward_blend,
             fade_seconds: dj::fade_seconds(),
             dj: dj::enabled(),
             dj_learning: dj::Learning::load(),
@@ -2834,7 +2844,7 @@ impl App {
             red_alert: None,
             clip_feed: None,
             cover_tints: HashMap::new(),
-            sampled_accent: std::cell::Cell::new(None),
+            sampled_accents: HashMap::new(),
             full_tint: ui::c().tile,
             notice_fade: Fade::new(NOTICE_OPEN, NOTICE_CLOSE),
             wave_title: None,
@@ -2909,6 +2919,7 @@ impl App {
         }
         if self.lyric_motion.busy() || (self.cover_theme && self.palette_tint!=self.palette_target()) { return true; }
         self.splash.is_some() || self.pin_fade.busy() || self.drag.is_some() || self.queue_scroll.is_some() || self.page_veil > 0.0 || self.area_veil > 0.0 || self.track_veil > 0.0 || self.bar_top != self.bar_top_target() || !self.cover_fades.is_empty() || self.menu_fade.busy() || self.eq_fade.busy() || self.chips_shown < 1.0 || self.lyrics_closing.is_some() || self.page_menu_fade.busy() || self.dialog_fade.busy() || self.full_fade.busy() || self.vibe_moving() || (self.full_fade.item.is_some() && !same_color(self.full_tint, self.full_target())) || self.notice_fade.busy() || self.wheel_turn != self.wheel_target || self.wheel_reveal != if self.wheel_open { 1.0 } else { 0.0 }
+            || self.wave_drawer.busy()
             || (self.wheel_ready() && self.wheel_arrow < 1.0)
             || self.word_now() != self.word_for
             || (self.word_for.is_some() && self.word_level < 1.0)
@@ -2925,7 +2936,7 @@ impl App {
     /// Сколько места занимает основная часть окна.
     fn main_width(&self) -> f32 {
         let (width, _) = *WINDOW.lock().unwrap();
-        width - SIDEBAR - 12.0
+        width - sidebar_width(width) - 12.0
     }
 
     /// Свой обычный плейлист: его можно менять.
@@ -3212,7 +3223,7 @@ impl App {
     }
 
     fn save_settings(&self) {
-        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, wave_mix: self.wave_mix, eq: self.eq, crossfade: self.crossfade, normalize: self.normalize, pure:self.studio.pure, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, cover_theme:self.cover_theme, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, track_style: self.track_style, menu_usage: self.menu_usage, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
+        settings::save(Settings { volume: self.volume, muted: self.muted, repeat: self.repeat, shuffle: self.shuffle, quality: self.quality, wave: self.wave_tuning, wave_mix: self.wave_mix, eq: self.eq, crossfade: self.crossfade, forward_blend: self.forward_blend, normalize: self.normalize, pure:self.studio.pure, lite: self.lite, kids: self.kids, books: self.books_tab, concerts: self.concerts_tab, words: self.words_on, wheel: self.wheel_on, speed: self.speed, look: self.look, skin: self.skin, cover_theme:self.cover_theme, themes: self.themes, glass: self.glass, keep_track: self.keep_track, own_in_wave: self.own_in_wave, restored_in_wave: self.restored_in_wave, uncensor: self.uncensor, catalog: self.catalog, window: self.window_prefs, volume_wheel: self.volume_wheel, volume_step: self.volume_step, track_style: self.track_style, menu_usage: self.menu_usage, speed_control: self.speed_control, speed_step: self.speed_step, pitch: self.pitch, reverb: self.reverb, eight_d: self.eight_d, lyrics: self.lyrics_sources, lyrics_size: self.lyrics_size });
     }
 
     /// Куда идти дальше кнопкой или по концу трека. В волне повтора нет: она бесконечна.
@@ -3250,6 +3261,8 @@ impl App {
     /// Какие строки открытого раздела сейчас строятся.
     fn visible(&self) -> Range<usize> {
         match self.section {
+            Section::Wave if !self.player_full && self.wave_drawer.live =>
+                wave_home::upcoming(self.current, self.queue.len()),
             Section::Wave => 0..0,
             Section::Collection => 0..self.liked.len().min(8),
             Section::History => {
@@ -3354,7 +3367,12 @@ impl App {
         let big = self.current_track().filter(|_| self.player_full || matches!(self.section, Section::Wave | Section::Lyrics)).and_then(|t| Some((format!("{WAVE_BIG}{}", t.id), self.track_art_uri(t)?)));
         let big = self.fetch_cover_jobs(big.into_iter().collect(), "600x600");
         // Играющий трек показан и в плеере, и крупно на главной.
-        let current = self.current_track().and_then(|t| Some((t.id.clone(), self.track_art_uri(t)?))).into_iter().collect();
+        let mut current: Vec<_> = self.current_track().and_then(|t| Some((t.id.clone(), self.track_art_uri(t)?))).into_iter().collect();
+        if self.active && !self.starting && !self.offline && !self.lite {
+            if let Some(next) = self.current.and_then(|i| self.queue.get(i+1)).filter(|t| !t.unavailable && !self.covers.contains_key(&t.id)) {
+                if let Some(uri) = self.track_art_uri(next) { current.push((next.id.clone(), uri)); }
+            }
+        }
         Task::batch([list, similar, self.home_covers(), self.fetch_cover_jobs(current, "300x300"), big])
     }
 
@@ -3472,6 +3490,7 @@ impl App {
         self.menu = None;
         self.notice = None;
         self.covers.clear();
+        self.sampled_accents.clear();
         self.playlists.clear();
         self.playlist = None;
         self.playlist_tracks.clear();
@@ -3946,11 +3965,20 @@ impl App {
                 // Не скачалась — об этом тоже сообщаем: иначе обложка считалась бы запрошенной
                 // и больше не запрашивалась, и трек так и стоял бы без картинки.
                 let handle = bytes.and_then(|bytes| if blur { decoded_blurred(&bytes) } else { decoded(&bytes,size) });
-                let _=tx.unbounded_send((id,handle));
+                // Decode and sample on the same worker. The image ID changes
+                // on replacement even when the track ID stays the same.
+                let accent = match &handle {
+                    Some(image::Handle::Rgba { width, height, pixels, .. }) if !blur && !id.starts_with(WHEEL_COVER) &&
+                        (priority || id.starts_with(ALBUM_COVER) || !id.contains(':') || personal_song::is_local(&uri)) =>
+                        cover_accent::sample(pixels, *width as usize, *height as usize)
+                            .map(|[r,g,b]| iced::Color::from_rgb8(r,g,b)),
+                    _ => None,
+                };
+                let _=tx.unbounded_send((id,handle,accent));
             });
         }
-        Task::stream(rx).map(|(id, handle)| match handle {
-            Some(handle) => Message::Cover(id, handle),
+        Task::stream(rx).map(|(id, handle, accent)| match handle {
+            Some(handle) => Message::Cover(id, handle, accent),
             None => Message::CoverFailed(id),
         })
     }
@@ -3987,6 +4015,10 @@ impl App {
         let wheel = self.wheel.iter().flat_map(|(_, items)| items);
         cards.extend(wheel.flat_map(|item| [format!("{WHEEL_COVER}{}", item.id), format!("{WHEEL_BLUR}{}", item.id)]));
         self.covers.retain(|id, _| id == AVATAR_COVER || id.starts_with(PLAYLIST_COVER) || id.starts_with(PIN_COVER_PREFIX) || cards.contains(id) || keep.contains(id));
+        if self.sampled_accents.len() > self.covers.len() {
+            let kept: std::collections::HashSet<_> = self.covers.values().map(image::Handle::id).collect();
+            self.sampled_accents.retain(|id,_|kept.contains(id));
+        }
         self.cover_tints.retain(|id,_|keep.contains(id));
         self.cover_failed.borrow_mut().retain(|_,at|at.elapsed()<COVER_RETRY);
         // Запросы в пути остаются помеченными до ответа, иначе очистка запускает их повторно.
@@ -4141,8 +4173,8 @@ impl App {
                 if list.source == Source::Album {
                     let mut items = link_and_pin(PinRef::Album(list.kind.clone()), format!("https://music.yandex.ru/album/{}", list.kind));
                     if let Some(album) = &self.album {
-                        if self.studio.admin() && album.kind==AlbumKind::Music {
-                            items.insert(0,(ui::PLUS,"Добавить трек".into(),library_editor::create(album),false));
+                        if self.studio.admin_stamp().is_some() && album.kind==AlbumKind::Music {
+                            items.insert(0,(ui::PLUS,"Добавить трек в библиотеку ASIS".into(),library_editor::create(album),false));
                         }
                         items.push((ui::LINK, "HTML-код".to_string(), Message::DialogOpen(Dialog::Embed(Embed::album(&album.id, &album.title, &album.artists))), false));
                     }
@@ -4571,7 +4603,7 @@ impl App {
     }
 
     /// За эту ручку строку перетаскивают.
-    fn grip<'a>(&self, list: DragList, index: usize) -> Element<'a, Message> {
+    fn grip<'a>(list: DragList, index: usize) -> Element<'a, Message> {
         mouse_area(container(ui::icon(ui::GRIP, 18.0, ui::c().muted)).padding(6)).on_press(Message::DragStart(list, index)).interaction(mouse::Interaction::Grab).into()
     }
 
@@ -4600,7 +4632,8 @@ impl App {
         let bottom = height - BAR_HEIGHT - 24.0;
         let push = if y < DRAG_EDGE_TOP { -(DRAG_EDGE_TOP - y) } else if y > bottom - DRAG_EDGE { y - (bottom - DRAG_EDGE) } else { return Task::none() };
         let step = (push / DRAG_EDGE).clamp(-1.0, 1.0) * DRAG_SCROLL_SPEED * elapsed;
-        operation::scroll_by(Id::new(LIST), scrollable::AbsoluteOffset { x: 0.0, y: step })
+        let target = if self.section == Section::Wave { WAVE_QUEUE } else { LIST };
+        operation::scroll_by(Id::new(target), scrollable::AbsoluteOffset { x: 0.0, y: step })
     }
 
     /// Отдаёт Яндексу место в играющем выпуске или книге и запоминает его до конца запуска.
@@ -4683,17 +4716,19 @@ impl App {
         let Some(track) = self.current_track() else { return iced::Color::TRANSPARENT };
         let Some(art) = self.covers.get(&format!("{WAVE_BIG}{}", track.id))
             .or_else(|| self.cached_track_art(track)) else { return iced::Color::TRANSPARENT };
-        if let Some((id, color)) = self.sampled_accent.get() {
-            if id == art.id() { return color; }
+        self.sampled_accents.get(&art.id()).copied().unwrap_or(iced::Color::TRANSPARENT)
+    }
+
+    fn sync_cover_palette(&mut self) {
+        // Open panels and settings reflect the new track immediately. The
+        // unobstructed player retains its short, frame-driven transition.
+        if !self.cover_theme || (!self.lite && self.dialog.is_none() && self.wave_drawer.item.is_none()
+            && self.section == Section::Wave && self.player_full) { return; }
+        let target = self.palette_target();
+        if self.palette_tint != target {
+            self.palette_tint = target;
+            ui::tint((target.a > 0.).then_some(target));
         }
-        let color = match art {
-            image::Handle::Rgba { width, height, pixels, .. } =>
-                cover_accent::sample(pixels, *width as usize, *height as usize)
-                    .map(|[r,g,b]| iced::Color::from_rgb8(r,g,b)),
-            _ => None,
-        }.unwrap_or(iced::Color::TRANSPARENT);
-        self.sampled_accent.set(Some((art.id(), color)));
-        color
     }
 
     fn full_target(&self) -> iced::Color {
@@ -6004,6 +6039,7 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::WaveScrolled(view) => return self.wave_view_changed(view),
             Message::EditKey(slot) => {
                 self.keys.editing = if self.keys.editing==Some(slot) {None} else {Some(slot)};
                 return Task::none();
@@ -6042,7 +6078,7 @@ impl App {
             // По ответу с миниатюрой достаточно обновить кэш и запустить её проявление.
             // Большая обложка меняет также цвет подсветки клавиатуры.
             if matches!(&message, Message::CoverFailed(_))
-                || matches!(&message, Message::Cover(id, _) if !id.starts_with(WAVE_BIG)) {
+                || matches!(&message, Message::Cover(id, ..) if !id.starts_with(WAVE_BIG)) {
                 let task = self.handle(message);
                 if self.covers.len() > COVERS_LIMIT { self.prune_covers() }
                 return task;
@@ -6099,6 +6135,7 @@ impl App {
             });
             self.menu_fade.step(elapsed);
             self.pin_fade.step(elapsed);
+            self.wave_drawer.step(elapsed);
             self.eq_fade.step(elapsed);
             self.chips_shown = (self.chips_shown + elapsed / APPEAR).min(1.0);
             if let Some(level) = self.lyrics_closing {
@@ -6204,6 +6241,11 @@ impl App {
             self.stop_issue_preview();
         }
         let task = self.handle(message);
+        self.sync_cover_palette();
+        if self.wave_drawer.item.is_some() && (self.section != Section::Wave || self.player_full || self.wheel_open) {
+            self.wave_drawer.sync(None);
+            self.wave_drawer.step(1.0);
+        }
         self.check_calibration();
         self.check_issue_preview();
         // Другая страница открывается там, где её оставили; новая — с начала.
@@ -6218,6 +6260,7 @@ impl App {
         let mut snap = if place == self.list_place() {
             Task::none()
         } else {
+            self.wave_viewport = None;
             if remembers_scroll(place.0) {
                 self.scroll_places.insert(place.clone(), offset);
             }
@@ -6506,7 +6549,7 @@ impl App {
             self.cancel_after_track();
         }
         if matches!(&message, Message::Toggle | Message::Seek(_) | Message::SeekDone | Message::Previous
-            | Message::Next | Message::QueuePlay(_) | Message::PinPlay(_) | Message::PlayNext(_) |
+            | Message::Play(..) | Message::Next | Message::QueuePlay(_) | Message::PinPlay(_) | Message::PlayNext(_) |
             Message::PlayLast(_) | Message::QueueRemove(_)) {
             self.cancel_wave_search();
         }
@@ -7365,6 +7408,9 @@ impl App {
                 }
             }
             Message::Back => {
+                if self.wave_drawer.live {
+                    return self.handle(Message::WaveDrawer(false));
+                }
                 if self.section == Section::Wave && self.wheel_open && !self.player_full {
                     self.show_wheel(false);
                     return Task::none();
@@ -7381,6 +7427,9 @@ impl App {
                 }
             }
             Message::TabOpen(section) => {
+                if self.wave_drawer.live && section == Section::Wave {
+                    return self.handle(Message::WaveDrawer(false));
+                }
                 if self.wheel_open {
                     self.show_wheel(false);
                     if section == Section::Wave && self.section == Section::Wave && self.tab == Section::Wave {
@@ -7396,7 +7445,7 @@ impl App {
                 if self.section == section {
                     self.list_offset = 0.0;
                     if section == Section::Wave {
-                        return Task::batch([WAVE_SCROLL, PICKS_SCROLL].map(|id|
+                        return Task::batch([WAVE_SCROLL, WAVE_QUEUE].map(|id|
                             operation::snap_to(Id::new(id), scrollable::RelativeOffset::START)));
                     }
                     return operation::scroll_to(Id::new(LIST), scrollable::AbsoluteOffset { x: 0.0, y: 0.0 });
@@ -7880,6 +7929,7 @@ impl App {
             }
             Message::LikesMore => return self.likes_more(),
             Message::Scrolled(offset) => self.list_offset = offset,
+            Message::WaveScrolled(view) => return self.wave_view_changed(view),
             Message::Retry => {
                 if let Some(message) = self.retry.take() {
                     self.error = None;
@@ -8166,6 +8216,9 @@ impl App {
                 }
             }
             Message::WaveReset => {
+                if self.wave_loading && self.wave_request.as_ref().is_some_and(|r| r.is_pending(self.wave_wanted)) {
+                    return Task::none();
+                }
                 // Returning from another station must keep the personal preferences.
                 if let Some(resume) = self.resume_personal_wave() { return resume; }
                 return self.update(Message::WaveStart);
@@ -9184,6 +9237,7 @@ impl App {
                                 return self.handle(Message::LyricsToggle);
                             }
                             Section::Queue => return self.handle(Message::QueueToggle),
+                            Section::Wave if self.wave_drawer.live => return self.handle(Message::WaveDrawer(false)),
                             Section::Wave if self.wheel_open => return self.handle(Message::WheelShow(false)),
                             _ => {}
                         }
@@ -9710,6 +9764,12 @@ impl App {
                     QueueFrom::Downloads => self.handle(Message::Open(Section::Downloads)),
                 };
             }
+            Message::WaveDrawer(open) => {
+                self.wave_drawer.sync(open.then_some(()));
+                if self.lite || !motion_allowed() || !self.wave_drawer.busy() {
+                    self.wave_drawer.step(1.0);
+                }
+            }
             Message::QueueToggle => {
                 // Как текст: очередь сперва уходит вниз и тает, потом закрывается.
                 if self.section == Section::Queue {
@@ -9724,7 +9784,9 @@ impl App {
                 self.skip_feedback();
                 let moved = index.saturating_sub(self.current.unwrap_or(index));
                 let task = self.play(index);
-                let scroll = self.queue_scroll_start(moved);
+                let scroll = if self.section == Section::Wave {
+                    operation::snap_to(Id::new(WAVE_QUEUE), scrollable::RelativeOffset::START)
+                } else { self.queue_scroll_start(moved) };
                 return Task::batch([task, scroll]);
             }
             Message::QueueRemove(index) => {
@@ -9959,9 +10021,16 @@ impl App {
             }
             Message::StopScroll => {self.queue_scroll=None;}
             Message::CollectionTop => {
+                if self.section == Section::Wave {
+                    return operation::snap_to(Id::new(WAVE_SCROLL), scrollable::RelativeOffset::START);
+                }
                 if motion_allowed() { return self.queue_scroll_start(0) }
                 self.queue_scroll=None;
                 return Task::batch([self.scroll_update(0.),operation::scroll_to(Id::new(LIST),scrollable::AbsoluteOffset{x:0.,y:0.})]);
+            }
+            Message::ForwardBlendToggle => {
+                self.forward_blend = !self.forward_blend;
+                self.save_settings();
             }
             Message::CrossfadeToggle => {
                 self.crossfade = !self.crossfade;
@@ -10879,7 +10948,7 @@ impl App {
                 self.requested.borrow_mut().remove(&id);
                 self.cover_failed.borrow_mut().insert(id, Instant::now());
             }
-            Message::Cover(id, handle) => {
+            Message::Cover(id, handle, accent) => {
                 self.requested.borrow_mut().remove(&id);
                 self.cover_failed.borrow_mut().remove(&id);
                 if let Some(track)=id.strip_prefix(WAVE_BIG) {
@@ -10891,7 +10960,9 @@ impl App {
                     }
                 }
                 if !self.lite {self.cover_fades.insert(handle.id(),0.);}
+                if let Some(color) = accent { self.sampled_accents.insert(handle.id(), color); }
                 self.covers.insert(id, handle);
+                self.sync_cover_palette();
             }
             Message::Play(section, index) => {
                 if matches!(section,Section::History | Section::Block)
@@ -11066,7 +11137,7 @@ impl App {
                 }
                 if let Some(next) = self.next_index() {
                     let paused=(self.active && self.player.as_ref().is_some_and(|p|p.is_paused())) || (self.starting && self.starting_paused);
-                    self.cross_plan=if !paused && self.dj && !self.studio.pure && !self.muted && self.active && !self.seeks.pending() {
+                    self.cross_plan=if self.forward_blend && !paused && self.dj && !self.studio.pure && !self.muted && self.active && !self.seeks.pending() {
                         self.player.as_ref().filter(|p|!p.reconnecting() && !p.is_empty())
                             .and_then(|p|dj::quick(self.current_track()?,self.queue.get(next)?,p.position().as_secs_f32()))
                     }else{None};
@@ -11078,6 +11149,8 @@ impl App {
                 return self.continue_album(true);
             }
             Message::Previous => {
+                self.cross_plan = None;
+                if let Some(player) = &self.player { player.cancel_transition(); }
                 if self.active && (self.position >= PREVIOUS_RESTART || self.current == Some(0)) {
                     self.seeking = Some(0.0);
                     return self.update(Message::SeekDone);
@@ -12516,15 +12589,19 @@ impl App {
             (A::Dislike, ui::DISLIKE, if disliked { "Убрать дизлайк" } else { "Не нравится" }, Message::Dislike(track.clone())),
         ];
         actions.extend(track_menu::destinations(track));
+        if self.download_ids.contains(&track.id) {
+            actions.push((A::RemoveSaved, ui::DELETE, "Удалить из скачанного", Message::DownloadRemove(vec![track.id.clone()])));
+        } else if !track.unavailable {
+            actions.push((A::Download, ui::DOWNLOAD, "Скачать для офлайна", Message::Download(vec![track.clone()])));
+        }
         if !track.unavailable {
-            if self.download_ids.contains(&track.id) {
-                actions.push((A::RemoveSaved, ui::DELETE, "Удалить из скачанного", Message::DownloadRemove(vec![track.id.clone()])));
-            } else {
-                actions.push((A::Download, ui::DOWNLOAD, "Скачать", Message::Download(vec![track.clone()])));
-            }
-            let file_label=self.menu_offer.as_ref().filter(|o|o.valid(&track.id,self.playback_quality().code())).map_or("Скачать файлом",export::Offer::label);
+            let quality = self.playback_quality().code();
+            let offer = self.menu_offer.as_ref().filter(|o| o.valid(&track.id, quality));
+            let file_label = offer.map_or("Скачать файлом", export::Offer::label);
             actions.push((A::File, ui::DOWNLOAD, file_label, Message::SaveToFile(track.clone())));
-            actions.push((A::Flac, ui::DOWNLOAD, "Сохранить FLAC", Message::SaveFlac(track.clone())));
+            if quality != "flac-only" && !offer.is_some_and(export::Offer::is_flac) {
+                actions.push((A::Flac, ui::DOWNLOAD, "Скачать файлом .flac", Message::SaveFlac(track.clone())));
+            }
         }
         if !track.remember {
             actions.push((A::Report, ui::INFO, "Сообщить об ошибке", Message::StartReport(track.clone())));
@@ -12538,7 +12615,7 @@ impl App {
         if track.ugc {
             actions.push((A::Edit, ui::EDIT, "Редактировать", Message::DialogOpen(Dialog::EditTrack(track.clone()))));
         } else {
-            actions.push((A::Spoof, ui::EDIT, "Подменить…", Message::SpoofOpen(Box::new(SpoofForm::track(track)))));
+            actions.push((A::Spoof, ui::EDIT, "Подменить только у себя…", Message::SpoofOpen(Box::new(SpoofForm::track(track)))));
         }
         if let Some((name, id)) = track.artist_list.first() {
             actions.push(if track.artist_list.len() > 1 {
@@ -12547,7 +12624,7 @@ impl App {
                 (A::Artist, ui::ARTIST, "Перейти к исполнителю", artist_message(name, id))
             });
         }
-        if self.section == Section::Queue {
+        if matches!(self.section, Section::Queue | Section::Wave) {
             if let Some(index) = self.queue_menu_index.filter(|&i| self.current != Some(i)
                 && self.queue.get(i).is_some_and(|queued| queued.id == track.id)) {
                 actions.push((A::RemoveQueue, ui::CLOSE, "Убрать из очереди", Message::QueueRemove(index)));
@@ -12579,14 +12656,30 @@ impl App {
                 actions.push((A::Upload, ui::UPLOAD, "Загрузить MP3 в Яндекс", song_editor::upload(&track.id)));
             }
         }
-        if self.studio.admin() && studio_grant::library_api::Edition::new(track).is_some(){
-            actions.push((A::Library,ui::UPLOAD,"Изменить запись для всех",library_editor::open(Some(track.clone()))));
+        if self.studio.admin_stamp().is_some() && studio_grant::library_api::Edition::new(track).is_some(){
+            actions.push((A::Library,ui::UPLOAD,"Заменить трек",library_editor::open(Some(track.clone()))));
         }
         actions.sort_unstable_by_key(|(action, ..)| self.menu_usage.key(*action));
-        let extent = actions.len() as f32 * MENU_ITEM;
-        let items = actions.into_iter().fold(column![], |items, (action, icon, label, command)| {
-            items.push(item(icon, label, Message::MenuAction(action, Box::new(command))))
-        });
+        actions.dedup_by_key(|(action, ..)| *action);
+        let mut extent = actions.len() as f32 * MENU_ITEM;
+        let mut items = column![];
+        let mut removal = false;
+        for (action, icon, label, command) in actions {
+            let heading = match action {
+                A::Library => Some("Администратор"),
+                A::RemoveSaved | A::RemovePlaylist | A::RemoveQueue if !removal => {
+                    removal = true;
+                    Some("Удаление")
+                }
+                _ => None,
+            };
+            if let Some(title) = heading {
+                extent += 28.0;
+                items = items.push(container(text(title).size(13).font(ui::font_medium())
+                    .color(ui::c().muted.scale_alpha(alpha))).height(28).padding([5, 10]));
+            }
+            items = items.push(item(icon, label, Message::MenuAction(action, Box::new(command))));
+        }
         let height = (WINDOW.lock().unwrap().1 - caption::HEIGHT - 32.0).max(100.0);
         let content: Element<'_, Message> = if extent > height {
             ui::scroll(items).height(height).style(ui::scroll_still).into()
@@ -12691,7 +12784,7 @@ impl App {
             .padding(0).style(ui::ghost).on_press(Message::QueueMenu(index)), 20.0), "Ещё"));
         if !current {
             line = line.push(hint(glow(button(ui::icon(ui::CLOSE, 16.0, ui::c().muted)).padding(6).style(ui::ghost).on_press(Message::QueueRemove(index)), 20.0), "Удалить из очереди"));
-            line = line.push(self.grip(DragList::Queue, index));
+            line = line.push(Self::grip(DragList::Queue, index));
         }
         let press = match (current, track.unavailable) {
             (true, _) => Message::Toggle,
@@ -13191,13 +13284,15 @@ impl App {
 
     fn view_sidebar(&self) -> Element<'_, Message> {
         let opened = if is_tab(self.section) { self.section } else { self.tab };
+        let (width, height) = *WINDOW.lock().unwrap();
+        let compact = height < 720.0;
         let item = |icon: ui::Glyph, label, section| {
             let (icon, tint) = if opened == section { (icon.selected(), ui::c().accent) } else { (icon, ui::c().muted) };
             glow(
                 // Подписи в одну строку: «Книги и подкасты» иначе переносится.
-                button(row![ui::icon(icon, 22.0, tint), text(label).size(15).font(ui::font_medium()).color(tint).wrapping(Wrapping::None)].spacing(10).align_y(Alignment::Center))
+                button(row![ui::icon(icon, 26.0, tint), text(label).size(17).font(ui::font_medium()).color(tint).wrapping(Wrapping::None)].spacing(10).align_y(Alignment::Center))
                     .width(Length::Fill)
-                    .padding(Padding::new(12.0).right(12))
+                    .padding([if compact { 9 } else { 15 }, 10])
                     .style(ui::nav(opened == section))
                     .on_press(Message::TabOpen(section)),
                 24.0,
@@ -13220,7 +13315,7 @@ impl App {
                     .spacing(6).align_y(Alignment::Center)).padding(Padding::ZERO.left(6)).style(ui::ghost)
                     .on_press(Message::Legal(Some(0))),legal::TITLE),
                 Space::new().height(8),
-                column![
+                ui::scroll_y_thin(column![
                     item(ui::WAVE, "Моя волна", Section::Wave),
                     item(ui::HOME, "Для вас", Section::Home),
                     item(ui::SEARCH, "Поиск", Section::Search),
@@ -13230,16 +13325,14 @@ impl App {
                 .extend(self.kids.then(|| item(ui::KIDS, "Детям", Section::Kids)))
                 .extend(self.concerts_tab.then(|| item(ui::CONCERTS, "Концерты", Section::Concerts)))
                 .push(item(ui::PALETTE, "Оформление", Section::Customize))
-                .spacing(4),
-                Space::new().height(16),
-                // Закреплённого бывает больше, чем помещается в низкое окно: оно листается,
-                // а профиль остаётся внизу.
-                ui::scroll_y_thin(if private { Space::new().into() } else { self.view_pins() }).height(Length::Fill),
+                .push(Space::new().height(if compact { 6 } else { 16 }))
+                .extend((!private).then(|| self.view_pins()))
+                .spacing(4).width(Length::Fill)).height(Length::Fill),
                 profile,
             ]
             .spacing(4),
         )
-        .width(SIDEBAR)
+        .width(sidebar_width(width))
         .height(Length::Fill)
         .padding(Padding::new(12.0).top(4))
         .into()
@@ -13302,6 +13395,8 @@ impl App {
         let searching = selection.is_some_and(|r| r.phase == mood::Phase::Searching);
         let failed = selection.is_some_and(|r| r.phase == mood::Phase::Failed);
         let tuned = match selection {
+            _ if self.starting && self.wave_queue && self.wave_base == [api::MY_WAVE] && !self.wave_loading =>
+                "Загружаем Мою волну…".to_owned(),
             Some(r) => r.description(),
             None if self.wave_queue && self.wave_base == [api::MY_WAVE] => {
                 let asked = self.wave_asked(&self.wave_base, self.wave_mix.sessions);
@@ -13318,6 +13413,7 @@ impl App {
             self.queue_title.clone().filter(|t| !t.is_empty()).unwrap_or_else(|| "Моя волна".to_string())
         };
         let playing = self.is_playing();
+        let next = wave_home::upcoming(self.current, self.queue.len());
         let layout = WaveLayout::new(area, self.wheel_ready());
         let room = layout.stage;
         let height = area.height;
@@ -13325,7 +13421,8 @@ impl App {
         let compact = height < 540.0 || room < 480.0;
         let short = height < 410.0;
         let smart = active.is_some() && self.wave_queue && self.wave_base == [api::MY_WAVE] && smart_wave::enabled();
-        let side = layout.art(height, compact, short, self.wave_queue && !tuned.is_empty(), smart, word.is_some())
+        let output = self.output_button();
+        let side = layout.art(height, compact, short, !tuned.is_empty(), smart, word.is_some(), output.is_some())
             .max(if active.is_some() { 116.0 } else { 152.0 });
         let moving = !self.lite && !self.player_full && self.wheel_reveal < 0.01 && playing;
         let mut tools = row![].spacing(8).align_y(Alignment::Center);
@@ -13349,13 +13446,18 @@ impl App {
         let caption: Element<'_, Message> = if personal {
             hint(button(caption).style(ui::ghost).padding(0).on_press(Message::DialogOpen(Dialog::WaveTune)), "Настроение, язык и характер")
         } else { caption.into() };
+        let queue: Element<'_, Message> = if active.is_some() {
+            hint(button(ui::icon(ui::QUEUE, 24.0, ui::c().accent))
+                .padding(7).style(ui::ghost).on_press(Message::WaveDrawer(true)),
+                self.wave_queue_label())
+        } else { Space::new().into() };
         let head = row![
-            Space::new().width(44),
+            container(tune).center(44),
             container(row![
                 caption,
                 tools
             ].spacing(if has_tools { 10 } else { 0 }).align_y(Alignment::Center)).center_x(Length::Fill),
-            container(tune).center(44)
+            container(queue).center(44)
         ].align_y(Alignment::Center).width(room);
         let mut body = column![head].spacing(0).align_x(Alignment::Center);
         if !tuned.is_empty() {
@@ -13363,13 +13465,14 @@ impl App {
                 .wrapping(Wrapping::WordOrGlyph).color(if failed { ui::c().text } else { ui::c().accent }))
                 .style(ui::ghost).padding([4,8]).on_press(Message::DialogOpen(Dialog::WaveTune)));
         }
+        body = body.extend(output);
         let tint = active.and_then(|t| self.cover_tints.get(&t.id).copied()).unwrap_or(ui::c().accent);
         let stage_width = room.min(side * 1.78);
         let stage_height = side + if short { 16.0 } else if compact { 32.0 } else { 52.0 };
         let glow_art = canvas(ui::CoverLight { moving, tint }).width(stage_width).height(stage_height);
         let mut stage = stack![glow_art].width(stage_width).height(stage_height);
         if let Some(track) = active {
-            let art=self.sleeve_art(track,side,18.);
+            let art = reveal(self.sleeve_art(track, side, 18.)).clip();
             let cover = self.player_hint(button(art).padding(0).style(ui::bare).on_press(Message::FullToggle), OPEN_PLAYER_HINT, &["W"]);
             stage = stage.push(container(cover).width(stage_width).height(stage_height)
                 .align_x(Alignment::Center).align_y(Alignment::Center));
@@ -13398,7 +13501,7 @@ impl App {
         } else {
             let start = shine(button(container(ui::icon(ui::PLAY, 54.0, ui::transport_colors().on_accent)).center(108))
                 .padding(0).style(ui::round).on_press_maybe((!self.wave_loading).then_some(Message::WaveStart)), 54.0);
-            let launch = column![start, text(if self.wave_loading { "Настраиваем волну…" } else { "Моя волна" })
+            let launch = column![start, text(if self.wave_loading { "Загружаем Мою волну…" } else { "Запустить волну" })
                 .size(22).font(ui::font_headline()).color(ui::c().strong)].spacing(18).align_x(Alignment::Center);
             body = body.push(stage.push(container(launch).width(stage_width).height(stage_height)
                 .align_x(Alignment::Center).align_y(Alignment::Center)));
@@ -13420,25 +13523,19 @@ impl App {
         if let Some(note) = word {
             body = body.push(Space::new().height(14)).push(note);
         }
-        if layout.rail==0.0 {
-            body=body.push(legal::project_footer());
-        }
-        // Две независимые области. Длинные названия и развёрнутая заметка не двигают подборки.
-        let stage = ui::scroll_y_thin(container(body).center_x(Length::Fill).padding([4, 0]))
-            .id(Id::new(WAVE_SCROLL)).height(Length::Shrink);
-        let stage = container(stage).width(Length::Fill).center_y(Length::Fill);
-        let mut page = row![stage].spacing(layout.gap).height(Length::Fill).width(Length::Fill);
-        if let Some((_, hints)) = self.wheel.as_ref().filter(|_| layout.rail > 0.0) {
-            let card_w = layout.rail - 12.0;
-            let slim = height < 425.0;
-            let h = if slim { 74.0_f32 } else { (card_w * 0.27).clamp(89.0, 108.0) };
+        let mut count = 0;
+        if let Some((_, hints)) = self.wheel.as_ref().filter(|_| self.wheel_ready()) {
+            count = hints.len();
+            let card_w = layout.card_width();
+            let h = layout.card_height();
+            let slim = h < 85.0;
             let header = row![
                 text("Подборки").size(21).font(ui::font_headline()).color(ui::c().strong),
                 Space::new().width(Length::Fill),
                 button(text("Все").size(17).font(ui::font_headline()).color(ui::c().accent))
                     .padding([3,5]).style(ui::ghost).on_press(Message::WheelShow(true))
-            ].width(card_w).align_y(Alignment::Center);
-            let mut cards = column![].spacing(WAVE_CARD_GAP).width(card_w);
+            ].width(room).align_y(Alignment::Center);
+            let mut cards = column![].spacing(WAVE_CARD_GAP).width(room);
             let palette = [0x6046a7u32, 0xab304f, 0x16777b, 0x354c96, 0xb25835];
             let card = |at: usize, item: &api::WheelItem| {
                 let active = self.wave_queue && matches!(&item.action, api::WheelAction::Wave(seeds) if *seeds == self.wave_base);
@@ -13473,7 +13570,8 @@ impl App {
                 let mut line = row![container(label).width(Length::Fill).clip(true)].spacing(6).align_y(Alignment::Center);
                 let s = (h-18.0).min(card_w * 0.27);
                 if let Some(pic) = self.covers.get(&format!("{WHEEL_COVER}{}", item.id)) {
-                    line = line.push(image(pic.clone()).width(s).height(s).content_fit(iced::ContentFit::Cover).border_radius(10));
+                    let art = image(pic.clone()).width(s).height(s).content_fit(iced::ContentFit::Cover).border_radius(10);
+                    line = line.push(reveal(art).clip());
                 } else {
                     line = line.push(wave_placeholder(s, 10.0, 1.0));
                 }
@@ -13482,17 +13580,41 @@ impl App {
                     .style(color).on_press(Message::WheelPick(at));
                 shine(card, 14.0)
             };
-            for (at, item) in hints.iter().enumerate() {
-                cards = cards.push(card(at, item));
+            for (i, chunk) in hints.chunks(layout.columns).enumerate() {
+                let mut strip = row![].spacing(WAVE_CARD_GAP);
+                for (j, item) in chunk.iter().enumerate() {
+                    strip = strip.push(card(i * layout.columns + j, item));
+                }
+                cards = cards.push(strip);
             }
-            cards=cards.push(container(legal::project_footer()).width(card_w));
-            let list = ui::scroll_y_thin(cards).width(Length::Fill).height(Length::Fill).id(Id::new(PICKS_SCROLL));
-            page = page.push(column![header, list].spacing(12).width(layout.rail).height(Length::Fill));
+            body = body.push(Space::new().height(if compact { 16 } else { 28 }))
+                .push(header).push(Space::new().height(12)).push(cards);
+        }
+        body = body.push(container(legal::project_footer()).width(room).center_y(wave_home::FOOTER));
+        let scroll = ui::scroll_y_thin(body.width(room))
+            .id(Id::new(WAVE_SCROLL)).width(Length::Fill).height(Length::Fill)
+            .on_scroll(move |view| Message::WaveScrolled(layout.viewport(view, count)));
+        let mut stage = stack![scroll];
+        if self.wave_viewport.is_some_and(|v| v.offset > 280.) {
+            let top = button(text("↑ Наверх").size(14)).style(ui::secondary)
+                .padding([8, 14]).on_press(Message::CollectionTop);
+            stage = stage.push(container(top).padding([10, 16]).align_right(Length::Fill).align_bottom(Length::Fill));
         }
         // Постоянное дерево страницы сохраняет позицию прокрутки при выходе из «Все».
         let shown = if self.wheel_ready() { smooth_step(self.wheel_reveal) } else { 0.0 };
-        let page = reveal(page).shift(0.0, shown * height).scale(1.0 - 0.1 * shown, 0.5, 1.0).inert(shown > 0.0);
+        let page = reveal(stage).shift(0.0, shown * height).scale(1.0 - 0.1 * shown, 0.5, 1.0)
+            .inert(shown > 0.0 || self.wave_drawer.item.is_some());
         let mut layers = stack![page];
+        if self.wave_drawer.item.is_some() {
+            let open = self.wave_drawer.shown();
+            let width = (area.width * 0.32).clamp(320., 396.).min(area.width);
+            let scrim = mouse_area(container(Space::new()).width(Length::Fill).height(Length::Fill)
+                .style(move |_| container::Style::default().background(iced::Color::BLACK.scale_alpha(0.24 * open))))
+                .on_press(Message::WaveDrawer(false));
+            let drawer = reveal(anim::block(self.wave_up_next(width, next)))
+                .shift((1. - open) * width, 0.).inert(open < 1. || !self.wave_drawer.live);
+            layers = layers.push(scrim).push(container(drawer).align_right(Length::Fill));
+        }
         if shown > 0.0 {
             let wheel = reveal(self.view_wheel()).shift(0.0, -(1.0 - shown) * height * 0.7)
                 .scale(0.9 + 0.1 * shown, 0.5, 0.5).inert(shown < 1.0);
@@ -13736,14 +13858,7 @@ impl App {
         if track.plus_only && !ui::HAS_PLUS.load(Ordering::Relaxed) {
             context = context.push(container(text("Плюс").size(11).font(ui::font_medium())).padding([1, 6]).style(ui::plus));
         }
-        let mut header=column![context].align_x(Alignment::Center);
-        if let Some(name)=smart_wave::output_name().map(|name|profile_text(&name)){
-            let caption=if name.chars().count()>28 {format!("{}…",name.chars().take(27).collect::<String>())}else{name};
-            header=header.push(button(row![ui::icon(ui::BLUETOOTH,15.,ui::c().accent),
-                text(caption).size(13).color(ui::c().text).wrapping(Wrapping::None)]
-                .spacing(4).align_y(Alignment::Center)).style(ui::ghost).padding([2,8])
-                .on_press(Message::DialogOpen(Dialog::OutputProfiles)));
-        }
+        let header=column![context].extend(self.output_button()).align_x(Alignment::Center);
         let head = row![collapse, container(header).center_x(Length::Fill).clip(true), container(self.more_button(track, 25.0)).center(44)]
             .spacing(12).align_y(Alignment::Center);
         let pane_height = (height - caption::HEIGHT - if compact { 98.0 } else { 118.0 }).max(270.0);
@@ -14133,6 +14248,10 @@ impl App {
                             if self.studio.pure { "Для переходов выключите Pure Audio." }
                             else { "Сведение по ритму и громкости, в том числе внутри альбомов. Отключите DJ для ручного выбора длительности." },
                             Some(self.dj && !self.studio.pure), (!self.studio.pure).then_some(Message::DjToggle))];
+                        controls.push(toggle("Плавно при переходе вперёд",
+                            "DJ сводит треки по кнопке «Далее». Назад всегда сразу. Автоматический переход в конце песни настраивается отдельно.",
+                            Some(self.forward_blend && self.dj && !self.studio.pure),
+                            (self.dj && !self.studio.pure).then_some(Message::ForwardBlendToggle)));
                         if !self.dj && !self.studio.pure {
                             controls.push(toggle("Автосведение", "Начало следующего трека плавно накладывается на конец текущего. Выключите для воспроизведения треков целиком.",
                                 Some(self.crossfade), Some(Message::CrossfadeToggle)));
@@ -15729,7 +15848,7 @@ impl App {
         let number = self.album_place(section, index).map(|(_, number)| number);
         // Свой плейлист без поиска внутри можно переставлять.
         if section == Section::Playlists && !self.filtering() && self.playlist.as_ref().is_some_and(|list| self.is_own(list)) {
-            let row = self.view_numbered_row(Message::Play(section, index), track, number, Some(self.grip(DragList::Playlist, index)));
+            let row = self.view_numbered_row(Message::Play(section, index), track, number, Some(Self::grip(DragList::Playlist, index)));
             return self.drag_target(row, DragList::Playlist, index);
         }
         self.view_numbered_row(Message::Play(section, index), track, number, None)
@@ -17161,54 +17280,6 @@ fn wheel_reserves_header_caption_and_action_on_short_desktops() {
         assert!(center - diameter / 2.0 >= 60.0);
         let caption = if height < 254.0 { 25.0 } else if height < 280.0 { 50.0 } else if height < 440.0 { 71.0 } else { 79.0 };
         assert!(center + diameter / 2.0 + 14.0 + caption + 15.0 + 40.0 <= height);
-    }
-}
-
-/// Размер видимой области уже учитывает системный масштаб, заголовок окна и мини-плеер.
-struct WaveLayout {
-    stage: f32,
-    rail: f32,
-    gap: f32,
-}
-
-impl WaveLayout {
-    fn new(area: Size, has_picks: bool) -> Self {
-        let rail = if has_picks { (area.width * 0.35).clamp(244.0, 476.0) } else { 0.0 };
-        let gap = if has_picks { (area.width * 0.03).clamp(16.0, 44.0) } else { 0.0 };
-        // Резерв под полосу прокрутки в левой панели.
-        let stage = (area.width - rail - gap - 10.0).max(1.0);
-        Self { stage, rail, gap }
-    }
-
-    fn art(&self, height: f32, compact: bool, short: bool, tuned: bool, smart: bool, has_note: bool) -> f32 {
-        let chrome = if short { 146.0 } else if compact { 164.0 } else { 206.0 };
-        let info = if tuned { 28.0 } else { 0.0 } + if smart { 32.0 } else { 0.0 };
-        let available = height - chrome - info - if has_note { WORD_SLOT + 14.0 } else { 0.0 };
-        available.min(self.stage * 0.85).clamp(116.0, 620.0)
-    }
-}
-
-#[test]
-fn wave_rail_and_stage_fit_the_smallest_window_and_wide_screens() {
-    for w in [900.0, 960.0, 1024.0, 1280.0, 1440.0, 1920.0, 2560.0] {
-        let area = Size::new(w - SIDEBAR - 12.0 - 48.0, 460.0);
-        let split = WaveLayout::new(area, true);
-        let single = WaveLayout::new(area, false);
-        assert!(split.stage >= 340.0 && split.rail >= 244.0 && split.gap >= 16.0);
-        assert!((split.stage + split.gap + split.rail - single.stage).abs() < 0.01);
-        assert_eq!((single.rail, single.gap), (0.0, 0.0));
-        assert!(SIDEBAR + 24.0 + split.stage * 0.5 < w * 0.5);
-    }
-}
-
-#[test]
-fn wave_art_accounts_for_notes_and_preserves_readable_minimum() {
-    for h in [295.0, 350.0, 440.0, 540.0, 720.0, 980.0, 1420.0] {
-        let split = WaveLayout::new(Size::new(996.0, h), true);
-        let side = |note| split.art(h, h < 540.0, h < 410.0, false, false, note);
-        assert!(side(true) >= 116.0 && side(false) >= side(true));
-        assert!(side(false) <= split.stage * 0.85 && side(false) <= 620.0);
-        if (440.0..=720.0).contains(&h) { assert!(side(false) > side(true)); }
     }
 }
 

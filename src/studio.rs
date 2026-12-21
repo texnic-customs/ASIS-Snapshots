@@ -390,8 +390,12 @@ impl App {
                 let count=self.queue.iter().filter(|t|t.unavailable).count();
                 card=card.push(text("Администратор").size(22).font(ui::font_headline()).color(ui::c().text))
                     .push(self.traffic.view())
-                    .push(button(text("Библиотека ASIS · Добавить или изменить запись")).style(ui::accent).padding([10,16])
-                        .on_press(crate::library_editor::open(None)))
+                    .push(row![
+                        button(text("Загрузить в библиотеку ASIS")).style(ui::accent).padding([10,16])
+                            .on_press(crate::library_editor::add()),
+                        button(text("Изменить запись")).style(ui::secondary).padding([10,16])
+                            .on_press(crate::library_editor::open(None)),
+                    ].spacing(8).wrap().vertical_spacing(8))
                     .push(button(text("Обращения на GitHub")).style(ui::secondary).padding([8,14])
                         .on_press(msg(Action::Issues(Box::new(issues::Event::Load(1))))))
                     .push(text(format!("В очереди {} · недоступно {} · на диске {} файлов, {}",self.queue.len(),count,self.downloads.len(),crate::offline::size_label(bytes))).color(ui::c().muted).size(14))

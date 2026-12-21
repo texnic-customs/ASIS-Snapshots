@@ -526,6 +526,17 @@ fn confirmed(job: &Job, item: &crate::library::Item, file: &Checked) -> bool {
                 .is_none_or(|url| item.cover.as_deref() == Some(url))
         }
 }
+// A response can disappear after the server commits. Never send the file a second
+// time on a timeout. Verify a newer, signed catalogue for this exact edition.
+fn reconcile_upload(job: &Job, file: &Checked) -> Result<Reply, String> {
+    let version = crate::library::refresh().filter(|v| *v > job.version).ok_or(NETWORK)?;
+    let item = crate::library::at_version(&job.edition.id, version).ok_or(NETWORK)?;
+    if !confirmed(job, &item, file) || (job.edition.create
+        && (item.title != job.edition.song || item.artist != job.edition.artist)) {
+        return Err(NETWORK.into());
+    }
+    Ok(Reply::Published(version, false, true))
+}
 fn execute(session: &Session, job: Job) -> Result<Reply, String> {
     let e = &job.edition;
     let file = match &job.command {
@@ -610,7 +621,7 @@ fn execute(session: &Session, job: Job) -> Result<Reply, String> {
             offset: 0,
             job: &job,
         };
-        json(
+        let response = json(
             req.query("stamp", job.stamp.to_string())
                 .query("pictureBytes", prefix.len().to_string())
                 .query("ms", f.ms.to_string())
@@ -620,7 +631,11 @@ fn execute(session: &Session, job: Job) -> Result<Reply, String> {
                     (f.bytes.len() + prefix.len()).to_string(),
                 )
                 .send(ureq::SendBody::from_reader(&mut stream)),
-        )?
+        );
+        match response {
+            Err(error) if error == NETWORK => return reconcile_upload(&job, f),
+            other => other?,
+        }
     } else {
         json(
             req.header(header::CONTENT_TYPE, "application/json")

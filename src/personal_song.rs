@@ -528,6 +528,13 @@ pub fn save(uid: &str, draft: Draft) -> Result<Track, String> {
     save_at(&api::data_dir(), uid, draft)
 }
 
+/// Verify the copied file against the exact MP3 previewed in the editor.
+pub(crate) fn save_preview(uid: &str, draft: Draft, audio: &[u8]) -> Result<Track, String> {
+    let hash = ring::digest::digest(&ring::digest::SHA256, audio);
+    let expected: [u8; 32] = hash.as_ref().try_into().map_err(|_| BAD_AUDIO)?;
+    save_checked_at(&api::data_dir(), uid, draft, Some(expected))
+}
+
 fn remove_at(root: &Path, uid: &str, id: &str) -> Result<(), String> {
     let _guard = MUTATION.lock().map_err(|_| STORAGE)?;
     if !valid_id(id) { return Err(MISSING.into()); }
@@ -594,6 +601,18 @@ pub(crate) mod tests {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
+    }
+
+    #[test]
+    fn private_save_rejects_changed_source_before_commit() {
+        let temp = Temp::new();
+        let draft = temp.draft();
+        assert!(save_checked_at(&temp.0, "alice", draft.clone(), Some([0;32])).is_err());
+        assert!(list_at(&temp.0, "alice").is_empty());
+        let expected = batch::fingerprint(draft.audio.as_deref().unwrap(), &Default::default());
+        assert!(expected.is_some());
+        assert!(save_checked_at(&temp.0, "alice", draft, expected).is_ok());
+        assert_eq!(list_at(&temp.0, "alice").len(), 1);
     }
 
     #[test]

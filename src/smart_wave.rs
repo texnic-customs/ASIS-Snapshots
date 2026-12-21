@@ -245,7 +245,7 @@ fn affinity(track:&Value,near:&[String],seeds:&[Value])->f64 {
     }).fold(0.,f64::max)
 }
 pub(crate) fn mood_affinities(t:&Track,profile:Option<audio_profile::AudioProfile>)->Option<[f32;4]> {
-    use audio_profile::Mood::{Active,Fun,Calm,Sad};
+    use audio_profile::Mood::Active;
     let (p,confidence)=match profile {
         Some(p)=>(p,1.0),
         None=>{
@@ -261,7 +261,16 @@ pub(crate) fn mood_affinities(t:&Track,profile:Option<audio_profile::AudioProfil
             },0.5)
         }
     };
-    let scores=[Active,Fun,Calm,Sad].map(|m|0.5+confidence*(p.mood_affinity(m)-0.5));
+    // Estimate activity and affect separately. A dark track may still be fast.
+    let tempo=((p.tempo-95.0)/60.0).clamp(0.0,1.0);
+    let (drive, light) = if profile.is_some() {
+        (0.45*p.energy + 0.20*p.pulse + 0.10*p.bass + 0.25*tempo,
+         0.60*p.brightness + 0.20*p.pulse + 0.10*p.energy + 0.10*tempo)
+    } else {
+        let proxy=0.65*p.energy + 0.35*tempo;
+        (proxy, 0.5+0.55*(proxy-0.5))
+    };
+    let scores=[drive,light,1.0-drive,1.0-light].map(|a|0.5+confidence*(a-0.5));
     scores.iter().all(|v|v.is_finite()).then_some(scores)
 }
 pub fn sort(batch:&mut [Track],liked:&HashSet<String>,previous:Option<&Track>,calibration:&[Track],
@@ -309,6 +318,16 @@ pub fn sort(batch:&mut [Track],liked:&HashSet<String>,previous:Option<&Track>,ca
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn fast_dark_and_slow_bright_have_independent_mood_axes() {
+        for (drive,brightness) in [(1.0,0.0),(0.0,1.0)] {
+            let p=audio_profile::AudioProfile{energy:drive,tempo:95.+60.*drive,pulse:drive,bass:drive,
+                brightness,mood:audio_profile::Mood::Active,vocal:None,timbre:None};
+            let [active,fun,calm,sad]=mood_affinities(&Track::default(),Some(p)).unwrap();
+            assert_eq!(active>calm,drive>0.5);
+            assert_eq!(fun>sad,brightness>0.5);
+        }
+    }
     #[test]
     fn mixed_moods_reorder_personal_batches_without_experiment() {
         let song=|label:&str,energy:f32|Track {
