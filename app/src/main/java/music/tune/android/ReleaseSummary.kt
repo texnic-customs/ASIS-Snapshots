@@ -4,6 +4,10 @@ internal data class ReleaseSummary(val version: String, val phone: List<String>,
 
 // Entries follow the published builds, newest first. Keep local-only versions labelled.
 internal val releaseHistory = listOf(
+    ReleaseSummary("2.5.3", listOf(
+        "Когда включён подбор цвета по обложке, плеер лучше замечает выразительные детали и сохраняет глубокие оттенки. На тёмных кнопках значки остаются светлыми.",
+        "При открытии настроек цвет сразу совпадает с текущей обложкой."
+    )),
     ReleaseSummary("2.5.2", listOf(
         "На низких горизонтальных экранах кнопка входа расположена выше. Для магнитол и телефонов используется один APK.",
         "Если системный WebView недоступен или перестал отвечать, можно открыть настройки приложений и повторить вход.",

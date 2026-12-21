@@ -1955,14 +1955,26 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var coverMotion: ValueAnimator? = null
     private var coverTarget: AppAccents.Option? = null
     private var coverStrength = 0f
+    private var lastCoverSample: Int? = null
+    private var lastCoverBase: AppAccents.Option? = null
 
     private fun applyCoverColor(average: Int?) {
         val enabled = store.preferences.getBoolean(CoverSwatch.PREFERENCE, false)
         val base = AppAccents.base
-        val target = if (enabled && average != null) base.copy(
-            color = CoverSwatch.accent(average, false), paper = CoverSwatch.accent(average, true)
-        ) else base
-        if (target == coverTarget) return
+        // The pager also publishes on play/pause and likes. Only convert a
+        // new swatch, and commit its final colour before inflating settings.
+        val sample = if (enabled) average else null
+        val settingsOpen = route.screen == Screen.SETTINGS
+        if (settingsOpen && coverMotion?.isRunning == true) coverMotion?.end()
+        val target = if (lastCoverBase == base && lastCoverSample == sample) {
+            coverTarget ?: base
+        } else if (sample != null) {
+            base.copy(color = CoverSwatch.accent(sample, false), paper = CoverSwatch.accent(sample, true),
+                fill = CoverSwatch.fill(sample))
+        } else base
+        lastCoverBase = base
+        lastCoverSample = sample
+        if (target == coverTarget && (target == AppAccents.current || coverMotion?.isRunning == true)) return
         coverTarget = target
         coverMotion?.cancel()
         val start = AppAccents.current
@@ -1970,7 +1982,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
         fun paint(t: Float) {
             AppAccents.show(if (t >= 1f) target else target.copy(
                 color = ColorUtils.blendARGB(start.color, target.color, t),
-                paper = ColorUtils.blendARGB(start.paper, target.paper, t)))
+                paper = ColorUtils.blendARGB(start.paper, target.paper, t),
+                fill = ColorUtils.blendARGB(start.fill, target.fill, t)))
             coverStrength = strength * (1f - t) + if (target == base) 0f else t
             root.setBackgroundColor(ColorUtils.blendARGB(ui.palette.background, ui.palette.accentText, coverStrength * .09f))
             dockTabs?.apply {
@@ -1982,7 +1995,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             playerPanel?.retintCoverControls(t >= 1f)
         }
         if (start == target && strength == 0f && target == base) return
-        if (!enabled || !playbackMotion.enabled || !root.isShown || start == target) paint(1f)
+        if (settingsOpen || !enabled || !playbackMotion.enabled || !root.isShown || start == target) paint(1f)
         else coverMotion = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 220L
             addUpdateListener { paint(it.animatedValue as Float) }
@@ -6209,6 +6222,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun settings(loadAi: Boolean = true, force: Boolean = false) {
+        if (coverMotion?.isRunning == true) coverMotion?.end()
         val account = store.profile.value ?: return
         if (!force && lyricsMirrorField?.hasFocus() == true) {
             pendingSettingsRefresh = true

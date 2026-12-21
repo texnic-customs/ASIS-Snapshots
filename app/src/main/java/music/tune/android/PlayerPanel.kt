@@ -161,8 +161,8 @@ internal class PlayerPanel(
     }
     private val seek = PlayerSeekBar(ui)
     private val bufferRing = BufferRingView(activity)
-    private val toggle = ui.icon(Symbol.PLAY, "Воспроизвести", Palette.background, activity::toggle).apply {
-        background = ui.touch(Palette.accent, 40)
+    private val toggle = ui.icon(Symbol.PLAY, "Воспроизвести", CoverSwatch.ink(AppAccents.current.fill), activity::toggle).apply {
+        background = ui.touch(AppAccents.current.fill, 40)
         decorateForWinter(store.preferences)
         iconSize = if (geometry.compact) 30 else 34
         pressFeedback(.91f)
@@ -599,8 +599,14 @@ internal class PlayerPanel(
     }
 
     fun retintCoverControls(finished: Boolean) {
-        if (finished) toggle.background = ui.touch(Palette.accent, 40)
-        else (toggle.background as? android.graphics.drawable.GradientDrawable)?.setColor(Palette.accent)
+        val fill = AppAccents.current.fill
+        if (finished) toggle.background = ui.touch(fill, 40)
+        else (toggle.background as? android.graphics.drawable.GradientDrawable)?.setColor(fill)
+        val ink = CoverSwatch.ink(fill)
+        if (toggle.tint != ink) {
+            toggle.tint = ink
+            toggle.invalidate()
+        }
         if (like.symbol == Symbol.HEART_FILLED) {
             like.tint = Palette.accent
             like.invalidate()
@@ -671,7 +677,7 @@ internal class PlayerPanel(
         sleepButton.visibility = if (remote == null) View.VISIBLE else View.INVISIBLE
         downloadSlot.visibility = if (remote == null) View.VISIBLE else View.INVISIBLE
         statusRow.visibility = if (remote == null) View.VISIBLE else View.GONE
-        activity.setIcon(toggle, if (playing) Symbol.PAUSE else Symbol.PLAY, if (playing) "Пауза" else "Воспроизвести", Palette.background)
+        activity.setIcon(toggle, if (playing) Symbol.PAUSE else Symbol.PLAY, if (playing) "Пауза" else "Воспроизвести", CoverSwatch.ink(AppAccents.current.fill))
         val liked = remote?.liked ?: (track.id in store.likes.value)
         activity.setIcon(like, if (liked) Symbol.HEART_FILLED else Symbol.HEART,
             if (liked) "Убрать из «Мне нравится»" else "Мне нравится", if (liked) Palette.accent else Palette.text)

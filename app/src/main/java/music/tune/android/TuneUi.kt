@@ -403,8 +403,10 @@ internal class CoverView(context: Context, private val tone: ((Int) -> Unit)? = 
     private fun averageColor(drawable: BitmapDrawable?): Int? {
         val bitmap = drawable?.bitmap ?: return null
         if (bitmap.isRecycled || bitmap.config == android.graphics.Bitmap.Config.HARDWARE) return null
-        val size = 32
-        val sample = android.graphics.Bitmap.createScaledBitmap(bitmap, size, size, true)
+        // Match the desktop sample grid. Filtering would blend neighbouring
+        // details into a different hue before the shared ranker sees them.
+        val size = CoverSwatch.SIDE
+        val sample = android.graphics.Bitmap.createScaledBitmap(bitmap, size, size, false)
         val pixels = IntArray(size * size)
         sample.getPixels(pixels, 0, size, 0, 0, size, size)
         if (sample !== bitmap) sample.recycle()

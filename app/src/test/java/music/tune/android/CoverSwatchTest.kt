@@ -5,6 +5,34 @@ import org.junit.Test
 import kotlin.math.pow
 
 class CoverSwatchTest {
+    @Test fun deepPigmentKeepsItsOwnFillAndChangesInk() {
+        val n = CoverSwatch.SIDE
+        val dark = IntArray(n*n) { i ->
+            if (i%n in 12..35 && i/n in 12..35) 0xff521a2f.toInt() else 0xff110f0d.toInt()
+        }
+        val raw = CoverSwatch.representative(dark)!!
+        assertEquals(0xff521a2f.toInt(), CoverSwatch.fill(raw))
+        assertEquals(0xffffffff.toInt(), CoverSwatch.ink(CoverSwatch.fill(raw)))
+        assertNotEquals(CoverSwatch.fill(raw), CoverSwatch.accent(raw, false))
+        assertEquals(0xff000000.toInt(), CoverSwatch.ink(CoverSwatch.fill(0xff080808.toInt())))
+    }
+
+    @Test fun preserveBandColorAndIgnoreSmallLettersOnPaper() {
+        val n = CoverSwatch.SIDE
+        val dark = IntArray(n*n) { i ->
+            if (i%n in 20..27 && i/n in 7..40) 0xffad2315.toInt() else 0xff0d0b0a.toInt()
+        }
+        val stripe = CoverSwatch.representative(dark)!!
+        assertEquals(0xffad2315.toInt(), stripe)
+        assertEquals(0xffe12e1b.toInt(), CoverSwatch.accent(stripe, false))
+        val paper = IntArray(n*n) { i ->
+            if (i in 120..188) 0xff214bbe.toInt() else 0xffe1e4e6.toInt()
+        }
+        assertEquals(0xfff2f2f2.toInt(), CoverSwatch.representative(paper))
+        val noisy = IntArray(n*n) { if (it == 0) 0xffff0000.toInt() else 0xff616161.toInt() }
+        assertEquals(0xfff2f2f2.toInt(), CoverSwatch.accent(CoverSwatch.representative(noisy)!!, false))
+    }
+
     @Test fun recoverColorFromDarkAndMulticolorCovers() {
         assertNull(CoverSwatch.representative(intArrayOf(0x0000ff00)))
         val gray = CoverSwatch.representative(intArrayOf(0xff111111.toInt(), 0xff555555.toInt()))

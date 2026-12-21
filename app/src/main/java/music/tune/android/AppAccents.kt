@@ -9,7 +9,7 @@ import android.widget.LinearLayout
 import androidx.core.graphics.ColorUtils
 
 internal object AppAccents {
-    data class Option(val name: String, val color: Int, val paper: Int, val style: Int, val lightStyle: Int)
+    data class Option(val name: String, val color: Int, val paper: Int, val style: Int, val lightStyle: Int, val fill: Int = color)
     val choices = listOf(
         Option("Неон", 0xffFF2885.toInt(), 0xffDB2272.toInt(), R.style.AccentPink, R.style.PaperPink),
         Option("Жёлтый", 0xffFFDB37.toInt(), 0xff87741D.toInt(), R.style.AccentGold, R.style.PaperGold),
