@@ -1829,7 +1829,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val back = ui.glassCircleIcon(Symbol.CLOSE, "Вернуться к Моей волне", 38, 15, ui.palette.accentText) {
                 returnToWave()
             }.apply {
-                background = ui.touch(AppAccents.tint(0x20), 19)
+                background = android.graphics.drawable.InsetDrawable(ui.touch(AppAccents.tint(0x20), 13), ui.dp(5))
                 visibility = View.GONE
             }
             homeReturn = back
@@ -1862,16 +1862,43 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     lp.width = if (heading.isActivated) minOf(MeasureSpec.getSize(w), ui.dp(184)) else -1
                     lp.leftMargin = inset
                     lp.rightMargin = inset
-                    lp.bottomMargin = if (output?.line?.visibility == VISIBLE) ui.dp(19) else 0
+                    val device = output?.line?.takeIf { it.visibility == VISIBLE }
+                    lp.bottomMargin = device?.let {
+                        val row = it.layoutParams as FrameLayout.LayoutParams
+                        row.leftMargin = inset
+                        row.rightMargin = inset
+                        row.height = maxOf(it.lineHeight, it.compoundDrawables[0]?.bounds?.height() ?: 0)
+                            .coerceAtMost(MeasureSpec.getSize(h) / 2)
+                        row.height
+                    } ?: 0
                     super.onMeasure(w, h)
                 }
+
+                private val ink = android.graphics.Rect()
                 override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
                     super.onLayout(changed,l,t,r,b)
-                    if (back.visibility != VISIBLE) return
                     val lines = heading.layout ?: return
+                    if (lines.lineCount == 0) return
+                    val device = output?.line?.takeIf { it.visibility == VISIBLE }
                     val span = (0 until lines.lineCount).maxOfOrNull { lines.getLineWidth(it) } ?: 0f
+                    // Align the visible text, allowing for the display font's asymmetric leading.
+                    val text = heading.text.toString()
+                    heading.paint.getTextBounds(text, 0, text.length, ink)
+                    val first = heading.baseline + ink.top
+                    val last = heading.baseline + ink.bottom +
+                        lines.getLineBaseline(lines.lineCount - 1) - lines.getLineBaseline(0)
+                    val group = last - first + (device?.let { it.height + ui.dp(2) } ?: 0)
+                    val dy = (height - group) / 2 - first
+                    heading.offsetTopAndBottom(dy - heading.top)
+                    device?.offsetTopAndBottom(last + dy + ui.dp(2) - device.top)
+                    val action = when {
+                        back.visibility == VISIBLE -> back
+                        spinner.visibility == VISIBLE -> spinner
+                        else -> return
+                    }
                     val x = ((width + span) * .5f).toInt() + ui.dp(4)
-                    back.offsetLeftAndRight(x.coerceAtMost(width - back.width) - back.left)
+                    action.offsetLeftAndRight(x.coerceAtMost(width - action.width) - action.left)
+                    action.offsetTopAndBottom((first + last - action.height) / 2 + dy - action.top)
                 }
             }, LinearLayout.LayoutParams(0,ui.dp(HOME_HEADING_DP),1f))
             syncHomeTitle()

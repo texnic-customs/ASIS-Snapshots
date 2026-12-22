@@ -22,7 +22,9 @@ internal object SharedAudio {
     }
     data class Entry(val album:String,val url:String,val pin:AudioPin,val duration:Long,
                      val cover:String?=null,val artist:String="",val title:String="",val release:String="",val artistId:String="",val position:Int=0,
-                     val artists:List<Card> = emptyList(),val disc:Int=0)
+                     val artists:List<Card> = emptyList(),val disc:Int=0) {
+        fun cacheTag() = "$url|${pin.hash}|$duration"
+    }
     data class Library(val version:Long,val tracks:Map<String,Entry>)
     @Volatile private var current=Library(0, emptyMap())
     private val started=AtomicBoolean()
@@ -30,6 +32,9 @@ internal object SharedAudio {
     fun snapshot()=current
     fun entries() = current.tracks
     val revision get() = current.version
+    private val trackIdPattern = Regex("[1-9][0-9]{0,9}")
+    private val albumIdPattern = Regex("[1-9][0-9]{0,8}")
+    private val digestPattern = Regex("[a-f0-9]{64}")
     private val art = Regex("""(?:music-avatars\.music\.yandex\.net|avatars\.yandex\.net)/get-music-content/[0-9]+/[a-zA-Z0-9_-]+\.a\.([1-9][0-9]{0,8})-[0-9]+/%%""")
     fun albumCover(album:String, source:String?):String? {
         val path=source?.removePrefix("https://")?.removePrefix("//") ?: return null
@@ -39,7 +44,7 @@ internal object SharedAudio {
         url.removePrefix(PREFIX).matches(Regex("""[1-9][0-9]{0,5}/cover-[a-f0-9]{64}\.jpg"""))
     fun artwork(row:JSONObject,album:String):String? {
         val hash=row.optString("picture")
-        return if(hash.matches(Regex("[a-f0-9]{64}"))) base(row,"picturePart")+"cover-"+hash+".jpg"
+        return if(hash.matches(digestPattern)) base(row,"picturePart")+"cover-"+hash+".jpg"
             else albumCover(album,row.optString("cover"))
     }
     fun pin(url:String):AudioPin? {
@@ -91,8 +96,8 @@ internal object SharedAudio {
             val ext=row.getString("ext")
             val bytes=row.getLong("bytes")
             val ms=row.getLong("ms")
-            require(id.matches(Regex("[1-9][0-9]{0,9}")) && (if(standalone) album=="0" else album.matches(Regex("[1-9][0-9]{0,8}"))))
-            require(ext in listOf("flac","mp3") && hash.matches(Regex("[a-f0-9]{64}")))
+            require(id.matches(trackIdPattern) && (if(standalone) album=="0" else album.matches(albumIdPattern)))
+            require((ext == "flac" || ext == "mp3") && hash.matches(digestPattern))
             require(bytes in 1024..67108864 && ms in 1000..43199999 && id !in tracks)
             val label=row.optString("title").take(240)
             val artists=LibraryCredits.read(row)

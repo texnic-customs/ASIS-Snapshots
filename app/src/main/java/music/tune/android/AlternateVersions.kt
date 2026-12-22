@@ -144,7 +144,7 @@ internal class AlternateVersions(
         list.audioDurations[id] ?: list.tracks[id]?.optLong("durationMs")?.takeIf { it > 0 }
     }
 
-    fun audioCacheTag(id: String): String =
+    fun audioCacheTag(id: String): String = shared(id)?.cacheTag() ?:
         "${canonicalAudioUrl(id).orEmpty()}|${canonicalAudioRev(id).orEmpty()}|${canonicalAudioDurationMs(id) ?: 0L}"
 
     fun resolveWaveSeeds(seeds: List<String>): ResolvedWaveSeeds =

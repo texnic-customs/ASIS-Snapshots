@@ -285,9 +285,8 @@ internal class PlayerPanel(
         setDefaultFocusHighlightEnabled(false)
         gravity = Gravity.CENTER
         addView(sourceKind)
-        addView(ui.space(2))
-        addView(source)
-        outputLabel?.let { addView(it.line, LinearLayout.LayoutParams(-2, -2)) }
+        addView(source, LinearLayout.LayoutParams(-2, -2).apply { topMargin = ui.dp(2) })
+        outputLabel?.let { addView(it.line, LinearLayout.LayoutParams(-2, -2).apply { topMargin = ui.dp(2) }) }
         pressFeedback(.97f)
         setOnClickListener { if (pc != null) activity.pcRemotePanel() else activity.waveSettings() }
         isClickable = false

@@ -1194,7 +1194,32 @@ internal class MusicFiles(private val store: MusicStore) {
         throw networkError ?: flacUnavailable()
     }
 
-    private fun pinnedAlternatives(id: String) = store.versions.audio(id).filter { (pins[it] ?: SharedAudio.pin(it))?.id == id }
+    // The signed catalogue already has the hash. Avoid parsing every bundled pin
+    // on the first shared song, and never fall back to a revoked release URL.
+    private fun pinFor(url: String) =
+        if (url.startsWith(SharedAudio.PREFIX)) SharedAudio.pin(url) else pins[url]
+
+    fun warmShared(uid: String, track: String, wave: Boolean) {
+        val entry = SharedAudio.find(track) ?: return
+        if (store.offline || store.trafficLimit != null || store.profile.value?.uid != uid ||
+            !store.allowsPluginAudio(uid, track) || downloaded(uid, track) != null) return
+        val preference = effectiveVersion(uid, track)
+        if (preference == "original" || localAudio(uid, track, preference) != null ||
+            flacMode(wave, store.preferences.getString("waveFlac", "any"),
+                store.preferences.getBoolean("pureAudio", false)) == FlacMode.STRICT) return
+        val directory = streamDirectory(uid)
+        val tag = store.versions.audioCacheTag(track)
+        if (tag != entry.cacheTag()) return
+        val id = key(track, "alternate:$tag")
+        if (existing(directory, id) != null || directory.usableSpace < entry.pin.size * 2) return
+        val source = replacementStream(track, listOf(entry.url), null)
+        if (SharedAudio.find(track) != entry || store.offline || store.trafficLimit != null) return
+        // Share the exact in-flight transfer with the player. No playback/lyrics state changes.
+        val file = playbackFile(uid, source, directory, id)
+        trim(directory, file)
+    }
+
+    private fun pinnedAlternatives(id: String) = store.versions.audio(id).filter { pinFor(it)?.id == id }
 
     private fun alternateSources(uid: String, id: String): List<String> {
         if (!store.allowsPluginAudio(uid, id)) return emptyList()
@@ -1203,7 +1228,7 @@ internal class MusicFiles(private val store: MusicStore) {
     }
 
     private fun replacementStream(track: String, urls: List<String>, limit: Int?) =
-        cappedReplacement(urls, limit, store.versions.canonicalAudioDurationMs(track)) { (pins[it] ?: SharedAudio.pin(it))?.size }
+        cappedReplacement(urls, limit, store.versions.canonicalAudioDurationMs(track)) { pinFor(it)?.size }
 
     private fun originalSource(uid: String, id: String, quality: String, limit: Int?): Stream {
         if (store.profile.value?.uid != uid) throw MusicError("Войдите через Яндекс", 401)
@@ -1235,7 +1260,7 @@ internal class MusicFiles(private val store: MusicStore) {
         var last: IOException? = null
         for (address in source.urls) {
             try {
-                val pin = pins[address] ?: SharedAudio.pin(address)
+                val pin = pinFor(address)
                 if (pin == null && address.startsWith(SharedAudio.PREFIX)) throw IOException("Запись отозвана")
                 val connection = if (pin == null) secureConnection(address, wifi) else pin.open(address, wifi)
                 try {
@@ -1261,6 +1286,7 @@ internal class MusicFiles(private val store: MusicStore) {
                                 progress(if (total > 0) (100 * read / total).toInt().coerceIn(0, 99) else 0)
                             }
                             if (total > 0 && total != read) throw MusicError("Скачивание прервалось")
+                            if (address.startsWith(SharedAudio.PREFIX) && SharedAudio.pin(address) != pin) throw IOException("Запись отозвана")
                             if (pin != null && !pin.verify(read,requireNotNull(check))) throw MusicError("Не совпала контрольная сумма аудио")
                         }
                     }

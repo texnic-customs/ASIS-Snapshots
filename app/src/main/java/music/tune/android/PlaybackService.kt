@@ -903,6 +903,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         // A seek during prefetch already satisfied a pending skip.
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) extension?.playNext = false
         activeTrackId = mediaItem?.mediaId
+        scheduleShared()
         prepareVocals()
         val manualFade = crossfade?.manualTransition == true
         val automatic = !manualFade && (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO ||
@@ -961,7 +962,33 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         savePosition()
     }
 
+    private var warmSharedJob: Job? = null
+    private val warmingShared = java.util.concurrent.atomic.AtomicBoolean()
+
+    private fun scheduleShared() {
+        warmSharedJob?.cancel()
+        if (BuildConfig.IS_WATCH || !player.isPlaying || player.repeatMode == Player.REPEAT_MODE_ONE) return
+        warmSharedJob = scope.launch {
+            delay(4500)
+            if (!player.isPlaying || localDjOnly() || player.repeatMode == Player.REPEAT_MODE_ONE) return@launch
+            val index = player.nextMediaItemIndex
+            if (index == C.INDEX_UNSET) return@launch
+            val item = player.getMediaItemAt(index)
+            val track = QueueItems.track(item) ?: return@launch
+            if (track.id == player.currentMediaItem?.mediaId || SharedAudio.find(track.id) == null) return@launch
+            val uid = store.profile.value?.uid ?: return@launch
+            val wave = QueueItems.context(item).kind == "radio"
+            withContext(Dispatchers.IO) {
+                if (!localDjOnly() && warmingShared.compareAndSet(false, true)) {
+                    try { optional { store.files.warmShared(uid, track.id, wave) } }
+                    finally { warmingShared.set(false) }
+                }
+            }
+        }
+    }
+
     override fun onIsPlayingChanged(isPlaying: Boolean) {
+        scheduleShared()
         prepareVocals()
         if (isPlaying) flacSkips = 0
         activeTrackId = player.currentMediaItem?.mediaId

@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import java.io.File
 
 class SharedAudioTest {
+    @Test fun preloadedFileUsesPlaybackKeyAndChangesWithEdition() {
+        val hash = "b".repeat(64)
+        val url = SharedAudio.PREFIX + "2/42-$hash.mp3"
+        val song = SharedAudio.Entry("7", url, AudioPin("42", hash, 32000), 120000)
+        assertEquals("$url|$hash|120000", song.cacheTag())
+        assertNotEquals(song.cacheTag(), song.copy(duration=130000).cacheTag())
+        assertNotEquals(song.cacheTag(), song.copy(pin=song.pin.copy(hash="c".repeat(64))).cacheTag())
+        assertNotEquals(song.cacheTag(), song.copy(url=url.replace("audio-2","audio-3")).cacheTag())
+    }
+
     @Test fun sharedSongsAreSearchableWithNoPersonalFiles() {
         val assets = File("src/main/assets")
         val catalog = SharedAudio.parse(File(assets, "asis-library.json").readText(), File(assets, "library210.pub").readBytes())
