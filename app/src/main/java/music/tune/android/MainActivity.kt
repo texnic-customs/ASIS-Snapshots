@@ -1850,7 +1850,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     addView(back, FrameLayout.LayoutParams(ui.dp(36), ui.dp(36), Gravity.END or Gravity.CENTER_VERTICAL))
                     addView(spinner, FrameLayout.LayoutParams(ui.dp(18), ui.dp(18), Gravity.END or Gravity.CENTER_VERTICAL))
                     output?.let {
-                        addView(it.line, FrameLayout.LayoutParams(-1, ui.dp(19), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+                        // Center the Bluetooth drawable and device name as a single unit.
+                        addView(it.line, FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ui.dp(19), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                        ))
                     }
                 }
                 override fun onMeasure(w: Int, h: Int) {

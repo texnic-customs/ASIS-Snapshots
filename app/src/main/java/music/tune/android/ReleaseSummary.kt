@@ -4,6 +4,9 @@ internal data class ReleaseSummary(val version: String, val phone: List<String>,
 
 // Entries follow the published builds, newest first. Keep local-only versions labelled.
 internal val releaseHistory = listOf(
+    ReleaseSummary("2.5.5", listOf(
+        "На экране «Моя волна» значок Bluetooth и название устройства теперь расположены рядом по центру."
+    )),
     ReleaseSummary("2.5.4", listOf(
         "На главном экране видно, куда выводится звук. Цвета обновляются при смене трека и устройства.",
         "Плавный переход работает при переключении вперёд. Назад можно вернуться сразу.",
