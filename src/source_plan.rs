@@ -132,8 +132,8 @@ impl Plan {
         }
         if self.choice==Choice::FullOnce {return Err(Conflict::Unavailable.into());}
         if let Some(s)=self.saved.as_ref().filter(|s| s.original || s.source_url.is_none()) {
-            if self.cap.is_some() || !hires::requested(self.quality.code()) || hires::flac(&s.codec)
-                || (self.offline && !self.strict()) {return Ok(Route::CachedService);}
+            // Prefer FLAC only when streaming is needed. Strict FLAC still rejects lossy files.
+            if !self.strict() || hires::flac(&s.codec) {return Ok(Route::CachedService);}
             if self.offline {return Err(hires::NO_FLAC.to_owned().into());}
         }
         if self.offline {return Err("Нет подходящей записи на устройстве".to_owned().into());}
@@ -216,15 +216,7 @@ impl Plan {
         } else if let Some(prepared)=player.play_prepared_for(generation,Some(track),&self.key()) {
             prepared?
         } else {
-            let file = match self.resolve(route,token) {
-                Ok(info)=>info,
-                Err(_) if route==Route::Service && self.quality==Quality::PreferFlac &&
-                    self.cap.is_none() && self.saved.as_ref().is_some_and(|s|s.original || s.source_url.is_none()) => {
-                    let sound=cached(self.saved.as_ref().unwrap())?;
-                    return Ok(self.started(player,generation,sound,Route::CachedService));
-                }
-                Err(e)=>return Err(e),
-            };
+            let file=self.resolve(route,token)?;
             if let Err(e)=player.play_for(generation,Some(track),&file) {
                 if route.full() && e!=hires::NO_FLAC {return Err(Conflict::Unavailable.into());}
                 return Err(e.into());
@@ -527,6 +519,21 @@ mod tests {
             assert_eq!(audio.bitrate,323);
         }
         p.full=None;
+        assert_eq!(p.route().unwrap(),Route::CachedService);
+    }
+    #[test] fn downloaded_mp3_wins_even_online_unless_flac_is_required() {
+        let mut p=plan(Quality::PreferFlac);
+        let mut file=saved(p.full.as_ref().unwrap(),true);
+        file.codec="mp3".into();
+        p.saved=Some(file);
+        p.full=None;
+        p.edition=Some("another".into());
+        assert_eq!(p.route().unwrap(),Route::CachedService);
+        p.quality=Quality::OnlyFlac;
+        assert_eq!(p.route().unwrap(),Route::Service);
+        p.offline=true;
+        assert!(p.route().is_err());
+        p.quality=Quality::PreferFlac;
         assert_eq!(p.route().unwrap(),Route::CachedService);
     }
     #[test] fn mismatched_revision_and_offline_cache_never_masquerade_as_current() {
