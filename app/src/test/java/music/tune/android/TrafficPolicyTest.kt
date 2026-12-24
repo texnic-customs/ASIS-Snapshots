@@ -5,6 +5,23 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TrafficPolicyTest {
+    @Test fun downloadsPrecedeOptionalStreamsButRespectEditionAndStrictQuality() {
+        val original = AudioEdition.ORIGINAL
+        val alternate = AudioEdition.ALTERNATE
+        for (mode in listOf(FlacMode.ANY, FlacMode.PREFER)) {
+            val policy = PlaybackPolicy.resolve("auto", null, mode, null)
+            assertTrue(policy.useDownload(original, original) { error("Unexpected replacement lookup") })
+            assertTrue(policy.useDownload(original, null) { false })
+            assertTrue(policy.useDownload(alternate, alternate) { true })
+            assertFalse(policy.useDownload(alternate, alternate) { false })
+            assertFalse(policy.useDownload(alternate, original) { true })
+            assertFalse(policy.useDownload(original, alternate) { true })
+        }
+        val strict = PlaybackPolicy.resolve("auto", null, FlacMode.STRICT, null)
+        assertFalse(strict.useDownload(original, original) { true })
+        assertTrue(strict.probeFlac(original))
+    }
+
     private fun audio(kbps: Int?, codec: String = "mp3", quality: String = "nq") =
         Stream(listOf("https://cdn.example/$codec"), codec = codec, quality = quality, kbps = kbps)
 

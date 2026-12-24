@@ -34,6 +34,11 @@ internal data class PlaybackPolicy(val preference: String, val limit: Int?, val 
         else -> AudioEdition.ORIGINAL
     }
 
+    // Strict playback still verifies the actual codec in findFlac, including local files.
+    inline fun useDownload(requested: AudioEdition, saved: AudioEdition?, current: () -> Boolean): Boolean =
+        flac != FlacMode.STRICT && matchingDownload(requested, saved, automatic = false, offline = false) &&
+            (requested != AudioEdition.ALTERNATE || current())
+
     fun probeFlac(edition: AudioEdition) = flac == FlacMode.STRICT ||
         (flac == FlacMode.PREFER && edition == AudioEdition.ORIGINAL)
 

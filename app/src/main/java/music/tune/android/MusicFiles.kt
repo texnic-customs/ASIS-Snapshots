@@ -269,7 +269,11 @@ internal class MusicFiles(private val store: MusicStore) {
 
     private fun downloadLyricsRecording(uid: String, id: String): LyricsRecording? {
         val file = downloaded(uid, id) ?: return null
-        val row = downloadEntries(uid).firstOrNull { it.text("id") == id } ?: return LyricsRecording.fromFile(file)
+        return savedRecording(file, downloadEntries(uid).firstOrNull { it.text("id") == id })
+    }
+
+    private fun savedRecording(file: File, row: JSONObject?): LyricsRecording {
+        if (row == null) return LyricsRecording.fromFile(file)
         return when (row.text("audioEdition")) {
             AudioEdition.ORIGINAL.name -> LyricsRecording.original
             AudioEdition.ALTERNATE.name -> LyricsRecording.alternate(row.text("audioSourceUrl"), row.text("audioRev"),
@@ -348,7 +352,11 @@ internal class MusicFiles(private val store: MusicStore) {
     }
 
     private fun downloadEdition(uid: String, id: String): AudioEdition? {
-        val value = downloadEntries(uid).firstOrNull { it.text("id") == id }?.text("audioEdition")
+        return downloadEntries(uid).firstOrNull { it.text("id") == id }?.let { downloadEdition(it) }
+    }
+
+    private fun downloadEdition(row: JSONObject): AudioEdition? {
+        val value = row.text("audioEdition")
         return AudioEdition.entries.firstOrNull { it.name == value }
     }
 
@@ -973,6 +981,14 @@ internal class MusicFiles(private val store: MusicStore) {
             if (policy.flac == FlacMode.STRICT && details?.flac != true) throw incompatible()
             return resolved(Uri.fromFile(manual), LyricsRecording.fromFile(manual), "на устройстве", details?.label)
         }
+        // A matching download wins before a community redirect or an optional network FLAC probe.
+        val download = downloaded(uid, track)?.takeIf { it.length() > 0L }
+        val row = download?.let { downloadEntries(uid).firstOrNull { it.text("id") == track } }
+        val savedEdition = row?.let { downloadEdition(it) }
+        fun saved(file: File) = resolved(Uri.fromFile(file), savedRecording(file, row), "скачано", actual = savedEdition)
+        if (download != null && policy.useDownload(edition, savedEdition) {
+                row != null && isCurrentReplacement(track, row)
+            }) return saved(download)
         if (!offline && preference == "auto" && store.allowsAlternate(uid,track) && policy.flac != FlacMode.STRICT) {
             val other = Community.replacement(track)
             if (other != null) {
@@ -1014,17 +1030,6 @@ internal class MusicFiles(private val store: MusicStore) {
                 return resolved(Uri.fromFile(result.file), result.recording, if (saved) "скачано" else "FLAC",
                     result.details.label, if (saved) downloadEdition(uid, track) else result.recording.edition)
             }
-        }
-        val download = downloaded(uid, track)
-        val savedEdition = if (download != null) downloadEdition(uid, track) else null
-        fun saved(file: File) = resolved(Uri.fromFile(file),
-            downloadLyricsRecording(uid, track) ?: LyricsRecording.fromFile(file), "скачано", actual = savedEdition)
-        if (download != null && matchingDownload(edition, savedEdition, automatic = false, offline = offline)) {
-            val current = if (edition != AudioEdition.ALTERNATE) true else {
-                val row = downloadEntries(uid).firstOrNull { it.text("id") == track }
-                row != null && isCurrentReplacement(track, row)
-            }
-            if (current) return saved(download)
         }
         val directory = streamDirectory(uid)
         val quality = store.streamQuality
