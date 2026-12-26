@@ -28,7 +28,7 @@ internal object AppAccents {
         private set
     fun select(color: Int) {
         base = choices.firstOrNull { it.color == color } ?: choices.first()
-        current = base
+        show(base)
     }
     // Views in dialogs and recycled pages do not belong to the activity root.
     // Keep only weak keys and notify subscribers without rebuilding view trees.

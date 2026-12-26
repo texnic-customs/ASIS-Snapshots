@@ -40,6 +40,7 @@ class TuneApp : Application() {
     override fun onCreate() {
         super.onCreate()
         store = MusicStore(this)
+        if (!BuildConfig.IS_WATCH) CoverView.observeNetwork(this)
         store.scope.launch {
             if (!store.personal.prepareForUpdate()) {
                 store.message("Освободите место для переноса личных записей перед обновлением")

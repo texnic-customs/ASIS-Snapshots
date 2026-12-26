@@ -24,6 +24,10 @@ internal object SharedAudio {
                      val cover:String?=null,val artist:String="",val title:String="",val release:String="",val artistId:String="",val position:Int=0,
                      val artists:List<Card> = emptyList(),val disc:Int=0) {
         fun cacheTag() = "$url|${pin.hash}|$duration"
+
+        fun creditsFor(track: Track): List<Card> =
+            if (artists.isNotEmpty() && pin.id == track.id && album == (track.album?.id ?: "0")) artists
+            else track.artists
     }
     data class Library(val version:Long,val tracks:Map<String,Entry>)
     @Volatile private var current=Library(0, emptyMap())

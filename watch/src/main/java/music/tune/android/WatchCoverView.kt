@@ -33,7 +33,7 @@ internal class WatchCoverView(context: Context, private val tone: (Int) -> Unit)
     }
 
     fun bind(value: WatchArtwork?, size: Int) {
-        if (artwork == value && sizePx == size && loaded) return
+        if (artwork == value && sizePx == size && (loaded || loading?.isActive == true)) return
         loading?.cancel()
         artwork = value
         sizePx = size
@@ -60,7 +60,7 @@ internal class WatchCoverView(context: Context, private val tone: (Int) -> Unit)
         val owner = findViewTreeLifecycleOwner() ?: return
         val loader = loader(context.applicationContext)
         loading = owner.lifecycleScope.launch {
-            owner.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 if (loaded) return@repeatOnLifecycle
                 for (waitMs in longArrayOf(0, 1_500, 6_000)) {
                     if (waitMs > 0) {

@@ -2,6 +2,9 @@ package music.tune.android
 
 // Independent watch releases do not add empty entries to the phone changelog.
 internal val watchReleaseHistory = listOf(
+    ReleaseSummary("2.6.0", listOf(), listOf(
+        "Локальная сборка для проверки фоновой работы плеера и пульта."
+    )),
     ReleaseSummary("2.5.0", listOf(), listOf(
         "Улучшили распознавание первого движения по сенсорному безелю. Начните сверху для громкости или снизу для перемотки. Направление можно менять, не отрывая палец."
     )),

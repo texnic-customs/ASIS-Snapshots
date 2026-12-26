@@ -140,6 +140,7 @@ internal fun FadeWindow.bassTransfer(): BassTransfer? {
 @OptIn(UnstableApi::class)
 internal class DjTransitionProcessor(
     private val bus: DjBus,
+    private val boostEnabled: () -> Boolean,
     private val clockUs: () -> Long,
 ) : BaseAudioProcessor() {
     private var filter: DjSweep? = null
@@ -169,8 +170,15 @@ internal class DjTransitionProcessor(
         seam = null
     }
 
+    private val boost = OutputBoost()
+
     private fun finish(output: ByteBuffer) {
         output.flip()
+        if (!BuildConfig.IS_WATCH) {
+            // Reserve headroom while Android mixes two independent AudioTracks.
+            boost.process(output, inputAudioFormat.sampleRate, inputAudioFormat.channelCount,
+                boostEnabled() && bus.window == null)
+        }
         if (!BuildConfig.IS_WATCH && bus.foreground) {
             PlayedSpectrum.sampleDeck(output, inputAudioFormat.sampleRate, inputAudioFormat.channelCount, bus)
         }

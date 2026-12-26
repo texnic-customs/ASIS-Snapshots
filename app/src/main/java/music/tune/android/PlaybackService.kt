@@ -176,6 +176,27 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     // Keep track loudness independent of the player's master, including at mute.
     private var trackGain = 1f
     private var masterGain = 1f
+    @Volatile private var boostEnabled = false
+    private var boostedOutput: Int? = null
+
+    private fun updateBoost() {
+        if (BuildConfig.IS_WATCH) return
+        val requested = store.preferences.getBoolean(OutputBoost.KEY, false)
+        val output = if (requested && !pureAudio) PlayingOutputs.current()?.id else null
+        boostedOutput = output
+        boostEnabled = output != null
+        if (requested && output == null) store.preferences.edit().remove(OutputBoost.KEY).apply()
+    }
+
+    private fun checkBoostRoute(playing: Boolean) {
+        val expected = boostedOutput ?: return
+        val actual = if (playing) PlayingOutputs.current()?.id else null
+        boostEnabled = actual == expected
+        if (actual != null && !boostEnabled) {
+            store.preferences.edit().remove(OutputBoost.KEY).apply()
+            store.message("Сменился аудиовыход. Усиление выключено")
+        }
+    }
     private var crossfade: Crossfade? = null
     private var resumeWave: Job? = null
     private val connectivity get() = getSystemService(ConnectivityManager::class.java)
@@ -239,6 +260,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     @Volatile private var carStartupEnabled = false
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
         if (key == null || key == CarDisplay.ENABLED) carStartupEnabled = prefs.getBoolean(CarDisplay.ENABLED, false)
+        if (key == null || key == OutputBoost.KEY || key == "pureAudio") updateBoost()
         if (key == PreviousPress.KEY) previousPress.reset()
         if (key == "pureAudio" || key?.startsWith("studio.") == true || key?.startsWith("delay2.") == true) delayMonitor.update(true)
         if (key == "pureAudio" || key == "waveFlac" || key == "alternate" || key == "catalog" ||
@@ -354,6 +376,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         setMediaNotificationProvider(DefaultMediaNotificationProvider.Builder(this).build().apply {
             setSmallIcon(R.drawable.media_status)
         })
+        updateBoost()
         effects = SoundSettings.tuning(store.preferences)
         musicHaptics = MusicHaptics(this).apply { update(effects) }
         carStartupEnabled = store.preferences.getBoolean(CarDisplay.ENABLED, false)
@@ -502,7 +525,10 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         store.preferences.registerOnSharedPreferenceChangeListener(settingsListener)
         delayMonitor.start()
         if (!BuildConfig.IS_WATCH) scope.launch {
-            PlayingOutputs.changes.collectLatest { delayMonitor.update() }
+            PlayingOutputs.changes.collectLatest {
+                delayMonitor.update()
+                checkBoostRoute(player.isPlaying)
+            }
         }
         optional { connectivity.registerDefaultNetworkCallback(networkCallback) }
         speed()
@@ -903,6 +929,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         // A seek during prefetch already satisfied a pending skip.
         if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) extension?.playNext = false
         activeTrackId = mediaItem?.mediaId
+        if (BuildConfig.IS_WATCH && mediaItem != null) player.setWakeMode(C.WAKE_MODE_NETWORK)
         scheduleShared()
         prepareVocals()
         val manualFade = crossfade?.manualTransition == true
@@ -922,7 +949,11 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
         updateWidget()
         refreshCar(AutoMenu.HOME, AutoMenu.RECENT)
         persist()
-        if (mediaItem != null && player.mediaItemCount - player.currentMediaItemIndex <= 3) extendWave()
+        val source = QueueItems.context(mediaItem)
+        if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED && mediaItem != null &&
+            source.kind == "search" && source.item == mediaItem.mediaId && player.mediaItemCount == 1) {
+            startAfterTrack(mediaItem.mediaId, fromSearch = true)
+        } else if (mediaItem != null && player.mediaItemCount - player.currentMediaItemIndex <= 3) extendWave()
         if (player.isPlaying) beginListen()
     }
 
@@ -988,6 +1019,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) {
+        checkBoostRoute(isPlaying)
         scheduleShared()
         prepareVocals()
         if (isPlaying) flacSkips = 0
@@ -1005,7 +1037,8 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     override fun onTimelineChanged(timeline: androidx.media3.common.Timeline, reason: Int) {
         if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) previousPress.reset()
         if (reason == Player.TIMELINE_CHANGE_REASON_PLAYLIST_CHANGED) {
-            if (afterTrack?.loading == true) cancelAfterTrack()
+            // Appending a manual request does not invalidate the seed.
+            if (afterTrack?.loading == true && player.currentMediaItem != afterTrackOrigin) cancelAfterTrack()
             cancelAlbumRequest()
             cancelWaveExtension(unlessSession = QueueItems.continuation(player).wave)
             persist()
@@ -1014,13 +1047,21 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
 
     private fun confirmFormat() {
         val id = player.currentMediaItem?.mediaId ?: return
+        if (BuildConfig.IS_WATCH) {
+            val key = player.currentMediaItem?.localConfiguration?.uri
+            val scheme = synchronized(openedAudio) { openedAudio[key]?.scheme }
+            player.setWakeMode(watchWakeMode(scheme == "file" || scheme == "content"))
+        }
         store.files.formatReport(id, player, remember = true)
     }
 
     override fun onTracksChanged(tracks: androidx.media3.common.Tracks) = confirmFormat()
 
     override fun onPlaybackStateChanged(playbackState: Int) {
-        if (playbackState == Player.STATE_READY) confirmFormat()
+        if (playbackState == Player.STATE_READY) {
+            confirmFormat()
+            checkBoostRoute(player.isPlaying)
+        }
         if (playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED) {
             store.files.audioConflict.value = null
             if (playbackState == Player.STATE_ENDED) onePlay = null
@@ -1251,7 +1292,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 .setAudioProcessors(arrayOf(
                     AudioProfileProcessor(store.audioProfiles, store.scope) { if (signals.foreground) activeTrackId else null },
                     processor,
-                    DjTransitionProcessor(signals) { clockSink?.trackInputUs ?: C.TIME_UNSET },
+                    DjTransitionProcessor(signals, { boostEnabled }) { clockSink?.trackInputUs ?: C.TIME_UNSET },
                 ))
                 .build()
             return AudioClockSink(baseSink, publishClock = signals.foreground).also {
@@ -1303,28 +1344,32 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
     }
 
     private var afterTrack: AfterTrack? = null
+    private var afterTrackOrigin: MediaItem? = null
     private var afterTrackJob: Job? = null
 
     private fun cancelAfterTrack() {
         val request = afterTrack ?: return
         afterTrack = null
+        afterTrackOrigin = null
         afterTrackJob?.cancel()
         afterTrackJob = null
         if (request.loading && !sleepArmed) player.pauseAtEndOfMediaItems = false
         crossfade?.settingsChanged()
     }
 
-    private fun startAfterTrack(id: String?) {
+    private fun startAfterTrack(id: String?, fromSearch: Boolean = false) {
         val uid = activeUser ?: return
         val origin = player.currentMediaItem ?: return
         val seed = QueueItems.track(origin) ?: return
         if (id != seed.id || player.playbackState == Player.STATE_ENDED) return
-        store.message("Моя волна начнётся после этого трека")
+        store.message(if (fromSearch) "Загружаем волну по треку…" else "Моя волна начнётся после этого трека")
         if (afterTrack != null) return
         cancelAlbumRequest()
         cancelWaveExtension()
         resumeWave?.cancel()
+        if (fromSearch && player.repeatMode == Player.REPEAT_MODE_ONE) player.repeatMode = Player.REPEAT_MODE_OFF
         val request = AfterTrack(seed.id)
+        afterTrackOrigin = origin
         afterTrack = request
         crossfade?.settingsChanged()
         // Keep the old queue for rollback. Hold the renderer only if the song ends before the response.
@@ -1357,6 +1402,7 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
             val action = request.finish(items.isNotEmpty())
             if (items.isEmpty()) {
                 afterTrack = null
+                afterTrackOrigin = null
                 if (!sleepArmed) player.pauseAtEndOfMediaItems = false
                 crossfade?.settingsChanged()
                 store.message("Не удалось загрузить волну. Повторите в меню трека.")
@@ -1371,10 +1417,11 @@ class PlaybackService : MediaLibraryService(), Player.Listener {
                 }
                 return@launch
             }
-            if (player.repeatMode == Player.REPEAT_MODE_ONE) player.repeatMode = Player.REPEAT_MODE_OFF
+            if (!fromSearch && player.repeatMode == Player.REPEAT_MODE_ONE) player.repeatMode = Player.REPEAT_MODE_OFF
             player.shuffleModeEnabled = false
             val next = player.currentMediaItemIndex + 1
-            player.replaceMediaItems(next, player.mediaItemCount, items)
+            if (fromSearch) player.addMediaItems(items)
+            else player.replaceMediaItems(next, player.mediaItemCount, items)
             if (!sleepArmed) player.pauseAtEndOfMediaItems = false
             result?.second?.let { sessionId ->
                 scope.launch { optional { store.online { waveFeedback(sessionId, "radioStarted") } } }

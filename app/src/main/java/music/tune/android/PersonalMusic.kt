@@ -20,6 +20,14 @@ import java.util.UUID
 /** Keep public track IDs for replacements so likes, recommendations and album links still work. */
 internal object PersonalSongs {
     fun imported(id: String) = personalId(id) && !bundled(id)
+
+    fun artistPage(id: String, candidates: List<Track>): MusicPage? {
+        if (id.isBlank()) return null
+        val songs = candidates.filter { song -> song.artists.any { it.id == id } }.distinctBy { it.id }
+        val artist = songs.firstOrNull()?.artists?.first { it.id == id } ?: return null
+        val releases = songs.mapNotNull { it.album }.distinctBy { it.id }
+        return MusicPage(artist, songs, ArtistDiscography.split(releases))
+    }
     fun privateAlbum(id: String) = id.toLongOrNull()?.let { it in 8_000_000_000L..8_999_999_999L } == true
     fun privateArtist(id: String) = id.toLongOrNull()?.let { it in 800_000_000L..899_999_999L } == true
     // Separate from the legacy private import. Never send this ID to Yandex.
@@ -46,7 +54,7 @@ internal object PersonalSongs {
     fun sharedTrack(id: String, lookup: (String) -> SharedAudio.Entry?): Track? {
         val entry = lookup(id) ?: return null
         val song = published.firstOrNull { it.id == id } ?: run {
-            if (entry.artist.isBlank() || entry.title.isBlank()) return null
+            if ((entry.artist.isBlank() && entry.artists.isEmpty()) || entry.title.isBlank()) return null
             val album = entry.album.takeUnless { it=="0" }?.let {
                 Card(Kind.ALBUM,it,entry.release.ifBlank { entry.title },cover=entry.cover)
             }
@@ -179,7 +187,7 @@ internal class PersonalMusic(private val store: MusicStore) {
                 field(MediaMetadataRetriever.METADATA_KEY_ALBUM), field(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST),
                 ms, field(MediaMetadataRetriever.METADATA_KEY_YEAR))
             val id = 820_000_000_000_000L + Math.floorMod(UUID.randomUUID().leastSignificantBits, 10_000_000_000_000L)
-            val track = Track(id.toString(), tags.title, listOf(Card(Kind.ARTIST, "", tags.artist)),
+            val track = Track(id.toString(), tags.title, localArtists(tags.artist),
                 album = tags.album.takeIf(String::isNotBlank)?.let { Card(Kind.ALBUM, "", it, tags.albumArtist) },
                 duration = tags.duration, originalAvailable = false, alternate = true, year = tags.year)
             return Preview(track, bytes)
@@ -327,7 +335,7 @@ internal class PersonalMusic(private val store: MusicStore) {
                 val previous = read(uid).tracks
                 val old = previous.firstOrNull { it.id==original.id && PersonalSongs.imported(it.id) }
                     ?: throw MusicError("Песня изменена во время обмена")
-                val candidate = old.copy(title=title, artists=listOf(artist))
+                val candidate = old.withLeadArtist(artist).copy(title=title)
                 val revised = knownArtists(previous).assign(candidate,artist.takeIf{it.id.isNotBlank()})
                     .copy(id=old.id)
                 if (!words.isNullOrBlank()) {

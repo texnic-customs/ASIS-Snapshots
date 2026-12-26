@@ -26,11 +26,13 @@ internal class PlayerOutputLabel(private val host: MainActivity, private val ui:
     private var dialog: Dialog? = null
     private var detail: (() -> Unit)? = null
     private var fixedColor = 0
-    private val mark = BluetoothMark().apply { setBounds(0,0,ui.dp(12),ui.dp(16)) }
+    private val mark = BluetoothMark().apply { setBounds(0,0,ui.dp(11),ui.dp(14)) }
     val line = android.widget.TextView(host).apply {
         maxLines = 1
         ellipsize = android.text.TextUtils.TruncateAt.END
-        textSize = 12f
+        textSize = 11f
+        alpha = .70f
+        minimumHeight = ui.dp(19)
         includeFontPadding = false
         typeface = ui.strong
         visibility = View.GONE

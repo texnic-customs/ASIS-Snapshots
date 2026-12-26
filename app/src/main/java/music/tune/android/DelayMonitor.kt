@@ -34,7 +34,7 @@ internal data class SqRoute(val id:String, val name:String, val manual:Boolean =
     companion object {
         // A head unit may have a fixed amplifier but no selectable media route.
         // Never alias the speaker, a named USB device or another account.
-        val local = SqRoute("local:unidentified", "Это устройство")
+        val local = SqRoute("local:unidentified", BUILTIN_PROFILE)
         val ambiguous = SqRoute("multiple:outputs", "Несколько аудиовыходов")
 
         fun named(type:Int,raw:String): SqRoute? {
@@ -44,7 +44,25 @@ internal data class SqRoute(val id:String, val name:String, val manual:Boolean =
     }
 }
 
-internal fun MusicStore.sqRoute(): SqRoute = detectedSqRoute() ?: SqRoute.local
+internal const val BUILTIN_PROFILE = "Без подключений"
+
+// Older head units expose their built-in amplifier as a bus or a line output.
+// Keep the original route ID so saved SQ banks survive the upgrade.
+internal fun SqRoute.builtIn(car: Boolean): Boolean = id == "speaker" || id == SqRoute.local.id ||
+    (car && when (id) {
+        "wired:${AudioDeviceInfo.TYPE_BUS}", "wired:${AudioDeviceInfo.TYPE_LINE_ANALOG}",
+        "wired:${AudioDeviceInfo.TYPE_LINE_DIGITAL}" -> true
+        else -> false
+    })
+
+internal fun MusicStore.sqRoute(): SqRoute {
+    val route = detectedSqRoute() ?: SqRoute.local
+    val car = preferences.getBoolean(CarDisplay.ENABLED, false)
+    if (!route.builtIn(car)) return route
+    // Never transfer the built-in profile to an unidentified Bluetooth sink.
+    if (bluetoothOutput() != null) return SqRoute.ambiguous
+    return if (car && route.name != BUILTIN_PROFILE) route.copy(name = BUILTIN_PROFILE) else route
+}
 
 private fun MusicStore.detectedSqRoute(): SqRoute? = runCatching {
         val playing = PlayingOutputs.current()
@@ -85,7 +103,9 @@ private fun MusicStore.detectedSqRoute(): SqRoute? = runCatching {
                     AudioDeviceInfo.TYPE_WIRED_HEADPHONES,AudioDeviceInfo.TYPE_WIRED_HEADSET) ->
                     SqRoute("wired:" + external[0].type,"Проводной выход")
                 external.size==1 -> SqRoute.named(external[0].type,external[0].productName.toString())
-                external.size > 1 && external.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP } -> SqRoute.ambiguous
+                external.size > 1 && external.any { isBluetoothSink(it.type) ||
+                    it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES || it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET } -> SqRoute.ambiguous
                 else -> return null
             }
         }

@@ -6,6 +6,47 @@ import java.io.IOException
 
 class WatchEnginePolicyTest {
     private val policy = WatchEnginePolicy
+    @Test fun localPlaybackDoesNotRetainTheNetworkWakeModeBetweenStreams() {
+        val local = androidx.media3.common.C.WAKE_MODE_LOCAL
+        val stream = androidx.media3.common.C.WAKE_MODE_NETWORK
+        assertEquals(listOf(stream, local, stream, local), listOf(false, true, false, true).map(::watchWakeMode))
+    }
+
+    @Test fun delayedTileCannotControlTheNextSongAfterQueueFiltering() {
+        val old = song(1)
+        val command = requireNotNull(TileButtons("frame","owner/watch",old.id,false,true)
+            .command("frame/next","owner/watch"))
+        val (queue, index) = requireNotNull(policy.queue(listOf(old.copy(unavailable=true),song(2)), 1) { !it.unavailable })
+        assertEquals(0, index)
+        assertFalse(tileActionCurrent(command.action, command.track, queue[index].id, command.state, true, false))
+        assertFalse(policy.releaseController(false, true, false, false))
+        assertFalse(policy.releaseController(false, false, true, false))
+        assertTrue(policy.releaseController(false, false, false, false))
+    }
+    @Test fun hiddenControllerCanBeReleasedAfterLatePauseOrEndOnly() {
+        assertTrue(policy.releaseController(false, false, false, false))
+        assertTrue(policy.releaseController(false, false, true, true))
+        assertFalse(policy.releaseController(false, false, true, false))
+        assertFalse(policy.releaseController(false, true, false, false))
+        assertFalse(policy.releaseController(true, false, false, true))
+    }
+
+    @Test fun idleTileBacksOffAndDisabledMotionDoesNotWake() {
+        assertTrue(policy.tileDelay(true, false) > policy.tileDelay(true, true))
+        assertTrue(policy.tileDelay(false, false) > policy.tileDelay(false, true))
+        assertEquals(0L, policy.ringDelay(0))
+        assertTrue(policy.ringDelay(25) > 25)
+        assertTrue(policy.ringDelay(48) > policy.ringDelay(25))
+        assertEquals(120L, policy.ringDelay(120))
+    }
+
+    @Test fun lyricsSlowDownAwayFromBoundariesButKeepLiveSync() {
+        assertEquals(1000L, policy.lyricsDelay(false, true, 10))
+        assertEquals(90L, policy.lyricsDelay(true, true, 2100))
+        assertEquals(500L, policy.lyricsDelay(true, false, 2100))
+        assertEquals(200L, policy.lyricsDelay(true, false, 400))
+        assertEquals(90L, policy.lyricsDelay(true, false, 120))
+    }
     private fun song(id: Int) = Track(id.toString(), "Запись $id")
     private fun playlist(id: String, owner: String? = "user") = Card(Kind.PLAYLIST,id,"Плейлист $id",owner=owner)
 

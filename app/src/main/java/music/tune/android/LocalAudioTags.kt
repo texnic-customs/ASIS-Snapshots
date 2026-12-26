@@ -40,6 +40,20 @@ internal fun creditKey(value: String): String = Normalizer.normalize(tag(value),
 
 internal fun Track.personalKey() = creditKey(artistText) to creditKey(title)
 
+// A comma, slash or ampersand can be part of a band's name.
+private val artistSeparator = Regex("""\s*;\s*|\s+(?:feat(?:uring)?|ft)\.?\s+""", RegexOption.IGNORE_CASE)
+internal fun localArtists(value: String): List<Card> =
+    tag(value.replace('\u0000', ';')).split(artistSeparator)
+        .map { it.trim() }.filter { it.isNotBlank() }.distinctBy(::creditKey)
+        .ifEmpty { listOf("") }.map { Card(Kind.ARTIST, "", it) }
+
+internal fun Track.withLeadArtist(artist: Card): Track = copy(
+    artists = listOf(artist) + artists.drop(1).filterNot {
+        if (artist.id.isNotBlank() && it.id.isNotBlank()) it.id == artist.id
+        else creditKey(it.title) == creditKey(artist.title)
+    }
+)
+
 /** Match an artist only if one exact, unambiguous, non-synthetic ID was seen locally. */
 internal class LocalArtistIndex {
     private val ids = hashMapOf<String, String>()
@@ -86,12 +100,13 @@ internal class LocalArtistIndex {
             require(selected.kind == Kind.ARTIST && selected.id.isNotBlank() && selected.title.isNotBlank())
             include(track.copy(artists = listOf(selected), album = null))
         }
-        val artists = track.artists.map { card ->
-            if (selected != null) return@map selected
+        val source = if (selected == null) track else track.withLeadArtist(selected)
+        val artists = source.artists.map { card ->
+            if (LibraryCredits.artistId.matches(card.id) && card.title.isNotBlank()) return@map card
             val name = card.title.ifBlank { "Неизвестный исполнитель" }
             val id = resolve(name).ifBlank { reserve(800_000_000L, 100_000_000L, creditKey(name)) }
             card.copy(id = id, title = name)
-        }
+        }.distinctBy { it.id }
         val album = track.album?.let { card ->
             val credit = card.subtitle.ifBlank { artists.firstOrNull()?.title.orEmpty() }
             card.copy(id = reserve(8_000_000_000L, 1_000_000_000L, albumKey(card.title, credit)), subtitle = credit)
@@ -125,7 +140,7 @@ internal data class LocalAudioTags(
             val albumCredit = tag(albumArtist)
             return LocalAudioTags(
                 title = plain.ifBlank { tag(parts.last()) },
-                artist = tag(artist).ifBlank { guessedArtist }.ifBlank { albumCredit },
+                artist = tag(artist?.replace('\u0000', ';')).ifBlank { guessedArtist }.ifBlank { albumCredit },
                 album = tag(album),
                 albumArtist = albumCredit,
                 duration = duration,

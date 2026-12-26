@@ -71,7 +71,33 @@ internal class TrackLinks(private val pagesHost: String) {
         """([1-9][0-9]{0,9})(?:/([1-9][0-9]{0,8})(?:\?m=[A-Za-z0-9_-]{1,$PREVIEW_LIMIT})?)?""") }
     private val web = Regex(Regex.escape(prefix) + """([1-9][0-9]{0,9})(?:&album=([1-9][0-9]{0,9}))?""")
     private val native = Regex("""asis://track/([1-9][0-9]{0,9})(?:\?album=([1-9][0-9]{0,9}))?""")
-    private val prefixes = listOfNotNull(legacy, short, "asis://track/").joinToString("|") { Regex.escape(it) }
+    private val cardPrefix = short?.removeSuffix("t/")?.plus("c/")
+    private val cardPath = Regex("""(?:(?:album|artist)/[1-9][0-9]{0,9}|users/(?!\.{1,2}/)[A-Za-z0-9._-]{1,100}/playlists/[1-9][0-9]{0,9}|playlists/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})""")
+
+    private fun validCard(path: String): Boolean {
+        if (!cardPath.matches(path)) return false
+        val id = path.substringAfterLast('/')
+        return when (path.substringBefore('/')) {
+            "album" -> !AlternateVersions.isSyntheticAlbumId(id)
+            "artist" -> !AlternateVersions.isSyntheticArtistId(id)
+            "users" -> !AlternateVersions.isSyntheticPlaylistId(id, path.split('/')[1])
+            else -> true
+        }
+    }
+
+    fun shareCard(card: Card): String? {
+        val path = when (card.kind) {
+            Kind.ALBUM -> if (AlternateVersions.isSyntheticAlbumId(card.id)) return null else "album/" + card.id
+            Kind.ARTIST -> if (AlternateVersions.isSyntheticArtistId(card.id)) return null else "artist/" + card.id
+            Kind.PLAYLIST -> if (card.owner.isNullOrBlank()) "playlists/" + card.id
+                else "users/" + card.owner + "/playlists/" + card.id
+            else -> return card.url
+        }
+        if (!validCard(path)) return null
+        return (cardPrefix ?: "https://music.yandex.ru/") + path
+    }
+
+    private val prefixes = listOfNotNull(legacy, short, cardPrefix, "asis://card/", "asis://track/").joinToString("|") { Regex.escape(it) }
     private val shared = Regex("""(?<!\S)(?:$prefixes)[^\s<>"»]+""")
 
     fun owns(host: String?) = host == legacyHost || (short != null && host == pagesHost)
@@ -112,6 +138,12 @@ internal class TrackLinks(private val pagesHost: String) {
     }
 
     fun canonical(url: String): String? {
+        val path = when {
+            url.startsWith("asis://card/") -> url.removePrefix("asis://card/")
+            cardPrefix != null && url.startsWith(cardPrefix) -> url.removePrefix(cardPrefix)
+            else -> null
+        }
+        if (path != null) return path.takeIf(::validCard)?.let { "https://music.yandex.ru/" + it }
         val match = compact?.matchEntire(url) ?: web.matchEntire(url) ?: native.matchEntire(url) ?: return null
         val (track, album) = match.destructured
         if (AlternateVersions.isSyntheticTrackId(track)) return null

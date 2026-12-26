@@ -4,6 +4,9 @@ internal data class ReleaseSummary(val version: String, val phone: List<String>,
 
 // Entries follow the published builds, newest first. Keep local-only versions labelled.
 internal val releaseHistory = listOf(
+    ReleaseSummary("2.6.0", listOf(
+        "Локальная сборка для проверки волны из поиска, обложек, профилей, ссылок и усиления звука."
+    )),
     ReleaseSummary("2.5.7", listOf(
         "Скачанная версия трека играет с устройства даже при включённом интернете. Включать офлайн-режим для этого не нужно.",
         "Если выбран режим «Только FLAC» или другая версия трека, плеер по-прежнему учитывает этот выбор."

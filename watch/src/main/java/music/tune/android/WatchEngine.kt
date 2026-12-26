@@ -61,6 +61,14 @@ internal class WatchEngine(
         if (started && !destroyed) onChanged()
     }
 
+    private fun canRelease(): Boolean {
+        val player = controller ?: return false
+        return WatchEnginePolicy.releaseController(started, loading?.isActive == true || pending != null,
+            player.playWhenReady, player.playbackState == Player.STATE_ENDED)
+    }
+
+    private val releaseIdle = Runnable { if (canRelease()) disconnect() }
+
     val state: WatchEngineState
         get() {
             val user = store.profile.value?.uid
@@ -116,6 +124,12 @@ internal class WatchEngine(
     }
 
     private fun changed() {
+        // A delayed connection, a failed start or a headset pause can leave the
+        // session idle after onStop. Do not release from inside a Media3 event.
+        if (!started && !destroyed && canRelease()) {
+            handler.removeCallbacks(releaseIdle)
+            handler.post(releaseIdle)
+        }
         if (!started || destroyed || notifyPosted) return
         notifyPosted = true
         handler.post(notifyUi)
@@ -127,6 +141,7 @@ internal class WatchEngine(
 
     override fun onStart(owner: LifecycleOwner) {
         started = true
+        handler.removeCallbacks(releaseIdle)
         connect()
         changed()
     }
@@ -137,11 +152,12 @@ internal class WatchEngine(
         notifyPosted = false
         // Do not keep an idle service alive solely for a background remote.
         // Active audio and a requested start must survive the screen going dark.
-        if (loading?.isActive != true && pending == null && controller?.playWhenReady == false) disconnect()
+        releaseIdle.run()
     }
 
     override fun onDestroy(owner: LifecycleOwner) {
         destroyed = true
+        handler.removeCallbacks(releaseIdle)
         waveReturn.clear()
         handler.removeCallbacks(notifyUi)
         cancelPending()

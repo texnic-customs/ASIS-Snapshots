@@ -193,7 +193,7 @@ private class LibraryExchange(val store:MusicStore, val uid:String, val progress
                     require(hash(temp)==sha)
                     val ctx=store.context
                     val uri=FileProvider.getUriForFile(ctx,ctx.packageName+".bridge",temp)
-                    val track=store.personal.preview(uri).copy(title=title,artists=listOf(artist))
+                    val track=store.personal.preview(uri).withLeadArtist(artist).copy(title=title)
                     hashes[sha]=store.personal.add(track,uri,uid,artist.takeIf{it.id.isNotEmpty()},picture,text)
                 } finally {temp.delete()}
             } else {

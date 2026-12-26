@@ -238,7 +238,7 @@ internal class WatchFaceProgress(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         val now = SystemClock.uptimeMillis()
-        val delayMs = motion.progressDelayMs
+        val delayMs = WatchEnginePolicy.ringDelay(motion.progressDelayMs)
         val active = hasWindowFocus() && isShown && windowVisibility == VISIBLE &&
             display?.state == Display.STATE_ON && delayMs > 0L
         if (model.advance(now, active) && !scheduled) {

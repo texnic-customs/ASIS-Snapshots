@@ -133,7 +133,7 @@ internal class AlternateVersions(
     /** FckCensor badge is shown ONLY when FckCensor is enabled, has audio, and track is NOT a Tune Catalog track. */
     fun hasFckAudio(id: String?): Boolean = (id!=null && shared(id)!=null) || hasFckBadge(fckCatalog, enabled(), tuneCatalog, catalogEnabled(), id)
 
-    private fun shared(id:String) = if (enabled()) SharedAudio.find(id) else null
+    internal fun shared(id:String) = if (enabled()) SharedAudio.find(id) else null
     fun hasAudio(id: String?) = id != null && (shared(id)!=null || active()?.audio?.containsKey(id) == true)
 
     fun canonicalAudioUrl(id: String): String? = shared(id)?.url ?: active()?.audio?.get(id)

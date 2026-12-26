@@ -6,6 +6,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="${asisPagesHost}" android:pathPrefix="/t/" />
+                <data android:scheme="https" android:host="${asisPagesHost}" android:pathPrefix="/c/" />
             </intent-filter>
         </activity>
     </application>

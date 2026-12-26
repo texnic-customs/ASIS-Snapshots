@@ -24,6 +24,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private fun Track.localCredit(lead: Card?) =
+    (lead?.let { withLeadArtist(it) } ?: this).artists.joinToString("; ") { it.title }
+
 internal class SongDraft(val uid: String, var artist: Card?) {
     var name = ""
     var credit = artist?.title.orEmpty()
@@ -37,10 +40,10 @@ internal class SongDraft(val uid: String, var artist: Card?) {
         val audio = sample ?: throw MusicError("Выберите аудиофайл")
         val title = name.trim().take(160)
         if (title.isBlank()) throw MusicError("Введите название")
-        val selected = artist?.takeIf { it.title == credit.trim() }
-        val performer = selected ?: Card(Kind.ARTIST, "", credit.trim().take(160).ifEmpty { "Неизвестный исполнитель" })
-        return audio.copy(title = title, artists = listOf(performer),
-            album = audio.album?.copy(subtitle = performer.title))
+        val performers = localArtists(credit.ifBlank { "Неизвестный исполнитель" }).toMutableList()
+        artist?.takeIf { it.title == performers.first().title }?.let { performers[0] = it }
+        return audio.copy(title = title, artists = performers,
+            album = audio.album?.copy(subtitle = performers.first().title))
     }
 }
 
@@ -58,7 +61,7 @@ internal class SongDraftState : ViewModel() {
         saving = true
         viewModelScope.launch {
             result.value = try {
-                val picked = source.artist?.takeIf { it == track.artists.single() }
+                val picked = source.artist?.takeIf { it == track.artists.firstOrNull() }
                 val saved = store.personal.add(track, uri, source.uid, picked, source.cover, source.text)
                 Saved(source, saved, null)
             } catch (e: CancellationException) { throw e }
@@ -90,8 +93,8 @@ internal class PersonalSongForm(private val host: MainActivity) {
         val sample = withContext(Dispatchers.IO) { store.personal.preview(uri) }
         if (valid(draft)) {
             if (draft.name.isBlank() || draft.name == draft.sample?.title) draft.name = sample.title
-            if (draft.artist == null && (draft.credit.isBlank() || draft.credit == draft.sample?.artistText)) {
-                draft.credit = sample.artistText
+            if (draft.credit.isBlank() || draft.credit == draft.artist?.title || draft.credit == draft.sample?.localCredit(draft.artist)) {
+                draft.credit = sample.localCredit(draft.artist)
             }
             draft.sample = sample
             draft.source = uri
@@ -109,7 +112,7 @@ internal class PersonalSongForm(private val host: MainActivity) {
             draft.source = uri
             draft.sample = sample
             draft.name = sample.title
-            if (artist == null) draft.credit = sample.artistText
+            draft.credit = sample.localCredit(artist)
         }
         state.draft = draft
         render(draft)
@@ -214,7 +217,7 @@ internal class PersonalSongForm(private val host: MainActivity) {
         }
         add(fromAndroid,8)
         val name = field("Название песни")
-        val singer = field("Исполнитель")
+        val singer = field("Исполнители через точку с запятой")
         val words = field("Вставьте слова или выберите файл",true)
         val linked = ui.text("",13,ui.palette.accentText)
         val results = ui.column()
@@ -223,25 +226,27 @@ internal class PersonalSongForm(private val host: MainActivity) {
         error = ::status
         fun updateArtist() {
             linked.text = if (draft.artist != null) "Привязано к исполнителю · " + draft.artist?.title
-                else "Можно ввести имя или найти исполнителя в Яндекс Музыке"
+                else "Укажите гостей через точку с запятой. Поиск по первому имени"
             linked.setTextColor(if (draft.artist == null) ui.palette.muted else ui.palette.accentText)
         }
         name.doAfterTextChanged { draft.name = it.toString() }
         words.doAfterTextChanged { draft.text = it.toString() }
         singer.doAfterTextChanged {
             draft.credit = it.toString()
-            if (draft.artist?.title != draft.credit) draft.artist = null
+            if (draft.artist?.title != localArtists(draft.credit).first().title) draft.artist = null
             results.removeAllViews()
             updateArtist()
         }
         add(name,16)
         val find = ui.icon(Symbol.SEARCH,"Найти исполнителя") {
-            val query = draft.credit.trim()
+            val before = draft.credit
+            val performers = localArtists(before)
+            val query = performers.first().title
             if (query.isBlank()) { singer.requestFocus(); status("Сначала введите имя исполнителя"); return@icon }
             work(draft) {
                 val cards = if (store.offline) store.personal.localCards(query)
                     else store.online { search(query,"artist",0) }.cards
-                if (!valid(draft) || draft.credit.trim() != query) return@work
+                if (!valid(draft) || draft.credit != before) return@work
                 results.removeAllViews()
                 cards.filter { it.kind == Kind.ARTIST && it.id.isNotBlank() }.distinctBy { it.id }.take(6).forEach { artist ->
                     results.addView(ui.row().apply {
@@ -250,7 +255,7 @@ internal class PersonalSongForm(private val host: MainActivity) {
                         addView(ui.line(artist.title,15,bold=true).apply { setPadding(ui.dp(10),0,0,0) },ui.weight())
                         setOnClickListener {
                             draft.artist = artist
-                            singer.setText(artist.title)
+                            singer.setText((listOf(artist) + performers.drop(1)).joinToString("; ") { it.title })
                             results.removeAllViews()
                             updateArtist()
                         }

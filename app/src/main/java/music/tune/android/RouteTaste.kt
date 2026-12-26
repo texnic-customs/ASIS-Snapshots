@@ -115,10 +115,20 @@ private fun MusicStore.resolveBluetoothOutput(): BluetoothOutput? {
     return selectBluetoothOutput(output?.type, output?.productName?.toString(), selected)
 }
 
+internal fun localTasteKey(uid: String) = "routeTaste:" + digest(uid) + ":local"
+
 internal fun MusicStore.tasteRoute(uid: String): String? {
-    if (Build.VERSION.SDK_INT < 30 || profile.value?.uid != uid ||
-        !preferences.getBoolean("deviceTaste:"+digest(uid),false)) return null
-    return bluetoothOutput()?.profileKey(uid)
+    if (BuildConfig.IS_WATCH || profile.value?.uid != uid) return null
+    val owner = digest(uid)
+    val car = preferences.getBoolean(CarDisplay.ENABLED, false)
+    val builtin = preferences.getBoolean("fixedTaste:$owner", car)
+    val bluetooth = Build.VERSION.SDK_INT >= 30 && preferences.getBoolean("deviceTaste:$owner", false)
+    if (!builtin && !bluetooth) return null
+    val output = bluetoothOutput()
+    // A name alone cannot identify a device. An unrecognised BT route must
+    // never receive a vote intended for the permanent amplifier.
+    if (output != null) return if (bluetooth) output.profileKey(uid) else null
+    return if (builtin && sqRoute().builtIn(car)) localTasteKey(uid) else null
 }
 
 internal fun MusicStore.routeHistory(key: String) =
@@ -136,5 +146,5 @@ internal fun MusicStore.routeScore(settings: WavePreferences, uid: String): (Tra
     }
 }
 
-@android.annotation.TargetApi(30)
-internal fun MusicStore.tasteRouteName() = bluetoothOutput()?.name ?: "Bluetooth"
+internal fun MusicStore.tasteRouteName(key: String) =
+    if (key.endsWith(":local")) BUILTIN_PROFILE else bluetoothOutput()?.name ?: "Bluetooth"

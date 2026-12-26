@@ -78,6 +78,7 @@
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="asis" android:host="track" />
+                <data android:scheme="asis" android:host="card" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />

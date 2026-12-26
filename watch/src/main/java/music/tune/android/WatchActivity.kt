@@ -307,7 +307,12 @@ class WatchActivity : ComponentActivity() {
                     result.volumePercent?.let { ringHint.show(BezelRole.VOLUME, "$it%", Palette.accent) }
                 }
                 remoteHint = "Пульт телефона"
-                pollAt = lastPhoneAt + if (interactive || result.previewPending) 1200L else if (result.playing) 6000L else 10000L
+                pollAt = lastPhoneAt + when {
+                    interactive || result.previewPending -> 1200L
+                    !result.playing -> 15_000L
+                    result.duration > result.position -> (result.duration - result.position).coerceIn(1200L, 7000L)
+                    else -> 7000L
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -791,8 +796,8 @@ class WatchActivity : ComponentActivity() {
 
     private fun showLyrics(track: Track, data: LyricsText, phoneId: String?) {
         val uid = store.profile.value?.uid ?: return player()
-        fun current(): Boolean = store.profile.value?.uid == uid && if (phoneId != null)
-            phone && lastPhone?.trackId == phoneId else !phone && engine.state.track?.id == track.id
+        fun current(local: WatchEngineState? = null): Boolean = store.profile.value?.uid == uid && if (phoneId != null)
+            phone && lastPhone?.trackId == phoneId else !phone && (local ?: engine.state).track?.id == track.id
         val rows = data.lines.filter { it.text.isNotBlank() }.take(800)
         val duration = if (phoneId != null) track.duration else engine.state.durationMs
         val plan = if (data.timing == LyricsTiming.PLAIN && rows.isNotEmpty() &&
@@ -867,8 +872,8 @@ class WatchActivity : ComponentActivity() {
                 delay(100)
                 while (isActive && page === list) {
                     if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) { delay(1000L); continue }
-                    if (!current()) { player(); break }
                     val state = if (phoneId == null) engine.state else null
+                    if (!current(state)) { player(); break }
                     val position = state?.positionMs ?: phonePosition(lastPhone)
                     val index = lines.lineAt(position)
                     expected.set(index)
@@ -885,7 +890,8 @@ class WatchActivity : ComponentActivity() {
                         labels.getOrNull(active)?.let { list.smoothScrollTo(0, (it.top + it.bottom - list.height) / 2) }
                         centered = active
                     }
-                    delay(if (labels.isEmpty() || !(state?.playing ?: (lastPhone?.playing == true)) || active < 0 && plan == null) 1_000L else 90L)
+                    delay(WatchEnginePolicy.lyricsDelay(playing && labels.isNotEmpty(), plan != null,
+                        lines.getOrNull(index + 1)?.position?.minus(position)))
                 }
             }
         }

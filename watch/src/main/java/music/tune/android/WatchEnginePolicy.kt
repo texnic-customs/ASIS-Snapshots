@@ -24,6 +24,30 @@ internal object WatchEnginePolicy {
 
     fun quality(economy: Boolean) = if (economy) "lq" else "nq"
 
+    fun releaseController(visible: Boolean, requested: Boolean, playing: Boolean, ended: Boolean) =
+        !visible && !requested && (!playing || ended)
+
+    fun tileDelay(phone: Boolean, playing: Boolean) = when {
+        !playing -> 12_000L
+        phone -> 8_000L
+        else -> 6_000L
+    }
+
+    fun lyricsDelay(playing: Boolean, live: Boolean, nextLineMs: Long?) = when {
+        !playing -> 1000L
+        live -> 90L
+        nextLineMs == null -> 500L
+        // Keep the 200 ms visual lead used by visualLine().
+        else -> (nextLineMs - 200L).coerceIn(90L, 500L)
+    }
+
+    // At most one animation frame per interval. Respect the system's disabled setting.
+    fun ringDelay(system: Long) = when {
+        system <= 0L -> 0L
+        system >= 48L -> maxOf(75L, system)
+        else -> maxOf(48L, system)
+    }
+
     private fun usable(track: Track, allowed: (Track) -> Boolean) = track.id.isNotBlank() && allowed(track)
 
     fun playable(tracks: List<Track>, allowed: (Track) -> Boolean) = tracks.asSequence()

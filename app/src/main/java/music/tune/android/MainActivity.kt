@@ -215,6 +215,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var homeSpinner: ProgressBar? = null
     private var homeOutput: PlayerOutputLabel? = null
     private var settingsOutput: BluetoothOutput? = null
+    private var settingsProfile: String? = null
     private var homePhase = HomeReturnPhase.IDLE
     private val returningHome get() = homePhase != HomeReturnPhase.IDLE
     private var loginJob: Job? = null
@@ -935,7 +936,8 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     PlayingOutputs.changes.collect {
                         homeOutput?.update(displayedPc, force = true)
                         playerPanel?.refreshOutput()
-                        if (route.screen == Screen.SETTINGS && store.bluetoothOutput() != settingsOutput)
+                        if (route.screen == Screen.SETTINGS && (store.bluetoothOutput() != settingsOutput ||
+                                store.tasteRoute(userId.orEmpty()) != settingsProfile))
                             settings(loadAi = false)
                     }
                 }
@@ -1407,6 +1409,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
             }
             return
         }
+        if (type == "playlists" && id != null && id.matches(Regex("[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}"))) {
+            val owner = userId
+            action {
+                val playlist = store.online { playlistByUuid(id) }
+                if (owner == userId) openCard(playlist)
+            }
+            return
+        }
         val card = when (type) {
             "album" -> id?.takeIf { it.matches(ID) }?.let { Card(Kind.ALBUM, it, "Альбом") }
             "artist" -> id?.takeIf { it.matches(ID) }?.let { Card(Kind.ARTIST, it, "Исполнитель") }
@@ -1786,8 +1796,14 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     background = ui.touch()
                     addView(this, LinearLayout.LayoutParams(ui.dp(cell), ui.dp(48)))
                 }
-            addView(android.widget.ImageView(context).apply {
+            addView(object : android.widget.ImageView(context), AppAccents.Listener {
+                override fun paletteChanged() {
+                    imageTintList = android.content.res.ColorStateList.valueOf(ui.palette.accentText)
+                }
+            }.apply {
                 setImageResource(R.drawable.asis_wordmark)
+                AppAccents.observe(this)
+                paletteChanged()
                 contentDescription = "ASIS"
                 setOnLongClickListener { toast("ASIS made by texnic customs"); true }
                 scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
@@ -2521,7 +2537,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
             .filter(String::isNotBlank).distinct().joinToString(" · ")
         val open = {
             if (card != null) openCard(card)
-            else if (track != null) playTracks(tracks, tracks.indexOfFirst { it.id == track.id }, context)
+            else if (track != null) {
+                val index = tracks.indexOfFirst { it.id == track.id && it.album?.id == track.album?.id }
+                if (index < 0) playTracks(listOf(track), 0, context) else playTracks(tracks, index, context)
+            }
         }
         return ui.column().apply {
             setPadding(ui.dp(16), ui.dp(4), ui.dp(16), ui.dp(8))
@@ -2537,8 +2556,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     addView(ui.space(4)); addView(ui.line(subtitle, 14, ui.palette.muted))
                 }, ui.weight())
                 if (track != null) {
+                    fun selected(): Boolean {
+                        val now = displayedTrack() ?: return false
+                        return now.id == track.id && now.album?.id == track.album?.id &&
+                            (controlsPc || QueueItems.context(controller?.currentMediaItem).kind == context.kind)
+                    }
                     val icon = ui.icon(Symbol.PLAY, "Воспроизвести", Color.BLACK) {
-                        if (displayedTrack()?.id == track.id) toggle() else open()
+                        if (selected()) toggle() else open()
                     }.apply { iconSize = 15 }
                     val bars = PlayingBars(this@MainActivity, Color.BLACK)
                     addView(FrameLayout(this@MainActivity).apply {
@@ -2547,9 +2571,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
                         isFocusable = true
                         addView(icon, FrameLayout.LayoutParams(-1, -1))
                         addView(bars, FrameLayout.LayoutParams(ui.dp(16), ui.dp(16), Gravity.CENTER))
-                        setOnClickListener { if (displayedTrack()?.id == track.id) toggle() else open() }
+                        setOnClickListener { if (selected()) toggle() else open() }
                         observePlayback {
-                            val active = displayedTrack()?.id == track.id && displayedPlaying()
+                            val active = selected() && displayedPlaying()
                             icon.visibility = if (active) View.GONE else View.VISIBLE
                             bars.visibility = if (active) View.VISIBLE else View.GONE
                             bars.running = active
@@ -5746,7 +5770,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (card.kind in setOf(Kind.ARTIST, Kind.ALBUM)) item("Подменить ${if (card.kind == Kind.ARTIST) "исполнителя" else "альбом"}", Symbol.EDIT) {
             openReplacement(ReplacementTarget(card.kind.name.lowercase(Locale.ROOT), card.id, card.title))
         }
-        card.url?.let { url -> item("Поделиться", Symbol.SHARE) { share(url) } }
+        asisLinks.shareCard(card)?.let { url -> item("Поделиться", Symbol.SHARE) { share(url) } }
         if (card.kind == Kind.ALBUM || card.kind == Kind.PLAYLIST && card.owner != userId) {
             val liked = card.key in store.savedCards.value
             item(if (liked) "Убрать из коллекции" else "Добавить в коллекцию", if (liked) Symbol.HEART_SLASH else Symbol.HEART) {
@@ -5845,7 +5869,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     startWave(listOf("playlist:${card.owner}_${card.id}"), "Волна по плейлисту «${card.title}»")
                 })
             }
-            card.url?.let { url -> add(MenuAction("Поделиться", Symbol.SHARE) { share(url) }) }
+            asisLinks.shareCard(card)?.let { url -> add(MenuAction("Поделиться", Symbol.SHARE) { share(url) }) }
             if (card.kind in setOf(Kind.ALBUM, Kind.ARTIST, Kind.PLAYLIST) && card.owner != userId) {
                 val saved = card.key in store.savedCards.value
                 add(MenuAction(if (saved) "Убрать из коллекции" else "В коллекцию", if (saved) Symbol.HEART_SLASH else Symbol.HEART) {
@@ -5897,7 +5921,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             store.wavePrefs().smart && store.wavePrefs().enabled) {
             store.tasteRoute(userId.orEmpty())?.let { routeKey ->
                 val prefs = store.preferences
-                val name = prefs.getString("$routeKey:name",null) ?: "Bluetooth"
+                val name = prefs.getString("$routeKey:name",null) ?: store.tasteRouteName(routeKey)
                 val skipKey = "$routeKey:skip"
                 val ids = prefs.getStringSet(skipKey,emptySet()).orEmpty()
                 val reason = when {
@@ -5970,7 +5994,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             item("Играть следующим", Symbol.QUEUE_NEXT) { enqueue(track, next = true) }
         }
         if (track.album != null) item("Перейти к альбому", Symbol.LIBRARY) { openTrackAlbum(track) }
-        track.artists.filter { it.id.isNotBlank() }.distinctBy { it.id }.take(3).forEach { artist ->
+        PlayerCredits.from(track.artists).destinations.forEach { artist ->
             options += MenuAction(artist.title, Symbol.MIC_MUSIC, artist = artist, usage = TrackAction.ARTIST) { openCard(artist) }
         }
         if (QueueItems.context(controller?.currentMediaItem)?.kind == "radio") track.artists.firstOrNull { it.id.isNotBlank() }?.let { artist ->
@@ -6337,6 +6361,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val body = settingsBody ?: return
         val directory = settingsDirectory ?: return
         settingsOutput = store.bluetoothOutput()
+        settingsProfile = store.tasteRoute(userId.orEmpty())
         directory.begin()
         val prefs = store.preferences
         val qualities = soundQualityOptions
@@ -6469,6 +6494,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
                 mixOptions(prefs, this@MainActivity) { settings(loadAi = false, force = true) }
                 normalization(prefs)
+                boost(prefs)
                 settingsPicker("При прослушивании", store.streamQuality, qualities) { store.streamQuality = it; settings(loadAi = false, force = true) }
                 settingsPicker("При скачивании", store.downloadQuality, qualities) { store.downloadQuality = it; settings(loadAi = false, force = true) }
                 line("Мои FLAC", icon = Symbol.NOTE, chevron = true) { showDownloadAudit() }
@@ -6558,27 +6584,35 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 } else {
                     add(ui.text("Для выбора песен и обучения включите «Подбор ASIS».", 14, ui.palette.muted).apply { setPadding(ui.dp(16),0,ui.dp(16),ui.dp(8)) })
                 }
-                if (!BuildConfig.IS_WATCH && android.os.Build.VERSION.SDK_INT >= 30) {
+                if (!BuildConfig.IS_WATCH) {
                     heading("В машине и наушниках")
                     if (!tuning.enabled || !tuning.smart) {
-                        add(ui.text("Для профилей Bluetooth включите «Подбор ASIS» и «Учитывать время и звучание».", 14, ui.palette.muted).apply { setPadding(ui.dp(16),0,ui.dp(16),ui.dp(8)) })
+                        add(ui.text("Для профилей выходов включите «Подбор ASIS» и «Учитывать время и звучание».", 14, ui.palette.muted).apply { setPadding(ui.dp(16),0,ui.dp(16),ui.dp(8)) })
                     } else {
                         val accountId = userId.orEmpty()
+                        val localKey = "fixedTaste:" + digest(accountId)
+                        toggle(BUILTIN_PROFILE, prefs.getBoolean(localKey, carMode),
+                            "Отдельный профиль волны для встроенного звука телефона или магнитолы.") {
+                            prefs.edit().putBoolean(localKey, it).apply()
+                            waveReturn.clear()
+                            settings(loadAi = false, force = true)
+                        }
                         val prefKey = "deviceTaste:"+digest(accountId)
-                        toggle("Учитывать Bluetooth-устройство",prefs.getBoolean(prefKey,false),
+                        if (android.os.Build.VERSION.SDK_INT >= 30) toggle("Учитывать Bluetooth-устройство",prefs.getBoolean(prefKey,false),
                             "В машине и наушниках будут разные предпочтения. Подключите устройство, чтобы настроить его профиль.") {
                             prefs.edit().putBoolean(prefKey,it).apply()
                             settings(loadAi = false, force = true)
                         }
                         store.tasteRoute(accountId)?.let { routeKey ->
-                            val name = prefs.getString("$routeKey:name",null) ?: store.tasteRouteName()
+                            val routeTitle = store.tasteRouteName(routeKey)
+                            val name = prefs.getString("$routeKey:name",null) ?: routeTitle
                             toggle("Для компании",prefs.getBoolean("$routeKey:company",false),
                                 "В следующей подборке будет больше спокойных песен. Громкость не изменится.") {
                                 if (store.tasteRoute(accountId) == routeKey)
                                     prefs.edit().putBoolean("$routeKey:company",it).apply()
                             }
                             val fixed = prefs.getInt("$routeKey:color", 0)
-                            line("Цвет устройства", AppAccents.choices.firstOrNull { it.color == fixed }?.name ?: "Как в приложении") {
+                            if (routeKey != localTasteKey(accountId)) line("Цвет устройства", AppAccents.choices.firstOrNull { it.color == fixed }?.name ?: "Как в приложении") {
                                 chooseAccent(routeKey) { color ->
                                     if (store.tasteRoute(accountId) == routeKey) {
                                         prefs.edit().putInt("$routeKey:color",color).apply()
@@ -6591,11 +6625,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
                                 android.app.AlertDialog.Builder(this@MainActivity).setTitle("Профиль звука").setView(input)
                                     .setPositiveButton("Сохранить") { _,_ ->
                                         if (store.tasteRoute(accountId) == routeKey)
-                                            prefs.edit().putString("$routeKey:name",input.text.toString().trim().take(32).ifBlank { "Bluetooth" }).apply()
+                                            prefs.edit().putString("$routeKey:name",input.text.toString().trim().take(32).ifBlank { routeTitle }).apply()
                                         settings(loadAi=false,force=true)
                                     }.setNegativeButton("Отмена",null).show()
                             }
-                            line("Сбросить профиль Bluetooth", name, color = destructive) {
+                            line("Сбросить профиль выхода", name, color = destructive) {
                                 tuneConfirm("Сбросить профиль «$name»?", "Сбросить профиль",
                                     "Удалятся история и пропуски этого выхода, выключится режим «Для компании». Название, лайки и другие профили сохранятся.", destructive = true) {
                                     if (store.profile.value?.uid == account.uid && store.tasteRoute(accountId) == routeKey) {
@@ -7348,7 +7382,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
 
     internal fun playTracks(tracks: List<Track>, index: Int, source: PlayContext, shuffle: Boolean? = null) {
         cancelWaveRequest()
-        commitPlayback(tracks, index, source, shuffle, playRequest)
+        val selected = tracks.getOrNull(index) ?: return
+        if (AfterTrack.fromSearch(source, selected)) {
+            // Search results are alternatives, not an ordered playlist.
+            commitPlayback(listOf(selected), 0, source.copy(item = selected.id), false, playRequest)
+        } else commitPlayback(tracks, index, source, shuffle, playRequest)
     }
 
     private fun commitPlayback(tracks: List<Track>, index: Int, source: PlayContext, shuffle: Boolean?, request: Long,
@@ -7360,6 +7398,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val window = tracks.subList(start, minOf(start + 64, tracks.size))
             val selection = PcRemoteProtocol.select(window.map { it.id }, index - start)
             if (shuffle != null) selection?.put("shuffle", shuffle)
+            if (AfterTrack.fromSearch(source, track)) selection?.put("searchWave", true)
             playOnComputer(selection)
             return
         }

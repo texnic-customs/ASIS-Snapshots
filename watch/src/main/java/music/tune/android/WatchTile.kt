@@ -36,6 +36,7 @@ class WatchTile : TileService() {
         private fun controls(store: MusicStore) = store.context.getSharedPreferences("asis.watch.tile.buttons",0)
         private var visibleJob: Job? = null
         private var lastUpdate = 0L
+        private var lastPlaying = false
 
         fun phoneMode(store: MusicStore): Boolean {
             val user = store.profile.value?.uid ?: return false
@@ -59,8 +60,12 @@ class WatchTile : TileService() {
         visibleJob = app.scope.launch {
             if (android.os.SystemClock.elapsedRealtime() - lastUpdate > 1500) update(app)
             // Bound work even if Wear OS drops a leave callback.
-            repeat(12) {
-                delay(if (phoneMode(app)) 6000L else 4000L)
+            val until = android.os.SystemClock.elapsedRealtime() + 72_000L
+            val power = app.context.getSystemService(android.os.PowerManager::class.java)
+            while (isActive && app.profile.value != null) {
+                delay(WatchEnginePolicy.tileDelay(phoneMode(app), lastPlaying))
+                if (power?.isInteractive == false || app.profile.value == null ||
+                    android.os.SystemClock.elapsedRealtime() >= until) break
                 update(app)
             }
         }
@@ -170,6 +175,7 @@ class WatchTile : TileService() {
             val layout = Layout.Layout.Builder().setRoot(layout(size, state, ctl, message)).build()
             val entry = TimelineBuilders.TimelineEntry.Builder().setLayout(layout).build()
             lastUpdate = android.os.SystemClock.elapsedRealtime()
+            lastPlaying = state?.playing == true
             Tile.Builder().setResourcesVersion(version)
                 .setTileTimeline(TimelineBuilders.Timeline.Builder().addTimelineEntry(entry).build()).build()
         }

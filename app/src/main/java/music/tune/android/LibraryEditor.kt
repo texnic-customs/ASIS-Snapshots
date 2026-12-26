@@ -602,8 +602,7 @@ internal fun MainActivity.createSharedRecord(page:MusicPage?=null) {
                 return@launch
             }
             val id=(9700000000L+java.security.SecureRandom().nextInt(100000000)).toString()
-            val track=sample.copy(id=id,album=album,cover=album?.cover,
-                artists=artist?.let { listOf(it) } ?: sample.artists)
+            val track=(artist?.let { sample.withLeadArtist(it) } ?: sample).copy(id=id,album=album,cover=album?.cover)
             showLibraryEditor(track,newFile=uri)
         }
     }

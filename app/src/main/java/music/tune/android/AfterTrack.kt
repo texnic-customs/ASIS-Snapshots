@@ -2,6 +2,11 @@ package music.tune.android
 
 /** One outstanding station per queue entry. All decisions run on the player thread. */
 internal class AfterTrack(private val seed: String) {
+    companion object {
+        fun fromSearch(source: PlayContext, track: Track): Boolean =
+            source.kind == "search" && !track.isPodcastEpisode && track.publicLink() != null
+    }
+
     enum class Action { KEEP, NEXT, PLAY_NEXT, RESUME }
     var loading = true
         private set

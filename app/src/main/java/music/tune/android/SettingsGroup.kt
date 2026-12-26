@@ -71,9 +71,9 @@ internal class SettingsGroup(private val ui: TuneUi, title: String, footer: Stri
 
     fun toggle(title: String, checked: Boolean, subtitle: String = "", enabled: Boolean = true,
                keywords: String = "", change: (Boolean) -> Unit) =
-        add(toggleRow(title,checked,subtitle,enabled,change), title, keywords)
+        add(toggleRow(title,checked,subtitle,enabled,change = change), title, keywords)
 
-    private fun toggleRow(title: String, checked: Boolean, subtitle: String, enabled: Boolean, change: (Boolean) -> Unit) =
+    private fun toggleRow(title: String, checked: Boolean, subtitle: String, enabled: Boolean, mayEnable: (() -> Boolean)? = null, change: (Boolean) -> Unit) =
         lineView().apply {
             val toggle = object : Switch(ui.context), AppAccents.Listener {
                 private val states = arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf())
@@ -87,7 +87,10 @@ internal class SettingsGroup(private val ui: TuneUi, title: String, footer: Stri
                 thumbTintList = ColorStateList.valueOf(android.graphics.Color.WHITE)
                 paletteChanged()
                 AppAccents.observe(this)
-                setOnCheckedChangeListener { _, value -> change(value) }
+                setOnCheckedChangeListener { button, value ->
+                    if (value && mayEnable?.invoke() == false) button.isChecked = false
+                    else change(value)
+                }
             }
             addView(ui.column().apply {
                 setPadding(0, 0, ui.dp(10), 0)
@@ -102,21 +105,42 @@ internal class SettingsGroup(private val ui: TuneUi, title: String, footer: Stri
         }
 
     // The playback settings and studio sheet can both remain attached.
+    fun boost(prefs: android.content.SharedPreferences) {
+        val title = "Повышенная громкость · экспериментально"
+        audioToggle(prefs, OutputBoost.KEY, title, "усиление звук") { pure ->
+            toggleRow(title, !pure && prefs.getBoolean(OutputBoost.KEY, false),
+                if (pure) "Недоступно в режиме Pure Audio"
+                else "До +6 дБ для текущего выхода. Перед включением убавьте громкость. Возможны искажения.",
+                !pure, mayEnable = {
+                    val playing = PlayingOutputs.current() != null
+                    if (!playing) android.widget.Toast.makeText(ui.context,
+                        "Сначала запустите музыку на нужном устройстве", android.widget.Toast.LENGTH_SHORT).show()
+                    playing
+                }) { value -> prefs.edit().putBoolean(OutputBoost.KEY, value).apply() }
+        }
+    }
+
     fun normalization(prefs: android.content.SharedPreferences) {
-        val container = ui.column()
-        fun sync() {
-            val pure = prefs.getBoolean("pureAudio",false)
-            container.removeAllViews()
-            container.addView(toggleRow("Выравнивать громкость",
+        audioToggle(prefs, "normalize", "Выравнивать громкость", "нормализация звука тише громче pure audio") { pure ->
+            toggleRow("Выравнивать громкость",
                 !pure && SoundSettings.normalizationEnabled(prefs),
                 if (pure) "Недоступно в режиме Pure Audio" else "Снижает уровень громких записей",
                 !pure) { value ->
                 if (!prefs.getBoolean("pureAudio",false)) prefs.edit().putBoolean("normalize",value).apply()
-            },ui.full())
+            }
+        }
+    }
+
+    private fun audioToggle(prefs: android.content.SharedPreferences, pref: String, title: String, keywords: String, row: (Boolean) -> View) {
+        val container = ui.column()
+        fun sync() {
+            val pure = prefs.getBoolean("pureAudio",false)
+            container.removeAllViews()
+            container.addView(row(pure), ui.full())
         }
         container.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             val listener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-                if (key == null || key == "normalize" || key == "pureAudio") sync()
+                if (key == null || key == pref || key == "pureAudio") sync()
             }
             override fun onViewAttachedToWindow(v: View) {
                 prefs.registerOnSharedPreferenceChangeListener(listener)
@@ -126,7 +150,7 @@ internal class SettingsGroup(private val ui: TuneUi, title: String, footer: Stri
                 prefs.unregisterOnSharedPreferenceChangeListener(listener)
             }
         })
-        add(container, "Выравнивать громкость", "нормализация звука тише громче pure audio")
+        add(container, title, keywords)
     }
 
     fun lineView() = ui.row().apply {

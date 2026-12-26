@@ -5,6 +5,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlayerOutputTest {
+    @Test fun fixedProfileIsIsolatedFromOtherAccountsAndBluetooth() {
+        assertNotEquals(localTasteKey("a"), localTasteKey("b"))
+        assertNotEquals(localTasteKey("a"), BluetoothOutput("Car", "bt:1", "Car").profileKey("a"))
+        assertEquals(2, localTasteKey("a").count { it == ':' })
+        assertTrue(SqRoute.local.builtIn(true))
+        assertTrue(SqRoute("speaker", "Phone").builtIn(false))
+        assertTrue(SqRoute("wired:21", "Bus").builtIn(true))
+        assertFalse(SqRoute("wired:21", "Bus").builtIn(false))
+        assertFalse(SqRoute("wired:3", "Headphones").builtIn(true))
+        assertFalse(SqRoute.ambiguous.builtIn(true))
+        assertFalse(SqRoute.named(8, "Car")!!.builtIn(true))
+    }
+
     @Test fun staleDeviceIdentityCannotColorTheNewSink() {
         val old = BluetoothOutput("Buds", "bt:1", "Buds")
         val changed = selectBluetoothOutput(8, "Car", old)!!

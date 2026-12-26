@@ -43,6 +43,17 @@ class LibraryCreditsTest {
         180_000L,artist=credits.by,title="Track $id",release=album.title,
         artists=by,disc=2,position=1)
 
+    @Test fun structuredCreditsApplyOnlyToTheSameEditionAndKeepUnlinkedNames() {
+        val track = Track("45", "Track", listOf(by[0]), album=album)
+        val entry = entry("45").copy(artist="")
+        assertEquals(by, entry.creditsFor(track))
+        assertEquals(by, PersonalSongs.sharedTrack(track.id) { entry }?.artists)
+        assertEquals(listOf(by[0]), PlayerCredits.from(entry.creditsFor(track)).destinations)
+        assertEquals(track.artists, entry.creditsFor(track.copy(album=album.copy(id="126"))))
+        assertEquals(track.artists, entry.creditsFor(track.copy(id="46")))
+        assertEquals(track.artists, entry.copy(artists=emptyList()).creditsFor(track))
+    }
+
     @Test fun warnForMatchingEditionButNotTheSameIdOrDifferentArtist() {
         val same = entry("45").copy(title="  ЗАПИСЬ  ")
         val catalog = mapOf("45" to same)

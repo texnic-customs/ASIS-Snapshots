@@ -183,10 +183,11 @@ internal class MusicApi(
 
     private fun overrideTrack(track: Track): Track {
         val custom = metadata("track", track.id)
-        val art = if(custom.usePlugin && versions.hasFckAudio(track.id)) SharedAudio.find(track.id)?.cover else null
+        val entry = if (custom.usePlugin) versions.shared(track.id) else null
         return track.copy(title = custom.title.ifBlank { track.title },
-            artists = if (custom.artist.isBlank()) track.artists else listOf(Card(Kind.ARTIST, track.artists.firstOrNull()?.id.orEmpty(), custom.artist)),
-            cover = custom.cover.ifBlank { art ?: track.cover ?: track.album?.cover.orEmpty() }.takeIf(String::isNotBlank))
+            artists = if (custom.artist.isBlank()) entry?.creditsFor(track) ?: track.artists
+                else listOf(Card(Kind.ARTIST, track.artists.firstOrNull()?.id.orEmpty(), custom.artist)),
+            cover = custom.cover.ifBlank { entry?.cover ?: track.cover ?: track.album?.cover.orEmpty() }.takeIf(String::isNotBlank))
     }
 
     private fun restoredTrack(id: String, album: Card? = null): Track? {
@@ -441,6 +442,9 @@ internal class MusicApi(
     }
 
     private fun playlistPath(card: Card) = "users/${segment(requireNotNull(card.owner))}/playlists/${segment(card.id)}"
+
+    fun playlistByUuid(id: String): Card = Card.playlist(get("playlist/${segment(id)}").objectValue())
+        ?: throw MusicError("Плейлист недоступен")
 
     fun playlist(card: Card): MusicPage {
         if (versions.isSyntheticPlaylistId(card.id, card.owner)) {
@@ -722,11 +726,17 @@ internal class MusicApi(
     }
 
     private fun catalogArtistPage(id: String): MusicPage? {
-        val (raw, trackIds, albumIds) = versions.catalogArtist(id) ?: return null
+        val personalTracks = personal?.byArtist(id).orEmpty()
+        val shared = versions.librarySongs().filter { song ->
+            song.artists.any { it.id == id } && metadata("track", song.id).usePlugin
+        }.map(::overrideTrack)
+        val (raw, trackIds, albumIds) = versions.catalogArtist(id)
+            ?: return PersonalSongs.artistPage(id, personalTracks + shared)
         val parsed = artistCard(raw) ?: return null
         val custom = metadata("artist", id)
-        val popular = tracks((custom.tracks + trackIds).distinct())
-        val allReleases = albumCards((custom.albums + albumIds).distinct())
+        val popular = (tracks((custom.tracks + trackIds).distinct()) + personalTracks + shared).distinctBy { it.id }
+        val allReleases = (albumCards((custom.albums + albumIds).distinct()) +
+            (personalTracks + shared).mapNotNull { it.album }).distinctBy { it.id }
         return MusicPage(
             parsed,
             popular,
@@ -847,7 +857,7 @@ internal class MusicApi(
         val inserted = metadata("artist", id).tracks + versions.artistInsertions(id).first
         if (versions.isSyntheticArtistId(id)) {
             val catalogIds = versions.catalogArtist(id)?.second.orEmpty()
-            return tracks((inserted + catalogIds).distinct())
+            return (personal?.byArtist(id).orEmpty() + tracks((inserted + catalogIds).distinct())).distinctBy { it.id }
         }
         val standard = get("artists/${segment(id)}/tracks", "page-size" to "200").objectValue()
             .arr("tracks").objects().mapNotNull { track(it) }
@@ -909,7 +919,13 @@ internal class MusicApi(
                     .mapNotNull(::album)).distinctBy(Card::key)
         } else emptyList()
         val localArtists = if (includeArtists) {
-            (imported.filter { it.kind == Kind.ARTIST } + versions.searchArtists(text).mapNotNull(::artistCard)).distinctBy(Card::key)
+            val extras = if (includeTracks) localTracks else
+                versions.sharedSearch(text, emptyList()).filter { metadata("track", it.id).usePlugin }
+            val credited = extras.flatMap { it.artists }.filter {
+                it.id.isNotBlank() && SearchAliases.matchesCard(it, text)
+            }
+            (imported.filter { it.kind == Kind.ARTIST } + versions.searchArtists(text).mapNotNull(::artistCard) +
+                credited).distinctBy(Card::key)
         } else emptyList()
         val localPlaylists = if (includePlaylists) {
             versions.searchPlaylists(text).mapNotNull { (kind, fields) ->

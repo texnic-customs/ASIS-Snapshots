@@ -28,6 +28,32 @@ class PersonalEditorTest {
         assertEquals("Другой", draft.prepared().artistText)
     }
 
+    @Test fun leadSelectionKeepsLocalGuestLinksAndAnExplicitTagSeparator() {
+        val tags = LocalAudioTags.parse(null, "Track", "Север feat. AC/DC\u0000Tyler, The Creator", null, null, 80000, null)
+        val parsed = localArtists(tags.artist)
+        assertEquals(listOf("Север", "AC/DC", "Tyler, The Creator"), parsed.map { it.title })
+        draft.credit = parsed.joinToString("; ") { it.title }
+        val index = LocalArtistIndex().apply { note(Card(Kind.ARTIST, "71", "AC/DC")) }
+        val saved = index.assign(draft.prepared(), artist)
+        assertEquals(listOf("54", "71"), saved.artists.take(2).map { it.id })
+        assertTrue(PersonalSongs.privateArtist(saved.artists.last().id))
+        val changed = saved.withLeadArtist(artist.copy(id = "72"))
+        assertEquals(saved.artists.drop(1), changed.artists.drop(1))
+        assertEquals(changed.artists.map { it.id }, Track.parse(changed.stored())?.artists?.map { it.id })
+        assertEquals(changed.id, PersonalSongs.search(listOf(changed), "Creator").single().id)
+    }
+
+    @Test fun explicitGuestIdsAreRetainedEvenForArtistsWithSameName() {
+        val artists = (1..8).map { artist.copy(id = it.toString()) }
+        val track = LocalArtistIndex().assign(draft.prepared().copy(artists = artists))
+        assertEquals(artists, PlayerCredits.from(track.artists).destinations)
+        val guest = PersonalSongs.artistPage("8", listOf(track, track))
+        assertEquals(artists.last(), guest?.card)
+        assertEquals(listOf(track), guest?.tracks)
+        assertNull(PersonalSongs.artistPage("9", listOf(track)))
+        assertNull(PersonalSongs.artistPage("", listOf(track)))
+    }
+
     @Test(expected = MusicError::class) fun noFileNoSave() {
         draft.sample = null
         draft.prepared()
