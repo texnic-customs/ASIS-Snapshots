@@ -668,6 +668,13 @@ pub fn row_current(_: &Theme, status: button::Status) -> button::Style {
     flat(Some(if status == button::Status::Pressed { c().control_pressed } else { c().accent.scale_alpha(0.11) }), c().text, 8.0)
 }
 
+pub fn row_linked(theme: &Theme, status: button::Status) -> button::Style {
+    let mut style = row_current(theme, status);
+    style.border.width = 1.5;
+    style.border.color = c().accent;
+    style
+}
+
 pub fn accent(_: &Theme, status: button::Status) -> button::Style {
     flat(Some(if status == button::Status::Pressed { c().accent_hover } else { c().accent }), c().on_accent, 24.0)
 }

@@ -1,5 +1,5 @@
 //! Only public catalogue IDs or reviewed text may leave the player.
-use crate::{api::{encode, Track}, uncensor};
+use crate::{api::{encode, Album, Track}, uncensor};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::time::Duration;
 
@@ -49,10 +49,21 @@ fn playlist_uuid(id: &str) -> bool {
     })
 }
 
+fn preview_parameter(value: &str) -> bool {
+    (1..=2048).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 pub fn parse_card(text: &str) -> Option<crate::api::Link> {
     use crate::api::Link;
     let path = text.strip_prefix("asis://card/").or_else(||
         text.strip_prefix("https://")?.strip_prefix(pages_host()?.0)?.strip_prefix("/c/"))?;
+    // The preview is for the browser. Always fetch the album by its path ID.
+    let path = match path.split_once("?m=") {
+        Some((path, value)) if path.starts_with("album/") && preview_parameter(value) => path,
+        Some(_) => return None,
+        None => path,
+    };
     // Validate the unmodified path. Never normalize traversal or accept extra segments.
     if path.len() > 128 { return None; }
     let parts: Vec<_> = path.split('/').collect();
@@ -89,6 +100,17 @@ pub fn playlist_card(owner: &str, kind: &str) -> Option<String> {
     } else {
         share_card(crate::api::Link::Playlist(owner.into(),kind.into()))
     }
+}
+
+pub fn album_card(id: &str, album: Option<&Album>) -> Option<String> {
+    let mut url = share_card(crate::api::Link::Album(id.into()))?;
+    if ASIS_SHARE_LINKS && pages_host().is_some() {
+        if let Some(preview) = album.filter(|a| a.id == id).and_then(album_preview) {
+            url.push_str("?m=");
+            url.push_str(&preview);
+        }
+    }
+    Some(url)
 }
 
 #[test]
@@ -148,8 +170,7 @@ fn parse_asis_track_for(text: &str, pages: Option<PagesHost<'_>>) -> Option<Stri
         let tail = text.strip_prefix("https://")?.strip_prefix(pages?.0)?.strip_prefix("/t/")?;
         // A preview never controls client metadata. Only the two public IDs are used.
         let tail = if let Some((path, preview)) = tail.split_once("?m=") {
-            if !path.contains('/') || !(1..=2048).contains(&preview.len())
-                || !preview.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+            if !path.contains('/') || !preview_parameter(preview) {
                 return None;
             }
             path
@@ -194,6 +215,13 @@ pub(crate) fn public_fingerprint(track: &Track) -> u64 {
     hash.finish()
 }
 
+pub(crate) fn album_fingerprint(album: &Album) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    (&album.id, &album.title, &album.artists, &album.cover).hash(&mut hash);
+    hash.finish()
+}
+
 fn preview_text(raw: &str) -> Option<String> {
     // Rust strings cannot contain unmatched surrogates. Reject control, format,
     // direction-changing and line-separator characters before normalizing spaces.
@@ -233,22 +261,39 @@ fn cover_parts<'a>(uri: &'a str, album: &str) -> Option<(&'a str, &'a str)> {
     Some((folder, stem))
 }
 
+fn modified(kind: uncensor::Kind, id: &str) -> bool {
+    uncensor::listed(kind, id) || !uncensor::own(kind, id).is_empty()
+}
+
+fn encode_preview(title: &str, artist: &str, cover: &str, album: &str) -> Option<String> {
+    let (folder, stem) = cover_parts(cover, album)?;
+    let title = preview_text(title)?;
+    let artist = preview_text(artist)?;
+    let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(1, title, artist, folder, stem)).ok()?);
+    (encoded.len() <= 2048).then_some(encoded)
+}
+
+fn album_preview(album: &Album) -> Option<String> {
+    if album.share_proof? != album_fingerprint(album) || modified(uncensor::Kind::Album, &album.id)
+        || album.artists.iter().any(|(_, id)| !numeric(id) || uncensor::is_synthetic_artist_id(id)
+            || modified(uncensor::Kind::Artist, id)) {
+        return None;
+    }
+    let artists = album.artists.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+    encode_preview(&album.title, &artists, album.cover.as_deref()?, &album.id)
+}
+
 fn preview_payload(track: &Track, album: &str) -> Option<String> {
     if track.ugc || track.remember || track.unavailable || track.share_proof? != public_fingerprint(track) {
         return None;
     }
-    let (folder, stem) = cover_parts(track.cover.as_deref()?, album)?;
-    let title = preview_text(&track.title)?;
-    let artist = preview_text(&track.artists)?;
     // Never use edited metadata, personal replacements or extra catalogue entries.
-    let modified = |kind, id: &str| uncensor::listed(kind, id) || !uncensor::own(kind, id).is_empty();
     if modified(uncensor::Kind::Track, &track.id) || modified(uncensor::Kind::Album, album)
         || track.artist_list.iter().any(|(_, id)| !numeric(id) || uncensor::is_synthetic_artist_id(id)
             || modified(uncensor::Kind::Artist, id)) {
         return None;
     }
-    let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&(1, title, artist, folder, stem)).ok()?);
-    (encoded.len() <= 2048).then_some(encoded)
+    encode_preview(&track.title, &track.artists, track.cover.as_deref()?, album)
 }
 
 fn share_link_for(track: &Track, use_page: bool, pages: Option<PagesHost<'_>>) -> Option<String> {

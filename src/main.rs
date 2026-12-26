@@ -407,6 +407,25 @@ const SEARCH_ALL_TRACKS: usize = 5;
 const SEARCH_DELAY: Duration = Duration::from_millis(350);
 /// Высота шапки альбома и исполнителя: альбом считает видимые строки с её учётом.
 const PAGE_HEADER: f32 = 240.0;
+
+fn disc_header_height(disk: usize) -> f32 {
+    if disk == 1 { 40.0 } else { 52.0 }
+}
+
+fn linked_track_offset(id: &str, tracks: &[Track], volumes: &[usize]) -> Option<f32> {
+    let index = tracks.iter().position(|track| track.id == id && !track.ugc)?;
+    let mut above = PAGE_HEADER + index as f32 * ROW;
+    if volumes.len() > 1 {
+        let mut left = index;
+        for (disk, size) in volumes.iter().enumerate() {
+            above += disc_header_height(disk + 1);
+            if left < *size { break; }
+            left -= size;
+        }
+    }
+    // Сохраняем одну соседнюю строку сверху, даже в невысоком окне.
+    Some((above - ROW).max(0.0))
+}
 /// Отступ внутри шапки: обложка не прилипает к краю цветного фона.
 const PAGE_HEADER_PAD: f32 = 20.0;
 const PAGE_COVER: f32 = PAGE_HEADER - PAGE_HEADER_PAD * 2.0;
@@ -980,7 +999,6 @@ enum Dialog {
     /// HTML-код для сайта: адрес плеера и подпись со ссылками.
     Embed(Embed),
     ShareTitle(String),
-    SharedTrack(Track),
     PersonalUpload(String, Vec<std::path::PathBuf>),
     TrackReport(sharing::Report),
     /// Предупреждение перед альбомом или исполнителем: что открыть и что показать.
@@ -1480,6 +1498,7 @@ struct App {
     search_id: u64,
     // До входа сохраняем только разобранную ссылку, без параметров браузера.
     pending_link: Option<api::Link>,
+    linked_track: Option<Track>,
     link_request: u64,
     uid: Option<String>,
     liked_ids: Vec<String>,
@@ -2604,6 +2623,7 @@ impl App {
             searching: false,
             search_id: 0,
             pending_link: None,
+            linked_track: None,
             link_request: 0,
             uid: None,
             liked_ids: Vec::new(),
@@ -3472,6 +3492,7 @@ impl App {
     /// Выход из аккаунта: чужих данных в окне оставаться не должно.
     fn reset(&mut self) {
         self.link_request = self.link_request.wrapping_add(1);
+        self.linked_track = None;
         self.studio_lock();
         self.manual.invalidate();
         self.lyrics = None;
@@ -3596,6 +3617,9 @@ impl App {
     fn link_open(&mut self, link: api::Link, token: String) -> Task<Message> {
         self.link_request = self.link_request.wrapping_add(1);
         self.pending_link = None;
+        self.linked_track = None;
+        self.preview = None;
+        self.preview_end = false;
         match link {
             api::Link::Album(id) => self.open_list(Playlist::album(&id, "")),
             api::Link::Artist(id) => self.handle(Message::ArtistOpen(id)),
@@ -3624,6 +3648,35 @@ impl App {
                     move |result| Message::LinkPlaylist(request, result))
             }
         }
+    }
+
+    // Ссылка изменяет только открытую страницу. Источник и очередь меняет сам слушатель.
+    fn show_linked_track(&mut self, track: Track) -> Task<Message> {
+        self.player_full = false;
+        self.remember();
+        if let Some(id) = track.album.as_deref().filter(|id| sharing::public_album(id)) {
+            let load = self.load_list(Playlist::album(id, &track.album_title));
+            self.filter_reset();
+            self.linked_track = Some(track);
+            load
+        } else {
+            self.linked_single(track)
+        }
+    }
+
+    fn linked_single(&mut self, track: Track) -> Task<Message> {
+        self.error = None;
+        self.retry = None;
+        self.section = Section::Block;
+        self.playlist = None;
+        self.album = None;
+        self.block = Some(HomeBlock {
+            title: "Трек по ссылке".into(), tracks: vec![track.clone()], ..HomeBlock::default()
+        });
+        self.linked_track = Some(track);
+        self.list_offset = 0.;
+        self.scroll_wait = Some(0.);
+        self.visible_covers()
     }
 
     fn search_run(&mut self) -> Task<Message> {
@@ -4237,7 +4290,7 @@ impl App {
             Section::Playlists => {
                 let Some(list) = &self.playlist else { return Vec::new() };
                 if list.source == Source::Album {
-                    let mut items = link_and_pin(PinRef::Album(list.kind.clone()), sharing::share_card(api::Link::Album(list.kind.clone())));
+                    let mut items = link_and_pin(PinRef::Album(list.kind.clone()), sharing::album_card(&list.kind, self.album.as_ref()));
                     if let Some(album) = &self.album {
                         if self.studio.admin_stamp().is_some() && album.kind==AlbumKind::Music {
                             items.insert(0,(ui::PLUS,"Добавить трек в библиотеку ASIS".into(),library_editor::create(album),false));
@@ -5564,6 +5617,7 @@ impl App {
     fn block_open(&mut self, title: String, items: Vec<HomeItem>) {
         self.player_full = false;
         self.remember();
+        self.linked_track = None;
         self.block = Some(HomeBlock { title, items, ..HomeBlock::default() });
         self.section = Section::Block;
         self.error = None;
@@ -5745,6 +5799,7 @@ impl App {
 
     fn load_list(&mut self, playlist: Playlist) -> Task<Message> {
         let Some(token) = self.token() else { return Task::none() };
+        self.linked_track = None;
         self.section = Section::Playlists;
         self.error = None;
         self.playlist = Some(playlist.clone());
@@ -6341,6 +6396,9 @@ impl App {
             self.stop_issue_preview();
         }
         let task = self.handle(message);
+        if !matches!(self.section, Section::Playlists | Section::Block) {
+            self.linked_track = None;
+        }
         self.sync_cover_palette();
         if self.wave_drawer.item.is_some() && (self.section != Section::Wave || self.player_full || self.wheel_open) {
             self.wave_drawer.sync(None);
@@ -8042,11 +8100,10 @@ impl App {
                 }
             }
             Message::AlbumOpen(id, title) => return self.open_list(Playlist::album(&id, &title)),
+            Message::AlbumLoaded(kind, _) if self.playlist.as_ref().is_none_or(|p| p.kind != kind || p.source != Source::Album) =>
+                return Task::none(),
             Message::AlbumLoaded(kind, result) => match result {
                 Ok((album, tracks)) => {
-                    if self.playlist.as_ref().is_none_or(|p| p.kind != kind) {
-                        return Task::none();
-                    }
                     if let Some(playlist) = &mut self.playlist {
                         playlist.title = album.title.clone();
                     }
@@ -8086,7 +8143,16 @@ impl App {
                     let cover = self.fetch_cover_jobs(cover, "300x300");
                     return Task::batch([cover, others, self.handle(Message::PlaylistLoaded(kind, Ok(tracks)))]);
                 }
-                Err(e) => return self.handle(Message::PlaylistLoaded(kind, Err(e))),
+                Err(e) => {
+                    if let Some(track) = self.linked_track.take() {
+                        if e == NEED_LOGIN {
+                            self.pending_link = Some(api::Link::Track(track.id));
+                            return self.fail(e);
+                        }
+                        return self.linked_single(track);
+                    }
+                    return self.handle(Message::PlaylistLoaded(kind, Err(e)));
+                }
             },
             Message::ArtistOpen(id) => {
                 self.menu = None;
@@ -9233,12 +9299,7 @@ impl App {
             }
             Message::LinkTrack(request, id, result) => match result {
                 _ if request != self.link_request || self.uid.is_none() => return Task::none(),
-                Ok(Some(track)) => {
-                    let cover = track.cover.as_ref().map_or_else(Task::none, |uri|
-                        self.fetch_cover_jobs(vec![(track.id.clone(), uri.clone())], "200x200"));
-                    let dialog = self.handle(Message::DialogOpen(Dialog::SharedTrack(track)));
-                    return Task::batch([cover, dialog]);
-                }
+                Ok(Some(track)) => return self.show_linked_track(track),
                 Ok(None) => return self.fail("Этот трек недоступен".to_string()),
                 Err(e) => {
                     if e == NEED_LOGIN {
@@ -9272,6 +9333,14 @@ impl App {
                     Ok(tracks) => {
                         self.playlist_tracks = tracks;
                         self.songs.attach_all(&self.playlist, &mut self.playlist_tracks);
+                        if let Some(track) = self.linked_track.as_ref().filter(|t| t.album.as_ref() == Some(&kind)) {
+                            let offset = self.album.as_ref().filter(|a| a.id == kind)
+                                .and_then(|a| linked_track_offset(&track.id, &self.playlist_tracks, &a.volumes));
+                            if offset.is_none() {
+                                return self.linked_single(track.clone());
+                            }
+                            self.scroll_wait = offset;
+                        }
                         if let Some(playlist) = &mut self.playlist {
                             playlist.count = self.playlist_tracks.len() as u64;
                         }
@@ -9430,7 +9499,7 @@ impl App {
                         move || api::track_details(&id, &token)
                     }), move |r| Message::TrackInfoLoaded(id.clone(), r));
                 }
-                let focus = !matches!(dialog, Dialog::OutputProfiles | Dialog::StreamInfo | Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Calibration | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::SharedTrack(_) | Dialog::Songs | Dialog::Library | Dialog::PersonalUpload(..));
+                let focus = !matches!(dialog, Dialog::OutputProfiles | Dialog::StreamInfo | Dialog::Delete(_) | Dialog::RemoveTrack(_) | Dialog::WaveTune | Dialog::Calibration | Dialog::Logout | Dialog::Account | Dialog::ClearDownloads | Dialog::DownloadLikes | Dialog::ShareTitle(_) | Dialog::Songs | Dialog::Library | Dialog::PersonalUpload(..));
                 self.dialog = Some(dialog);
                 if matches!(self.dialog,Some(Dialog::WaveTune)){
                     self.wave_draft=self.wave_tuning;
@@ -9507,13 +9576,6 @@ impl App {
                             let report = upload_all(&uid, &list.kind, &paths, &token, true);
                             Ok((list, report))
                         }), move |result| Message::PersonalDone(owner.clone(), count, result))
-                    }
-                    Dialog::SharedTrack(track) => {
-                        if !Self::is_track_playable(&track) {
-                            return self.notify(UNAVAILABLE.to_string());
-                        }
-                        self.queue_from = QueueFrom::Unknown;
-                        self.play_list(vec![track], "Трек по ссылке".into(), 0)
                     }
                     Dialog::Spoof => self.handle(Message::SpoofSave),
                     Dialog::UcPick => {
@@ -11096,6 +11158,7 @@ impl App {
                 self.sync_cover_palette();
             }
             Message::Play(section, index) => {
+                self.linked_track = None;
                 if section == Section::Search && matches!(self.search_tab, SearchTab::All | SearchTab::Tracks) {
                     if let Some(song) = self.results.get(index).filter(|track| !track.remember).cloned() {
                         return self.play_search_song(song);
@@ -11952,7 +12015,6 @@ impl App {
             Dialog::TrackReport(r) => ("Сообщить об ошибке".to_string(),
                 if self.report_drafts.opened(self.uid.as_deref(),r)==Some(true) {"Снова на GitHub"}else{"На GitHub"}, false),
             Dialog::ShareTitle(_) => ("Скопировать только название?".to_string(), "Скопировать", false),
-            Dialog::SharedTrack(_) => ("Трек по ссылке".to_string(), "Слушать", false),
             Dialog::PersonalUpload(..) => ("Загрузить MP3 в Яндекс Музыку?".to_string(), "Загрузить", false),
             Dialog::Logout => ("Выйти из аккаунта?".to_string(), "Выйти", true),
             Dialog::DownloadLikes => {
@@ -11979,21 +12041,6 @@ impl App {
             body = body.push(text(info).size(15).color(ui::c().muted.scale_alpha(alpha)))
                 .push(text(format!("Выбрано файлов · {}", paths.len())).size(14).font(ui::font_medium()).color(ui::c().text.scale_alpha(alpha)))
                 .push(ui::scroll(column(names).spacing(4)).height((paths.len() as f32 * 24.0).min(108.0)));
-        } else if let Dialog::SharedTrack(track) = dialog {
-            let title = fit(&track.title).size(19).font(ui::font_headline())
-                .color(ui::c().text.scale_alpha(alpha)).lines(2);
-            let artists = fit(&track.artists).size(15).font(ui::font_medium())
-                .color(ui::c().muted.scale_alpha(alpha)).lines(2);
-            let release = if track.album_title.is_empty() { clock(track.duration) }
-                else { format!("{} · {}", track.album_title, clock(track.duration)) };
-            let details = column![title, artists,
-                fit(release).size(13).color(ui::c().muted.scale_alpha(alpha))]
-                .spacing(5).width(Length::Fill);
-            body = body.push(row![self.cover(track, 88.0), details].spacing(16).align_y(Alignment::Center));
-            if !Self::is_track_playable(track) {
-                body = body.push(text(UNAVAILABLE).size(14).color(ui::c().muted.scale_alpha(alpha)));
-                submit = None;
-            }
         } else if let Dialog::ShareTitle(caption) = dialog {
             body = body.push(text(caption.as_str()).color(ui::c().text.scale_alpha(alpha)))
                 .push(text("У записи нет публичной ссылки. В буфер обмена попадёт только этот текст.").size(14).color(ui::c().muted.scale_alpha(alpha)));
@@ -15738,6 +15785,9 @@ impl App {
         let back = back_button();
         let Some(block) = &self.block else { return column![back].into() };
         let head = row![back, fit(&block.title).size(36).font(ui::font_headline()).color(ui::c().text)].spacing(12).align_y(Alignment::Center);
+        if block.chart.is_none() && block.items.is_empty() && !block.tracks.is_empty() {
+            return column![head, self.view_list(Section::Block, None)].spacing(16).height(Length::Fill).into();
+        }
         if block.chart.is_some() {
             let mut page = column![head].spacing(16).height(Length::Fill);
             if self.chart_loading && block.tracks.is_empty() {
@@ -15928,7 +15978,7 @@ impl App {
             for (index, track) in tracks.iter().enumerate() {
                 if let Some((disk, 1)) = self.album_place(section, index) {
                     let part = if self.album.as_ref().is_some_and(|album| album.kind == AlbumKind::Audiobook) { "Часть" } else { "Диск" };
-                    list = list.push(container(text(format!("{part} {disk}")).size(18).font(ui::font_medium()).color(ui::c().text)).padding(Padding::new(8.0).top(if disk > 1 { 20.0 } else { 8.0 })));
+                    list = list.push(container(text(format!("{part} {disk}")).size(18).font(ui::font_medium()).color(ui::c().text)).height(disc_header_height(disk)).padding(Padding::new(8.0).top(if disk > 1 { 20.0 } else { 8.0 })));
                 }
                 list = list.push(self.view_track(section, index, track));
             }
@@ -16022,6 +16072,8 @@ impl App {
 
     /// Строка трека. В альбоме вместо одинаковых обложек стоят номера, как в оригинале.
     fn view_numbered_row<'a>(&'a self, play: Message, track: &'a Track, number: Option<usize>, grip: Option<Element<'a, Message>>) -> Element<'a, Message> {
+        let linked = matches!(&play, Message::Play(Section::Playlists | Section::Block, _))
+            && self.linked_track.as_ref().is_some_and(|t| t.id == track.id && !track.ugc);
         let current = self.current_track().is_some_and(|t| t.id == track.id && (number.is_none() || t.album == track.album));
         let current_album = current && number.is_some() && (self.active || self.starting);
         let cover: Element<'_, Message> = if let Some(number) = number {
@@ -16062,7 +16114,8 @@ impl App {
         if let Some(grip) = grip {
             line = line.push(grip);
         }
-        mouse_area(glow(button(line).width(Length::Fill).height(ROW).padding([8, 8]).style(if current { ui::row_current } else { ui::row }).on_press(play), 8.0)).on_right_press(Message::MenuOpen(track.clone())).into()
+        let style = if linked { ui::row_linked } else if current { ui::row_current } else { ui::row };
+        mouse_area(glow(button(line).width(Length::Fill).height(ROW).padding([8, 8]).style(style).on_press(play), 8.0)).on_right_press(Message::MenuOpen(track.clone())).into()
     }
 
     /// Длительность трека, а у начатого выпуска или главы — сколько осталось.
@@ -17999,6 +18052,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn linked_track_scrolls_to_the_exact_public_row_including_disc_headers() {
+        let mut tracks: Vec<_> = (1..=64).map(|id| Track { id: id.to_string(), ..Track::default() }).collect();
+        let top = PAGE_HEADER - ROW;
+        assert_eq!(linked_track_offset("1", &tracks, &[64]), Some(top));
+        assert_eq!(linked_track_offset("48", &tracks, &[64]), Some(top + ROW * 47.));
+        let base = top + disc_header_height(1);
+        assert_eq!(linked_track_offset("32", &tracks, &[32, 32]), Some(base + ROW * 31.));
+        assert_eq!(linked_track_offset("33", &tracks, &[32, 32]), Some(base + ROW * 32. + disc_header_height(2)));
+        tracks[32].ugc = true;
+        assert_eq!(linked_track_offset("33", &tracks, &[64]), None);
+        assert_eq!(linked_track_offset("500", &tracks, &[64]), None);
+    }
 
     #[test]
     fn skips_only_track_errors() {

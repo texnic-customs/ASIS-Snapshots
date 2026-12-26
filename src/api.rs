@@ -1592,6 +1592,7 @@ fn parse_sequence(v: &Value) -> Vec<Track> {
 pub struct Album {
     pub id: String,
     pub title: String,
+    pub(crate) share_proof: Option<u64>,
     /// Код жанра, например `rock`: по нему полка «Новые альбомы в жанре».
     pub genre: Option<String>,
     /// Предупреждения под шапкой, например «Исполнитель признан иноагентом».
@@ -1783,9 +1784,10 @@ fn cover_uri(v: &Value) -> Option<String> {
 fn parse_album(v: &Value) -> Option<Album> {
     let patched = crate::uncensor::patch_album(v);
     let v = patched.as_ref().unwrap_or(v);
-    Some(Album {
+    let mut album = Album {
         id: id_text(&v["id"])?,
         title: v["title"].as_str().unwrap_or_default().to_string(),
+        share_proof: None,
         year: v["year"].as_u64(),
         artists: parse_artist_list(&v["artists"]),
         cover: cover_uri(v),
@@ -1802,7 +1804,11 @@ fn parse_album(v: &Value) -> Option<Album> {
         explicit: v["contentWarning"].as_str() == Some("explicit"),
         finished: v["listeningFinished"].as_bool() == Some(true),
         action: v["actionButton"]["text"].as_str().zip(v["actionButton"]["url"].as_str()).filter(|(_, url)| url.starts_with("https://")).map(|(label, url)| (label.to_string(), url.to_string())),
-    })
+    };
+    if patched.is_none() && album.kind == AlbumKind::Music && album.cover.is_some() {
+        album.share_proof = Some(crate::sharing::album_fingerprint(&album));
+    }
+    Some(album)
 }
 
 /// «2011-01-01T00:00:00+03:00» → «1 января 2011».
@@ -2008,6 +2014,7 @@ const NOT_FOUND: &str = "Яндекс ответил 404: not-found";
 fn catalog_album(id: &str, token: &str) -> Option<(Album, Vec<Track>)> {
     let raw = crate::uncensor::catalog_album_json(id)?;
     let mut alb = parse_album(&raw)?;
+    alb.share_proof = None;
     let volumes = crate::uncensor::album_volumes(id).unwrap_or_default();
     let flat: Vec<String> = volumes.iter().flatten().cloned().collect();
     let tracks = tracks_by_ids(&flat, token).unwrap_or_default();
@@ -5348,6 +5355,50 @@ pub fn cover(uri: &str, size: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn album_link_preview_only_includes_verified_public_metadata() {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        use crate::sharing::{album_card, share_card};
+        let mut album = parse_album(&json!({
+            "id": 12345, "title": "Свет", "artists": [{"id":5678,"name":"Alpha"},{"id":5679,"name":"Beta"}],
+            "coverUri":"avatars.yandex.net/get-music-content/55/abc.a.12345-1/%%"
+        })).unwrap();
+        let base = share_card(Link::Album("12345".into())).unwrap();
+        let url = album_card(&album.id, Some(&album)).unwrap();
+        assert_eq!(parse_link(&url), Some(Link::Album("12345".into())));
+        if base.contains("/c/album/") {
+            let (path, preview) = url.split_once("?m=").unwrap();
+            assert_eq!(path, base);
+            let decoded = URL_SAFE_NO_PAD.decode(preview).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&decoded).unwrap(),
+                json!([1,"Свет","Alpha, Beta","55","abc.a.12345-1"]));
+        }
+        assert_eq!(album_card("987", Some(&album)), share_card(Link::Album("987".into())));
+        album.title = "Личная подпись".into();
+        assert_eq!(album_card(&album.id, Some(&album)), Some(base.clone()));
+        album.cover = Some("avatars.yandex.net/get-music-content/55/abc.a.987-1/%%".into());
+        album.share_proof = Some(crate::sharing::album_fingerprint(&album));
+        assert_eq!(album_card(&album.id, Some(&album)), Some(base));
+    }
+
+    #[test]
+    fn album_links_ignore_preview_data_and_preserve_distinct_track_routes() {
+        for uri in ["https://music.yandex.ru/album/123", "yandexmusic://album/123",
+                    "asis://card/album/123", "asis://card/album/123?m=ZGVtbw"] {
+            assert_eq!(parse_link(uri), Some(Link::Album("123".into())), "{uri}");
+        }
+        for uri in ["https://music.yandex.ru/album/123/track/42", "yandexmusic://track/42",
+                    "asis://track/42?album=123", "https://texnic-customs.github.io/asis/?track=42&album=123"] {
+            assert_eq!(parse_link(uri), Some(Link::Track("42".into())), "{uri}");
+        }
+        for uri in ["asis://card/album/123?m=", "asis://card/album/123?m=a&m=b",
+                    "asis://card/artist/123?m=x", "asis://card/album/123?m=../a",
+                    "asis://card/album/123?m=x#id", "asis://card/users/x/playlists/123?m=Q"] {
+            assert_eq!(parse_link(uri), None, "{uri}");
+        }
+        assert!(parse_link(&format!("asis://card/album/123?m={}", "x".repeat(2049))).is_none());
+    }
 
     #[test]
     fn signed_tracks_extend_only_the_selected_music_album() {
