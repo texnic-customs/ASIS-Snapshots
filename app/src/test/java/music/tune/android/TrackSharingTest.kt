@@ -22,6 +22,39 @@ class TrackSharingTest {
         .put("albums", JSONArray().put(JSONObject().put("id", 40963745).put("coverUri", cover)))
         .put("artists", JSONArray().put(JSONObject().put("name", "GSPD")))
 
+    @Test fun albumPreviewUsesOnlyVerifiedAlbumMetadataAndKeepsTheDestination() {
+        val source = catalogue().put("id", album.id).put("coverUri", image)
+        val local = album.copy(title = "Личное название", subtitle = "Личное имя", cover = "tune-cover:secret.jpg")
+        val base = "https://asis-music.pages.dev/c/album/" + album.id
+        val url = "$base?m=$example"
+        assertEquals(url, site.shareCard(local, source))
+        assertEquals(base, site.shareCard(local))
+        assertEquals(album.url, site.extract("Альбом\n$url."))
+        assertEquals(album.url, site.canonical("asis://card/album/" + album.id + "?m=" + example))
+        assertEquals(album.url, site.canonical(base))
+        assertEquals(album.url, asisLinks.shareCard(local, source))
+        for (invalid in listOf(
+            "artist/1?m=a", "users/test/playlists/21?m=a", "album/5?m=a&track=1",
+            "album/5?m=", "album/5?m=a?a", "album/5?m=" + "a".repeat(2049), "album/5?foo=a?m=b"
+        )) assertNull(invalid, site.canonical("https://asis-music.pages.dev/c/" + invalid))
+        for ((key, value) in listOf("available" to false, "id" to "42", "type" to "podcast",
+            "coverUri" to image.replace(album.id, "42"), "title" to "file:///private", "artists" to JSONArray())) {
+            assertEquals(key, base, site.shareCard(local, JSONObject(source.toString()).put(key, value)))
+        }
+    }
+
+    @Test fun linkedTrackWaitsForItsActualAlbumRowAndScrollsOnlyOnce() {
+        val link = LinkedTrack(song.id)
+        val rows = listOf(null, null, song.copy(id = "2"), null, song, song.copy(id = "3"))
+        assertNull(link.locate(rows.take(3)) { it?.id })
+        assertTrue(link.pending)
+        assertEquals(4, link.locate(rows) { it?.id })
+        assertFalse(link.pending)
+        assertNull(link.locate(rows.reversed()) { it?.id })
+        assertNull(LinkedTrack(song.id, pending = false).locate(rows) { it?.id })
+        assertEquals(0, LinkedTrack(song.id).locate(listOf(song)) { it.id })
+    }
+
     @Test fun onlyRawPublicFieldsEnterTheUnpaddedUtf8Card() {
         assertEquals(page, site.share(song))
         val url = "$page?m=$example"

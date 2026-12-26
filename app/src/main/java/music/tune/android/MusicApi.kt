@@ -843,12 +843,13 @@ internal class MusicApi(
 
     fun libraryAlbum(id:String) = albumCards(listOf(id)).firstOrNull { it.id==id }
 
+    internal fun rawAlbums(ids: List<String>): List<JSONObject> {
+        val remote = ids.filterNot(versions::isSyntheticAlbumId)
+        return if (remote.isEmpty()) emptyList() else form("albums", "album-ids" to remote.joinToString(",")).objectList()
+    }
+
     private fun albumCards(ids: List<String>): List<Card> = ids.chunked(100).flatMap { part ->
-        val yandexPart = part.filterNot(versions::isSyntheticAlbumId)
-        val remote = if (yandexPart.isEmpty()) emptyMap() else {
-            optional { form("albums", "album-ids" to yandexPart.joinToString(",")).objectList().mapNotNull(::album) }.orEmpty()
-                .associateBy { it.id }
-        }
+        val remote = optional { rawAlbums(part).mapNotNull(::album) }.orEmpty().associateBy { it.id }
         part.mapNotNull { id -> remote[id] ?: versions.catalogAlbum(id)?.let(::album) }
     }
 

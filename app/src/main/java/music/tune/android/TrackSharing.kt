@@ -39,7 +39,7 @@ private fun String.previewLabel(): String? {
     return spaces.replace(trim(), " ").takeIf { it.length in 1..160 }
 }
 
-// Only an unmodified response from /tracks is eligible. A cached queue entry can
+// Only an unmodified catalogue response is eligible. A cached queue entry can
 // still contain a private title even after the corresponding override was reset.
 private fun JSONObject.previewCard(track: String, album: String): String? {
     if (text("id") != track || opt("available") != true || text("trackSource").equals("UGC", ignoreCase = true) ||
@@ -47,6 +47,10 @@ private fun JSONObject.previewCard(track: String, album: String): String? {
     val release = arr("albums").objects().singleOrNull { it.text("id") == album } ?: return null
     if (release.text("type") == "podcast") return null
     val image = release.text("coverUri") ?: text("coverUri") ?: return null
+    return previewPayload(album, image)
+}
+
+private fun JSONObject.previewPayload(album: String, image: String): String? {
     val (folder, stem, imageAlbum) = coverTemplate.matchEntire(image)?.destructured ?: return null
     if (album != imageAlbum) return null
     val title = (opt("title") as? String)?.previewLabel() ?: return null
@@ -61,6 +65,19 @@ private fun JSONObject.previewCard(track: String, album: String): String? {
         .takeIf { it.length <= PREVIEW_LIMIT }
 }
 
+// A link points at one row, independently of the queue, playback and bulk selection.
+internal class LinkedTrack(val id: String, var pending: Boolean = true) {
+    var resolved: Track? = null
+
+    fun <T> locate(rows: List<T>, trackId: (T) -> String?): Int? {
+        if (!pending) return null
+        val index = rows.indexOfFirst { trackId(it) == id }
+        if (index < 0) return null
+        pending = false
+        return index
+    }
+}
+
 internal class TrackLinks(private val pagesHost: String) {
     private val legacyHost = "texnic-customs.github.io"
     private val legacy = "https://$legacyHost/asis/"
@@ -72,6 +89,7 @@ internal class TrackLinks(private val pagesHost: String) {
     private val web = Regex(Regex.escape(prefix) + """([1-9][0-9]{0,9})(?:&album=([1-9][0-9]{0,9}))?""")
     private val native = Regex("""asis://track/([1-9][0-9]{0,9})(?:\?album=([1-9][0-9]{0,9}))?""")
     private val cardPrefix = short?.removeSuffix("t/")?.plus("c/")
+    private val cardPreview = Regex("""[A-Za-z0-9_-]{1,$PREVIEW_LIMIT}""")
     private val cardPath = Regex("""(?:(?:album|artist)/[1-9][0-9]{0,9}|users/(?!\.{1,2}/)[A-Za-z0-9._-]{1,100}/playlists/[1-9][0-9]{0,9}|playlists/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})""")
 
     private fun validCard(path: String): Boolean {
@@ -85,7 +103,7 @@ internal class TrackLinks(private val pagesHost: String) {
         }
     }
 
-    fun shareCard(card: Card): String? {
+    fun shareCard(card: Card, catalogue: JSONObject? = null): String? {
         val path = when (card.kind) {
             Kind.ALBUM -> if (AlternateVersions.isSyntheticAlbumId(card.id)) return null else "album/" + card.id
             Kind.ARTIST -> if (AlternateVersions.isSyntheticArtistId(card.id)) return null else "artist/" + card.id
@@ -94,7 +112,13 @@ internal class TrackLinks(private val pagesHost: String) {
             else -> return card.url
         }
         if (!validCard(path)) return null
-        return (cardPrefix ?: "https://music.yandex.ru/") + path
+        val base = (cardPrefix ?: "https://music.yandex.ru/") + path
+        if (cardPrefix == null || card.kind != Kind.ALBUM || card.isPodcast || catalogue == null ||
+            !card.id.isPublicAlbum() || catalogue.text("id") != card.id || catalogue.opt("available") != true ||
+            catalogue.text("type") == "podcast") return base
+        val image = catalogue.text("coverUri") ?: catalogue.obj("cover").text("uri") ?: return base
+        val preview = catalogue.previewPayload(card.id, image) ?: return base
+        return "$base?m=$preview"
     }
 
     private val prefixes = listOfNotNull(legacy, short, cardPrefix, "asis://card/", "asis://track/").joinToString("|") { Regex.escape(it) }
@@ -113,22 +137,36 @@ internal class TrackLinks(private val pagesHost: String) {
         return "$base?m=$card"
     }
 
+    suspend fun verifiedShare(card: Card, store: MusicStore): String? {
+        val base = shareCard(card) ?: return null
+        if (cardPrefix == null || card.kind != Kind.ALBUM || card.isPodcast || !card.id.isPublicAlbum()) return base
+        return verifiedLink(base, store) { uid ->
+            if (store.overrides.read(uid, "album", card.id) != MetadataOverride()) return@verifiedLink null
+            shareCard(card, store.api().rawAlbums(listOf(card.id)).singleOrNull())
+        }
+    }
+
     suspend fun verifiedShare(track: Track, store: MusicStore): String? {
         val base = share(track) ?: return null
         val album = track.album?.id?.takeIf { it.isPublicAlbum() } ?: return base
         if (short == null || track.unavailable ||
-            track.originalAvailable == false || track.isPodcastEpisode || store.offline) return base
+            track.originalAvailable == false || track.isPodcastEpisode) return base
+        return verifiedLink(base, store) { uid ->
+            fun edited(kind: String, id: String) = store.overrides.read(uid, kind, id) != MetadataOverride()
+            if (store.files.hasReplacement(track) || store.personal.hasBundled(track.id) || edited("track", track.id) ||
+                edited("album", album) || track.artists.any { edited("artist", it.id) }) return@verifiedLink null
+            share(track, store.api().rawTracks(listOf(track.id)).singleOrNull())
+        }
+    }
+
+    private suspend fun verifiedLink(base: String, store: MusicStore, fetch: (String) -> String?): String? {
+        if (store.offline) return base
         val uid = store.profile.value?.uid ?: return base
         // The API is blocking. Bound the wait for the share sheet independently of its socket timeout.
         val lookup = store.scope.async(Dispatchers.IO) {
             runInterruptible {
                 optional {
-                    fun edited(kind: String, id: String) = store.overrides.read(uid, kind, id) != MetadataOverride()
-                    if (store.offline || store.profile.value?.uid != uid || store.files.hasReplacement(track) ||
-                        store.personal.hasBundled(track.id) || edited("track", track.id) ||
-                        edited("album", album) || track.artists.any { edited("artist", it.id) }) return@optional null
-                    val raw = store.api().rawTracks(listOf(track.id)).singleOrNull() ?: return@optional null
-                    share(track, raw)
+                    if (store.offline || store.profile.value?.uid != uid) null else fetch(uid)
                 }
             }
         }
@@ -143,7 +181,10 @@ internal class TrackLinks(private val pagesHost: String) {
             cardPrefix != null && url.startsWith(cardPrefix) -> url.removePrefix(cardPrefix)
             else -> null
         }
-        if (path != null) return path.takeIf(::validCard)?.let { "https://music.yandex.ru/" + it }
+        if (path != null) {
+            if ('?' in path && (!path.startsWith("album/") || !cardPreview.matches(path.substringAfter("?m=", "")))) return null
+            return path.substringBefore("?m=").takeIf(::validCard)?.let { "https://music.yandex.ru/" + it }
+        }
         val match = compact?.matchEntire(url) ?: web.matchEntire(url) ?: native.matchEntire(url) ?: return null
         val (track, album) = match.destructured
         if (AlternateVersions.isSyntheticTrackId(track)) return null

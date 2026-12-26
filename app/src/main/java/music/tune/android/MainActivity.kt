@@ -50,6 +50,8 @@ import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -79,6 +81,7 @@ private enum class Screen(val label: String) {
 private data class ReplacementTarget(val kind: String, val id: String, val title: String, val track: Track? = null)
 private class Route(val screen: Screen, var card: Card? = null, val shelf: Shelf? = null, val replacement: ReplacementTarget? = null) {
     var artistReleases: ArtistDiscography? = null
+    var linkedTrack: LinkedTrack? = null
     var position: TrackListPosition? = null
     var filter = ""
     var order = TrackOrder.ORIGINAL
@@ -193,6 +196,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     private var restorePosition: TrackListPosition? = null
     private var pageHasRows = false
     private var pendingLink: Uri? = null
+    private var linkLookup: Job? = null
     // Kept only in this activity until the controller connects. Never persist shared words.
     private data class IncomingLyrics(val uid: String, val trackId: String?, val text: String)
     private var incomingLyrics: IncomingLyrics? = null
@@ -1079,6 +1083,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         val pos = listPosition() ?: r.position
         return org.json.JSONObject().put("screen",r.screen.name).put("card",r.card?.cached())
             .put("first",pos?.index).put("offset",pos?.offset).put("track",pos?.trackId)
+            .put("linkedTrack", r.linkedTrack?.id).put("linkPending", r.linkedTrack?.pending)
             .put("filter",r.filter.take(200)).put("order",r.order.name)
             .put("filterVisible",r.filterVisible)
             .put("beforeFilter", r.beforeFilter?.let {
@@ -1093,6 +1098,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
             val screen = Screen.valueOf(data.getString("screen"))
             val card = data.optJSONObject("card")?.let(Card::fromCache)
             val target = if (screen == route.screen) route else Route(screen,card).also { stack.addLast(it) }
+            if (screen == Screen.DETAILS) {
+                target.linkedTrack = data.text("linkedTrack")?.let { LinkedTrack(it, data.optBoolean("linkPending")) }
+            }
             if (data.has("first")) target.position = TrackListPosition(data.optInt("first"),data.optInt("offset"),data.text("track"))
             target.filter = data.optString("filter")
             target.filterVisible = data.optBoolean("filterVisible", target.filter.isNotBlank())
@@ -1346,6 +1354,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
     }
 
     private fun openLink(uri: Uri) {
+        linkLookup?.cancel()
         if (uri.scheme == "asis" || asisLinks.owns(uri.host)) {
             val link = asisLinks.canonical(uri.toString())
             if (link == null) toast("Не удалось распознать ссылку ASIS")
@@ -1391,20 +1400,16 @@ class MainActivity : ComponentActivity(), Player.Listener {
         }
         if (trackId?.matches(ID) == true) {
             val release = id?.takeIf { type == "album" && it.matches(ID) }
-            action {
-                val track = store.online {
-                    val found = tracks(listOf(trackId)).firstOrNull()
-                    if (release == null || found?.album?.id == release) found
-                    else {
-                        // A track can have more than one release. Keep the edition in the link.
-                        val page = try { album(Card(Kind.ALBUM, release, "Альбом")) }
-                        catch (e: MusicError) { if (e.status == 404) null else throw e }
-                        page?.tracks?.firstOrNull { it.id == trackId }?.copy(album = page.card) ?: found
-                    }
-                }
-                if (track == null) toast("Трек не найден") else {
-                    playTracks(listOf(track), 0, PlayContext(name = track.title))
-                    openTrackAlbum(track)
+            val link = LinkedTrack(trackId)
+            if (release != null) {
+                // Open the exact edition directly, including a cached album when offline.
+                push(Screen.DETAILS, Card(Kind.ALBUM, release, "Альбом"), link)
+            } else {
+                val origin = route
+                val owner = userId
+                linkLookup = action {
+                    val track = resolveLinkedTrack(link)
+                    if (owner == userId && origin === route) push(Screen.DETAILS, track.album, link)
                 }
             }
             return
@@ -1452,7 +1457,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         cm.getNetworkCapabilities(cm.activeNetwork)?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
     } == true
 
-    private fun push(screen: Screen, card: Card? = null) {
+    private fun push(screen: Screen, card: Card? = null, link: LinkedTrack? = null) {
         hideKeyboard()
         closePlayer()
         val trackListScreen = screen == Screen.LIKES ||
@@ -1462,7 +1467,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
             screen == Screen.ARTIST_COLLECTION ||
             screen == Screen.ARTIST_WAVE
         val offlineTrackList = trackListScreen && (store.offline || !hasNetwork())
-        stack.addLast(Route(screen, card).apply { downloadedOnly = offlineTrackList })
+        stack.addLast(Route(screen, card).apply {
+            linkedTrack = link
+            downloadedOnly = link == null && offlineTrackList
+        })
         render()
     }
 
@@ -2600,7 +2608,11 @@ class MainActivity : ComponentActivity(), Player.Listener {
             Screen.SETTINGS -> settings()
             Screen.PERSONAL, Screen.LIKES, Screen.DISLIKES, Screen.HISTORY -> loadTracks(current.screen)
             Screen.ALBUMS, Screen.ARTISTS, Screen.PODCASTS, Screen.BOOKS -> collection(current.screen)
-            Screen.DETAILS -> current.card?.let(::loadDetails)
+            Screen.DETAILS -> {
+                val card = current.card
+                if (card != null) loadDetails(card)
+                else current.linkedTrack?.let { link -> loadRows { linkedTrackRows(link) } }
+            }
             Screen.ARTIST_TRACKS -> current.card?.let { card ->
                 preloadTrackChips("artist-tracks:${card.id}")
                 val context = PlayContext("artist", card.id, card.title)
@@ -3686,7 +3698,24 @@ class MainActivity : ComponentActivity(), Player.Listener {
             listOfNotNull(moreReleases(disc) { loadArtistShelf(disc,title) })
     }
 
+    private suspend fun resolveLinkedTrack(link: LinkedTrack): Track {
+        link.resolved?.let { return it }
+        val offline = store.offline || !hasNetwork()
+        val track = if (offline) withContext(Dispatchers.IO) {
+            store.files.downloaded().firstOrNull { it.id == link.id }
+        } else store.online { tracks(listOf(link.id)).firstOrNull { it.id == link.id } }
+        if (track == null) throw MusicError(if (offline) "Трек не скачан" else "Трек не найден")
+        link.resolved = track
+        return track
+    }
+
+    private suspend fun linkedTrackRows(link: LinkedTrack): List<Row> {
+        val track = resolveLinkedTrack(link)
+        return listOf(heading("Трек по ссылке")) + trackRows(listOf(track), PlayContext(name = track.title))
+    }
+
     private fun loadDetails(card: Card) = run {
+        val link = route.linkedTrack
         val disc = if (card.kind == Kind.ARTIST) {
             route.artistReleases?.takeIf { it.artist == card.id && it.account == userId }
                 ?: ArtistDiscography(card.id,userId).also { route.artistReleases = it }
@@ -3698,8 +3727,9 @@ class MainActivity : ComponentActivity(), Player.Listener {
         loading = { listOf(Row.Layout { pageHeader(MusicPage(card, emptyList()), context = null) }, Row.Layout { ui.loadingRows() }) }
     ) { showCached ->
         reorderJob?.join()
-        val page = store.details(card, onCached = showCached?.let { display ->
-            { cached ->
+        val cachedPage: ((MusicPage) -> Unit)? = showCached?.let { display ->
+            cached@{ cached ->
+                if (link != null && cached.tracks.none { it.id == link.id }) return@cached
                 val initial = disc?.seed(cached) ?: cached
                 details = initial
                 if (card.kind == Kind.PLAYLIST || (card.kind == Kind.ALBUM && !card.isPodcast) || card.kind == Kind.ARTIST) {
@@ -3707,7 +3737,15 @@ class MainActivity : ComponentActivity(), Player.Listener {
                 }
                 display(detailRows(initial))
             }
-        })
+        }
+        val page = try {
+            store.details(card, onCached = cachedPage)
+        } catch (e: java.io.IOException) {
+            if (link == null || (e is MusicError && e.status in setOf(401, 403))) throw e
+            if ((e as? MusicError)?.status != 404 && !store.offline && hasNetwork()) throw e
+            return@loadRows linkedTrackRows(link)
+        }
+        if (link != null && page.tracks.none { it.id == link.id }) return@loadRows linkedTrackRows(link)
         val initial = disc?.seed(page) ?: page
         details = initial
         if (card.kind == Kind.PLAYLIST || (card.kind == Kind.ALBUM && !card.isPodcast) || card.kind == Kind.ARTIST) {
@@ -5377,7 +5415,13 @@ class MainActivity : ComponentActivity(), Player.Listener {
             pageHasRows = true
         }
         val headers = list.headerViewsCount
-        if (position != null && newRows.isNotEmpty()) {
+        val link = route.linkedTrack?.takeUnless { transient }
+        // A cached page can be replaced again before the ListView has laid out its first child.
+        if (link != null && keepScroll && position == null) link.pending = true
+        val linkedIndex = link?.locate(newRows) { (it as? Row.Music)?.track?.id }
+        if (linkedIndex != null) {
+            list.setSelectionFromTop(linkedIndex + headers, list.height / 3)
+        } else if (position != null && newRows.isNotEmpty()) {
             if (position.index < headers) {
                 list.setSelectionFromTop(position.index, position.offset)
             } else {
@@ -5770,7 +5814,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
         if (card.kind in setOf(Kind.ARTIST, Kind.ALBUM)) item("Подменить ${if (card.kind == Kind.ARTIST) "исполнителя" else "альбом"}", Symbol.EDIT) {
             openReplacement(ReplacementTarget(card.kind.name.lowercase(Locale.ROOT), card.id, card.title))
         }
-        asisLinks.shareCard(card)?.let { url -> item("Поделиться", Symbol.SHARE) { share(url) } }
+        if (asisLinks.shareCard(card) != null) item("Поделиться", Symbol.SHARE) { shareCard(card) }
         if (card.kind == Kind.ALBUM || card.kind == Kind.PLAYLIST && card.owner != userId) {
             val liked = card.key in store.savedCards.value
             item(if (liked) "Убрать из коллекции" else "Добавить в коллекцию", if (liked) Symbol.HEART_SLASH else Symbol.HEART) {
@@ -5869,7 +5913,7 @@ class MainActivity : ComponentActivity(), Player.Listener {
                     startWave(listOf("playlist:${card.owner}_${card.id}"), "Волна по плейлисту «${card.title}»")
                 })
             }
-            asisLinks.shareCard(card)?.let { url -> add(MenuAction("Поделиться", Symbol.SHARE) { share(url) }) }
+            if (asisLinks.shareCard(card) != null) add(MenuAction("Поделиться", Symbol.SHARE) { shareCard(card) })
             if (card.kind in setOf(Kind.ALBUM, Kind.ARTIST, Kind.PLAYLIST) && card.owner != userId) {
                 val saved = card.key in store.savedCards.value
                 add(MenuAction(if (saved) "Убрать из коллекции" else "В коллекцию", if (saved) Symbol.HEART_SLASH else Symbol.HEART) {
@@ -6302,6 +6346,10 @@ class MainActivity : ComponentActivity(), Player.Listener {
         exportAudio.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType(when (ext) { "mp3" -> "audio/mpeg"; "m4a" -> "audio/mp4"; else -> "audio/$ext" })
             .putExtra(Intent.EXTRA_TITLE, "$title.$ext"))
+    }
+
+    private fun shareCard(card: Card) {
+        action { asisLinks.verifiedShare(card, store)?.let(::share) }
     }
 
     internal fun shareTrack(track: Track) {
@@ -8080,6 +8128,12 @@ class MainActivity : ComponentActivity(), Player.Listener {
             menu = if (index == null) row.menu else { anchor -> reorderActions(anchor, index) }
             bindReorderHandle(index)
             view.isSelected = checked
+            // ListView owns isSelected during layout. Use a separate tint for the linked row.
+            val highlighted = !selecting && route.linkedTrack?.id == track.id
+            if (view.isActivated != highlighted) {
+                view.isActivated = highlighted
+                view.background = ui.touch(if (highlighted) AppAccents.tint(0x24) else Color.TRANSPARENT, showSelection = true)
+            }
             if (index == null) {
                 view.setOnClickListener { if (selecting) toggleSelected(track) else row.play() }
                 view.setOnLongClickListener { if (selecting) toggleSelected(track) else row.menu(it); true }
