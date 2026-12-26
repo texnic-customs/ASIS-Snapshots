@@ -81,6 +81,9 @@ pub fn image(_: Option<isize>, title: &str) -> Option<PathBuf> {
 pub fn sq_archive(_: Option<isize>) -> Option<PathBuf> {
     choose("one", "Эталоны SQ", "zip").pop()
 }
+pub fn finder_manifest(_: Option<isize>) -> Option<PathBuf> {
+    choose("one", "Открыть manifest.json из ASIS Finder", "json").pop()
+}
 pub fn library_mp3(_: Option<isize>) -> Option<PathBuf> {
     choose("one", "Запись для библиотеки", "mp3").pop()
 }

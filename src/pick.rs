@@ -43,6 +43,10 @@ pub fn sq_archive(owner: Option<isize>) -> Option<PathBuf> {
     single(owner, "Выбрать ZIP", "ZIP\0*.zip\0")
 }
 
+pub fn finder_manifest(owner: Option<isize>) -> Option<PathBuf> {
+    single(owner, "Открыть пакет ASIS Finder", "Манифест Finder\0manifest.json\0")
+}
+
 pub fn library_mp3(owner: Option<isize>) -> Option<PathBuf> {
     single(owner, "Запись для библиотеки ASIS", "MP3\0*.mp3\0")
 }

@@ -397,11 +397,47 @@ pub fn theme() -> Theme {
     Theme::custom("ASIS", Palette { background: c().base, text: c().text, primary: c().accent, success: c().accent, warning: c().accent, danger: c().danger })
 }
 
+fn logo_pixels(mask:&[u8], color:[u8;4]) -> Vec<u8> {
+    let mut out=Vec::with_capacity(mask.len()*4);
+    for &alpha in mask {
+        out.extend_from_slice(&color[..3]);
+        out.push(alpha);
+    }
+    out
+}
+
+pub fn logo_handle() -> iced::widget::image::Handle {
+    use iced::widget::image::Handle;
+    const SIZE:u32=96;
+    static MASK:OnceLock<Option<Vec<u8>>>=OnceLock::new();
+    static LAST:Mutex<Option<([u8;4],Handle)>>=Mutex::new(None);
+    let bytes=include_bytes!("../assets/tune.png").as_slice();
+    let Some(mask) = MASK.get_or_init(|| {
+        // The ASIS stroke is red on black. Keep its original antialiasing.
+        let art=::image::load_from_memory(bytes).ok()?.thumbnail_exact(SIZE,SIZE).to_rgb8();
+        Some(art.pixels().map(|p| p[0].saturating_sub(3)).collect())
+    }) else {return Handle::from_bytes(bytes)};
+    let color=c().accent.into_rgba8();
+    let mut last=LAST.lock().unwrap();
+    if let Some((old,handle))=last.as_ref() {
+        if *old==color {return handle.clone()}
+    }
+    let handle=Handle::from_rgba(SIZE,SIZE,logo_pixels(mask,color));
+    *last=Some((color,handle.clone()));
+    handle
+}
+
+#[test]
+fn theme_updates_logo_without_filling_the_background() {
+    for accent in [[20,90,255,255],[240,240,240,255]] {
+        let pixels=logo_pixels(&[0,255],accent);
+        assert_eq!(pixels[3],0);
+        assert_eq!(pixels[4..],accent);
+    }
+}
+
 pub fn brand<'a, M: 'a>(size: f32) -> Element<'a, M> {
-    use iced::widget::image;
-    static LOGO: OnceLock<image::Handle> = OnceLock::new();
-    let handle = LOGO.get_or_init(|| image::Handle::from_bytes(include_bytes!("../assets/tune.png").as_slice()));
-    image(handle.clone()).width(size).height(size).border_radius(size * 0.24).into()
+    iced::widget::image(logo_handle()).width(size).height(size).into()
 }
 
 /// Подсветка в цвет обложки с плавной остановкой на паузе.

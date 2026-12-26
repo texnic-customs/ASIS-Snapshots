@@ -421,6 +421,20 @@ impl TrackState {
     }
 }
 
+impl TrackSeek {
+    fn redraw_interval(&self, width: f32) -> Duration {
+        // Only a moving, visible player reaches this point. Keyboard focus
+        // controls decorative redraws, not the playback timeline.
+        Duration::from_millis(if self.style == TrackStyle::Classic {
+            (250.0 * self.slider.total / (width * self.speed)).clamp(33.0, 100.0) as u64
+        } else if self.expanded {
+            16
+        } else {
+            33
+        })
+    }
+}
+
 impl canvas::Program<Message> for TrackSeek {
     type State = TrackState;
 
@@ -430,17 +444,9 @@ impl canvas::Program<Message> for TrackSeek {
         }
         let action = self.slider.input(&mut state.slider, event, bounds, cursor, track_path(bounds));
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
-            let visible = crate::caption::visible() && bounds.width > 1.0 && bounds.height > 1.0;
+            let visible = crate::frame_budget::playback_visible() && bounds.width > 1.0 && bounds.height > 1.0;
             if state.advance(self, *now, visible) && action.is_none() {
-                // Для прямой линии частота зависит только от скорости бегунка.
-                let millis = if self.style == TrackStyle::Classic {
-                    (250.0 * self.slider.total / (bounds.width * self.speed)).clamp(33.0, 100.0) as u64
-                } else if self.expanded {
-                    16
-                } else {
-                    33
-                };
-                return Some(Action::request_redraw_at(*now + crate::frame_budget::delay(millis)));
+                return Some(Action::request_redraw_at(*now + self.redraw_interval(bounds.width)));
             }
         }
         if action.is_none() && matches!(event, Event::Mouse(mouse::Event::CursorMoved { .. })) && cursor.is_over(bounds) {
@@ -605,6 +611,42 @@ mod tests {
                 _ => old,
             };
             assert!((phase_delta(style, 0.05) - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn visible_wave_keeps_moving_between_samples_after_focus_loss() {
+        for expanded in [false, true] {
+            let mut bar = TrackSeek {
+                slider: Seek { value: 10.0, total: 60.0, on_change: Message::Seek, on_done: Some(Message::SeekDone) },
+                id: "14".into(), style: TrackStyle::Ribbon, spectrum: TrackSpectrum::default(),
+                expanded, speed: 1.0, seeking: false,
+            };
+            let now = Instant::now();
+            let step = bar.redraw_interval(800.0);
+            let tick = crate::frame_budget::playback_tick(true);
+            assert_eq!(step.as_millis(), if expanded {16} else {33});
+            let mut state = TrackState::default();
+            let mut sample = Duration::ZERO;
+            let mut elapsed = Duration::ZERO;
+            while elapsed < Duration::from_secs(5) {
+                if elapsed >= sample + tick {
+                    sample += tick;
+                    bar.slider.value = 10.0 + sample.as_secs_f32();
+                }
+                let previous = (state.shown, state.phase);
+                assert!(state.advance(&bar, now + elapsed, true));
+                if !elapsed.is_zero() {
+                    assert!(state.shown > previous.0);
+                    assert_ne!(state.phase, previous.1);
+                }
+                elapsed += step;
+            }
+            assert!(!state.advance(&bar, now + elapsed, false));
+            assert!(state.last.is_none());
+            bar.slider.value = 18.0;
+            assert!(state.advance(&bar, now + Duration::from_secs(8), true));
+            assert_eq!(state.shown, 18.0);
         }
     }
 

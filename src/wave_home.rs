@@ -146,14 +146,14 @@ impl App {
         Some(
             button(
                 row![
-                    ui::icon(ui::BLUETOOTH, 15., ui::c().accent),
-                    text(caption).size(13).color(ui::c().text).wrapping(Wrapping::None)
+                    ui::icon(ui::BLUETOOTH, 13.5, ui::c().accent.scale_alpha(0.7)),
+                    text(caption).size(12).color(ui::c().text.scale_alpha(0.7)).wrapping(Wrapping::None)
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center),
             )
             .style(ui::ghost)
-            .padding([2, 8])
+            .padding([3, 10])
             .on_press(Message::DialogOpen(Dialog::OutputProfiles))
             .into(),
         )

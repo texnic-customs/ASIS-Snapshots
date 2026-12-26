@@ -5,6 +5,7 @@ mod linux;
 #[cfg(target_os = "linux")]
 use linux::{caption,protocol,tray,set_autostart,local_today,system_light,open_in_browser,wait_for_exit};
 mod volume_scale;
+mod cover_fetch;
 mod frame_budget;
 mod mood;
 mod song_match;
@@ -1323,13 +1324,30 @@ enum WaveBoundary { Listening, Skip, Finished, Ready }
 struct AfterTrack {
     id: String,
     phase: WaveBoundary,
+    search: bool,
 }
 
 impl AfterTrack {
     fn request(seeds: &[String], current: Option<&Track>) -> Option<Self> {
         let song = current?;
         if seeds.len() != 1 || seeds[0].strip_prefix("track:") != Some(song.id.as_str()) { return None; }
-        Some(Self { id: song.id.clone(), phase: WaveBoundary::Listening })
+        Some(Self { id: song.id.clone(), phase: WaveBoundary::Listening, search: false })
+    }
+
+    fn search_seed(song: &Track) -> Option<String> {
+        (!song.remember && !song.id.is_empty() && song.id.bytes().all(|c| c.is_ascii_digit())
+            && !uncensor::is_synthetic_track_id(&song.id))
+            .then(|| format!("track:{}", song.id))
+    }
+
+    fn merge(&self, queue: &mut Vec<Track>, index: usize, mut tracks: Vec<Track>) {
+        if self.search {
+            // Search starts with a single item. Everything subsequently added is a manual choice.
+            tracks.retain(|t| !queue[index+1..].iter().any(|m| m.id == t.id));
+            queue.extend(tracks);
+        } else {
+            Self::attach(queue, index, tracks);
+        }
     }
 
     fn filter(&self, tracks: &mut Vec<Track>) {
@@ -1346,6 +1364,22 @@ impl AfterTrack {
 mod track_wave_tests {
     use super::*;
     fn song(id: &str) -> Track { Track { id: id.into(), ..Default::default() } }
+
+    #[test]
+    fn search_uses_id_not_title_and_respects_manual_next() {
+        assert_eq!(AfterTrack::search_seed(&song("11")).as_deref(), Some("track:11"));
+        assert_eq!(AfterTrack::search_seed(&song("12")).as_deref(), Some("track:12"));
+        for track in [song(""), song("local:42"), Track { remember: true, ..song("11") }] {
+            assert!(AfterTrack::search_seed(&track).is_none());
+        }
+        let mut queue = vec![song("11"), song("77")];
+        let mut request = AfterTrack::request(&["track:11".into()], queue.first()).unwrap();
+        request.search = true;
+        let mut batch = vec![song("11"), song("42"), song("77")];
+        request.filter(&mut batch);
+        request.merge(&mut queue, 0, batch);
+        assert_eq!(queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["11","77","42"]);
+    }
 
     #[test]
     fn only_defer_exact_current_track() {
@@ -1579,7 +1613,9 @@ struct App {
     /// Обложки, что не скачались, и когда: до `COVER_RETRY` их не просим снова.
     cover_failed: RefCell<HashMap<String, Instant>>,
     /// Какие обложки уже просили, чтобы при прокрутке не просить снова.
-    requested: RefCell<HashSet<String>>,
+    requested: RefCell<HashMap<String, Arc<str>>>,
+    cover_sources: HashMap<String, Arc<str>>,
+    shared_covers: Arc<cover_fetch::Covers>,
     /// Сколько лайков уже запрошено и прокрутка открытого списка.
     likes_from: usize,
     list_offset: f32,
@@ -2138,6 +2174,7 @@ enum Message {
     LyricsSeek(String, f32),
     /// Зёрна волны и подпись, откуда она запущена.
     WaveStartSeeds(Vec<String>, Option<String>),
+    SearchWaveRetry(u64),
     WaveStarted(u64, bool, Vec<String>, Option<String>, Result<(Vec<String>, Wave, Vec<String>), String>),
     WaveMore(String, Result<Vec<Track>, String>),
     WordsLoaded(Vec<String>, Result<Vec<(String, api::WordCard)>, String>),
@@ -2224,9 +2261,9 @@ enum Message {
     /// Оценка карточки трека: `like` или `dislike`.
     WordRate(String, &'static str),
     WordRated(String, String, Result<(), String>),
-    Cover(String, image::Handle, Option<iced::Color>),
+    Cover(String, Arc<str>, image::Handle, Option<iced::Color>),
     /// Обложка не скачалась: её можно будет запросить снова чуть позже.
-    CoverFailed(String),
+    CoverFailed(String, Arc<str>),
     PlaylistsLoaded(String, Result<Vec<Playlist>, String>),
     FilterPlaylists(PlaylistFilter),
     PlaylistOpen(usize),
@@ -2278,7 +2315,7 @@ enum Message {
     PlaylistLoaded(String, Result<Vec<Track>, String>),
     SimilarLoaded(String, Result<Vec<HomeItem>, String>),
     LinkTrack(u64, String, Result<Option<Track>, String>),
-    LinkPlaylist(Result<Playlist, String>),
+    LinkPlaylist(u64, Result<Playlist, String>),
     MenuOpen(Track),
     ExportResolved(Option<String>,Option<export::Offer>),
     QueueMenu(usize),
@@ -2330,6 +2367,7 @@ enum Message {
     PersistFade,
     DjToggle,
     NormalizeToggle,
+    BoostToggle,
     LiteToggle,
     WordsToggle,
     /// Проверка связи без сети и её итог.
@@ -2656,7 +2694,9 @@ impl App {
             covers: HashMap::new(),
             cover_fades: HashMap::new(),
             cover_failed: RefCell::new(HashMap::new()),
-            requested: RefCell::new(HashSet::new()),
+            requested: RefCell::new(HashMap::new()),
+            cover_sources: HashMap::new(),
+            shared_covers: Arc::default(),
             likes_from: 0,
             list_offset: 0.0,
             wave_viewport: None,
@@ -3490,6 +3530,9 @@ impl App {
         self.menu = None;
         self.notice = None;
         self.covers.clear();
+        self.cover_sources.clear();
+        self.shared_covers = Arc::default();
+        self.cover_failed.borrow_mut().clear();
         self.sampled_accents.clear();
         self.playlists.clear();
         self.playlist = None;
@@ -3575,7 +3618,11 @@ impl App {
             api::Link::VibeRoom(id) => Task::perform(background(move || api::vibe_room(&id, &token)), Message::VibeInvite),
             api::Link::Block(path) => self.handle(Message::HomeOpen(HomeItem::Post { id: format!("{}{path}", api::BLOCK), title: "Подборка".to_string(), cover: None })),
             api::Link::Clips(ids, at) => Task::perform(background(move || api::clips_by_id(&ids, &token)), move |result| Message::ClipLink(result, at)),
-            link => Task::perform(background(move || api::link_playlist(&link, &token)), Message::LinkPlaylist),
+            link => {
+                let request = self.link_request;
+                Task::perform(background(move || api::link_playlist(&link, &token)),
+                    move |result| Message::LinkPlaylist(request, result))
+            }
         }
     }
 
@@ -3620,7 +3667,7 @@ impl App {
         if sharing::looks_like_asis_link(&text) {
             self.searching = false;
             self.searched = false;
-            return self.notify("Проверьте ссылку на трек ASIS".into());
+            return self.notify("Проверьте ссылку ASIS".into());
         }
         if text.is_empty() {
             self.searching = false;
@@ -3931,40 +3978,54 @@ impl App {
         let mut requested = self.requested.borrow_mut();
         let failed = self.cover_failed.borrow();
         let fresh = |id: &String| failed.get(id).is_none_or(|at| at.elapsed() >= COVER_RETRY);
-        let jobs: Vec<(String, String)> = jobs.into_iter().filter(|(id, _)| !self.covers.contains_key(id) && fresh(id) && requested.insert(id.clone())).collect();
+        let current = self.current_track();
+        let jobs: Vec<(String, Arc<str>)> = jobs.into_iter().filter_map(|(id, uri)| {
+            if uri.is_empty() || !fresh(&id) {return None;}
+            // A stale row with the same id must not replace the artwork of the playing edition.
+            if current.is_some_and(|t| t.id == id) && current.and_then(|t| self.track_art_uri(t)).is_some_and(|u| u != uri) {
+                return None;
+            }
+            if self.covers.contains_key(&id) && self.cover_sources.get(&id).is_none_or(|u| u.as_ref()==uri) {return None;}
+            if requested.get(&id).is_some_and(|u| u.as_ref()==uri) { return None; }
+            let uri:Arc<str>=uri.into();
+            requested.insert(id.clone(),uri.clone());
+            Some((id,uri))
+        }).collect();
         if jobs.is_empty() {
             return Task::none();
         }
         let (tx, rx) = mpsc::unbounded();
         for (id,uri) in jobs {
             let uid=self.uid.clone();
+            let shared=self.shared_covers.clone();
             let tx=tx.clone();
             let priority=id.starts_with(WAVE_BIG)||self.current_track().is_some_and(|t|t.id==id);
             queue_cover(priority,move||{
                 if tx.is_closed(){return}
                 // Скачанный трек берёт обложку с диска; закреплённое и аватарка — из сети, а без
                 // неё с диска, куда сохраняются при каждой загрузке.
-                let bytes = if personal_song::is_local(&uri) {
-                    uid.as_deref().and_then(|owner| personal_song::cover(owner, &uri))
-                } else if offline::is_track(&id) {
-                    offline::cover(&id).or_else(|| api::cover(&uri, size))
-                } else {
-                    let kept = id.starts_with(PIN_COVER_PREFIX) || id == AVATAR_COVER;
-                    match api::cover(&uri, size) {
-                        Some(bytes) => {
-                            if kept {
-                                offline::keep_cover(&id, &bytes);
-                            }
-                            Some(bytes)
-                        }
-                        None if kept => offline::cover(&id),
-                        None => None,
-                    }
-                };
                 let blur = id.starts_with(WHEEL_BLUR);
-                // Не скачалась — об этом тоже сообщаем: иначе обложка считалась бы запрошенной
-                // и больше не запрашивалась, и трек так и стоял бы без картинки.
-                let handle = bytes.and_then(|bytes| if blur { decoded_blurred(&bytes) } else { decoded(&bytes,size) });
+                let decode = |bytes:&[u8]| if blur { decoded_blurred(bytes) } else { decoded(bytes,size) };
+                let track = id.strip_prefix(WAVE_BIG).unwrap_or(&id);
+                let kept = id.starts_with(PIN_COVER_PREFIX) || id == AVATAR_COVER;
+                let handle = if personal_song::is_local(&uri) {
+                    uid.as_deref().and_then(|owner| personal_song::cover(owner, &uri)).as_deref().and_then(decode)
+                } else {
+                    let local = offline::is_track(track).then(||offline::cover(track)).flatten();
+                    local.as_deref().and_then(decode).or_else(|| {
+                        let bytes = if kept || uri.starts_with(uncensor::LOCAL) {
+                            api::cover(&uri,size).map(Arc::<[u8]>::from)
+                        } else {
+                            shared.read(&uri,size,||api::cover(&uri,size))
+                        };
+                        let decoded=bytes.as_deref().and_then(decode);
+                        if let Some(raw)=bytes.as_deref() {
+                            if decoded.is_none() {shared.forget(&uri,size);}
+                            else if kept {offline::keep_cover(&id,raw);}
+                        }
+                        decoded.or_else(|| if kept {offline::cover(&id).as_deref().and_then(decode)} else {None})
+                    })
+                };
                 // Decode and sample on the same worker. The image ID changes
                 // on replacement even when the track ID stays the same.
                 let accent = match &handle {
@@ -3974,12 +4035,12 @@ impl App {
                             .map(|[r,g,b]| iced::Color::from_rgb8(r,g,b)),
                     _ => None,
                 };
-                let _=tx.unbounded_send((id,handle,accent));
+                let _=tx.unbounded_send((id,uri,handle,accent));
             });
         }
-        Task::stream(rx).map(|(id, handle, accent)| match handle {
-            Some(handle) => Message::Cover(id, handle, accent),
-            None => Message::CoverFailed(id),
+        Task::stream(rx).map(|(id, uri, handle, accent)| match handle {
+            Some(handle) => Message::Cover(id, uri, handle, accent),
+            None => Message::CoverFailed(id, uri),
         })
     }
 
@@ -4020,6 +4081,7 @@ impl App {
             self.sampled_accents.retain(|id,_|kept.contains(id));
         }
         self.cover_tints.retain(|id,_|keep.contains(id));
+        self.cover_sources.retain(|id,_|self.covers.contains_key(id));
         self.cover_failed.borrow_mut().retain(|_,at|at.elapsed()<COVER_RETRY);
         // Запросы в пути остаются помеченными до ответа, иначе очистка запускает их повторно.
     }
@@ -4154,14 +4216,18 @@ impl App {
 
     /// Пункты меню «…» открытой страницы: значок, подпись, что сделать и опасный ли пункт.
     fn page_menu_items(&self) -> Vec<(ui::Glyph, String, Message, bool)> {
-        let link_and_pin = |target: PinRef, link: String| {
+        let link_and_pin = |target: PinRef, link: Option<String>| {
             let pinned = self.pins.iter().any(|pin| target.matches(pin));
-            vec![(ui::PIN, if pinned { "Открепить" } else { "Закрепить" }.to_string(), Message::Pin(target), false), (ui::LINK, "Скопировать ссылку".to_string(), Message::CopyText(link), false)]
+            let mut items = vec![(ui::PIN, if pinned { "Открепить" } else { "Закрепить" }.to_string(), Message::Pin(target), false)];
+            if let Some(link)=link {
+                items.push((ui::LINK, "Скопировать ссылку".to_string(), Message::CopyText(link), false));
+            }
+            items
         };
         match self.section {
             Section::Artist => {
                 let Some(artist) = &self.artist else { return Vec::new() };
-                let mut items = link_and_pin(PinRef::Artist(artist.id.clone()), format!("https://music.yandex.ru/artist/{}", artist.id));
+                let mut items = link_and_pin(PinRef::Artist(artist.id.clone()), sharing::share_card(api::Link::Artist(artist.id.clone())));
                 items.insert(0,(ui::PLUS, "Добавить свою песню".into(), song_editor::new(Some((artist.name.clone(), artist.id.clone()))), false));
                 let disliked = self.disliked_artists.iter().any(|c| c.id == artist.id);
                 items.push((ui::DISLIKE, if disliked { "Убрать дизлайк" } else { "Не нравится" }.to_string(), Message::ArtistDislike, false));
@@ -4171,7 +4237,7 @@ impl App {
             Section::Playlists => {
                 let Some(list) = &self.playlist else { return Vec::new() };
                 if list.source == Source::Album {
-                    let mut items = link_and_pin(PinRef::Album(list.kind.clone()), format!("https://music.yandex.ru/album/{}", list.kind));
+                    let mut items = link_and_pin(PinRef::Album(list.kind.clone()), sharing::share_card(api::Link::Album(list.kind.clone())));
                     if let Some(album) = &self.album {
                         if self.studio.admin_stamp().is_some() && album.kind==AlbumKind::Music {
                             items.insert(0,(ui::PLUS,"Добавить трек в библиотеку ASIS".into(),library_editor::create(album),false));
@@ -4190,7 +4256,7 @@ impl App {
                     }
                     return items;
                 }
-                let mut items = link_and_pin(PinRef::Playlist(list.owner.clone(), list.kind.clone()), format!("https://music.yandex.ru/users/{}/playlists/{}", list.owner, list.kind));
+                let mut items = link_and_pin(PinRef::Playlist(list.owner.clone(), list.kind.clone()), sharing::playlist_card(&list.owner,&list.kind));
                 items.push((ui::LINK, "HTML-код".to_string(), Message::DialogOpen(Dialog::Embed(Embed::playlist(&list.owner, &list.kind, &list.title))), false));
                 items.extend(self.download_item());
                 items.extend(self.archive_item());
@@ -5038,7 +5104,7 @@ impl App {
                 }
             }
         }
-        if caption::visible() && frame_budget::focused() { TICK } else { TICK_HIDDEN }
+        frame_budget::playback_tick(frame_budget::playback_visible())
     }
 
     /// Как только трек заиграл, начинает качать следующий: переключение на него и переход
@@ -5392,6 +5458,40 @@ impl App {
     }
 
     /// Включает новый список вместо очереди.
+    fn play_search_song(&mut self, song: Track) -> Task<Message> {
+        if !Self::is_track_playable(&song) { return self.notify(UNAVAILABLE.to_string()); }
+        let id = song.id.clone();
+        let can_recommend = AfterTrack::search_seed(&song).is_some();
+        self.queue_from = QueueFrom::Search;
+        let start = self.play_list(vec![song], "Поиск".into(), 0);
+        // Reserve the first network round trip for audio. The generation-checked
+        // Started message will launch recommendations, even for an offline copy.
+        if can_recommend && self.starting && self.current_track().is_some_and(|t| t.id == id) {
+            self.after_track = Some(AfterTrack { id, phase: WaveBoundary::Listening, search: true });
+        }
+        start
+    }
+
+    fn start_search_wave(&mut self) -> Task<Message> {
+        if self.wave_loading || !self.active {return Task::none();}
+        let Some(song)=self.current_track() else { return Task::none() };
+        let Some(after)=self.after_track.as_ref().filter(|a| a.search && a.id==song.id && a.phase!=WaveBoundary::Ready)
+            else { return Task::none() };
+        let phase=after.phase;
+        if self.offline {
+            // Offline playback must not wait for a wave response that cannot arrive.
+            self.after_track=None;
+            self.retry=Some(Message::SearchWaveRetry(self.play_id));
+            return Task::none();
+        }
+        let Some(seed)=AfterTrack::search_seed(song) else {return Task::none()};
+        let title=wave_label(&seed,&song.title);
+        self.after_track=None;
+        let load=self.wave_load(vec![seed],Some(title),true);
+        if let Some(after)=&mut self.after_track {after.search=true;after.phase=phase;}
+        load
+    }
+
     fn play_list(&mut self, tracks: Vec<Track>, title: String, index: usize) -> Task<Message> {
         // В закрытом альбоме не играет ни один трек: очередь и играющий трек остаются как были.
         // Иначе очередь уже сменилась бы, номер играющего трека смотрел бы мимо неё — и
@@ -6077,7 +6177,7 @@ impl App {
             }
             // По ответу с миниатюрой достаточно обновить кэш и запустить её проявление.
             // Большая обложка меняет также цвет подсветки клавиатуры.
-            if matches!(&message, Message::CoverFailed(_))
+            if matches!(&message, Message::CoverFailed(..))
                 || matches!(&message, Message::Cover(id, ..) if !id.starts_with(WAVE_BIG)) {
                 let task = self.handle(message);
                 if self.covers.len() > COVERS_LIMIT { self.prune_covers() }
@@ -6544,8 +6644,9 @@ impl App {
             return self.close_song_form();
         }
         let save_flac=matches!(&message,Message::SaveFlac(_));
-        if matches!(&message, Message::QueuePlay(_) | Message::PlayNext(_) |
-            Message::PlayLast(_) | Message::QueueRemove(_) | Message::ShuffleToggle) {
+        if matches!(&message, Message::QueuePlay(_) | Message::QueueRemove(_) | Message::ShuffleToggle)
+            || (matches!(&message, Message::PlayNext(_) | Message::PlayLast(_))
+                && !self.after_track.as_ref().is_some_and(|a| a.search)) {
             self.cancel_after_track();
         }
         if matches!(&message, Message::Toggle | Message::Seek(_) | Message::SeekDone | Message::Previous
@@ -7391,8 +7492,7 @@ impl App {
                     offline::flush_plays(token);
                 }
                 // Обложки, которые не загрузились без сети, можно просить снова.
-                let covers = &self.covers;
-                self.requested.borrow_mut().retain(|key| covers.contains_key(key));
+                self.cover_failed.borrow_mut().clear();
                 let back = self.notify("Снова в сети".to_string());
                 let reload = match self.retry.take() {
                     Some(retry) => self.update(retry),
@@ -8004,7 +8104,7 @@ impl App {
             Message::ArtistFound(name, result) => match result {
                 Ok(found) => match pick_artist(&found.artists, &name) {
                     Some(id) => return self.update(Message::ArtistOpen(id)),
-                    None => return self.notify(format!("Исполнитель {name} не найден")),
+                    None => return self.notify(format!("Не удалось точно определить исполнителя «{name}». Выберите его в поиске")),
                 },
                 Err(e) => return self.fail(e),
             },
@@ -8849,6 +8949,18 @@ impl App {
                     return self.fail(e);
                 }
             }
+            Message::SearchWaveRetry(generation) => {
+                if self.play_id == generation && matches!(self.queue_from, QueueFrom::Search) && !self.wave_loading {
+                    if let Some(song)=self.current_track().cloned() {
+                        if let Some(seed)=AfterTrack::search_seed(&song) {
+                            let title=wave_label(&seed,&song.title);
+                            let wave=self.wave_load(vec![seed],Some(title),true);
+                            if let Some(after)=&mut self.after_track {after.search=true;}
+                            return wave;
+                        }
+                    }
+                }
+            }
             Message::WaveStartSeeds(seeds, title) => {
                 if self.section != Section::Wave {
                     self.remember();
@@ -8870,12 +8982,15 @@ impl App {
                     });
                     match outcome {
                         Err(error) => {
+                            let retry_generation=self.play_id;
                             let fallback = if after.phase == WaveBoundary::Finished {
                                 if self.active_repeat() == Repeat::One { self.play(index) }
                                 else if let Some(next) = self.next_index() { self.play(next) }
                                 else { self.continue_album(false) }
                             } else { Task::none() };
-                            return Task::batch([fallback, self.fail_retry(error, Message::WaveStartSeeds(seeds, title))]);
+                            let retry=if after.search {Message::SearchWaveRetry(retry_generation)}
+                                else {Message::WaveStartSeeds(seeds, title)};
+                            return Task::batch([fallback, self.fail_retry(error, retry)]);
                         }
                         Ok((base, wave)) => {
                             self.wave = None;
@@ -8884,17 +8999,18 @@ impl App {
                             self.wave_repelled_genres.borrow_mut().clear();
                             self.wave_fetching = false;
                             self.wave_return = None;
-                            self.wave_repeat = false;
+                            self.wave_repeat = after.search && self.active_repeat() == Repeat::One;
                             self.wave_queue = true;
                             self.wave_title = title;
                             self.wave_base = base;
                             self.queue_title = None;
                             self.queue_from = QueueFrom::Unknown;
                             self.queue_order = Default::default();
-                            AfterTrack::attach(&mut self.queue, index, wave.tracks);
+                            after.merge(&mut self.queue, index, wave.tracks);
                             self.prune_covers();
                             self.save_session();
                             match after.phase {
+                                WaveBoundary::Finished if self.wave_repeat => return self.play(index),
                                 WaveBoundary::Finished => return self.play(index + 1),
                                 WaveBoundary::Skip => return self.handle(Message::Next),
                                 _ => {
@@ -9132,7 +9248,8 @@ impl App {
                     return self.fail_retry(e, Message::LinkFromOutside(format!("asis://track/{id}")));
                 }
             },
-            Message::LinkPlaylist(result) => match result {
+            Message::LinkPlaylist(request, _) if request != self.link_request || self.uid.is_none() => return Task::none(),
+            Message::LinkPlaylist(_, result) => match result {
                 Ok(list) => return self.open_list(list),
                 Err(e) => return self.fail(e),
             },
@@ -10069,6 +10186,11 @@ impl App {
                 self.save_settings();
                 return self.backdrop_load();
             }
+            Message::BoostToggle => {
+                if !self.studio.pure {
+                    if let Some(player) = &self.player { player.toggle_boost(); }
+                }
+            }
             Message::NormalizeToggle => {
                 if self.studio.pure { return Task::none(); }
                 self.normalize = !self.normalize;
@@ -10573,7 +10695,10 @@ impl App {
                     self.notice = None;
                 }
             }
-            Message::WindowFocus(active) => frame_budget::focus(active),
+            Message::WindowFocus(active) => {
+                frame_budget::focus(active);
+                frame_budget::refresh_visibility(self.hwnd);
+            }
             Message::WindowSize(size) => *WINDOW.lock().unwrap() = (size.width, size.height),
             Message::WindowReady(hwnd) => {
                 self.hwnd = hwnd;
@@ -10890,7 +11015,10 @@ impl App {
                 }
             }
             Message::CaptionCloseHover(hover) => self.caption_close_hover = hover,
-            Message::CaptionRefresh => return self.sync_visibility(),
+            Message::CaptionRefresh => {
+                frame_budget::refresh_visibility(self.hwnd);
+                return self.sync_visibility();
+            }
             Message::Tray(event) => match event {
                 tray::Event::Show => {
                     #[cfg(windows)]
@@ -10944,11 +11072,13 @@ impl App {
                     }
                 }
             }
-            Message::CoverFailed(id) => {
+            Message::CoverFailed(id, uri) => {
+                if !self.requested.borrow().get(&id).is_some_and(|u| Arc::ptr_eq(u,&uri)) {return Task::none();}
                 self.requested.borrow_mut().remove(&id);
                 self.cover_failed.borrow_mut().insert(id, Instant::now());
             }
-            Message::Cover(id, handle, accent) => {
+            Message::Cover(id, uri, handle, accent) => {
+                if !self.requested.borrow().get(&id).is_some_and(|u| Arc::ptr_eq(u,&uri)) {return Task::none();}
                 self.requested.borrow_mut().remove(&id);
                 self.cover_failed.borrow_mut().remove(&id);
                 if let Some(track)=id.strip_prefix(WAVE_BIG) {
@@ -10961,10 +11091,16 @@ impl App {
                 }
                 if !self.lite {self.cover_fades.insert(handle.id(),0.);}
                 if let Some(color) = accent { self.sampled_accents.insert(handle.id(), color); }
+                self.cover_sources.insert(id.clone(),uri);
                 self.covers.insert(id, handle);
                 self.sync_cover_palette();
             }
             Message::Play(section, index) => {
+                if section == Section::Search && matches!(self.search_tab, SearchTab::All | SearchTab::Tracks) {
+                    if let Some(song) = self.results.get(index).filter(|track| !track.remember).cloned() {
+                        return self.play_search_song(song);
+                    }
+                }
                 if matches!(section,Section::History | Section::Block)
                     && opens_current(self.active || self.starting, self.current_track(), self.list(section).get(index)) {
                     return self.handle(Message::FullToggle);
@@ -11047,7 +11183,7 @@ impl App {
                             let covers = self.fetch_wave_covers(&self.queue[index.min(end)..end]);
                             Task::batch([covers, self.wave_refill(), self.wheel_load()])
                         } else { Task::none() };
-                        return Task::batch([preference, resume, wave, self.words_load(index)]);
+                        return Task::batch([preference, resume, wave, self.words_load(index), self.start_search_wave()]);
                     }
                     Err(source_plan::Failure::Conflict(problem)) => {
                         self.unhold=false;
@@ -11055,6 +11191,7 @@ impl App {
                         self.dialog=Some(Dialog::SourceChoice(generation,problem));
                     }
                     Err(source_plan::Failure::Other(e)) => {
+                        self.cancel_after_track();
                         self.unhold = false;
                         let skip = skippable(&e);
                         let task = self.fail(e);
@@ -11162,6 +11299,7 @@ impl App {
                 }
             }
             Message::Tick => {
+                frame_budget::refresh_visibility(self.hwnd);
                 // A queued resume is not audible. Do not report listening, schedule
                 // another transition or mistake the stopped output for the end.
                 if self.player.as_ref().is_some_and(Player::reconnecting) {return Task::none()}
@@ -11481,8 +11619,7 @@ impl App {
 
     /// Экран загрузки, как у Tune Client: значок Tune и название, под ними бегущая полоса.
     fn view_splash(&self, level: f32) -> Element<'_, Message> {
-        static LOGO: std::sync::OnceLock<image::Handle> = std::sync::OnceLock::new();
-        let logo = LOGO.get_or_init(|| image::Handle::from_bytes(include_bytes!("../assets/tune.png").as_slice())).clone();
+        let logo = ui::logo_handle();
         let since = self.splash.map_or(0.0, |(shown, _)| shown.elapsed().as_secs_f32());
         let rise = anim::ease_out((since / 0.5).min(1.0));
         let alpha = level * rise;
@@ -13207,7 +13344,7 @@ impl App {
     fn spoof_applied(&mut self, form: &SpoofForm) -> Task<Message> {
         let id = form.id.clone();
         self.covers.retain(|key, _| !key.contains(id.as_str()));
-        self.requested.borrow_mut().retain(|key| !key.contains(id.as_str()));
+        self.requested.borrow_mut().retain(|key,_| !key.contains(id.as_str()));
         let notice = self.notify_quick("Подмена сохранена".to_string());
         let refresh = match form.kind {
             uncensor::Kind::Track => match self.token() {
@@ -13230,8 +13367,7 @@ impl App {
     /// Своя полоса заголовка: значок, «Tune» или трек и кнопки окна. Перетаскивание,
     /// двойной щелчок, меню окна и раскладки над «развернуть» — от Windows (`caption`).
     fn view_caption(&self) -> Element<'_, Message> {
-        static LOGO: std::sync::OnceLock<image::Handle> = std::sync::OnceLock::new();
-        let logo = LOGO.get_or_init(|| image::Handle::from_bytes(include_bytes!("../assets/tune.png").as_slice())).clone();
+        let logo = ui::logo_handle();
         let active = caption::active();
         let tint = if active { ui::c().text } else { ui::c().muted };
         let label = self.track_caption(self.window_prefs.track_title);
@@ -14240,6 +14376,10 @@ impl App {
                             if self.studio.pure { "Pure Audio сохраняет исходный уровень. Выключите Pure Audio, чтобы изменить настройку." }
                             else { "Снижает громкость громких записей по данным Яндекса. Для исходного уровня оставьте выключенным." },
                             Some(self.normalize && !self.studio.pure), (!self.studio.pure).then_some(Message::NormalizeToggle)),
+                        toggle("Повышенная громкость · экспериментально",
+                            "Сначала уменьшите громкость. Усиливает тихие звуки до +6 дБ и ограничивает пики. Возможны искажения. Сбрасывается при смене выхода и закрытии ASIS.",
+                            Some(self.player.as_ref().is_some_and(|p| p.boosted())),
+                            (!self.studio.pure && self.player.as_ref().is_some_and(|p| !p.reconnecting() && !p.reference_playing())).then_some(Message::BoostToggle)),
                     ]),
                     self.mark("Pure Audio",self.studio_sound()),
                     self.mark("Эквалайзер",self.view_equalizer()),
@@ -14867,7 +15007,7 @@ impl App {
             0 => String::new(),
             n => format!("{n} {}", tracks_word(n)),
         };
-        let tile = container(ui::icon(ui::HEART, 34.0, ui::c().strong)).center(58).style(ui::tile);
+        let tile = container(ui::icon(ui::HEART, 34.0, ui::c().accent)).center(58).style(ui::tile);
         let likes = button(
             row![
                 tile,
@@ -14989,6 +15129,8 @@ impl App {
         let side = self.card_side();
         let radius = if round { side / 2.0 } else { 8.0 };
         let cover: Element<'a, Message> = match self.covers.get(key) {
+            _ if matches!(&press, Message::HomeOpen(HomeItem::Likes { .. })) =>
+                container(ui::icon(ui::HEART, side*0.52, ui::c().accent)).center(side).style(ui::tile).into(),
             Some(handle) => {
                 let picture = image(handle.clone()).opacity(self.cover_alpha(handle)).width(side).height(side).border_radius(radius);
                 match tint {
@@ -16776,9 +16918,15 @@ fn artist_message(name: &str, id: &str) -> Message {
     }
 }
 
-/// Сначала точное совпадение имени, иначе первый результат поиска.
+/// Если ID отсутствовал, нельзя вести слушателя к тёзке или первому похожему артисту.
 fn pick_artist(artists: &[Card], name: &str) -> Option<String> {
-    artists.iter().find(|a| a.title.to_lowercase() == name.to_lowercase()).or(artists.first()).map(|a| a.id.clone())
+    let name = name.trim().to_lowercase();
+    if name.is_empty() { return None }
+    let mut ids = artists.iter()
+        .filter(|a| a.title.trim().to_lowercase() == name && !a.id.is_empty())
+        .map(|a| &a.id);
+    let first = ids.next()?;
+    ids.all(|id| id == first).then(|| first.clone())
 }
 
 /// Все исполнители через запятую, каждый ведёт на свою страницу.
@@ -17926,7 +18074,11 @@ mod tests {
         let card = |id: &str, title: &str| Card { id: id.to_string(), title: title.to_string(), subtitle: String::new(), cover: None };
         let found = [card("1", "Lida Band"), card("2", "LIDA")];
         assert_eq!(pick_artist(&found, "lida").as_deref(), Some("2"));
-        assert_eq!(pick_artist(&found, "другой").as_deref(), Some("1"));
+        assert_eq!(pick_artist(&found, "другой"), None);
+        assert_eq!(pick_artist(&[card("2", "LIDA"), card("3", "Lida")], " lida "), None);
+        assert_eq!(pick_artist(&[card("2", "LIDA"), card("2", "Lida")], " lida ").as_deref(), Some("2"));
+        assert!(matches!(artist_message("Гость", "33"), Message::ArtistOpen(id) if id == "33"));
+        assert!(matches!(artist_message("Гость", ""), Message::ArtistByName(name) if name == "Гость"));
         assert_eq!(pick_artist(&[], "lida"), None);
     }
 

@@ -40,14 +40,14 @@ pub(crate) enum Event {
     Stop,
     Connected(u64, bool),
     Synced(u64, String),
-    Selected(u64, u64, String, Vec<Track>, usize, Option<bool>, Option<bool>),
+    Selected(u64, u64, String, Vec<Track>, usize, Option<bool>, Option<bool>, bool),
     Query(u64, Request, SyncSender<Value>),
     Closed(u64, String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Request {
-    Select(Vec<String>, usize, Option<bool>, Option<bool>),
+    Select(Vec<String>, usize, Option<bool>, Option<bool>, bool),
     Wave(Vec<String>),
     Jump(String, usize, String),
     Poll,
@@ -102,7 +102,12 @@ fn parse(data: &Value) -> Option<Request> {
         let shuffle = match data.get("shuffle") {
             None => None, Some(v) => Some(v.as_bool()?),
         };
-        return Some(Request::Select(keys, index, insert, shuffle));
+        let search = match data.get("searchWave") {
+            Some(value) => value.as_bool()?,
+            None => false,
+        };
+        if search && (keys.len() != 1 || insert.is_some()) { return None; }
+        return Some(Request::Select(keys, index, insert, shuffle, search));
     }
     let n = data["value"].as_u64()?;
     let id = data["trackId"].as_str()?;
@@ -219,13 +224,15 @@ mod tests {
         assert_eq!(parse(&json!({"cmd":"wave","seeds":["user:onyourwave"]})), Some(Request::Wave(vec!["user:onyourwave".into()])));
         assert_eq!(parse(&json!({"cmd":"wave","seeds":["file:///tmp"]})), None);
         let select = |ids: Vec<&str>, i: i32| parse(&json!({"cmd":"select","ids":ids,"index":i}));
-        assert_eq!(select(vec!["1","42"],1), Some(Request::Select(vec!["1".into(),"42".into()],1,None,None)));
+        assert_eq!(select(vec!["1","42"],1), Some(Request::Select(vec!["1".into(),"42".into()],1,None,None, false)));
         for bad in ["", "file:///a", "../a", "1&2", "-1", "https://a"] {
             assert_eq!(select(vec![bad],0),None);
         }
         assert_eq!(select(vec!["1";65],0),None);
         assert_eq!(select(vec!["42"],1),None);
         assert_eq!(select(vec!["42"],-1),None);
+        assert!(matches!(parse(&json!({"cmd":"select","ids":["42"],"index":0,"searchWave":true})),Some(Request::Select(_,0,None,None,true))));
+        assert_eq!(parse(&json!({"cmd":"select","ids":["42","1"],"index":0,"searchWave":true})),None);
     }
 
     #[test]
@@ -340,10 +347,10 @@ mod tests {
             commands,
             vec![
                 Request::Poll,
-                Request::Select(vec!["11".into(),"22".into()], 1, None, None),
+                Request::Select(vec!["11".into(),"22".into()], 1, None, None, false),
                 Request::Wave(vec!["user:onyourwave".into()]),
                 Request::Jump("track".into(), 1, "22".into()),
-                Request::Select(vec!["22".into()], 0, Some(true), None),
+                Request::Select(vec!["22".into()], 0, Some(true), None, false),
                 Request::Track("track".into(), Control::Pause),
                 Request::Track("track".into(), Control::Seek(24000)),
                 Request::Volume(12),
@@ -541,7 +548,7 @@ impl App {
                 s.status = reason;
                 return self.load_songs(uid);
             }
-            Event::Selected(id, seq, owner, mut tracks, index, insert, shuffle)
+            Event::Selected(id, seq, owner, mut tracks, index, insert, shuffle, search)
                 if s.generation == id && s.selection == seq && s.active() && owner == uid => {
                 if !tracks.get(index).is_some_and(Self::is_track_playable) {
                     s.selection_status = "missing";
@@ -556,6 +563,7 @@ impl App {
                     }
                     return Task::batch(tasks);
                 }
+                if search { return self.play_search_song(tracks.remove(index)); }
                 if let Some(enabled) = shuffle { self.shuffle = enabled; }
                 return self.play_list(tracks, "С телефона".into(), index);
             }
@@ -566,7 +574,7 @@ impl App {
                 let _ = reply.try_send(self.remote_snapshot(false));
                 return task;
             }
-            Event::Query(id, Request::Select(ids, index, insert, shuffle), reply) if s.generation == id && s.active() => {
+            Event::Query(id, Request::Select(ids, index, insert, shuffle, search), reply) if s.generation == id && s.active() => {
                 s.selection = s.selection.wrapping_add(1);
                 let seq = s.selection;
                 s.selection_status = "loading";
@@ -578,7 +586,7 @@ impl App {
                 return Task::perform(background(move || {
                     let catalog = token.and_then(|key| api::tracks_by_ids(&ids, &key).ok()).unwrap_or_default();
                     resolve_selection(&ids, index, &saved, &catalog)
-                }), move |(tracks, start)| event(Event::Selected(id, seq, owner.clone(), tracks, start, insert, shuffle)));
+                }), move |(tracks, start)| event(Event::Selected(id, seq, owner.clone(), tracks, start, insert, shuffle, search)));
             }
             Event::Query(id, cmd, reply) if s.generation == id && s.active() => {
                 if matches!(cmd, Request::Jump(..) | Request::Track(_, Control::Next | Control::Previous | Control::Pause | Control::Play)) {

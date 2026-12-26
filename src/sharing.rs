@@ -38,6 +38,96 @@ pub fn public_track_id(id: &str) -> bool {
     numeric(id) && !uncensor::is_synthetic_track_id(id)
 }
 
+fn card_owner(owner: &str) -> bool {
+    (1..=100).contains(&owner.len()) && !matches!(owner, "." | "..")
+        && owner.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn playlist_uuid(id: &str) -> bool {
+    id.len() == 36 && id.bytes().enumerate().all(|(i, b)| {
+        if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() }
+    })
+}
+
+pub fn parse_card(text: &str) -> Option<crate::api::Link> {
+    use crate::api::Link;
+    let path = text.strip_prefix("asis://card/").or_else(||
+        text.strip_prefix("https://")?.strip_prefix(pages_host()?.0)?.strip_prefix("/c/"))?;
+    // Validate the unmodified path. Never normalize traversal or accept extra segments.
+    if path.len() > 128 { return None; }
+    let parts: Vec<_> = path.split('/').collect();
+    match parts.as_slice() {
+        ["album", id] if numeric(id) => Some(Link::Album(id.to_string())),
+        ["artist", id] if numeric(id) => Some(Link::Artist(id.to_string())),
+        ["users", owner, "playlists", id] if card_owner(owner) && numeric(id) =>
+            Some(Link::Playlist(owner.to_string(), id.to_string())),
+        ["playlists", id] if playlist_uuid(id) => Some(Link::PlaylistUuid(id.to_string())),
+        _ => None,
+    }
+}
+
+pub fn share_card(link: crate::api::Link) -> Option<String> {
+    use crate::api::Link;
+    let path = match link {
+        Link::Album(id) if public_album(&id) => format!("album/{id}"),
+        Link::Artist(id) if numeric(&id) && !uncensor::is_synthetic_artist_id(&id) => format!("artist/{id}"),
+        Link::Playlist(owner, id) if owner != uncensor::CATALOG_OWNER && card_owner(&owner) && numeric(&id) =>
+            format!("users/{owner}/playlists/{id}"),
+        Link::PlaylistUuid(id) if playlist_uuid(&id) => format!("playlists/{id}"),
+        _ => return None,
+    };
+    if ASIS_SHARE_LINKS {
+        if let Some(host) = pages_host() { return Some(format!("https://{}/c/{path}",host.0)); }
+    }
+    Some(format!("https://music.yandex.ru/{path}"))
+}
+
+pub fn playlist_card(owner: &str, kind: &str) -> Option<String> {
+    if owner == uncensor::CATALOG_OWNER { return None; }
+    if playlist_uuid(kind) {
+        share_card(crate::api::Link::PlaylistUuid(kind.into()))
+    } else {
+        share_card(crate::api::Link::Playlist(owner.into(),kind.into()))
+    }
+}
+
+#[test]
+fn asis_cards_roundtrip_and_keep_track_links_distinct() {
+    use crate::api::{parse_link, Link};
+    let uuid = "74a2a094-d189-40bb-83a8-67C65AB92D00";
+    for (path, link) in [
+        ("album/123".to_owned(), Link::Album("123".into())),
+        ("artist/456".to_owned(), Link::Artist("456".into())),
+        ("users/u.s_er-1/playlists/27".to_owned(), Link::Playlist("u.s_er-1".into(),"27".into())),
+        (format!("playlists/{uuid}"), Link::PlaylistUuid(uuid.into())),
+    ] {
+        let native=format!("asis://card/{path}");
+        let web=share_card(link.clone()).unwrap();
+        if ASIS_SHARE_LINKS && pages_host().is_some() { assert!(web.ends_with(&format!("/c/{path}"))); }
+        assert_eq!(parse_link(&native),Some(link.clone()));
+        assert_eq!(parse_link(&web),Some(link));
+        assert!(parse_asis_track(&native).is_none());
+    }
+    assert!(playlist_card("", uuid).unwrap().ends_with(uuid));
+    assert!(playlist_card(&"a".repeat(100),"1234567890").is_some());
+    assert!(playlist_card(&"a".repeat(101),"1").is_none());
+    assert!(playlist_card(uncensor::CATALOG_OWNER,"3").is_none());
+}
+
+#[test]
+fn cards_reject_malformed_paths_and_foreign_origins() {
+    for raw in ["album/0","album/0001","album/1?a","album/1#test","artist/12345678901",
+                "artist/1/","artist/1/song","users/./playlists/1","users/../playlists/1",
+                "users/a%2Fb/playlists/1","users//playlists/1","playlists/abc",
+                "playlists/74a2a094-d189-40bb-83a8-67C65AB92D0x"] {
+        assert_eq!(crate::api::parse_link(&format!("asis://card/{raw}")), None, "{raw}");
+    }
+    for url in ["https://other.pages.dev/c/album/1", "https://asis-music.pages.dev@other.dev/c/artist/1",
+                "http://asis-music.pages.dev/c/album/1", "asis://card//album/1"] {
+        assert!(parse_card(url).is_none());
+    }
+}
+
 pub fn matching_track(id: &str, tracks: Vec<Track>) -> Option<Track> {
     tracks.into_iter().find(|t| t.id == id && !t.ugc && public_track_id(id))
 }

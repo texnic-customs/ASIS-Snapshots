@@ -158,7 +158,7 @@ pub fn picture(path: &Path) -> Result<Vec<u8>, String> {
     picture_bytes(&original)
 }
 
-fn picture_bytes(original: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn picture_bytes(original: &[u8]) -> Result<Vec<u8>, String> {
     if original.len() as u64 > MAX_PICTURE { return Err(BAD_IMAGE.into()); }
     let mut img = decode(original)?;
     // Match the square player artwork and keep the original file untouched.

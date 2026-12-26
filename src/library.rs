@@ -83,10 +83,10 @@ fn unpack(mut data:Value,packed:&Value)->Option<Value>{
     Some(data)
 }
 
-fn number(s: &str, max: usize) -> bool {
+pub(crate) fn number(s: &str, max: usize) -> bool {
     (1..=max).contains(&s.len()) && !s.starts_with('0') && s.bytes().all(|c| c.is_ascii_digit())
 }
-fn digest(s: &str) -> bool {
+pub(crate) fn digest(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
@@ -168,7 +168,7 @@ pub(crate) fn credit_title(list:&[(String,String)])->String{
 pub(crate) fn credit_json(list:&[(String,String)])->Value{
     Value::Array(list.iter().map(|(name,id)|serde_json::json!({"id":id,"name":name})).collect())
 }
-fn read_credits(value:&Value)->Option<Vec<(String,String)>> {
+pub(crate) fn read_credits(value:&Value)->Option<Vec<(String,String)>> {
     let list=value.as_array()?;
     if list.len()>8{return None}
     let pairs=list.iter().map(|v|Some((v["name"].as_str()?.to_owned(),v["id"].as_str()?.to_owned())))

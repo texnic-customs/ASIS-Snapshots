@@ -3,7 +3,6 @@
 set -euo pipefail
 candidate=$(realpath -- "$1")
 digest=$2
-version=2.4.5
 case "$(uname -m)" in
   x86_64) arch=x64 ;;
   aarch64) arch=arm64 ;;
@@ -11,8 +10,11 @@ case "$(uname -m)" in
 esac
 test "$(id -u)" != 0
 [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
-[[ "${candidate##*/}" == "ASIS-$version-Linux-$arch.deb" ]]
 printf '%s  %s\n' "$digest" "$candidate" | sha256sum --check
+# Use the verified package's version, including when testing a standalone DEB.
+version=$(dpkg-deb --field "$candidate" Version)
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+[[ "${candidate##*/}" == "ASIS-$version-Linux-$arch.deb" ]]
 root=$(mktemp -d)
 export HOME="$root/home" XDG_DATA_HOME="$root/data" XDG_CONFIG_HOME="$root/config"
 export XDG_STATE_HOME="$root/state" XDG_CACHE_HOME="$root/cache"

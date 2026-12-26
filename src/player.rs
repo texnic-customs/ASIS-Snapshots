@@ -430,6 +430,7 @@ pub struct Player {
     spectrum: Arc<[AtomicU32; SPECTRUM_BANDS]>,
     want_levels: Arc<AtomicBool>,
     want_spectrum: Arc<AtomicBool>,
+    boost: Arc<AtomicBool>,
 }
 
 /// Общий спектр микшера для подсветки клавиатуры и шкал плеера.
@@ -668,6 +669,7 @@ pub(crate) fn fft_in_place<const N: usize>(re: &mut [f32; N], im: &mut [f32; N])
 /// забирает отсюда сэмплы: при смене устройства новое подхватывает тот же звук с того же места.
 #[derive(Clone)]
 struct Relay {
+    boost: Arc<AtomicBool>,
     heartbeat: Arc<AtomicU64>,
     samples: u32,
     source: Arc<Mutex<(MixerSource, Bands, Spectrum)>>,
@@ -719,11 +721,54 @@ impl Source for Relay {
 
 // A WASAPI callback can outlive a disconnected endpoint. Revoke its lease
 // before closing the stream, so an old driver cannot consume the new track.
-struct LiveRelay { relay:Relay, live:Arc<AtomicBool> }
+// Apply once at the final mix (DJ decks and SQ already summed). The normal path
+// remains bit-for-bit unchanged. A new endpoint starts without boost.
+struct LiveRelay { relay:Relay, live:Arc<AtomicBool>, amount: f32, step: f32 }
+impl LiveRelay {
+    fn new(relay:&Relay,live:Arc<AtomicBool>)->Self {
+        relay.boost.store(false,Ordering::Release);
+        let step = 1.0 / (0.08 * relay.rate.get() as f32 * relay.channels.get() as f32);
+        Self {relay:relay.clone(),live,amount:0.,step}
+    }
+}
+
+fn boost_sample(sample:f32,enabled:bool,amount:&mut f32,step:f32)->f32 {
+    if !enabled && *amount == 0. {return sample;}
+    *amount = (*amount + if enabled {step} else {-step}).clamp(0.,1.);
+    if !sample.is_finite() {return 0.;}
+    // Approx. +6 dB for quiet passages. Soft limiting above 0.8 full scale.
+    let input=sample.abs();
+    let excess=(input*2.-0.8).max(0.);
+    let lifted=if excess==0. {input*2.} else {1.-0.04/(0.2+excess)};
+    let dry=input.min(1.);
+    (dry + *amount * (lifted-dry)).copysign(sample)
+}
+
+#[test]
+fn boost_is_opt_in_ramped_and_bounded_on_summed_decks() {
+    let mut amount=0.;
+    assert_eq!(boost_sample(1.1,false,&mut amount,0.01),1.1);
+    let mut last=0.1;
+    for _ in 0..120 {
+        let next=boost_sample(0.1,true,&mut amount,0.01);
+        assert!(next>=last && next-last<0.00101);
+        last=next;
+    }
+    assert_eq!(last,0.2);
+    for mixed in [-2.,-1.,-0.8,0.,0.8,1.,2.,f32::NAN] {
+        let result=boost_sample(mixed,true,&mut amount,0.01);
+        assert!(result.is_finite() && result.abs()<=1.);
+        if mixed==0. { assert_eq!(result,0.); }
+    }
+    for _ in 0..120 {boost_sample(0.1,false,&mut amount,0.01);}
+    assert_eq!(amount,0.);
+}
 impl Iterator for LiveRelay {
     type Item=rodio::Sample;
     fn next(&mut self)->Option<Self::Item>{
-        if self.live.load(Ordering::Acquire){self.relay.next()}else{None}
+        if !self.live.load(Ordering::Acquire){return None}
+        let sample=self.relay.next()?;
+        Some(boost_sample(sample,self.relay.boost.load(Ordering::Relaxed),&mut self.amount,self.step))
     }
 }
 impl Source for LiveRelay {
@@ -973,7 +1018,7 @@ fn watch_device(slot:Weak<Mutex<Option<SendDevice>>>, relay:Relay, lost:mpsc::Re
                     let Some(slot)=slot.upgrade() else{return};
                     pan.output_named(&id.0,&name);
                     crate::smart_wave::output(kind.bluetooth.then_some((id.0.as_str(),name.as_str())),false);
-                    device.0.mixer().add(LiveRelay{relay:relay.clone(),live:live.clone()});
+                    device.0.mixer().add(LiveRelay::new(&relay,live.clone()));
                     *slot.lock().unwrap()=Some(device);
                     let same=endpoint.as_ref().is_some_and(|old|old.0==id.0);
                     endpoint=Some(id);
@@ -1345,7 +1390,7 @@ impl Player {
             .unwrap_or((ChannelCount::new(2).unwrap(),SampleRate::new(48000).unwrap()));
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let relay = Relay {
-            source: Arc::new(Mutex::new((source, Bands::new(channels, rate, Default::default()),
+            boost: Arc::default(), source: Arc::new(Mutex::new((source, Bands::new(channels, rate, Default::default()),
                 Spectrum::new(channels, rate, Default::default())))),
             channels, rate, heartbeat: Arc::default(), samples: 0, want_levels: Arc::default(), want_spectrum: Arc::default(),
         };
@@ -1353,7 +1398,7 @@ impl Player {
         let label=opened.as_ref().map(|(_,_,name,_)|name.clone()).unwrap_or_default();
         crate::smart_wave::output(opened.as_ref().filter(|v|v.3.bluetooth).map(|v|(v.1.0.as_str(),label.as_str())),opened.is_none());
         let slot=Arc::new(Mutex::new(opened.map(|(device,_,_,_)|{
-            device.0.mixer().add(LiveRelay{relay:relay.clone(),live:live.clone()});device
+            device.0.mixer().add(LiveRelay::new(&relay,live.clone()));device
         })));
         let player = Self::connected(&mixer, &relay, slot.clone(), signal.clone());
         if let Some(id)=&endpoint{player.pan.output_named(&id.0,&label);}
@@ -1415,6 +1460,7 @@ impl Player {
             spectrum: control.2.out.clone(),
             want_levels: relay.want_levels.clone(),
             want_spectrum: relay.want_spectrum.clone(),
+            boost: relay.boost.clone(),
         }
     }
 
@@ -1520,6 +1566,7 @@ impl Player {
         Ok(())
     }
     fn start_sq_reference(&self, source: impl Source + Send + 'static, volume:f32) {
+        self.boost.store(false, Ordering::Release);
         self.reference_volume(volume);
         self.reference.append(crate::sq::Pan::new(source, self.pan.clone()));
         self.reference.play();
@@ -1982,7 +2029,16 @@ impl Player {
         self.pan.base_eq(settings);
     }
 
+    pub fn boosted(&self) -> bool { self.boost.load(Ordering::Acquire) }
+
+    pub fn toggle_boost(&self) {
+        if !self.reconnecting() && !self.reference_playing() {
+            self.boost.fetch_xor(true, Ordering::AcqRel);
+        }
+    }
+
     pub fn set_volume(&self, volume: f32, normalize: bool, pure: bool) {
+        if pure { self.boost.store(false, Ordering::Release); }
         let mut levels = self.playback_levels.lock().unwrap();
         levels.set(volume, normalize, pure);
         for (index, output) in self.outputs.iter().enumerate() {
@@ -2148,7 +2204,7 @@ mod tests {
         let channels=ChannelCount::new(2).unwrap();
         let (mixer,source)=rodio::mixer::mixer(channels,rate);
         let mut relay=Relay {
-            source:Arc::new(Mutex::new((source,Bands::new(channels,rate,Default::default()),
+            boost: Arc::default(), source:Arc::new(Mutex::new((source,Bands::new(channels,rate,Default::default()),
                 Spectrum::new(channels,rate,Default::default())))),
             channels,rate, heartbeat:Arc::default(),samples:0,want_levels:Arc::default(),want_spectrum:Arc::default(),
         };
@@ -2176,7 +2232,7 @@ mod tests {
             let channels = ChannelCount::new(2).unwrap();
             let (mixer, source) = rodio::mixer::mixer(channels, rate);
             let mut relay = Relay {
-                source: Arc::new(Mutex::new((source, Bands::new(channels, rate, Default::default()),
+                boost: Arc::default(), source: Arc::new(Mutex::new((source, Bands::new(channels, rate, Default::default()),
                     Spectrum::new(channels, rate, Default::default())))),
                 channels, rate, heartbeat: Arc::default(), samples: 0, want_levels: Arc::default(), want_spectrum: Arc::default(),
             };
@@ -2205,7 +2261,7 @@ mod tests {
         let channels = ChannelCount::new(2).unwrap();
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let mut relay = Relay {
-            source: Arc::new(Mutex::new((source, Bands::new(channels, rate, Default::default()),
+            boost: Arc::default(), source: Arc::new(Mutex::new((source, Bands::new(channels, rate, Default::default()),
                 Spectrum::new(channels, rate, Default::default())))),
             channels, rate, heartbeat: Arc::default(), samples: 0, want_levels: Arc::default(), want_spectrum: Arc::default(),
         };
@@ -2262,7 +2318,7 @@ mod tests {
         let channels = ChannelCount::new(2).unwrap();
         let (mixer, source) = rodio::mixer::mixer(channels,rate);
         let mut relay = Relay {
-            source: Arc::new(Mutex::new((source,Bands::new(channels,rate,Default::default()),
+            boost: Arc::default(), source: Arc::new(Mutex::new((source,Bands::new(channels,rate,Default::default()),
                 Spectrum::new(channels,rate,Default::default())))),
             channels, rate, heartbeat: Arc::default(), samples: 0, want_levels: Arc::default(), want_spectrum: Arc::default()
         };
@@ -2307,7 +2363,7 @@ mod tests {
         let channels = ChannelCount::new(2).unwrap();
         let (mixer, source) = rodio::mixer::mixer(channels,rate);
         let mut relay = Relay {
-            source: Arc::new(Mutex::new((source,Bands::new(channels,rate,Default::default()),
+            boost: Arc::default(), source: Arc::new(Mutex::new((source,Bands::new(channels,rate,Default::default()),
                 Spectrum::new(channels,rate,Default::default())))),
             channels, rate, heartbeat: Arc::default(), samples: 0, want_levels: Arc::default(), want_spectrum: Arc::default()
         };
@@ -2360,7 +2416,7 @@ mod tests {
         let channels = ChannelCount::new(2).unwrap();
         let (mixer, source) = rodio::mixer::mixer(channels,rate);
         let mut relay = Relay {
-            source: Arc::new(Mutex::new((source,Bands::new(channels,rate,Default::default()),
+            boost: Arc::default(), source: Arc::new(Mutex::new((source,Bands::new(channels,rate,Default::default()),
                 Spectrum::new(channels,rate,Default::default())))),
             channels, rate, heartbeat: Arc::default(), samples: 0, want_levels: Arc::default(), want_spectrum: Arc::default()
         };

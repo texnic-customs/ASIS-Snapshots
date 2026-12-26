@@ -523,13 +523,21 @@ fn result(v: &Value) -> &Value {
 }
 
 fn parse_artist_list(v: &Value) -> Vec<(String, String)> {
-    v.as_array().into_iter().flatten().filter_map(|a| Some((a["name"].as_str()?.to_string(), id_text(&a["id"]).unwrap_or_default()))).collect()
+    let mut list = Vec::<(String, String)>::new();
+    for artist in v.as_array().into_iter().flatten() {
+        let Some(name) = artist["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else { continue };
+        let id = id_text(&artist["id"]).unwrap_or_default();
+        if !list.iter().any(|(n, i)| i == &id && (!id.is_empty() || n == name)) {
+            list.push((name.to_owned(), id));
+        }
+    }
+    list
 }
 
 /// У загруженных пользователем треков исполнители — одна строка «А, Б, В», а номер
 /// один на всех или его нет. Таких разбиваем по именам; пустой номер значит «искать по имени».
 fn parse_track_artists(v: &Value) -> Vec<(String, String)> {
-    if v["trackSource"].as_str() != Some("UGC") {
+    if v["trackSource"].as_str() != Some("UGC") || v["artists"].as_array().is_some_and(|a| a.len() > 1) {
         return parse_artist_list(&v["artists"]);
     }
     let line = v["artists"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).collect::<Vec<_>>().join(", ");
@@ -547,7 +555,8 @@ pub(crate) fn parse_track(v: &Value) -> Option<Track> {
         Value::Number(n) => n.to_string(),
         _ => return None,
     };
-    let artists = v["artists"].as_array().into_iter().flatten().filter_map(|a| a["name"].as_str()).collect::<Vec<_>>().join(", ");
+    let artist_list = parse_track_artists(v);
+    let artists = crate::library::credit_title(&artist_list);
     let mut genres: Vec<String> = v["genres"]
         .as_array()
         .into_iter()
@@ -583,9 +592,9 @@ pub(crate) fn parse_track(v: &Value) -> Option<Track> {
         artists,
         duration: Duration::from_millis(v["durationMs"].as_u64().unwrap_or(0)),
         cover: v["coverUri"].as_str().filter(|c| !c.is_empty()).map(str::to_string),
-        album: v["albums"][0]["id"].as_u64().map(|a| a.to_string()),
+        album: id_text(&v["albums"][0]["id"]).filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())),
         album_title: v["albums"][0]["title"].as_str().unwrap_or_default().to_string(),
-        artist_list: parse_track_artists(v),
+        artist_list,
         explicit: v["contentWarning"].as_str() == Some("explicit"),
         lyrics: v["lyricsInfo"]["hasAvailableSyncLyrics"].as_bool() == Some(true) || v["lyricsInfo"]["hasAvailableTextLyrics"].as_bool() == Some(true),
         batch: None,
@@ -1478,14 +1487,16 @@ pub fn pins(token: &str) -> Result<Vec<Pin>, String> {
 }
 
 fn merge_artist_all_tracks(remote: Vec<Track>, extra: Vec<Track>) -> Vec<Track> {
-    let mut seen: HashSet<String> = remote.iter().map(|t| t.id.clone()).collect();
-    let mut out = remote;
-    for track in extra {
-        if seen.insert(track.id.clone()) {
-            out.push(track);
-        }
-    }
-    out
+    let mut seen = HashSet::new();
+    remote.into_iter().chain(extra).filter(|track| seen.insert(track.id.clone())).collect()
+}
+
+// Если сервис не знает добавленного издания, данные подписанного каталога
+// всё равно позволяют показать запись у каждого участника.
+fn added_tracks(ids: &[String], token: &str) -> Vec<Track> {
+    let tracks = tracks_by_ids(ids, token)
+        .unwrap_or_else(|_| ids.iter().filter_map(|id| catalog_track(id)).collect());
+    merge_artist_all_tracks(tracks, vec![])
 }
 
 pub fn playlist_tracks(playlist: &Playlist, token: &str) -> Result<Vec<Track>, String> {
@@ -1507,14 +1518,13 @@ pub fn playlist_tracks(playlist: &Playlist, token: &str) -> Result<Vec<Track>, S
             return artist(&playlist.kind, token).map(|a| a.popular);
         }
         Source::Artist => {
-            let v = get(&format!("artists/{}/tracks", playlist.kind), &[("page-size", "100")], token)?;
+            let v = match get(&format!("artists/{}/tracks", playlist.kind), &[("page-size", "100")], token) {
+                Ok(v) => v,
+                Err(error) => return catalog_artist(&playlist.kind, token).map(|a| a.popular).ok_or(error),
+            };
             let remote: Vec<Track> = result(&v)["tracks"].as_array().into_iter().flatten().filter_map(parse_track).collect();
             let (ins_tracks, _) = crate::uncensor::artist_inserts(&playlist.kind);
-            let extra = if ins_tracks.is_empty() {
-                Vec::new()
-            } else {
-                tracks_by_ids(&ins_tracks, token).unwrap_or_default()
-            };
+            let extra = added_tracks(&ins_tracks, token);
             return Ok(merge_artist_all_tracks(remote, extra));
         }
     }
@@ -2135,9 +2145,24 @@ fn album_with_artists(v: &Value) -> Option<(Card, String)> {
     Some((album_card(v)?, artists))
 }
 
+fn credited_name<'a>(id: &str, tracks: &'a [Track]) -> Option<&'a str> {
+    if id.is_empty() { return None }
+    tracks.iter().flat_map(|t| &t.artist_list)
+        .find(|(_, artist_id)| artist_id == id).map(|(name, _)| name.as_str())
+}
+
 fn catalog_artist(id: &str, token: &str) -> Option<Artist> {
-    let (raw, track_ids, album_ids) = crate::uncensor::catalog_artist_json(id)?;
-    let popular = tracks_by_ids(&track_ids, token).unwrap_or_default();
+    let (raw, track_ids, album_ids) = crate::uncensor::catalog_artist_json(id)
+        .unwrap_or_else(|| (Value::Null, vec![], vec![]));
+    let (tracks, mut albums) = crate::library::for_artist(id);
+    if raw.is_null() && tracks.is_empty() { return None }
+    let local = tracks.iter().filter_map(|key| catalog_track(key)).collect::<Vec<_>>();
+    // У участника может ещё не быть страницы в сервисе. Используем только
+    // прямую связь с ID из активной записи, не угадываем гостя по имени.
+    let name = raw["name"].as_str().or_else(|| credited_name(id, &local))?.to_owned();
+    let popular = merge_artist_all_tracks(added_tracks(&track_ids, token), local);
+    albums.retain(|aid| !album_ids.contains(aid));
+    let album_ids = [album_ids, albums].concat();
     let albums: Vec<Card> = albums_by_ids(&album_ids, token)
         .unwrap_or_default()
         .into_iter()
@@ -2149,7 +2174,7 @@ fn catalog_artist(id: &str, token: &str) -> Option<Artist> {
     records.complete=true;
     Some(Artist {
         id: id.to_string(),
-        name: raw["name"].as_str().unwrap_or("Без имени").to_string(),
+        name,
         cover: cover_uri(&raw),
         listeners: 0,
         popular,
@@ -2185,7 +2210,9 @@ pub fn artist(id: &str, token: &str) -> Result<Artist, String> {
     if result(&v)["artist"]["error"].as_str() == Some("not-found") {
         return catalog_artist(id, token).ok_or_else(|| NOT_FOUND.to_string());
     }
-    let mut artist = parse_artist(result(&v)).ok_or_else(|| "Яндекс не прислал исполнителя".to_string())?;
+    let Some(mut artist) = parse_artist(result(&v)).filter(|artist| artist.id == id) else {
+        return catalog_artist(id, token).ok_or_else(|| "Яндекс не прислал исполнителя".to_string());
+    };
     artist.disclaimer = disclaimer("artists", id, &result(&v)["artist"]["disclaimers"], token);
     artist.modal = modal(&result(&v)["artist"]["disclaimers"], token);
     // Предстоящего релиза чаще всего нет: тогда Яндекс отвечает 404.
@@ -2207,14 +2234,10 @@ pub fn artist(id: &str, token: &str) -> Result<Artist, String> {
     // Не родные треки (из FckCensor и Tune Catalog) не засоряют «Популярные треки»,
     // а идут в отдельный блок «Добавленные треки» и во «Все треки».
     let (tracks, albums) = crate::uncensor::artist_inserts(id);
-    if !tracks.is_empty() {
-        if let Ok(found) = tracks_by_ids(&tracks, token) {
-            artist.extra_tracks = found
-                .into_iter()
-                .filter(|track| !artist.popular.iter().any(|known| known.id == track.id))
-                .collect();
-        }
-    }
+    artist.extra_tracks = added_tracks(&tracks, token)
+        .into_iter()
+        .filter(|track| !artist.popular.iter().any(|known| known.id == track.id))
+        .collect();
     if let Ok(found) = albums_by_ids(&albums, token) {
         artist.records.local(found.into_iter().map(|(card, _)| card));
     }
@@ -2410,8 +2433,9 @@ pub fn search_mixed(text: &str, types: &str, filter: Option<&str>, page_size: u3
         }
         if want.contains("artist") {
             let mut extra: Vec<Card> = crate::uncensor::search_artists(text).iter().filter_map(artist_card).collect();
-            let existing: std::collections::HashSet<String> = extra.iter().map(|c| c.id.clone()).collect();
-            extra.extend(found.artists.into_iter().filter(|c| !existing.contains(&c.id)));
+            let mut existing = HashSet::new();
+            extra.extend(found.artists);
+            extra.retain(|c| existing.insert(c.id.clone()));
             found.artists = extra;
         }
         if want.contains("playlist") {
@@ -3032,7 +3056,8 @@ pub const LABEL: &str = "label:";
 pub fn parse_link(text: &str) -> Option<Link> {
     let text = text.trim();
     if crate::sharing::looks_like_asis_link(text) {
-        return crate::sharing::parse_asis_track(text).map(Link::Track);
+        return crate::sharing::parse_asis_track(text).map(Link::Track)
+            .or_else(||crate::sharing::parse_card(text));
     }
     let address = match text.strip_prefix("yandexmusic://").or_else(|| text.strip_prefix("music-application://desktop")) {
         Some(path) => path,
@@ -5841,6 +5866,8 @@ mod tests {
         assert_eq!(names(track(r#"{"trackSource":"UGC","artists":[{"name":"А, Б, В"}]}"#)), ["А=", "Б=", "В="]);
         assert_eq!(names(track(r#"{"trackSource":"UGC","artists":[{"id":"1","name":"А"}]}"#)), ["А=1"]);
         assert_eq!(names(track(r#"{"trackSource":"UGC","artists":[{"name":"А"}]}"#)), ["А="]);
+        assert_eq!(names(track(r#"{"trackSource":"UGC","artists":[{"name":"А","id":5},{"name":"Б","id":6}]}"#)), ["А=5", "Б=6"]);
+        assert_eq!(names(track(r#"{"artists":[{"name":"А","id":5},{"name":"Б","id":6},{"name":"Б","id":6},{"name":"А","id":7}]}"#)), ["А=5", "Б=6", "А=7"]);
         // Обычный исполнитель с запятой в имени остаётся целым.
         assert_eq!(names(track(r#"{"artists":[{"id":5,"name":"Tyler, The Creator"}]}"#)), ["Tyler, The Creator=5"]);
     }
@@ -6211,10 +6238,25 @@ mod tests {
     }
 
     #[test]
+    fn artist_credits_link_each_participant_to_their_own_card() {
+        let tracks = [parse_track(&json!({
+            "id": "9000123456", "title": "Сингл", "albums": [{"id":"42"}],
+            "artists": [{"name": "Группа", "id": 13}, {"name": "Гость", "id":"25"},
+                        {"name":"Гость", "id":25}, {"name":"Без номера"}]
+        })).unwrap()];
+        assert_eq!(tracks[0].album.as_deref(), Some("42"));
+        assert_eq!(tracks[0].artists, "Группа, Гость, Без номера");
+        assert_eq!(credited_name("13", &tracks), Some("Группа"));
+        assert_eq!(credited_name("25", &tracks), Some("Гость"));
+        assert_eq!(credited_name("42", &tracks), None);
+        assert_eq!(credited_name("", &tracks), None);
+    }
+
+    #[test]
     fn keeps_popular_clean_and_appends_extra_in_artist_all_tracks() {
         let mk = |id: &str| parse_track(&json!({ "id": id, "title": id })).unwrap();
-        let remote = vec![mk("100"), mk("200")];
-        let extra = vec![mk("200"), mk("9000000001"), mk("300")];
+        let remote = vec![mk("100"), mk("200"), mk("100")];
+        let extra = vec![mk("200"), mk("9000000001"), mk("300"), mk("300")];
         let merged = merge_artist_all_tracks(remote, extra);
         let ids: Vec<&str> = merged.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["100", "200", "9000000001", "300"]);

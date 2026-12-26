@@ -103,6 +103,52 @@ pub fn visible() -> bool {
     VISIBLE.load(Ordering::Relaxed)
 }
 
+fn contains_player(front: RECT, player: RECT) -> bool {
+    player.left < player.right && player.top < player.bottom
+        && front.left <= player.left && front.top <= player.top
+        && front.right >= player.right && front.bottom >= player.bottom
+}
+
+/// Only a foreground window covering the whole client area can save frames.
+/// A window on another monitor, including one with a negative origin, cannot.
+pub fn covered(hwnd: isize) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowLongW, GetWindowRect, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_TOPMOST,
+    };
+    let hwnd = hwnd as HWND;
+    let mut front = RECT::default();
+    let mut player = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: handles are borrowed, all output buffers are local. Failed reads
+    // (e.g. the foreground application closed) leave animation enabled.
+    unsafe {
+        let other = GetForegroundWindow();
+        if other.is_null() || other == hwnd || IsIconic(other) != 0 || IsWindowVisible(other) == 0
+            || GetWindowLongW(other, GWL_EXSTYLE) as u32 & WS_EX_LAYERED != 0
+            || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0
+            || GetWindowRect(other, &mut front) == 0 || GetClientRect(hwnd, &mut player) == 0
+            || ClientToScreen(hwnd, &mut origin) == 0 {
+            return false;
+        }
+    }
+    player.left = origin.x;
+    player.top = origin.y;
+    player.right += origin.x;
+    player.bottom += origin.y;
+    contains_player(front, player)
+}
+
+#[test]
+fn secondary_monitor_and_partial_overlap_do_not_cover_the_player() {
+    let player = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+    assert!(!contains_player(RECT { left: 0, top: 0, right: 2560, bottom: 1440 }, player));
+    assert!(!contains_player(RECT { left: -1400, top: -50, right: 900, bottom: 1100 }, player));
+    assert!(!contains_player(RECT { left: -1920, top: 0, right: 0, bottom: 1000 }, player));
+    assert!(contains_player(RECT { left: -1928, top: -8, right: 8, bottom: 1088 }, player));
+    assert!(contains_player(player, player));
+}
+
 pub fn set_visible(visible: bool) {
     set(&VISIBLE, visible);
 }

@@ -1,6 +1,7 @@
 //! Native Windows publishing flow. The target is the selected edition, never the
 //! now-playing track at the time a file/network operation completes.
 use super::*;
+mod finder;
 use crate::library_mp3::{self, Checked};
 use crate::studio_grant::library_api::{self, Command, Edition, Job, Reply};
 use iced::widget::{column, text_editor};
@@ -25,6 +26,7 @@ pub(super) enum Action {
     Select(Track),
     Change,
     File,
+    ImportFinder,
     Prepare,
     Details,
     SavePrivate,
@@ -48,6 +50,7 @@ pub(super) enum Action {
 }
 #[derive(Clone)]
 pub(super) enum Outcome {
+    Finder(Option<Box<finder::Draft>>),
     Found(Vec<Track>),
     Cards(bool,Vec<api::Card>),
     File(Option<(Arc<Checked>, std::path::PathBuf, String, String)>),
@@ -82,6 +85,7 @@ pub(super) fn add() -> Message {
 enum Busy {
     Search,
     File,
+    Finder,
     WordsFile,
     PublishingWords,
     Picture,
@@ -100,7 +104,9 @@ pub(super) struct Picture {
 }
 impl Picture {
     fn read(path: &std::path::Path) -> Result<Self, String> {
-        let bytes = personal_song::picture(path)?;
+        Self::from_jpeg(personal_song::picture(path)?)
+    }
+    fn from_jpeg(bytes: Vec<u8>) -> Result<Self, String> {
         if !(128..=2_097_152).contains(&bytes.len()) {
             return Err("После обработки обложка больше 2 МБ. Выберите другую.".into());
         }
@@ -485,6 +491,7 @@ impl Editor {
             Some(Busy::PublishingWords) => "Сохраняем текст для всех…".into(),
             Some(Busy::Search) => "Ищем в Яндекс Музыке…".into(),
             Some(Busy::History) => "Проверяем библиотеку…".into(),
+            Some(Busy::Finder) => "Выберите manifest.json. ASIS проверит пакет Finder.".into(),
             Some(Busy::File) => "Выберите MP3. ASIS проверит звук и длительность.".into(),
             Some(Busy::Picture) => "Готовим обложку…".into(),
             Some(Busy::Preview) => "Готовим фрагмент…".into(),
@@ -771,6 +778,19 @@ impl App {
                     Ok(Outcome::PrivateSaved)
                 });
             }
+            Action::ImportFinder if e.selected.is_none() && !e.creating => {
+                let hwnd = self.hwnd;
+                return e.work(Busy::Finder, move || {
+                    let Some(path) = pick::finder_manifest(hwnd) else {return Ok(Outcome::Finder(None))};
+                    let draft = finder::read(&path)?;
+                    if let Some(version) = draft.edit_version() {
+                        if library::refresh() != Some(version) {
+                            return Err("Не удалось подтвердить версию каталога. Обновите пакет в Finder.".into());
+                        }
+                    }
+                    Ok(Outcome::Finder(Some(Box::new(draft))))
+                });
+            }
             Action::File if e.selected.is_some() || e.creating => {
                 let hwnd = self.hwnd;
                 e.rights = false;
@@ -888,6 +908,18 @@ impl App {
                             e.rights = false;
                         }
                         e.note = err;
+                    }
+                    Ok(Outcome::Finder(None)) => {}
+                    Ok(Outcome::Finder(Some(draft))) => {
+                        match draft.editor() {
+                            Ok(mut next) => {
+                                next.owner=e.owner.clone();
+                                next.grant=e.grant.clone();
+                                *e=next;
+                                if e.creating {return operation::focus(Id::new("new-song"))}
+                            }
+                            Err(note)=>e.note=note,
+                        }
                     }
                     Ok(Outcome::Found(list)) => {
                         if list.is_empty() {
@@ -1545,7 +1577,10 @@ impl App {
                     pill("К поиску",Action::BackToSearch,idle,false),
                 ].spacing(8).wrap().vertical_spacing(6));
         } else {
-            body = body.push(pill("Добавить запись",Action::Create(None,Vec::new()),idle,true))
+            body = body.push(row![
+                pill("Добавить запись",Action::Create(None,Vec::new()),idle,true),
+                pill("Открыть пакет Finder",Action::ImportFinder,idle,false),
+            ].spacing(8).wrap().vertical_spacing(8))
                 .push(
                     text("Изменить существующую запись или текст")
                         .color(colors.muted)
